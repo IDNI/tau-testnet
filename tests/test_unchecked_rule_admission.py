@@ -30,6 +30,7 @@ from consensus.clause_registry import ClauseRegistry
 from consensus.facade import TipAdmissionView
 from consensus.governance import SharedRuleLimits
 from consensus.rule_offers import RuleOffer
+from bls_keys import chain_digest
 
 SK = bls.KeyGen(b"unchecked_rule_admission_sender")
 SENDER = bls.SkToPk(SK).hex()
@@ -80,7 +81,7 @@ def _tx(rule):
         "operations": {"0": rule},
         "fee_limit": "50",
     }
-    digest = hashlib.sha256(sendtx._get_signing_message_bytes(tx)).digest()
+    digest = chain_digest(tx)
     tx["signature"] = bls.Sign(SK, digest).hex()
     return tx
 
@@ -207,7 +208,7 @@ def _kind_tx(kind, **fields):
     tx = _tx("")
     del tx["operations"]
     tx.update({"tx_type": tx_type, **own, **fields})
-    digest = hashlib.sha256(sendtx._get_signing_message_bytes(tx)).digest()
+    digest = chain_digest(tx)
     tx["signature"] = bls.Sign(SK, digest).hex()
     return tx
 

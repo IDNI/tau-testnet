@@ -33,6 +33,7 @@ from errors import ConfigurationError, EvaluatorLost
 
 import test_worker_lost as wl
 from test_worker_lost import _accept_headers, enabled_owner  # noqa: F401 - fixtures
+from bls_keys import chain_digest
 
 TIMEOUT = "worker gave no answer within 60s"
 
@@ -729,8 +730,7 @@ def _queue_transfer(sk, pk, sequence, **extra):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": sequence,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
           "operations": {"1": [[pk, wl.RECIPIENT, "10"]]}, "fee_limit": "0", **extra}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        sendtx._get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     queued = sendtx.queue_transaction(json.dumps(tx), propagate=False)
     assert queued.get("ok"), queued
     return queued["tx_hash"]

@@ -19,6 +19,7 @@ if project_root not in sys.path:
 import config
 from commands import sendtx
 import chain_state, db
+from bls_keys import chain_digest
 
 _tmpdir = None
 
@@ -84,9 +85,7 @@ def test_gov_update_acceptance():
         }
     }
         
-    # This exactly mimics wallet's canonicalize()
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    msg_hash = hashlib.sha256(canonical.encode("utf-8")).digest()
+    msg_hash = chain_digest(payload)
     sig = bls.Sign(sk, msg_hash)
     
     payload["signature"] = sig.hex()
@@ -129,8 +128,7 @@ def test_gov_vote_acceptance():
         "approve": True
     }
         
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    msg_hash = hashlib.sha256(canonical.encode("utf-8")).digest()
+    msg_hash = chain_digest(payload)
     sig = bls.Sign(sk, msg_hash)
     
     payload["signature"] = sig.hex()
@@ -164,8 +162,7 @@ def test_gov_update_reject_approve_false():
         "approve": False
     }
         
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    msg_hash = hashlib.sha256(canonical.encode("utf-8")).digest()
+    msg_hash = chain_digest(payload)
     sig = bls.Sign(sk, msg_hash)
     
     payload["signature"] = sig.hex()

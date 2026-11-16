@@ -9,6 +9,7 @@ import pytest
 import chain_state
 import db
 import tau_defs
+from bls_keys import chain_verify
 from commands import getapprovalpreview, sendtx
 from consensus import sender_policy
 from consensus.admission import (
@@ -31,7 +32,7 @@ from consensus.serialization import (
     compute_approval_request_book_root,
     encode_rule_change_entry,
 )
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
+from consensus.tx_signing import signed_fields_json
 
 import test_approval_apply as ap
 import test_approval_rpc as rpc
@@ -202,14 +203,14 @@ def test_kinds_one_to_three_take_any_part(kind):
 # --- signing --------------------------------------------------------------
 
 def test_signing_bytes_without_a_part_are_unchanged():
-    assert signing_message_bytes(PIN_SIGNING_TX) == PIN_SIGNING_BYTES
+    assert signed_fields_json(PIN_SIGNING_TX) == PIN_SIGNING_BYTES
 
 
 def test_signing_bytes_carry_the_part_only_when_present():
-    with_part = signing_message_bytes(dict(PIN_SIGNING_TX, part=1))
+    with_part = signed_fields_json(dict(PIN_SIGNING_TX, part=1))
     assert with_part != PIN_SIGNING_BYTES
     assert json.loads(with_part)["part"] == 1
-    assert signing_message_bytes(dict(PIN_SIGNING_TX, part=2)) != with_part
+    assert signed_fields_json(dict(PIN_SIGNING_TX, part=2)) != with_part
 
 
 def _signed_with_part(part=2):
@@ -217,7 +218,7 @@ def _signed_with_part(part=2):
 
 
 def test_a_signed_part_verifies():
-    assert verify_tx_signature(_signed_with_part())[0]
+    assert chain_verify(_signed_with_part())[0]
 
 
 @pytest.mark.parametrize("tamper", [
@@ -229,7 +230,7 @@ def test_changing_or_removing_a_signed_part_breaks_the_signature(tamper, admissi
     tx = _signed_with_part()
     assert sendtx.queue_transaction(json.dumps(tx)).get("code") != "INVALID_SIGNATURE"
     tamper(tx)
-    assert not verify_tx_signature(tx)[0]
+    assert not chain_verify(tx)[0]
     assert sendtx.queue_transaction(json.dumps(tx))["code"] == "INVALID_SIGNATURE"
     result, post, meta = _apply(tx)
     assert result.invalid_tx_ids == [tx["tx_id"]]
@@ -240,9 +241,9 @@ def test_changing_or_removing_a_signed_part_breaks_the_signature(tamper, admissi
 
 def test_adding_a_part_to_a_request_signed_without_one_breaks_the_signature(admission):
     tx = _tx(_request())
-    assert "part" not in tx and verify_tx_signature(tx)[0]
+    assert "part" not in tx and chain_verify(tx)[0]
     tx["part"] = 2
-    assert not verify_tx_signature(tx)[0]
+    assert not chain_verify(tx)[0]
     assert sendtx.queue_transaction(json.dumps(tx))["code"] == "INVALID_SIGNATURE"
     result, post, _ = _apply(tx)
     assert result.invalid_tx_ids == [tx["tx_id"]]

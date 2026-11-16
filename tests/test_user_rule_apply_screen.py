@@ -15,7 +15,7 @@ from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
 from tx_labels import by_label
-from consensus.tx_signing import signing_message_bytes
+from bls_keys import chain_digest
 
 pytestmark = pytest.mark.usefixtures("mock_policy_evaluators")
 
@@ -191,7 +191,7 @@ def _tx(rule, extra=None):
     tx = {"tx_id": TX_ID, "tx_type": "user_tx", "sender_pubkey": ALICE,
           "sequence_number": 0, "expiration_time": 9999999999,
           "expire_at_height": 5000, "fee_limit": "100", "operations": operations}
-    digest = hashlib.sha256(signing_message_bytes(tx)).digest()
+    digest = chain_digest(tx)
     tx["signature"] = G2Basic.Sign(SK_ALICE, digest).hex()
     return tx
 

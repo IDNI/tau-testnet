@@ -4,17 +4,16 @@ apply() keys receipts with block.tx_keys, so each transaction keeps its own
 outcome reason, logs and invalid_tx_ids entry, whatever its payload holds.
 """
 import copy
-import hashlib
 from unittest.mock import patch
 
 from py_ecc.bls import G2Basic
 
 from block import Block, tx_keys
+from bls_keys import chain_digest
 from consensus.approvals import ApprovalRequest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
-from consensus.tx_signing import signing_message_bytes
 
 HEIGHT = 20
 EXPIRE = 500
@@ -31,9 +30,7 @@ BOB = G2Basic.SkToPk(SK_BOB).hex()
 
 
 def _sign(tx, sk):
-    tx["signature"] = G2Basic.Sign(
-        sk, hashlib.sha256(signing_message_bytes(tx)).digest()
-    ).hex()
+    tx["signature"] = G2Basic.Sign(sk, chain_digest(tx)).hex()
     return tx
 
 

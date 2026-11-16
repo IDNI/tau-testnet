@@ -11,6 +11,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
+from bls_keys import getnetwork_response
 from scripts import demo_governance as demo
 from tau_testnet_cli import rpc as rpc_mod
 
@@ -97,6 +98,7 @@ def test_a_failed_sendtx_after_a_good_read_gives_one_fatal_line(cmd, closed_port
     answers = {
         "getsequence": _ok({"sequence_number": 3, "tip_height": 10}),
         "getgovernance": _ok({"next_block_height": 11, "active_validator_count": 1}),
+        "getnetwork": getnetwork_response(),
     }
     sent = []
 

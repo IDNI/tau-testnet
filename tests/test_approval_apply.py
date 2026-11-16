@@ -35,7 +35,7 @@ from consensus.approvals import (
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
-from consensus.tx_signing import signing_message_bytes
+from bls_keys import chain_digest
 
 HEIGHT = 20
 EXPIRE = 500
@@ -57,7 +57,7 @@ _TX_SEQ = itertools.count()
 
 
 def _sign(tx: dict, sk: int) -> dict:
-    digest = hashlib.sha256(signing_message_bytes(tx)).digest()
+    digest = chain_digest(tx)
     tx["signature"] = G2Basic.Sign(sk, digest).hex()
     return tx
 
@@ -91,8 +91,7 @@ def request_tx(request=None, sk=SK_ALICE, sender=None, forge=False, fee_limit="1
         # A signature that is well-formed and verifies against nobody: signed by
         # a different key than the one claimed.
         _sign(dict(tx), SK_STRANGER)
-        tx["signature"] = G2Basic.Sign(SK_STRANGER, hashlib.sha256(
-            signing_message_bytes(tx)).digest()).hex()
+        tx["signature"] = G2Basic.Sign(SK_STRANGER, chain_digest(tx)).hex()
     return tx
 
 

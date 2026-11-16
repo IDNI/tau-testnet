@@ -8,7 +8,7 @@ import pytest
 
 import chain_state
 import tau_defs
-from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, sign_tx
+from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, chain_verify, sign_tx
 from consensus import sender_policy
 from consensus.admission import TipAdmissionView, validate_mempool_admission
 from consensus.approvals import (
@@ -27,7 +27,7 @@ from consensus.rule_offers import (
     clause_body_v1,
     clause_comparison_count,
 )
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
+from consensus.tx_signing import signed_fields_json
 
 import test_clause_domain_apply_screen as doors
 from test_reorg_deep_chain import FUNDED_ACCOUNT, quiet
@@ -542,9 +542,9 @@ def test_a_bad_chain_is_refused(value):
 
 def test_the_signature_covers_the_chain():
     tx = _raw(_set(1), 2)
-    assert tx["chain"] == 2 and verify_tx_signature(tx)[0]
-    assert not verify_tx_signature(dict(tx, chain=3))[0]
-    assert not verify_tx_signature({k: v for k, v in tx.items() if k != "chain"})[0]
+    assert tx["chain"] == 2 and chain_verify(tx)[0]
+    assert not chain_verify(dict(tx, chain=3))[0]
+    assert not chain_verify({k: v for k, v in tx.items() if k != "chain"})[0]
 
 
 # --- 11: restart and reorg ------------------------------------------------------------
@@ -670,7 +670,7 @@ def test_a_part_two_request_id_and_signing_bytes_are_pinned():
     assert parsed is not None, why
     assert parsed.request_id_hex == (
         "0679dd3af6cae789e423e61fb4d53a980f73854296f2e6ed2ca73b52935d06ac")
-    assert signing_message_bytes(tx).decode() == (
+    assert signed_fields_json(tx).decode() == (
         '{"approvers":{"18":"' + "cd" * 48 + '"},"expiration_time":1700000000,'
         '"expire_at_height":500,"fee_limit":"0","kind":1,"offer_id":"","part":2,'
         '"rule_text":"always (o5[t]:bv[24] = { #x000002 }:bv[24]).",'
