@@ -405,13 +405,13 @@ def test_admission_and_apply_agree_on_the_shape_corpus():
 # agreed to send. The first version of this feature omitted all of them.
 
 def test_every_request_field_is_signed():
-    from consensus.tx_signing import signing_message_bytes
+    from consensus.tx_signing import signed_fields_json
 
     req = {"sender_pubkey": A, "sequence_number": 1, "expiration_time": 1,
            "fee_limit": "0", "tx_type": "approval_request", "recipient_pubkey": B,
            "amount": 5000, "expire_at_height": 900,
            "approvers": {"18": AUTH}, "custom_inputs": {"26": "rent"}}
-    base = signing_message_bytes(req)
+    base = signed_fields_json(req)
     for field, tampered in [
         ("amount", 999999),
         ("recipient_pubkey", STRANGER),
@@ -419,7 +419,7 @@ def test_every_request_field_is_signed():
         ("approvers", {"18": SCAN}),
         ("custom_inputs", {"26": "something else"}),
     ]:
-        assert signing_message_bytes(dict(req, **{field: tampered})) != base, (
+        assert signed_fields_json(dict(req, **{field: tampered})) != base, (
             f"{field} is not covered by the signature; a proposer could rewrite it"
         )
 
@@ -427,26 +427,26 @@ def test_every_request_field_is_signed():
 def test_request_approver_map_keys_sign_identically_as_int_or_str():
     """Wallets differ on whether JSON object keys come back as ints; the
     signature must not depend on which."""
-    from consensus.tx_signing import signing_message_bytes
+    from consensus.tx_signing import signed_fields_json
 
     req = {"sender_pubkey": A, "sequence_number": 1, "expiration_time": 1,
            "fee_limit": "0", "tx_type": "approval_request", "recipient_pubkey": B,
            "amount": 5000, "expire_at_height": 900, "approvers": {"18": AUTH},
            "custom_inputs": {}}
-    assert (signing_message_bytes(req)
-            == signing_message_bytes(dict(req, approvers={18: AUTH})))
+    assert (signed_fields_json(req)
+            == signed_fields_json(dict(req, approvers={18: AUTH})))
 
 
 def test_every_vote_field_is_signed():
-    from consensus.tx_signing import signing_message_bytes
+    from consensus.tx_signing import signed_fields_json
 
     vote = {"sender_pubkey": AUTH, "sequence_number": 0, "expiration_time": 1,
             "fee_limit": "0", "tx_type": "transfer_vote", "request_id": "ab" * 32,
             "approve": True, "reason": "looks fine"}
-    base = signing_message_bytes(vote)
+    base = signed_fields_json(vote)
     for field, tampered in [("request_id", "cd" * 32), ("approve", False),
                             ("reason", "words the approver never wrote")]:
-        assert signing_message_bytes(dict(vote, **{field: tampered})) != base, (
+        assert signed_fields_json(dict(vote, **{field: tampered})) != base, (
             f"{field} is not covered by the signature"
         )
 

@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Tuple
+import re
+from typing import Any, Dict, Optional, Tuple
 
 from consensus import bls
 from consensus.approvals import (
@@ -44,7 +45,56 @@ from consensus.rule_offers import (
 )
 from consensus.tx_form import tx_field, tx_type_of
 
-def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
+TX_SIGNATURE_VERSION = "TAU_TX_V1"
+_TX_DOMAIN_TAG = TX_SIGNATURE_VERSION.encode("ascii") + b"\x00"
+GENESIS_HASH_LEN = 32
+
+_GENESIS_HASH_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def genesis_hash_from_hex(genesis_hash_hex: Any) -> bytes:
+    """The 32 raw bytes of a genesis hash in 64 lowercase hex. Raises ValueError on anything else.
+
+    The form is the one that the node writes and that every wallet accepts.
+    """
+    if not isinstance(genesis_hash_hex, str) or not _GENESIS_HASH_HEX.fullmatch(genesis_hash_hex):
+        raise ValueError(f"genesis hash must be 64 lowercase hex characters, got {genesis_hash_hex!r}")
+    return bytes.fromhex(genesis_hash_hex)
+
+
+def genesis_hash_from_network(data: Any) -> bytes:
+    """The genesis hash to sign against, from the `data` of a getnetwork answer.
+
+    Raises ValueError when the node signs with another version: a signer of this
+    version would make signatures that the node does not verify.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("getnetwork gave no data")
+    version = data.get("signature_version")
+    if version != TX_SIGNATURE_VERSION:
+        raise ValueError(
+            f"the node signs with version {version!r}, this signer only with {TX_SIGNATURE_VERSION!r}")
+    return genesis_hash_from_hex(data.get("genesis_hash"))
+
+
+def signing_message_bytes(payload: Dict[str, Any], genesis_hash: bytes) -> bytes:
+    """CONSENSUS-FROZEN. The signed preimage of a transaction.
+
+    `TAU_TX_V1` 0x00 | genesis hash (32 raw bytes) | the JSON of the signed fields.
+    The genesis hash binds the signature to one network. The verifier takes it
+    from its own chain, never from the payload.
+    """
+    if not isinstance(genesis_hash, (bytes, bytearray)) or len(genesis_hash) != GENESIS_HASH_LEN:
+        raise ValueError("genesis_hash must be 32 bytes")
+    return _TX_DOMAIN_TAG + bytes(genesis_hash) + signed_fields_json(payload)
+
+
+def signing_digest(payload: Dict[str, Any], genesis_hash: bytes) -> bytes:
+    """The 32-byte message that a signer signs: sha256 of the preimage."""
+    return hashlib.sha256(signing_message_bytes(payload, genesis_hash)).digest()
+
+
+def signed_fields_json(payload: Dict[str, Any]) -> bytes:
     """CONSENSUS-FROZEN. Canonical bytes over the signed fields of a transaction."""
     return json.dumps(signed_fields(payload), sort_keys=True, separators=(",", ":")).encode()
 
@@ -143,8 +193,10 @@ def signed_fields(payload: Dict[str, Any]) -> Dict[str, Any]:
     return signing_dict
 
 
-def verify_tx_signature(payload: Dict[str, Any]) -> Tuple[bool, str]:
-    """Verify a transaction's BLS signature. Returns (ok, reason).
+def verify_tx_signature(
+    payload: Dict[str, Any], genesis_hash: Optional[bytes]
+) -> Tuple[bool, str]:
+    """Verify a transaction's BLS signature for the chain of `genesis_hash`. Returns (ok, reason).
 
     `reason` is non-empty only when ok is False, so a caller can put it straight
     into a receipt log. Never raises: a malformed signature or pubkey is a
@@ -156,8 +208,10 @@ def verify_tx_signature(payload: Dict[str, Any]) -> Tuple[bool, str]:
     if not isinstance(sender_pubkey, str) or not isinstance(signature, str):
         return False, "missing sender_pubkey or signature"
 
+    if not isinstance(genesis_hash, (bytes, bytearray)) or len(genesis_hash) != GENESIS_HASH_LEN:
+        return False, "node has no genesis hash to verify against"
     try:
-        msg_hash = hashlib.sha256(signing_message_bytes(payload)).digest()
+        msg_hash = signing_digest(payload, genesis_hash)
     except (KeyError, TypeError) as exc:
         return False, f"unsignable payload: {exc}"
 

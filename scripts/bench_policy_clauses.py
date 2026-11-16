@@ -54,6 +54,7 @@ if native_path():
 
 import config  # noqa: E402
 import db  # noqa: E402
+from block import Block  # noqa: E402
 import chain_state  # noqa: E402
 import tau_allocator as alloc  # noqa: E402
 import tau_journal as tj  # noqa: E402
@@ -67,7 +68,7 @@ from consensus.engine import TauConsensusEngine  # noqa: E402
 from consensus.governance import ConsensusLifecycleManager  # noqa: E402
 from consensus.rule_offers import clause_body_v1  # noqa: E402
 from consensus.state import TauStateSnapshot  # noqa: E402
-from consensus.tx_signing import signing_message_bytes  # noqa: E402
+from consensus.tx_signing import signing_digest  # noqa: E402
 from py_arkworks_bls12381 import G1Point, G2Point, Scalar  # noqa: E402
 
 
@@ -84,7 +85,7 @@ def pubkey(sk: int) -> str:
 
 def sign(tx: dict, sk: int) -> dict:
     tx.setdefault("expiration_time", 9_999_999_999)
-    digest = hashlib.sha256(signing_message_bytes(tx)).digest()
+    digest = signing_digest(tx, chain_state.get_genesis_hash_bytes())
     tx["signature"] = (G2Point.hash_to_curve(digest, DST) * Scalar(sk)).to_compressed_bytes().hex()
     return tx
 
@@ -479,6 +480,9 @@ def main(argv=None):
             db._db_conn.close()
             db._db_conn = None
         db.init_db()
+        # The engine verifies each signature against the block 0 hash of
+        # this database.
+        db.add_block(Block.from_dict({"header": {"block_number": 0}}))
         print(f"-- N={n}: seeding", flush=True)
         h = Harness(n, args.dir)
         print(f"   seed {h.seed_seconds:.1f}s, registry {h.registry_seconds:.2f}s", flush=True)

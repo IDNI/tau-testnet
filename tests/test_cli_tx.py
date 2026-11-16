@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,8 +11,9 @@ from unittest.mock import patch
 import pytest
 from py_ecc.bls import G2Basic
 
-from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_signing import signing_digest
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
+from bls_keys import getnetwork_response
 
 
 # --------------------------------------------------------------------------- #
@@ -77,7 +77,7 @@ def test_parse_transfer_flag_ok_and_invalid():
 
 
 def test_sign_tx_matches_canonical_chain():
-    """sign_tx must equal _get_signing_message_bytes -> sha256 -> G2Basic.Sign."""
+    """sign_tx must equal signing_digest -> G2Basic.Sign, for the given genesis hash."""
     sk_hex, pk = _make_keypair()
     payload = tx_mod.build_user_tx(
         sender_pubkey=pk,
@@ -87,10 +87,10 @@ def test_sign_tx_matches_canonical_chain():
         operations={"1": [[pk, pk, "1"]]},
     )
 
-    expected_msg = _get_signing_message_bytes(payload)
-    expected_hash = hashlib.sha256(expected_msg).digest()
+    genesis_hash = b"\x07" * 32
+    expected_hash = signing_digest(payload, genesis_hash)
 
-    signed = tx_mod.sign_tx(dict(payload), sk_hex)
+    signed = tx_mod.sign_tx(dict(payload), sk_hex, genesis_hash)
     sk_int = int.from_bytes(bytes.fromhex(sk_hex), "big")
     expected_sig = G2Basic.Sign(sk_int, expected_hash).hex()
 
@@ -158,12 +158,13 @@ SEQ = '{"status":"ok","command":"getsequence","data":{"address":"x","sequence_nu
 QUEUED = '{"status":"ok","command":"sendtx","data":{"message":"Transaction queued.","tx_hash":"abcd"}}'
 
 
-def _run_cli(argv, *, send_responses=None, recorded=None):
+def _run_cli(argv, *, send_responses=None, recorded=None, network_answer=None):
     """Invoke cli.main with rpc.send_command stubbed.
 
     ``send_responses`` is a list of canned responses (in order); each call to
     ``rpc.send_command`` pops one. ``recorded`` (if given) is a list that will
-    receive the ``command`` argument of each call.
+    receive the ``command`` argument of each call. ``network_answer`` replaces the
+    getnetwork answer of the test chain.
 
     A canned getsequence answer carries ``tip_height``, as a node's does:
     without one the CLI takes the node for one too old to report it, and asks
@@ -172,6 +173,8 @@ def _run_cli(argv, *, send_responses=None, recorded=None):
     responses = list(send_responses or [])
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
+        if command == "getnetwork":
+            return network_answer or getnetwork_response()
         if recorded is not None:
             recorded.append(command)
         if not responses:
@@ -445,3 +448,21 @@ def test_tx_send_retries_a_busy_estimate_with_a_backoff(tmp_path, monkeypatch):
     assert rc == 0, err
     assert waits == list(tx_mod.ESTIMATE_BUSY_BACKOFF[:2])
     assert json.loads(recorded[-1][len("sendtx '") : -1])["fee_limit"] == "12"
+
+
+def test_tx_send_refuses_a_node_of_another_signature_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
+    keys_mod.save_key("alice", tmp_path)
+    answer = json.loads(getnetwork_response())
+    answer["data"]["signature_version"] = "TAU_TX_V2"
+
+    recorded = []
+    rc, _, err = _run_cli(
+        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "10", "--fee", "5"],
+        send_responses=[SEQ],
+        recorded=recorded,
+        network_answer=json.dumps(answer),
+    )
+    assert rc == cli.EXIT_APP_ERROR
+    assert "TAU_TX_V2" in err
+    assert not any(c.startswith("sendtx") for c in recorded)

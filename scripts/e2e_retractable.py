@@ -349,17 +349,19 @@ class Node:
 class Signer:
     def __init__(self, keys, tree):
         sys.path.insert(0, tree)
-        from consensus.tx_signing import signing_message_bytes
+        from consensus.tx_signing import genesis_hash_from_network, signing_digest
         from tau_testnet_cli import tx as cli_tx
         self.keys = keys
-        self._msg = signing_message_bytes
+        self._digest = signing_digest
+        self._genesis_hash_of = genesis_hash_from_network
         self.tx = cli_tx
 
     def pk(self, name):
         return self.keys[name]["pk"]
 
-    def sign(self, name, payload):
-        digest = hashlib.sha256(self._msg(payload)).digest()
+    def sign(self, name, payload, node):
+        genesis_hash = self._genesis_hash_of(node.rpc("getnetwork").get("data"))
+        digest = self._digest(payload, genesis_hash)
         payload["signature"] = _bls().Sign(int(self.keys[name]["sk"], 16), digest).hex()
         return payload
 
@@ -378,7 +380,7 @@ class Signer:
             recipient_pubkey=self.pk(to), amount=amount,
             release_at_height=at_height, release_at_time=at_time, fee_limit="10000")
         rid = node.rpc("getretractableid '" + json.dumps(payload) + "'")["data"]["retractable_id"]
-        res = self.submit(node, self.sign(name, payload))
+        res = self.submit(node, self.sign(name, payload, node))
         return res, rid
 
     def retract(self, node, name, rid):
@@ -387,7 +389,7 @@ class Signer:
             sender_pubkey=self.pk(name), sequence_number=seq,
             expiration_time=int(time.time()) + 3600, expire_at_height=tip + 1000,
             retractable_id=rid, fee_limit="0")
-        return self.submit(node, self.sign(name, payload))
+        return self.submit(node, self.sign(name, payload, node))
 
     def transfer(self, node, name, to, amount):
         seq, tip = self._envelope(node, name)
@@ -395,7 +397,7 @@ class Signer:
                    "expiration_time": int(time.time()) + 3600, "expire_at_height": tip + 1000,
                    "fee_limit": "10000",
                    "operations": {"1": [[self.pk(name), self.pk(to), str(amount)]]}}
-        return self.submit(node, self.sign(name, payload))
+        return self.submit(node, self.sign(name, payload, node))
 
 
 def ok(res):

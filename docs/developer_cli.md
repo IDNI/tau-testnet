@@ -147,7 +147,7 @@ arguments keep their case except where a handler lowercases a hex id. Payload
 commands take the rest of the line verbatim as one JSON argument, and tolerate
 it being wrapped in matching single or double quotes.
 
-The full registry (28 names, `app/container.py`):
+The full registry (29 names, `app/container.py`):
 
 | Command | Grammar |
 |---|---|
@@ -166,6 +166,7 @@ The full registry (28 names, `app/container.py`):
 | `getallaccounts` | `getallaccounts` |
 | `gettaustate` | `gettaustate` |
 | `getgovernance` | `getgovernance` |
+| `getnetwork` | `getnetwork` — `network_id`, `genesis_hash` (hex) and `signature_version` (`TAU_TX_V1`). A wallet signs a transaction against this `genesis_hash` |
 | `getupdateid` | `getupdateid <json_payload>` |
 | `getofferid` | `getofferid <json_payload>` |
 | `getruleoffers` | `getruleoffers <address> [in\|out\|all]` (default `all`) |
@@ -446,6 +447,9 @@ tau-testnet tx send --key alice --operations-json ops.json
 
 # Sign without submitting (useful for offline workflows)
 tau-testnet tx raw-sign --privkey 0xabc... --payload tx.json > signed_tx.json
+
+# Sign offline: give the genesis hash of the target network (from `getnetwork`)
+tau-testnet tx raw-sign --privkey 0xabc... --payload tx.json --genesis-hash <64-hex> > signed_tx.json
 
 # Submit a pre-signed payload
 tau-testnet tx raw-submit --file signed_tx.json

@@ -337,6 +337,27 @@ class _PayloadError(Exception):
     """Local file/JSON parsing error — maps to exit code 4."""
 
 
+class _NoGenesisHash(Exception):
+    """The node gave no genesis hash to sign against."""
+
+
+def _genesis_hash(args: argparse.Namespace) -> bytes:
+    """The genesis hash to sign against: --genesis-hash, else the node's getnetwork answer."""
+    cached = getattr(args, "_genesis_hash_bytes", None)
+    if cached is None:
+        given = getattr(args, "genesis_hash", None)
+        if given:
+            cached = tx_mod.genesis_hash_from_hex(given)
+        else:
+            try:
+                cached = tx_mod.get_genesis_hash(
+                    host=args.host, port=args.port, timeout=args.timeout)
+            except RuntimeError as exc:
+                raise _NoGenesisHash(str(exc)) from exc
+        args._genesis_hash_bytes = cached
+    return cached
+
+
 def _load_json_payload(args: argparse.Namespace) -> Any:
     """Load JSON from --file or --json (mutually-exclusive group)."""
     if args.file:
@@ -535,13 +556,13 @@ def _sign_with_fee(args: argparse.Namespace, payload: dict, sk_int) -> dict:
     fee = getattr(args, "fee", None)
     if fee is None and hasattr(args, "fee"):
         payload["fee_limit"] = "0"
-        tx_mod.sign_tx(payload, sk_int)
+        tx_mod.sign_tx(payload, sk_int, _genesis_hash(args))
         fee = tx_mod.estimate_fee(
             payload, host=args.host, port=args.port, timeout=args.timeout
         )
     if fee is not None:
         payload["fee_limit"] = str(fee)
-    return tx_mod.sign_tx(payload, sk_int)
+    return tx_mod.sign_tx(payload, sk_int, _genesis_hash(args))
 
 
 def _no_fee_estimate(exc: RuntimeError) -> int:
@@ -630,7 +651,7 @@ def cmd_tx_raw_sign(args: argparse.Namespace) -> int:
         return EXIT_LOCAL
 
     try:
-        signed = tx_mod.sign_tx(payload, args.privkey)
+        signed = tx_mod.sign_tx(payload, args.privkey, _genesis_hash(args))
     except (ValueError, TypeError) as exc:
         print_error(str(exc))
         return EXIT_LOCAL
@@ -731,7 +752,7 @@ def cmd_gov_propose(args: argparse.Namespace) -> int:
         print_error(str(exc))
         return EXIT_LOCAL
 
-    tx_mod.sign_tx(payload, sk_int)
+    tx_mod.sign_tx(payload, sk_int, _genesis_hash(args))
     response = tx_mod.submit_tx(
         payload, host=args.host, port=args.port, timeout=args.timeout
     )
@@ -772,7 +793,7 @@ def cmd_gov_vote(args: argparse.Namespace) -> int:
         update_id=args.update_id,
         approve=True,
     )
-    tx_mod.sign_tx(payload, sk_int)
+    tx_mod.sign_tx(payload, sk_int, _genesis_hash(args))
     response = tx_mod.submit_tx(
         payload, host=args.host, port=args.port, timeout=args.timeout
     )
@@ -1625,6 +1646,11 @@ def _add_tx_subparsers(sub) -> None:
     )
     p_rs.add_argument("--privkey", required=True, help="Private key (hex or decimal)")
     p_rs.add_argument("--payload", required=True, help="Path to the unsigned JSON payload")
+    p_rs.add_argument(
+        "--genesis-hash",
+        default=None,
+        help="Genesis hash (64 hex) of the target network. Default: ask the node with getnetwork",
+    )
     p_rs.set_defaults(func=cmd_tx_raw_sign)
 
     p_ru = tx_sub.add_parser(
@@ -2826,6 +2852,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             raise
         return EXIT_NETWORK
+    except _NoGenesisHash as exc:
+        print_error(f"the node gave no genesis hash to sign against ({exc})")
+        if args.verbose:
+            raise
+        return EXIT_APP_ERROR
     except FileNotFoundError as exc:
         print_error(f"file not found: {exc}")
         if args.verbose:

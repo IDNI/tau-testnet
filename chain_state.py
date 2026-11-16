@@ -1572,6 +1572,17 @@ def rebuild_state_from_blockchain(start_block=0) -> RebuildResult:
 def _hex_bytes(h: str) -> bytes:
     return bytes.fromhex(h)
 
+
+def get_genesis_hash_bytes() -> Optional[bytes]:
+    """The block 0 hash of this node's chain, or None when the chain has no valid block 0."""
+    import db
+    from consensus.tx_signing import genesis_hash_from_hex
+    try:
+        return genesis_hash_from_hex(db.get_genesis_hash())
+    except ValueError:
+        return None
+
+
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
     import os

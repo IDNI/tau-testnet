@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from block import Block, BlockHeader, sha256_hex
-from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_header, sign_payload
+from bls_keys import SK_ALICE, SK_BOB, TEST_GENESIS_HASH, pubkey_hex, sign_header, sign_payload
 from consensus import bls
 from consensus.tx_signing import verify_tx_signature
 
@@ -154,12 +154,13 @@ def test_patching_bls_verify_forces_the_header_and_the_tx_verdict():
             "operations": {},
         },
         SK_ALICE,
+        TEST_GENESIS_HASH,
     )
     tx["signature"] = "00" * 96
     assert block.verify_consensus_proof() is False
-    assert verify_tx_signature(tx)[0] is False
+    assert verify_tx_signature(tx, TEST_GENESIS_HASH)[0] is False
     with patch.object(bls, "verify", return_value=True) as forced:
         assert block.verify_consensus_proof() is True
-        assert verify_tx_signature(tx) == (True, "")
+        assert verify_tx_signature(tx, TEST_GENESIS_HASH) == (True, "")
     assert forced.call_count == 2
 

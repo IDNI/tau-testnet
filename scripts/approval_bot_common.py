@@ -11,7 +11,6 @@ own, because the sender's Tau policy is what decides whether a vote is enough.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import os
@@ -75,6 +74,7 @@ class NodeClient:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self._genesis_hash = None
 
     def rpc(self, command: str):
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -103,6 +103,21 @@ class NodeClient:
             raise RpcError(json.dumps(res.get("error") or res)[:400])
         return res.get("data") or {}
 
+    def genesis_hash(self) -> bytes:
+        """The genesis hash that the node signs against, kept until forget_genesis_hash."""
+        if self._genesis_hash is None:
+            from consensus.tx_signing import genesis_hash_from_network
+
+            try:
+                self._genesis_hash = genesis_hash_from_network(self.data("getnetwork"))
+            except ValueError as exc:
+                raise RpcError(f"cannot sign for this node: {exc}")
+        return self._genesis_hash
+
+    def forget_genesis_hash(self) -> None:
+        """A new genesis on the same host and port makes the kept hash wrong."""
+        self._genesis_hash = None
+
 
 class Signer:
     """A bot's key, and the one canonical way to sign with it."""
@@ -114,14 +129,13 @@ class Signer:
         self.sk = int(privkey_hex, 16)
         self.pubkey = G2Basic.SkToPk(self.sk).hex()
 
-    def sign(self, payload: dict) -> dict:
+    def sign(self, payload: dict, genesis_hash: bytes) -> dict:
         # The node's own preimage function, imported rather than reimplemented:
         # a bot that computed its own would silently fail to verify the moment a
         # field was added.
-        from consensus.tx_signing import signing_message_bytes
+        from consensus.tx_signing import signing_digest
 
-        digest = hashlib.sha256(signing_message_bytes(payload)).digest()
-        payload["signature"] = self._bls.Sign(self.sk, digest).hex()
+        payload["signature"] = self._bls.Sign(self.sk, signing_digest(payload, genesis_hash)).hex()
         return payload
 
 
@@ -203,11 +217,15 @@ class ApproverBot:
             approve=approve,
             reason=reason[:256],
         )
-        self.signer.sign(payload)
+        self.signer.sign(payload, self.client.genesis_hash())
         res = self.client.rpc("sendtx '" + json.dumps(payload, separators=(",", ":")) + "'")
         if res.get("status") != "ok":
             logger.error("vote on %s rejected: %s", request_id[:16],
                          json.dumps(res.get("error") or res)[:300])
+            # The node may run a new genesis: the next vote asks getnetwork
+            # again.
+            if (res.get("error") or {}).get("code") == "INVALID_SIGNATURE":
+                self.client.forget_genesis_hash()
             return res
         logger.info("%s %s (%s)", "approved" if approve else "declined",
                     request_id[:16], reason or "no reason given")

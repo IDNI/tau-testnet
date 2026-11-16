@@ -501,10 +501,14 @@ state_hash = BLAKE3(
 - **Validation:** transaction signatures and block header proofs are verified by `consensus/bls.py` on `py_arkworks_bls12381`, which rejects non-canonical point encodings and the **point at infinity** and runs public-key and signature **subgroup checks**. Transaction ingest additionally requires `sender_pubkey` and both transfer addresses to be valid G1 public keys (`TX_INVALID` otherwise). Malformed keys/signatures fail closed (`INVALID_SIGNATURE`).
 - **Verified twice:** every transaction signature is checked at admission and again at block apply, for every transaction type. At apply a bad signature rejects only that transaction (receipt reason `invalid_signature`) and the block stays valid.
 - **Signed payloads:**
-  - Transaction → `SHA-256` of canonical JSON of `{sender_pubkey, sequence_number, expiration_time, expire_at_height, fee_limit, tx_type, …type-specific}`. `tx_type` **is** signed, so a `user_tx` signature cannot be replayed as a governance vote. A missing `tx_type` is `user_tx`. A `tx_type` that is null, empty, not a string or unknown is refused at admission and at apply (receipt reason `unknown_tx_type`). `expire_at_height` is signed whenever present, and required on anything new: the wall-clock `expiration_time` is rechecked at apply against the block **timestamp**, which the proposer picks, so the height is the deadline a proposer cannot move.
+  - Transaction → `SHA-256` of `"TAU_TX_V1" 0x00 | genesis_hash (32 bytes) | canonical JSON of {sender_pubkey, sequence_number, expiration_time, expire_at_height, fee_limit, tx_type, …type-specific}`. `tx_type` **is** signed, so a `user_tx` signature cannot be replayed as a governance vote. A missing `tx_type` is `user_tx`. A `tx_type` that is null, empty, not a string or unknown is refused at admission and at apply (receipt reason `unknown_tx_type`). `expire_at_height` is signed whenever present, and required on anything new: the wall-clock `expiration_time` is rechecked at apply against the block **timestamp**, which the proposer picks, so the height is the deadline a proposer cannot move.
   - Block header → `SHA-256` of `BlockHeader.canonical_bytes()`, verified by `Block.verify_consensus_proof()`.
 
-> ⚠️ **No cross-network / version domain separation (replay risk).** Signed payloads do **not** include `network_id`, `genesis_hash`, or a protocol version, and there is no explicit `tx`-vs-`block` domain tag (they are separated only implicitly by incompatible encodings). A transaction signed for one Tau network is cryptographically valid on any other network where the same keypair is funded. **Do not reuse account/validator keys across networks.** Adding explicit domain tags (e.g. `TAU_TESTNET_TX_V1 | network_id | genesis_hash | tx_type | body`) is planned and will be a breaking signature-format change.
+> **Domain separation of transactions.** The signed preimage of a transaction starts with the version tag `TAU_TX_V1` and a zero byte. Then it has the 32-byte genesis hash of the network. The node takes the genesis hash from its own block 0, never from the payload. So a transaction signed for one network does not verify on a network with another genesis. The `network_id` of `getnetwork` is the config value of the node, for information only. It is not in the signature. A wallet gets the genesis hash and the version with the `getnetwork` RPC. Two networks with the same block 0 have the same genesis hash, so a transaction signed for one of them also verifies on the other. A new `--network-id` does not change block 0. A new network needs another block 0: other accounts, other validators or other rules.
+>
+> This is a breaking change of the signature format. A signature made with the old preimage (the JSON only) does not verify. Old transactions and old blocks do not verify on a node with this change, so the change needs a new genesis.
+>
+> A block header keeps its preimage. A block links to block 0 through `previous_hash`, so a block of one network is not valid on a network with another genesis.
 
 ---
 
@@ -749,6 +753,8 @@ For a wallet view that accounts for queued sends, use the additive commands
   spendable. Amounts are strings; `direction` is `outgoing` / `incoming` /
   `self`.
 
+- **`getnetwork`** — `network_id`, `genesis_hash` (hex) and `signature_version` (`TAU_TX_V1`). A wallet signs each transaction against this `genesis_hash`.
+
 - **`gettxstatus <tx_hash>`** — lifecycle of a transaction by hash. `data.status`
   is one of `queued` (in the mempool, incl. reserved-for-mining), `confirmed`
   (with `block_hash`/`block_number`/`confirmations`), `expired`, `evicted`,
@@ -843,7 +849,7 @@ This is **alpha, non-finalized PoA**. Tokens have no value; the cryptography and
 
 RPC (TCP, default `127.0.0.1:65432`) and WebSocket (`+1` → `65433`) bind to `TAU_HOST`. There is **no per-call authentication**; the only network gate is that `createblock` is refused from non-loopback clients (and always over WS) unless `TAU_ALLOW_REMOTE_CREATEBLOCK=true`, decided from the real socket peer address (not header-spoofable). The web wallet keeps private keys client-side and signs locally — keys are never sent to the node. Treat RPC/WS as a loopback / trusted-LAN surface; front it with TLS and an origin allowlist if you must expose it.
 
-**Known alpha risks:** no economic finality; no slashing; possible deep reorgs; unaudited cryptography and consensus; **no cross-network signature domain separation** (do not reuse keys across networks); a native segfault in the in-process consensus interpreter **stops the node process** (block evaluation runs in isolated workers); and a voted-in consensus rule that emits an invalid `o9` (or otherwise fails at runtime) can **halt progress at a height** until governance corrects it.
+**Known alpha risks:** no economic finality; no slashing; possible deep reorgs; unaudited cryptography and consensus; a native segfault in the in-process consensus interpreter **stops the node process** (block evaluation runs in isolated workers); and a voted-in consensus rule that emits an invalid `o9` (or otherwise fails at runtime) can **halt progress at a height** until governance corrects it.
 
 ---
 

@@ -1,13 +1,11 @@
 """Transaction builders, BLS signing, and submission for the Tau Testnet CLI.
 
-Reuses the canonical signer in ``commands.sendtx._get_signing_message_bytes``
-so the wire format and signature-verification path stay identical to the
-existing ``wallet.py`` flow and the existing test suite.
+Signs with ``consensus.tx_signing.signing_digest``, the function that the node
+uses to verify. The genesis hash of the network comes from ``getnetwork``.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from pathlib import Path
@@ -15,7 +13,7 @@ from typing import Any, Mapping
 
 from py_ecc.bls import G2Basic
 
-from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_signing import genesis_hash_from_hex, genesis_hash_from_network, signing_digest
 from tau_manager import DEFAULT_RULE_BV_WIDTH
 from wallet import _parse_privkey
 
@@ -183,20 +181,35 @@ def _coerce_sk_int(private_key: int | str | bytes) -> int:
     raise TypeError(f"unsupported private_key type: {type(private_key).__name__}")
 
 
-def sign_tx(payload: dict, private_key: int | str | bytes) -> dict:
-    """Compute the BLS signature and store it under ``signature`` (hex).
+def sign_tx(payload: dict, private_key: int | str | bytes, genesis_hash: bytes) -> dict:
+    """Compute the BLS signature for the network of ``genesis_hash`` and store it under ``signature`` (hex).
 
-    Returns the same ``payload`` dict (mutated). Reuses the canonical signing
-    bytes from :func:`commands.sendtx._get_signing_message_bytes` so the
-    signature is byte-for-byte compatible with ``wallet.py`` and the
-    governance integration tests.
+    Returns the same ``payload`` dict (mutated).
     """
     sk_int = _coerce_sk_int(private_key)
-    msg_bytes = _get_signing_message_bytes(payload)
-    msg_hash = hashlib.sha256(msg_bytes).digest()
-    sig = G2Basic.Sign(sk_int, msg_hash)
+    sig = G2Basic.Sign(sk_int, signing_digest(payload, genesis_hash))
     payload["signature"] = sig.hex()
     return payload
+
+
+def get_genesis_hash(
+    *,
+    host: str,
+    port: int,
+    timeout: float = rpc_mod.DEFAULT_TIMEOUT,
+) -> bytes:
+    """The genesis hash that the node signs against, from ``getnetwork``."""
+    response = rpc_mod.send_command("getnetwork", host, port, timeout=timeout)
+    try:
+        parsed = json.loads(response)
+    except (ValueError, TypeError):
+        raise RuntimeError(f"unexpected getnetwork response: {response!r}")
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+        raise RuntimeError(f"node rejected getnetwork: {response!r}")
+    try:
+        return genesis_hash_from_network(parsed.get("data"))
+    except ValueError as exc:
+        raise RuntimeError(f"cannot sign for this node: {exc}")
 
 
 def get_sequence(
@@ -458,6 +471,7 @@ def build_and_sign_user_tx(
     sequence_number: int,
     operations: Mapping[str, Any],
     expire_at_height: int,
+    genesis_hash: bytes,
     fee_limit: str | int = "0",
     expiry_seconds: int = DEFAULT_EXPIRY_SECONDS,
     now: int | None = None,
@@ -473,7 +487,7 @@ def build_and_sign_user_tx(
         operations=operations,
         fee_limit=fee_limit,
     )
-    return sign_tx(payload, private_key)
+    return sign_tx(payload, private_key, genesis_hash)
 
 
 def build_approval_request_tx(

@@ -30,8 +30,8 @@ import tau_authority as auth
 import tau_commit as tc
 import tau_manager
 from commands import createblock, sendtx
-from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
+from bls_keys import chain_digest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -93,8 +93,7 @@ def _signed(sk, pk, ops, seq, fee_limit="100000"):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
           "operations": ops, "fee_limit": fee_limit}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        _get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     return tx
 
 
@@ -521,8 +520,7 @@ def _approval_request(sk, pk, amount, approver):
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 500,
           "fee_limit": "100000", "recipient_pubkey": _recipient("req_to"),
           "amount": amount, "approvers": {"18": approver}, "custom_inputs": {}}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        _get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     return sendtx.queue_transaction(json.dumps(tx), propagate=False)
 
 

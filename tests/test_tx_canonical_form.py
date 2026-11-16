@@ -16,13 +16,13 @@ import pytest
 
 import db
 from block import compute_tx_hash
-from bls_keys import SK_ALICE, SK_CAROL, pubkey_hex, sign_tx
+from bls_keys import SK_ALICE, SK_CAROL, chain_verify, pubkey_hex, sign_tx
 from consensus.admission import TipAdmissionView, validate_consensus_rule_vote_payload
 from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.lanes import LANE_FAST, classify_lane
 from consensus.state import TauStateSnapshot
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
+from consensus.tx_signing import signed_fields_json
 from tx_labels import by_label
 
 ALICE = pubkey_hex(SK_ALICE)
@@ -94,7 +94,7 @@ def test_a_change_that_keeps_the_signature_keeps_the_tx_hash(fields, change):
     changed = copy.deepcopy(tx)
     change(changed)
     assert changed != tx
-    assert verify_tx_signature(changed) == (True, "")
+    assert chain_verify(changed) == (True, "")
     assert compute_tx_hash(changed) == compute_tx_hash(tx)
 
 
@@ -119,7 +119,7 @@ def test_the_signature_is_in_the_tx_hash():
 
 def test_the_tx_hash_is_the_hash_of_the_signed_fields_and_the_signature():
     tx = _signed(tx_type="user_tx", operations={"1": [[ALICE, CAROL, "5"]]}, memo="x")
-    form = json.loads(signing_message_bytes(tx))
+    form = json.loads(signed_fields_json(tx))
     form["signature"] = tx["signature"]
     expected = hashlib.sha256(
         json.dumps(form, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -156,7 +156,7 @@ def test_a_missing_field_reads_as_its_signed_default(tx_type, name, default):
 
     tx = {"tx_type": tx_type}
     assert tx_field(tx, name) == default
-    assert json.loads(signing_message_bytes(
+    assert json.loads(signed_fields_json(
         {"sender_pubkey": ALICE, "sequence_number": 0, "expiration_time": 1,
          "fee_limit": "0", **tx}))[name] == default
     assert tx_field({**tx, name: None}, name) is None
@@ -468,7 +468,7 @@ def test_a_mined_block_stores_the_canonical_form(node_state):
     assert not set(UNSIGNED_KEYS) & set(stored)
     assert head["tx_ids"] == [row_hash] == [compute_tx_hash(stored)]
     assert head["header"]["merkle_root"] == compute_merkle_root([row_hash])
-    assert verify_tx_signature(stored) == (True, "")
+    assert chain_verify(stored) == (True, "")
 
 
 def test_a_received_block_with_unsigned_keys_is_applied():
@@ -493,7 +493,7 @@ def test_the_canonical_form_is_stable(fields, change):
     change(tx)
     form = canonical_tx_form(tx)
     assert canonical_tx_form(form) == form
-    assert verify_tx_signature(form) == (True, "")
+    assert chain_verify(form) == (True, "")
     assert compute_tx_hash(form) == compute_tx_hash(tx)
 
 
@@ -504,4 +504,4 @@ def test_the_canonical_form_fills_in_a_missing_default():
     assert "tx_type" not in tx and "operations" not in tx
     form = canonical_tx_form(tx)
     assert form["tx_type"] == "user_tx" and form["operations"] == {}
-    assert verify_tx_signature(form) == (True, "")
+    assert chain_verify(form) == (True, "")

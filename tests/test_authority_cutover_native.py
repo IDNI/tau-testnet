@@ -16,13 +16,12 @@ import pytest
 from py_ecc.bls import G2Basic as bls
 from unittest.mock import patch
 
-from bls_keys import SK_CAROL, pubkey_hex
+from bls_keys import SK_CAROL, chain_digest, pubkey_hex
 import chain_state
 import db
 import tau_authority as auth
 import tau_commit as tc
 from commands import createblock, sendtx
-from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
 
 TRANSFER_PEER = pubkey_hex(SK_CAROL)
@@ -99,8 +98,7 @@ def _submit(sk, pk, ops, seq=0, fee_limit="100000"):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
           "operations": ops, "fee_limit": fee_limit}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        _get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     return sendtx.queue_transaction(json.dumps(tx), propagate=False)
 
 
