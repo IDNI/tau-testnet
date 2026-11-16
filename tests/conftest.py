@@ -441,6 +441,25 @@ def restore_chain_state_maps() -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True)
+def refuse_load_genesis_over_the_test_block_0(monkeypatch) -> None:
+    """Without this, load_genesis on a database that holds only the fixed block 0 of
+    bls_keys.chain_genesis_hash reports a missing head and hides the cause."""
+    import chain_state
+    from bls_keys import TEST_GENESIS_HASH
+
+    load_genesis = chain_state.load_genesis
+
+    def guarded(*args, **kwargs):
+        if db.get_genesis_hash() == TEST_GENESIS_HASH.hex() and not db.get_canonical_head_block():
+            raise AssertionError(
+                "the database holds only the fixed test block 0 that "
+                "bls_keys.chain_genesis_hash() stores. Call load_genesis before the test signs.")
+        return load_genesis(*args, **kwargs)
+
+    monkeypatch.setattr(chain_state, "load_genesis", guarded)
+
+
 @pytest.fixture
 def isolated_chain_state(monkeypatch) -> Iterator[None]:
     """Later modules read chain_state globals directly, so rebinds and refills must not leak."""

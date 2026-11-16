@@ -13,6 +13,9 @@ let pendingSequence = null;
 // transaction cannot be built without it: every transaction must name the
 // height at which it expires.
 let tipHeight = null;
+// Genesis hash of the connected network, from getnetwork. Every signature
+// commits to it, so the wallet does not sign while it is null.
+let networkGenesisHash = null;
 // Blocks a transaction stays includable for. Mirrors tau_defs.DEFAULT_TX_EXPIRY_BLOCKS.
 const DEFAULT_EXPIRY_BLOCKS = 1000; // Track local sequence to prevent 'expected 1 got 0' on rapid sends
 let _pendingPolicyTx = null; // { seq } while a policy-change tx awaits the node's answer
@@ -362,6 +365,8 @@ function attemptConnection() {
                 enablePanels(true);
 
                 connectionInfo.textContent = `Connected to node at ${url} (${msg})`;
+                networkGenesisHash = null;
+                sendRpc("getnetwork");
 
                 // Auto refresh if key exists
                 if (currentKeyPair) {
@@ -388,6 +393,7 @@ function attemptConnection() {
             } else {
                 log("Disconnected.");
                 isConnected = false;
+                networkGenesisHash = null;
                 statusDiv.textContent = "Disconnected";
                 statusDiv.classList.replace("connected", "disconnected");
                 btnConnect.textContent = "Connect";
@@ -456,6 +462,14 @@ function handleServerResponse(msg) {
     const errMsg = (env.error && env.error.message) ? env.error.message : 'Request failed.';
 
     switch (env.command) {
+        case 'getnetwork': {
+            const net = genesisHashFromNetwork(ok, data, errMsg);
+            networkGenesisHash = net.error ? null : hexToBytes(net.genesisHashHex);
+            if (net.error) log(`getnetwork: ${net.error}. The wallet cannot sign for this node.`, 'error');
+            else log(`Network ${data.network_id}, genesis ${net.genesisHashHex.slice(0, 16)}...`, 'success');
+            break;
+        }
+
         case 'getbalance':
             if (ok) statBalance.textContent = data.balance;
             else log(`getbalance: ${errMsg}`, 'error');
@@ -894,11 +908,14 @@ async function onSendTransaction() {
         "fee_limit": String(feeLimitNum)
     };
 
+    if (!networkGenesisHash) {
+        log("Cannot send: the node gave no genesis hash (getnetwork). Reconnect to the node.", "error");
+        return;
+    }
+
     try {
-        // Build signing dict that mirrors server-side _get_signing_message_bytes exactly.
-        // For user_tx the server constructs:
-        //   {sender_pubkey, sequence_number, expiration_time, fee_limit, tx_type, operations}
-        // Canonicalized with sorted keys, no whitespace separators.
+        // The signed fields of a user_tx, as consensus/tx_signing.py
+        // signed_fields selects them.
         const signingDict = {
             "sender_pubkey": payload.sender_pubkey,
             "sequence_number": payload.sequence_number,
@@ -909,9 +926,7 @@ async function onSendTransaction() {
             "operations": payload.operations
         };
 
-        const canonicalJson = canonicalize(signingDict);
-        const msgBytes = new TextEncoder().encode(canonicalJson);
-        const msgHash = sha256(msgBytes);
+        const msgHash = sha256(txSigningPreimage(signingDict, networkGenesisHash));
         const sig = bls.sign(msgHash, currentKeyPair.priv);
 
         const fullTx = {
@@ -936,6 +951,38 @@ async function onSendTransaction() {
         log("Error signing/sending tx: " + e.message, "error");
         console.error(e);
     }
+}
+
+const TX_SIGNATURE_VERSION = "TAU_TX_V1";
+
+// The check of consensus/tx_signing.py genesis_hash_from_network, on a
+// getnetwork answer. Returns {genesisHashHex} or {error}.
+function genesisHashFromNetwork(ok, data, errMsg) {
+    if (!ok) return { error: errMsg };
+    if (data.signature_version !== TX_SIGNATURE_VERSION) {
+        return { error: `unsupported signature version ${JSON.stringify(data.signature_version)}` };
+    }
+    if (typeof data.genesis_hash !== 'string' || !/^[0-9a-f]{64}$/.test(data.genesis_hash)) {
+        return { error: `bad genesis hash ${JSON.stringify(data.genesis_hash)}, not 64 lowercase hex` };
+    }
+    return { genesisHashHex: data.genesis_hash };
+}
+
+// The signed preimage of consensus/tx_signing.py signing_message_bytes:
+// "TAU_TX_V1" 0x00 | genesis hash (32 bytes) | canonical JSON of the signed
+// fields.
+function txSigningPreimage(signingDict, genesisHash) {
+    if (!(genesisHash instanceof Uint8Array) || genesisHash.length !== 32) {
+        throw new Error("genesis hash must be 32 bytes");
+    }
+    const tag = new TextEncoder().encode(TX_SIGNATURE_VERSION);
+    const body = new TextEncoder().encode(canonicalize(signingDict));
+    const out = new Uint8Array(tag.length + 1 + 32 + body.length);
+    out.set(tag, 0);
+    out[tag.length] = 0;
+    out.set(genesisHash, tag.length + 1);
+    out.set(body, tag.length + 1 + 32);
+    return out;
 }
 
 // json.dumps escapes every UTF-16 unit outside 0x20..0x7E, and JSON.stringify does not.
@@ -2133,6 +2180,7 @@ function buildRuleChangeCancelBody(requestId) {
 
 function signPolicyTx(txBody, senderPub, seq, expireAtHeight, feeLimit) {
     if (senderPub !== bytesToHex(currentKeyPair.pub)) throw new Error("sender_pubkey does not match connected wallet");
+    if (!networkGenesisHash) throw new Error("the node gave no genesis hash (getnetwork); reconnect to the node");
     const signingDict = {
         sender_pubkey: senderPub,
         sequence_number: seq,
@@ -2141,7 +2189,7 @@ function signPolicyTx(txBody, senderPub, seq, expireAtHeight, feeLimit) {
         fee_limit: String(feeLimit),
         ...txBody
     };
-    const msgHash = sha256(new TextEncoder().encode(canonicalize(signingDict)));
+    const msgHash = sha256(txSigningPreimage(signingDict, networkGenesisHash));
     return { ...signingDict, signature: bytesToHex(bls.sign(msgHash, currentKeyPair.priv)) };
 }
 
@@ -3043,6 +3091,7 @@ function buildSignedEnvelope(txBody, senderPub, seq, expiration, privKeyBytes) {
     if (typeof seq !== 'number' || !Number.isInteger(seq)) throw new Error("sequence_number must be an integer");
     if (typeof expiration !== 'number' || !Number.isInteger(expiration)) throw new Error("expiration_time must be an integer");
     if (!Number.isInteger(tipHeight)) throw new Error("chain height unknown; refresh the account first");
+    if (!networkGenesisHash) throw new Error("the node gave no genesis hash (getnetwork); reconnect to the node");
     if (typeof senderPub !== 'string' || senderPub.length !== 96 || !/^[0-9a-f]{96}$/.test(senderPub)) {
         throw new Error("sender_pubkey must be 96-char lowercase hex");
     }
@@ -3072,8 +3121,7 @@ function buildSignedEnvelope(txBody, senderPub, seq, expiration, privKeyBytes) {
         ...txBody
     };
 
-    const canonicalPayload = canonicalize(signingDict);
-    const msgHashBytes = sha256(new TextEncoder().encode(canonicalPayload));
+    const msgHashBytes = sha256(txSigningPreimage(signingDict, networkGenesisHash));
     const signatureBytes = bls.sign(msgHashBytes, privKeyBytes);
 
     return {

@@ -31,6 +31,7 @@ import android.widget.LinearLayout
 // Blocks a transaction stays includable for, counted from the tip the node
 // reports. Mirrors tau_defs.DEFAULT_TX_EXPIRY_BLOCKS.
 private const val DEFAULT_EXPIRY_BLOCKS = 1000
+private const val TX_SIGNATURE_VERSION = "TAU_TX_V1"
 
 class MainActivity : AppCompatActivity() {
 
@@ -680,6 +681,14 @@ class MainActivity : AppCompatActivity() {
                 return@thread
             }
 
+            val genesisHash = networkGenesisHash(host, port)
+            if (genesisHash == null) {
+                runOnUiThread {
+                    tvResult.text = "Error: node gave no genesis hash (getnetwork); cannot sign."
+                }
+                return@thread
+            }
+
             val expiry = (System.currentTimeMillis() / 1000L + 3600).toInt()
             val payloadNoSig = mapOf(
                 "tx_type" to "user_tx",
@@ -691,8 +700,7 @@ class MainActivity : AppCompatActivity() {
                 "fee_limit" to feeLimit.toString()
             )
             val signingJson = canonicalJson(payloadNoSig)
-            val signingBytes = signingJson.toByteArray()
-            val msgHash = sha256(signingBytes)
+            val msgHash = sha256(txSigningPreimage(signingJson, genesisHash))
             val sig = try {
                 Bls.sign(sk, msgHash)
             } catch (e: Exception) {
@@ -774,6 +782,26 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             "ERROR: ${e.message}"
         }
+    }
+
+    // The genesis hash that the node signs against, or null when getnetwork
+    // gives none.
+    // Asked on each send: the app opens a new socket for each command.
+    private fun networkGenesisHash(host: String, port: Int): ByteArray? {
+        val data = envData(rpc("getnetwork\r\n", host, port)) ?: return null
+        val hex = data.optString("genesis_hash", "")
+        if (data.optString("signature_version") != TX_SIGNATURE_VERSION) return null
+        if (!Regex("^[0-9a-f]{64}$").matches(hex)) return null
+        return hexToBytes(hex)
+    }
+
+    // The preimage of consensus/tx_signing.py signing_message_bytes:
+    // "TAU_TX_V1" 0x00 | genesis hash (32 bytes) | canonical JSON of the
+    // signed fields.
+    private fun txSigningPreimage(signingJson: String, genesisHash: ByteArray): ByteArray {
+        require(genesisHash.size == 32) { "genesis hash must be 32 bytes" }
+        return TX_SIGNATURE_VERSION.toByteArray(Charsets.US_ASCII) + byteArrayOf(0) +
+            genesisHash + signingJson.toByteArray(Charsets.UTF_8)
     }
 
     private fun canonicalJson(map: Map<String, Any?>): String {
