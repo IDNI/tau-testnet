@@ -10,6 +10,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
+from bls_keys import getnetwork_response
 from scripts import demo_governance as demo
 from tau_testnet_cli import rpc as rpc_mod
 
@@ -65,6 +66,8 @@ def node(monkeypatch):
         word = command.strip().partition(" ")[0]
         if word == "getgovernance":
             return _ok(state["governance"].pop(0))
+        if word == "getnetwork":
+            return getnetwork_response()
         return state["answers"][word]
 
     monkeypatch.setattr(demo, "rpc_command", fake)

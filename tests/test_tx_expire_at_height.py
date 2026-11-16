@@ -17,7 +17,7 @@ from consensus.admission import (
     TipAdmissionView,
     validate_expire_at_height,
 )
-from consensus.tx_signing import signing_message_bytes
+from consensus.tx_signing import signed_fields_json
 
 
 NEXT_HEIGHT = 50
@@ -51,24 +51,23 @@ def test_height_is_covered_by_the_signature():
     """Unsigned, a proposer could strip the field and revive a dead tx."""
     with_height = _tx(operations={})
     without = {k: v for k, v in with_height.items() if k != "expire_at_height"}
-    assert b'"expire_at_height":60' in signing_message_bytes(with_height)
-    assert signing_message_bytes(with_height) != signing_message_bytes(without)
+    assert b'"expire_at_height":60' in signed_fields_json(with_height)
+    assert signed_fields_json(with_height) != signed_fields_json(without)
 
 
 def test_changing_the_height_changes_the_message():
-    a = signing_message_bytes(_tx(operations={}))
-    b = signing_message_bytes(_tx(operations={}, expire_at_height=NEXT_HEIGHT + 11))
+    a = signed_fields_json(_tx(operations={}))
+    b = signed_fields_json(_tx(operations={}, expire_at_height=NEXT_HEIGHT + 11))
     assert a != b
 
 
-def test_a_payload_without_a_height_signs_exactly_as_it_used_to():
-    """Transactions written before heights existed still verify: the field is
-    added to the signed dict only when present."""
+def test_a_payload_without_a_height_has_no_height_in_its_signed_fields():
+    """The field is added to the signed fields only when present."""
     legacy = {
         "sender_pubkey": "aa", "sequence_number": 1, "expiration_time": 9,
         "fee_limit": "10", "tx_type": "user_tx", "operations": {},
     }
-    assert signing_message_bytes(legacy) == (
+    assert signed_fields_json(legacy) == (
         b'{"expiration_time":9,"fee_limit":"10","operations":{},'
         b'"sender_pubkey":"aa","sequence_number":1,"tx_type":"user_tx"}'
     )
@@ -78,7 +77,7 @@ def test_approval_request_signs_one_height_not_two():
     """That type already signed the field; the general rule must not double it."""
     tx = _tx("approval_request", recipient_pubkey="b" * 96, amount=5,
              approvers={}, custom_inputs={})
-    assert signing_message_bytes(tx).count(b'"expire_at_height"') == 1
+    assert signed_fields_json(tx).count(b'"expire_at_height"') == 1
 
 
 # --------------------------------------------------------------------------- #

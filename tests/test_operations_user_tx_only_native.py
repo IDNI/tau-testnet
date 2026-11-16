@@ -18,10 +18,10 @@ import db
 import tau_authority as auth
 import tau_commit as tc
 from commands import createblock, sendtx
-from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
 from consensus.lanes import classify_lane
 from tests.test_journal_migration_native import _forget_journal
+from bls_keys import chain_digest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HISTORY_RULE = "always ( o12[t]:bv[24] = i1[t-1]:bv[24] )."
@@ -96,8 +96,7 @@ def _genesis_sender(tag, balance=1_000_000):
 
 
 def _sign(tx, sk):
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        _get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     return tx
 
 

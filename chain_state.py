@@ -1808,6 +1808,34 @@ def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -
 def _hex_bytes(h: str) -> bytes:
     return bytes.fromhex(h)
 
+
+# (database connection, block 0 hash): a signature check reads no database row.
+_genesis_hash_kept: tuple = (None, None)
+
+
+def _keep_genesis_hash(block_hash_hex: str) -> Optional[bytes]:
+    global _genesis_hash_kept
+    from consensus.tx_signing import genesis_hash_from_hex
+    try:
+        value = genesis_hash_from_hex(block_hash_hex)
+    except ValueError:
+        return None
+    _genesis_hash_kept = (db._db_conn, value)
+    return value
+
+
+def get_genesis_hash_bytes() -> Optional[bytes]:
+    """The block 0 hash of this node's chain, or None when the chain has no valid block 0.
+
+    load_genesis keeps the hash of the block 0 that it stores. Without it, the
+    first call reads block 0 once. A new database connection reads it again.
+    """
+    conn, value = _genesis_hash_kept
+    if value is not None and conn is db._db_conn:
+        return value
+    return _keep_genesis_hash(db.get_genesis_hash())
+
+
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
     import os
@@ -1862,6 +1890,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         block_0_payload = genesis_data["block_0"]
         genesis_block = block_module.Block.from_dict(block_0_payload)
         db.add_block(genesis_block)
+        _keep_genesis_hash(genesis_block.block_hash)
         
         # Load memory state
         with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
@@ -1948,6 +1977,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         actual_val = db_genesis.get("header", {}).get(key)
         if actual_val != expected_val:
             raise ValueError(f"FATAL: Genesis Block 0 header field '{key}' mismatched! Expected: {expected_val}, Found: {actual_val}")
+    _keep_genesis_hash(db_genesis_hash)
     loaded = load_state_from_db()
     if loaded:
         if not _lifecycle_manager.active_validators:

@@ -11,16 +11,17 @@ from consensus.retractable import (
     parse_retract_transfer,
     parse_retractable_transfer,
 )
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
+from consensus.tx_signing import signed_fields_json, signing_digest, verify_tx_signature
 
 SK = 4242
 SENDER = G2Basic.SkToPk(SK).hex()
 RECIPIENT = "b" * 96
 RID = "cd" * 32
+GENESIS = b"\x42" * 32
 
 
 def _sign(tx: dict) -> dict:
-    digest = hashlib.sha256(signing_message_bytes(tx)).digest()
+    digest = signing_digest(tx, GENESIS)
     tx["signature"] = G2Basic.Sign(SK, digest).hex()
     return tx
 
@@ -50,8 +51,8 @@ def _retract(**over):
 
 
 def test_valid_signatures_verify():
-    assert verify_tx_signature(_park()) == (True, "")
-    assert verify_tx_signature(_retract()) == (True, "")
+    assert verify_tx_signature(_park(), GENESIS) == (True, "")
+    assert verify_tx_signature(_retract(), GENESIS) == (True, "")
 
 
 @pytest.mark.parametrize("field,value", [
@@ -68,17 +69,17 @@ def test_valid_signatures_verify():
 def test_park_tampering_breaks_signature(field, value):
     tx = _park()
     tx[field] = value
-    assert verify_tx_signature(tx)[0] is False
+    assert verify_tx_signature(tx, GENESIS)[0] is False
 
 
 def test_park_time_kind_signed():
     tx = _park(release_at_height=None, release_at_time=5000)
-    assert verify_tx_signature(tx)[0]
+    assert verify_tx_signature(tx, GENESIS)[0]
     tx["release_at_time"] = 5001
-    assert not verify_tx_signature(tx)[0]
+    assert not verify_tx_signature(tx, GENESIS)[0]
     tx["release_at_time"] = None
     tx["release_at_height"] = 90
-    assert not verify_tx_signature(tx)[0]
+    assert not verify_tx_signature(tx, GENESIS)[0]
 
 
 @pytest.mark.parametrize("field,value", [
@@ -90,7 +91,7 @@ def test_park_time_kind_signed():
 def test_retract_tampering_breaks_signature(field, value):
     tx = _retract()
     tx[field] = value
-    assert verify_tx_signature(tx)[0] is False
+    assert verify_tx_signature(tx, GENESIS)[0] is False
 
 
 def test_injected_payload_and_operations_are_ignored_by_parsers():
@@ -162,14 +163,14 @@ def test_existing_types_preimages_unchanged():
         "rule_offer": {"recipient_pubkey": b, "rule_text": "x"},
     }
     for tx_type, extra in extras.items():
-        got = hashlib.sha256(signing_message_bytes({**base, "tx_type": tx_type, **extra})).hexdigest()
+        got = hashlib.sha256(signed_fields_json({**base, "tx_type": tx_type, **extra})).hexdigest()
         assert got == GOLDEN[tx_type], tx_type
 
 
 def test_new_preimage_fields():
-    park = json.loads(signing_message_bytes(_park()))
+    park = json.loads(signed_fields_json(_park()))
     assert {"recipient_pubkey", "amount", "release_at_height", "release_at_time"} <= set(park)
     assert park["release_at_time"] is None
     assert "payload" not in park and "operations" not in park
-    retract = json.loads(signing_message_bytes(_retract()))
+    retract = json.loads(signed_fields_json(_retract()))
     assert retract["retractable_id"] == RID
