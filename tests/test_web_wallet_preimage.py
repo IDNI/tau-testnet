@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from consensus.tx_signing import signing_message_bytes
+from consensus.tx_signing import signed_fields_json
 
 APP_JS = Path(__file__).resolve().parent.parent / "web-wallet/app.js"
 
@@ -104,7 +104,7 @@ PAYLOADS = [
 def test_web_wallet_preimage_is_the_node_preimage(body):
     # The wallet signs exactly the envelope plus the body, so its keys are the node allowlist.
     payload = {**ENVELOPE, **body}
-    assert _js_canonicalize(payload) == signing_message_bytes(payload)
+    assert _js_canonicalize(payload) == signed_fields_json(payload)
 
 
 def _js_policy_preimage(builder: str, arg) -> bytes:
@@ -143,12 +143,12 @@ def test_wallet_rule_change_request_builder_matches_the_node_preimage(draft):
     wire = _js_policy_preimage("buildRuleChangeRequestBody", draft)
     body = json.loads(wire)
     payload = {**ENVELOPE, **{k: v for k, v in body.items() if k not in ENVELOPE}}
-    assert wire == signing_message_bytes(payload)
+    assert wire == signed_fields_json(payload)
     assert body["tx_type"] == "rule_change_request"
 
 
 def test_wallet_rule_change_cancel_builder_matches_the_node_preimage():
     wire = _js_policy_preimage("buildRuleChangeCancelBody", "E" * 64)
     payload = {**ENVELOPE, **{k: v for k, v in json.loads(wire).items() if k not in ENVELOPE}}
-    assert wire == signing_message_bytes(payload)
+    assert wire == signed_fields_json(payload)
     assert payload["request_id"] == "e" * 64

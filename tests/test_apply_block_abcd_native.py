@@ -28,7 +28,10 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 import tau_session as ts
-from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_tx
+from bls_keys import (
+    SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, TEST_GENESIS_HASH, chain_genesis_hash, pubkey_hex,
+    sign_tx,
+)
 from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.rule_offers import RuleOffer
@@ -113,7 +116,7 @@ def _rule_tx(tx_id, sender, rule, transfer=None, fee_limit="10000"):
           "operations": {"0": rule}}
     if transfer:
         tx["operations"]["1"] = [transfer]
-    return sign_tx(tx, _SK[sender])
+    return sign_tx(tx, _SK[sender], TEST_GENESIS_HASH)
 
 
 def _offer_tx(tx_id, offer):
@@ -122,7 +125,7 @@ def _offer_tx(tx_id, offer):
                     "recipient_pubkey": offer.recipient_pubkey,
                     "rule_text": offer.rule_text,
                     "expire_at_height": offer.expire_at_height,
-                    "fee_limit": "10000"}, _SK[offer.offerer_pubkey])
+                    "fee_limit": "10000"}, _SK[offer.offerer_pubkey], TEST_GENESIS_HASH)
 
 
 OFFER = RuleOffer(offerer_pubkey=D_KEY, recipient_pubkey=A_KEY,
@@ -136,6 +139,12 @@ TX_C = _rule_tx("C", C_KEY, _clause("000004"))
 TX_D = _offer_tx("D", OFFER)
 
 BALANCES = {A_KEY: 5000, B_KEY: 5000, C_KEY: 5000, D_KEY: 5000}
+
+
+@pytest.fixture(autouse=True)
+def _test_chain(temp_database):
+    """The transactions above are signed at import, for the fixed test block 0."""
+    assert chain_genesis_hash() == TEST_GENESIS_HASH
 
 
 def _observe(proposal, result, lifecycle, balances, sequences, transfer_ts):

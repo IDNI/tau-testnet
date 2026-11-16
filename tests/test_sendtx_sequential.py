@@ -17,13 +17,14 @@ from unittest.mock import patch, MagicMock
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import commands.sendtx as sendtx_module # So we can patch its internals
-from commands.sendtx import queue_transaction, _get_signing_message_bytes
+from commands.sendtx import queue_transaction
 import config
 import chain_state
 import db
 import tau_defs
 from py_ecc.bls import G2Basic
 import hashlib
+from bls_keys import chain_preimage
 
 # --- Mocking Setup ---
 class MockTauManagerSequential:
@@ -60,7 +61,7 @@ def _create_signed_tx_json(sender_privkey_int, operations, seq_num, expiration_o
         "operations": operations,
         "fee_limit": "0",
     }
-    msg_bytes = _get_signing_message_bytes(payload_for_sig)
+    msg_bytes = chain_preimage(payload_for_sig)
     msg_hash = hashlib.sha256(msg_bytes).digest()
     sig_bytes = G2Basic.Sign(sender_sk_bytes, msg_hash)
     

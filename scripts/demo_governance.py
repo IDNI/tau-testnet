@@ -2,7 +2,6 @@
 import json
 import time
 import argparse
-import hashlib
 import sys
 import os
 import re
@@ -13,7 +12,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from py_ecc.bls import G2Basic
-from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_signing import genesis_hash_from_network, signing_digest
 from consensus.serialization import compute_update_id
 from tau_testnet_cli import rpc as rpc_mod
 from tau_testnet_cli import tx as tx_mod
@@ -21,8 +20,17 @@ from tau_testnet_cli import tx as tx_mod
 
 ACTIVATION_BUFFER_BLOCKS = 2
 
-def sign(msg_bytes: bytes, sk_int: int) -> str:
-    return G2Basic.Sign(sk_int, hashlib.sha256(msg_bytes).digest()).hex()
+def get_genesis_hash(host, port) -> bytes:
+    resp = rpc_command("getnetwork\r\n", host, port)
+    assert_success(resp, "Get network")
+    try:
+        return genesis_hash_from_network(json.loads(resp).get("data"))
+    except ValueError as exc:
+        print(f"\n[FATAL] Get network failed: {exc}")
+        sys.exit(1)
+
+def sign(payload: dict, sk_int: int, host, port) -> str:
+    return G2Basic.Sign(sk_int, signing_digest(payload, get_genesis_hash(host, port))).hex()
 
 def _parse_privkey(sk_str: str) -> bytes:
     s = sk_str.strip()
@@ -138,9 +146,7 @@ def submit_rule_update(host, port, privkey, activate_at, rule: list, patch=None)
     if patch is not None:
         payload["host_contract_patch"] = patch
 
-    # Use the exact node canonicalization path
-    msg_bytes = _get_signing_message_bytes(payload)
-    payload["signature"] = sign(msg_bytes, sk_int)
+    payload["signature"] = sign(payload, sk_int, host, port)
     
     blob = json.dumps(payload, separators=(",", ":"))
     print(f"[*] Submitting Governance Update: {rule}")
@@ -170,8 +176,7 @@ def submit_vote(host, port, privkey, update_id, approve=True):
         "approve": approve
     }
     
-    msg_bytes = _get_signing_message_bytes(payload)
-    payload["signature"] = sign(msg_bytes, sk_int)
+    payload["signature"] = sign(payload, sk_int, host, port)
     
     blob = json.dumps(payload, separators=(",", ":"))
     print(f"[*] Submitting Governance Vote for ID: {update_id[:16]}...")

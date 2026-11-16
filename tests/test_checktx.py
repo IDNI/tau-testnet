@@ -29,6 +29,7 @@ import tau_defs
 from commands import checktx, sendtx
 
 from py_ecc.bls import G2Basic as _bls
+from bls_keys import chain_preimage
 
 SK_SENDER = _bls.KeyGen(b"checktx_sender")
 SENDER = _bls.SkToPk(SK_SENDER).hex()
@@ -79,7 +80,7 @@ class TestChecktx(unittest.TestCase):
         explicit_sig = "signature" in overrides
         tx.update(overrides)
         if not explicit_sig:
-            msg = sendtx._get_signing_message_bytes(tx)
+            msg = chain_preimage(tx)
             tx["signature"] = _bls.Sign(SK_SENDER, _hashlib.sha256(msg).digest()).hex()
         return tx
 

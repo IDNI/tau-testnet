@@ -13,9 +13,8 @@ import argparse
 import json
 import time
 import secrets
-import hashlib
 from py_ecc.bls import G2Basic
-from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_signing import genesis_hash_from_network, signing_digest
 from tau_testnet_cli import rpc
 
 # Matches the genesis consensus fee rule (o9); keep in sync with the
@@ -40,6 +39,18 @@ def rpc_command(cmd_str, host, port):
 # The shipped rules type i1/i2 as bv[24]; the node enforces the same ceiling at
 # admission. Checking here too just fails faster and with a clearer message.
 MAX_TAU_TRANSFER_AMOUNT = tau_defs.MAX_TRANSFER_VALUE
+
+
+def get_genesis_hash(host, port) -> bytes:
+    """The genesis hash that the node signs against, from getnetwork."""
+    resp = rpc_command("getnetwork\r\n", host, port)
+    try:
+        parsed = json.loads(resp)
+        if parsed.get("status") != "ok":
+            raise ValueError(resp)
+        return genesis_hash_from_network(parsed.get("data"))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeError(f"node gave no genesis hash to sign against: {exc}") from exc
 
 
 def _validate_transfer_amount(amount: int) -> None:
@@ -259,8 +270,8 @@ def cmd_send(args):
     
     print(f"Transaction payload: {json.dumps(payload, indent=2)}")
     
-    msg_bytes = _get_signing_message_bytes(payload)
-    sig = G2Basic.Sign(private_key_int, hashlib.sha256(msg_bytes).digest())
+    genesis_hash = get_genesis_hash(args.host, args.port)
+    sig = G2Basic.Sign(private_key_int, signing_digest(payload, genesis_hash))
     payload["signature"] = sig.hex()
     blob = json.dumps(payload, separators=(",", ":"))
     cmd = f"sendtx '{blob}'\r\n"

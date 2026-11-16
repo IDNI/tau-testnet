@@ -12,6 +12,7 @@ import pytest
 
 from tau_testnet_cli import cli
 from tau_testnet_cli import tx as tx_mod
+from bls_keys import getnetwork_response
 
 PRIVKEY = "1" * 64
 NO_TIP = '{"status":"ok","command":"getsequence","data":{"address":"x","sequence_number":0}}'
@@ -266,6 +267,8 @@ def test_a_send_counts_the_expiry_from_a_readable_tip(json_mode, getsequence_ans
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
         recorded.append(command)
+        if command == "getnetwork":
+            return getnetwork_response()
         if command.startswith("getsequence "):
             return getsequence_answer
         if command == "getblocks 1":

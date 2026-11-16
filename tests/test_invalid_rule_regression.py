@@ -51,6 +51,8 @@ class TestInvalidRuleRegression(unittest.TestCase):
             import commands.sendtx
             importlib.reload(commands.sendtx)
 
+            genesis_hash = b"\x33" * 32
+            sys.modules['chain_state'].get_genesis_hash_bytes.return_value = genesis_hash
             with patch.dict('os.environ', {'TAU_FORCE_TEST': '0'}):
                 payload = sign_payload({
                     "sender_pubkey": pubkey_hex(SK_ALICE),
@@ -61,7 +63,7 @@ class TestInvalidRuleRegression(unittest.TestCase):
                         "0": "always ( o12[t]:bv[24] = i1[t]:bv[24] )."
                     },
                     "fee_limit": "0",
-                }, SK_ALICE)
+                }, SK_ALICE, genesis_hash)
 
                 # Run alone, admission reads the tip height from this mocked db.
                 sys.modules['db'].get_canonical_head_block.return_value = None

@@ -40,7 +40,7 @@ from consensus.rule_offers import (
 )
 from consensus.serialization import compute_approval_request_book_root
 from consensus.state import TauStateSnapshot
-from consensus.tx_signing import signing_message_bytes
+from consensus.tx_signing import signed_fields_json
 
 HEIGHT = 20
 EXPIRE = 500
@@ -802,12 +802,12 @@ def test_the_fee_sets_agree_and_cover_the_request_only():
 def test_every_request_field_is_signed(field, value):
     tx = _tx(_request())
     changed = dict(tx, **{field: value})
-    assert signing_message_bytes(changed) != signing_message_bytes(tx)
+    assert signed_fields_json(changed) != signed_fields_json(tx)
 
 
 def test_the_cancel_request_id_is_signed():
     tx = _cancel_tx(b"\x03" * 32)
-    assert signing_message_bytes(dict(tx, request_id="04" * 32)) != signing_message_bytes(tx)
+    assert signed_fields_json(dict(tx, request_id="04" * 32)) != signed_fields_json(tx)
 
 
 def test_a_forged_request_is_rejected_at_apply():

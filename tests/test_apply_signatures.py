@@ -28,7 +28,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 from block import Block
-from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_payload
+from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, chain_genesis_hash, pubkey_hex, sign_payload
 from consensus.approvals import STATUS_FAILED, ApprovalRequest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus import sender_policy
@@ -877,3 +877,146 @@ def test_admission_refuses_the_same_forgeries():
     for forged in forgeries:
         response = sendtx.queue_transaction(json.dumps(forged))
         assert response["code"] == "INVALID_SIGNATURE", response
+
+
+# --- the signature binds the network -----------------------------------------
+
+OTHER_GENESIS = b"\x5a" * 32
+
+
+def _transfer_for(genesis_hash, *, amount=99000):
+    tx = _envelope("user_tx", ALICE, 0, operations={"1": [[ALICE, MALLORY, str(amount)]]})
+    return sign_payload(tx, SK_ALICE, genesis_hash)
+
+
+@pytest.mark.parametrize("replay_mode", [False, True], ids=["live", "replay"])
+def test_a_signature_for_another_network_is_rejected_at_apply(replay_mode):
+    assert chain_genesis_hash() != OTHER_GENESIS
+    foreign = _transfer_for(OTHER_GENESIS)
+    result = _apply([foreign], _lifecycle(), replay_mode=replay_mode).result
+    assert result.invalid_tx_ids == [foreign["tx_id"]]
+    assert _outcome(result, foreign["tx_id"]).reason == "invalid_signature"
+    assert result.next_snapshot.metadata["balances"][ALICE] == 100000
+
+
+@pytest.mark.parametrize("replay_mode", [False, True], ids=["live", "replay"])
+def test_a_signature_for_this_network_applies(replay_mode):
+    own = _transfer_for(chain_genesis_hash())
+    result = _apply([own], _lifecycle(), replay_mode=replay_mode).result
+    assert result.invalid_tx_ids == []
+    assert result.next_snapshot.metadata["balances"][ALICE] == 100000 - 99000 - FEE
+
+
+@pytest.mark.parametrize("replay_mode", [False, True], ids=["live", "replay"])
+def test_apply_stops_with_no_verdict_when_the_node_has_no_genesis_hash(replay_mode):
+    from consensus.local_errors import is_local_apply_error
+    from errors import DatabaseError
+
+    own = _transfer_for(chain_genesis_hash())
+    with patch("chain_state.get_genesis_hash_bytes", return_value=None), \
+            pytest.raises(DatabaseError, match="no valid block 0") as raised:
+        _apply([own], _lifecycle(), replay_mode=replay_mode)
+    assert is_local_apply_error(raised.value)
+
+
+def test_apply_of_a_block_with_no_transaction_needs_no_genesis_hash():
+    with patch("chain_state.get_genesis_hash_bytes", return_value=None):
+        result = _apply([], _lifecycle()).result
+    assert result.next_snapshot is not None
+
+
+def test_a_received_block_with_no_genesis_hash_is_not_accepted_and_leaves_no_trace(
+        node_state, caplog):
+    import chain_state
+    import db
+    from block import compute_tx_hash
+
+    chain_state._balances[ALICE] = 100000
+    tx = _transfer_for(chain_genesis_hash())
+    tx_hash = compute_tx_hash(tx)
+    db.add_mempool_tx(json.dumps(tx), tx_hash, 1000)
+    head = db.get_canonical_head()
+    block = Block.create(
+        block_number=int(head["header"]["block_number"]) + 1,
+        previous_hash=head["block_hash"], transactions=[tx],
+        proposer_pubkey=MALLORY, timestamp=1700000100,
+    )
+    # Empty skips the state-hash check, so only the apply decides acceptance.
+    block.header.state_hash = ""
+
+    with patch("chain_state.get_genesis_hash_bytes", return_value=None), \
+            patch.object(TauConsensusEngine, "verify_block_header", lambda *a, **k: True):
+        assert chain_state.process_new_block(block) is False
+
+    assert any("node-local error (DatabaseError" in r.getMessage()
+               and "no valid block 0" in r.getMessage() for r in caplog.records)
+    assert db.get_canonical_head()["block_hash"] == head["block_hash"]
+    assert db.get_block_by_hash(block.block_hash) is None
+    assert db.get_tx_block_locations(tx_hash) == []
+    assert db.get_dropped_tx(tx_hash) is None
+    assert db.get_mempool_entry(tx_hash) is not None
+    assert chain_state.get_balance(ALICE) == 100000
+    assert chain_state.get_balance(MALLORY) == 0
+
+
+def test_the_genesis_hash_of_load_genesis_needs_no_database_read(node_state, monkeypatch):
+    import chain_state
+    import db
+
+    with open("data/genesis.json", encoding="utf-8") as f:
+        expected = bytes.fromhex(json.load(f)["block_0"]["hash"])
+    reads = []
+    monkeypatch.setattr(db, "get_genesis_hash", lambda: reads.append(1) or "")
+    assert chain_state.get_genesis_hash_bytes() == expected
+    assert chain_state.get_genesis_hash_bytes() == expected
+    assert reads == []
+
+
+def test_the_genesis_hash_is_read_once_for_each_connection(temp_database, monkeypatch):
+    import chain_state
+    import db
+
+    expected = chain_genesis_hash()
+    monkeypatch.setattr(chain_state, "_genesis_hash_kept", (None, None))
+    real_read = db.get_genesis_hash
+    reads = []
+    monkeypatch.setattr(db, "get_genesis_hash", lambda: reads.append(1) or real_read())
+    assert chain_state.get_genesis_hash_bytes() == expected
+    assert chain_state.get_genesis_hash_bytes() == expected
+    assert reads == [1]
+
+
+def test_a_chain_with_no_block_0_has_no_genesis_hash_until_block_0_is_stored(
+        temp_database, monkeypatch):
+    import chain_state
+
+    monkeypatch.setattr(chain_state, "_genesis_hash_kept", (None, None))
+    assert chain_state.get_genesis_hash_bytes() is None
+    stored = chain_genesis_hash()
+    assert stored is not None
+    assert chain_state.get_genesis_hash_bytes() == stored
+
+
+def test_admission_refuses_a_signature_for_another_network():
+    from commands import sendtx
+
+    response = sendtx.queue_transaction(json.dumps(_transfer_for(OTHER_GENESIS)))
+    assert response["code"] == "INVALID_SIGNATURE", response
+
+
+def test_admission_passes_the_signature_for_this_network():
+    from commands import sendtx
+
+    response = sendtx.queue_transaction(
+        json.dumps(_transfer_for(chain_genesis_hash())), propagate=False, dry_run=True)
+    assert response.get("code") != "INVALID_SIGNATURE", response
+
+
+def test_admission_answers_not_ready_when_the_node_has_no_genesis_hash():
+    from commands import sendtx
+
+    tx = _transfer_for(chain_genesis_hash())
+    with patch("chain_state.get_genesis_hash_bytes", return_value=None):
+        response = sendtx.queue_transaction(json.dumps(tx))
+    assert response["code"] == "ADMISSION_UNAVAILABLE", response
+    assert "not ready" in response["message"], response

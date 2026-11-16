@@ -190,9 +190,9 @@ class Rig:
             "fee_limit": fee_limit,
         })
         payload.setdefault("expire_at_height", tip + 1000)
-        from consensus.tx_signing import signing_message_bytes
-        import hashlib
-        digest = hashlib.sha256(signing_message_bytes(payload)).digest()
+        from consensus.tx_signing import genesis_hash_from_network, signing_digest
+        genesis_hash = genesis_hash_from_network(self.a.rpc("getnetwork").get("data"))
+        digest = signing_digest(payload, genesis_hash)
         payload["signature"] = base._bls().Sign(self.keys[who]["sk"], digest).hex()
         return self.a.rpc("sendtx '" + json.dumps(payload, separators=(",", ":")) + "'")
 
