@@ -32,6 +32,7 @@ from consensus.governance import ConsensusLifecycleManager
 from consensus.retractable import RetractableBook
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 
 
 def _native_available():
@@ -165,7 +166,7 @@ def _run(transactions):
             proposal=ctx,
             session=ctx.session,
         )
-        return ctx, result, lifecycle
+        return ctx, by_label(result, transactions), lifecycle
     except Exception:
         ctx.dispose()
         raise

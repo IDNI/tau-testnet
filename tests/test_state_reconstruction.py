@@ -17,7 +17,7 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from chain_state import rebuild_state_from_blockchain, get_balance, get_sequence_number, GENESIS_BALANCE
-from block import Block
+from block import Block, tx_keys
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
 from conftest import stop_tau_manager_thread
 from db import init_db, add_block, clear_mempool
@@ -177,8 +177,10 @@ class TestStateReconstruction(unittest.TestCase):
 
         def apply_and_read_receipts(engine, snapshot, transactions, *args, **kwargs):
             result = real_apply(engine, snapshot, transactions, *args, **kwargs)
+            # The apply keys each receipt with block.tx_keys.
+            keys = tx_keys(transactions)
             for index, tx in enumerate(transactions):
-                receipt = result.receipts.get(consensus_engine.tx_receipt_key(tx, index), {})
+                receipt = result.receipts.get(keys[index], {})
                 sender = tx["sender_pubkey"]
                 if any(tx is r for r in result.rejected_transactions):
                     rejected[(sender, tx["sequence_number"])] = receipt

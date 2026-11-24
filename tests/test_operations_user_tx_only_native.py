@@ -187,8 +187,8 @@ def test_received_block_without_an_artifact(authority, extra):
     assert len(calls) == 1
     txs, result = calls[0]
     assert txs == head["transactions"]
-    assert [t.get("operations") for t in txs if t["tx_type"] == "retractable_transfer"] \
-        == ([extra] if extra is not None else [None])
+    # The block holds the signed fields only.
+    assert [t.get("operations") for t in txs if t["tx_type"] == "retractable_transfer"] == [None]
     assert result == [HISTORY_RULE]
 
 
@@ -210,8 +210,8 @@ def test_rebuild_replays_the_block(authority, extra):
         assert len(calls) == 1
         txs, result = calls[0]
         assert txs == db.get_canonical_head()["transactions"]
-        assert [t.get("operations") for t in txs if t["tx_type"] == "retractable_transfer"] \
-            == ([extra] if extra is not None else [None])
+        # The block holds the signed fields only.
+        assert [t.get("operations") for t in txs if t["tx_type"] == "retractable_transfer"] == [None]
         assert result == [HISTORY_RULE]
         assert after == before
     finally:

@@ -20,6 +20,7 @@ from block import (
     EMPTY_STATE_HASH,
 )
 from commands import createblock
+from consensus.tx_signing import canonical_tx_form
 from db import init_db, add_mempool_tx, get_canonical_head_block, clear_mempool
 import config
 from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_tx
@@ -168,7 +169,8 @@ class TestBlockCreation(unittest.TestCase):
         self.assertEqual(latest_block['header']['block_number'], 0)
         self.assertEqual(latest_block['header']['previous_hash'], "0000000000000000000000000000000000000000000000000000000000000000")
         self.assertEqual(len(latest_block['transactions']), 1)
-        self.assertEqual(latest_block['transactions'][0], json.loads(self.tx1_json))
+        self.assertEqual(latest_block['transactions'][0],
+                         canonical_tx_form(json.loads(self.tx1_json)))
         self.assertEqual(latest_block['block_hash'], created_block_data['block_hash'])
 
     def test_subsequent_block_creation(self):
@@ -189,7 +191,8 @@ class TestBlockCreation(unittest.TestCase):
         self.assertEqual(latest_block['header']['block_number'], 1)
         self.assertEqual(latest_block['header']['previous_hash'], genesis_hash)
         self.assertEqual(len(latest_block['transactions']), 1)
-        self.assertEqual(latest_block['transactions'][0], json.loads(self.tx2_json))
+        self.assertEqual(latest_block['transactions'][0],
+                         canonical_tx_form(json.loads(self.tx2_json)))
         self.assertEqual(latest_block['block_hash'], next_block_data['block_hash'])
 
     def test_empty_mempool_produces_no_block_by_default(self):
