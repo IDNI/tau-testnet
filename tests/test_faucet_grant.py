@@ -22,6 +22,7 @@ from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.retractable import KIND_HEIGHT, RetractableEntry
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 from errors import BlockchainBug
 from test_retractable_apply import (
     ALICE, BOB, CAROL, HEIGHT, PROPOSER, SK_BOB, TS, park_tx, spend_tx,
@@ -66,10 +67,10 @@ def _run(path, txs, parent, fee="0", view=None, session=None, height=HEIGHT):
         session = session or _Session(fee=fee)
         with patch("tau_manager.tau_ready") as ready:
             ready.is_set.return_value = True
-            return _engine().apply_block(
+            return by_label(_engine().apply_block(
                 view, _block(txs, height), parent, session=session,
                 proposal=_proposal(session),
-            )
+            ), txs)
 
     def multi(**kwargs):
         if session is not None:
@@ -86,7 +87,8 @@ def _run(path, txs, parent, fee="0", view=None, session=None, height=HEIGHT):
          patch.dict(chain_state._balances, {BOB: 7, CAROL: 7}, clear=True), \
          patch.dict(chain_state._sequence_numbers, {}, clear=True):
         ready.is_set.return_value = True
-        return TauConsensusEngine().apply_block(view, _block(txs, height), parent)
+        return by_label(TauConsensusEngine().apply_block(view, _block(txs, height), parent),
+                        txs)
 
 
 def _bal(result):

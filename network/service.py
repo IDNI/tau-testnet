@@ -20,6 +20,7 @@ from .gossip_payloads import block_announce, decode_tx_payload, peer_advert
 from .tasks import run_contained
 from .protocols import REQUEST_READ_TIMEOUT
 from commands import sendtx
+from consensus.tx_form import known_tx_type, tx_field, tx_type_of
 
 logger = logging.getLogger(__name__)
 
@@ -619,12 +620,14 @@ class NetworkService:
                     continue
                 
                 # 2. Extract tx_type bounds first
-                import re
-                m = re.search(r'"tx_type"\s*:\s*"([^"]+)"', tx)
-                tx_type = m.group(1) if m else "user_tx"
-                
+                try:
+                    parsed = json.loads(tx)
+                except ValueError:
+                    continue
+                tx_type = known_tx_type(parsed) if isinstance(parsed, dict) else None
+
                 # Legacy / Invalid drops
-                if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
+                if tx_type not in _SNAPSHOT_TX_TYPES:
                     continue
 
                 # 3. Typified restrictions
@@ -655,17 +658,10 @@ class NetworkService:
                         continue
                     retractable_txs_count += 1
                 topic = self.topic_for_tx_type(tx_type)
-                    
-                # 4. Optional partial decode
-                try:
-                    payload = json.loads(tx)
-                except Exception:
-                    continue
-                    
                 total_count += 1
-                
+
                 # Dispatch explicitly over correct topic path
-                await self.publish_gossip(topic, payload, target_peers=[peer_id])
+                await self.publish_gossip(topic, parsed, target_peers=[peer_id])
                 
         except Exception:
             logger.warning("Failed to send mempool snapshot to %s", peer_id, exc_info=True)
@@ -955,16 +951,11 @@ class NetworkService:
         payload_str, p_dict = decoded
         payload_bytes = payload_str.encode("utf-8")
 
-        # Lightweight tx_type extraction
-        import re
-        tx_type = "user_tx"
-        m = re.search(r'"tx_type"\s*:\s*"([^"]+)"', payload_str)
-        if m:
-            tx_type = m.group(1)
-            
-        # Network Edge: explicit drop of legacy/unknown objects globally 
-        if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
-            logger.debug("Gossip payload rejected: legacy or unknown tx_type '%s'", tx_type)
+        tx_type = known_tx_type(p_dict)
+
+        # Network Edge: explicit drop of legacy/unknown objects globally
+        if tx_type not in _SNAPSHOT_TX_TYPES:
+            logger.debug("Gossip payload rejected: legacy or unknown tx_type %r", tx_type_of(p_dict))
             return
             
         # Topic Mismatch Isolation
@@ -984,10 +975,10 @@ class NetworkService:
                 logger.debug("Gossip rejected: consensus_rule_update missing required structural fields")
                 return
         elif tx_type == "consensus_rule_vote":
-            if "update_id" not in p_dict or "approve" not in p_dict:
+            if "update_id" not in p_dict:
                 logger.debug("Gossip rejected: consensus_rule_vote missing required structural fields")
                 return
-            if p_dict.get("approve") is False:
+            if tx_field(p_dict, "approve") is False:
                 logger.debug("Gossip rejected: consensus_rule_vote approve attribute must be true")
                 return
         elif tx_type == "rule_offer":
@@ -1681,7 +1672,7 @@ class NetworkService:
         topic = TAU_GOSSIP_TOPIC_TRANSACTIONS
         try:
             p_dict = json.loads(payload)
-            topic = self.topic_for_tx_type(p_dict.get("tx_type"))
+            topic = self.topic_for_tx_type(known_tx_type(p_dict))
         except Exception:
             pass
 

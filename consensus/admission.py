@@ -69,6 +69,7 @@ from consensus.retractable import (
     validate_park_shape,
 )
 from consensus.tx_checks import check_transfer, validate_bls_pubkey
+from consensus.tx_form import known_tx_type, tx_field, tx_type_of
 from consensus.governance import (
     normalize_validator_delta,
     normalize_validator_set,
@@ -452,7 +453,7 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
         if restricted_field in tx:
             return format_error(f"user_tx must not contain governance field: {restricted_field}")
             
-    operations = tx.get("operations", {})
+    operations = tx_field(tx, "operations")
     if not isinstance(operations, dict):
         return format_error("Missing or invalid 'operations' in user_tx.")
 
@@ -927,7 +928,7 @@ def validate_consensus_rule_vote_payload(tx: Dict, tip_view: TipAdmissionView) -
     if not isinstance(update_id, str):
          return format_error("Missing or malformed 'update_id' in consensus_vote.")
 
-    approve = tx.get("approve")
+    approve = tx_field(tx, "approve")
     if not isinstance(approve, bool):
          return format_error("Missing or malformed 'approve' in consensus_vote; must be boolean.")
     if not approve:
@@ -1746,7 +1747,7 @@ def validate_expire_at_height(payload: Dict, tip_view: TipAdmissionView) -> Opti
             expires_at_height=expire_at_height,
             next_height=next_height,
         )
-    window = _EXPIRY_WINDOW_BY_TYPE.get(payload.get("tx_type", "user_tx"),
+    window = _EXPIRY_WINDOW_BY_TYPE.get(known_tx_type(payload),
                                         tau_defs.TX_EXPIRY_MAX_WINDOW_BLOCKS)
     if expire_at_height > next_height + window:
         return format_error(
@@ -1767,8 +1768,8 @@ def validate_mempool_admission(
     `compile_rules=False` skips the one subprocess compile this path can spawn;
     every other check still runs.
     """
-    tx_type = payload.get("tx_type", "user_tx")
-    
+    tx_type = tx_type_of(payload)
+
     if "consensus_proposal" == tx_type or "bundle" in payload:
         return format_error("Legacy transaction types (consensus_proposal/bundle) explicitly deprecated and rejected natively.")
 

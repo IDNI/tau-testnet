@@ -38,6 +38,7 @@ from consensus.retractable import KIND_HEIGHT, RetractableEntry
 from consensus.rule_offers import STATUS_REJECTED, RuleOffer
 from consensus.state import TauStateSnapshot
 from consensus.tx_signing import verify_tx_signature
+from tx_labels import by_label
 
 HEIGHT = 20
 TIER_1 = 1000          # the fake policy blocks above this without approval slot 18
@@ -236,7 +237,7 @@ def _apply(txs, lm, *, replay_mode=False, fee=FEE):
                 view, block, parent, replay_mode=replay_mode)
         finally:
             sender_policy.set_evaluator("apply", None)
-    return Applied(result, result.next_snapshot.metadata["lifecycle_manager"],
+    return Applied(by_label(result, txs), result.next_snapshot.metadata["lifecycle_manager"],
                    multi_calls, single_calls)
 
 
@@ -759,7 +760,7 @@ def _propose(txs, lm):
         ready.is_set.return_value = True
         result = engine.apply_block(view, block, parent, session=session,
                                     proposal=proposal)
-    return proposal, session, result
+    return proposal, session, by_label(result, txs)
 
 
 def _forgeries():
