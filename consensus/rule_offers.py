@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import tau_defs
 from consensus.clause_registry import ClausePlan, ClauseRegistry
+from consensus.tx_form import known_tx_type
 from consensus.serialization import (
     compute_offer_id,
     compute_rule_offer_book_root,
@@ -315,7 +316,7 @@ class RuleOfferDecision:
 
 def parse_rule_offer(tx: Dict[str, Any]) -> Optional[RuleOffer]:
     """Read every field from ROOT fields only; a nested `payload` is unsigned data."""
-    if tx.get("tx_type") != TX_TYPE_RULE_OFFER:
+    if known_tx_type(tx) != TX_TYPE_RULE_OFFER:
         return None
 
     offerer = tx.get("sender_pubkey")
@@ -345,7 +346,7 @@ def parse_rule_offer(tx: Dict[str, Any]) -> Optional[RuleOffer]:
 
 def _parse_decision(tx: Dict[str, Any], tx_type: str, accept: bool) -> Optional[RuleOfferDecision]:
     """Read every field from ROOT fields only; a nested `payload` is unsigned data."""
-    if tx.get("tx_type") != tx_type:
+    if known_tx_type(tx) != tx_type:
         return None
 
     actor = tx.get("sender_pubkey")

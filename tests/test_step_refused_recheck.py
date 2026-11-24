@@ -25,6 +25,7 @@ from consensus.approvals import STATUS_FAILED
 from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +88,7 @@ def _apply(proposal, tx, *, replay_mode=False, proposer=le.PROPOSER, store=None,
     if store is None:
         store = MagicMock()
         store.commit.side_effect = lambda snap: snap
-    return TauConsensusEngine(state_store=store).apply(
+    result = TauConsensusEngine(state_store=store).apply(
         TauStateSnapshot(b"hash", b"rules", {}), [tx], 1700000000,
         target_balances={le.SENDER: 1000} if balances is None else balances,
         target_sequences={} if sequences is None else sequences,
@@ -95,6 +96,7 @@ def _apply(proposal, tx, *, replay_mode=False, proposer=le.PROPOSER, store=None,
         proposer_pubkey=proposer, block_height=1, session=proposal.session,
         proposal=proposal,
     )
+    return by_label(result, [tx])
 
 
 # Each step site at apply: the transaction and the session that refuses there.
@@ -176,7 +178,7 @@ def test_a_refusal_only_on_the_shrunk_evaluator_stops_the_block(name, replay_mod
                **kwargs)
     store.commit.assert_not_called()
     assert local_errors.is_local_apply_error(info.value)
-    assert local_errors.owner_of(info.value) == "tx1"
+    assert local_errors.owner_of(info.value) == le._key(tx)
     assert rebuild.sessions[0].disposed
 
 
@@ -188,7 +190,7 @@ def test_a_recheck_that_fails_stops_the_block():
                le._transfer_tx(), store=store)
     store.commit.assert_not_called()
     assert isinstance(info.value.__cause__, OSError)
-    assert local_errors.owner_of(info.value) == "tx1"
+    assert local_errors.owner_of(info.value) == le._key(le._transfer_tx())
 
 
 def test_without_a_proposal_a_refusal_keeps_its_verdict_with_no_recheck():
@@ -310,7 +312,7 @@ def test_a_recheck_worker_that_the_timer_kills_stops_only_this_step():
                        match="ran out of its 0.05s budget") as info:
         with tp.boundary(proposal):
             _apply(proposal, le._transfer_tx())
-    assert local_errors.owner_of(info.value) == "tx1"
+    assert local_errors.owner_of(info.value) == le._key(le._transfer_tx())
     assert not proposal.poisoned
 
     proposal.session.step_exc = None

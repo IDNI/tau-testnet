@@ -16,6 +16,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 from block import Block
+from tx_labels import by_label
 from bls_keys import (
     INVALID_PUBKEYS,
     SK_ALICE,
@@ -90,7 +91,7 @@ def engine():
 
 
 def _apply(engine, txs, balances, *, sequences=None, replay_mode=False):
-    return engine.apply(
+    return by_label(engine.apply(
         TauStateSnapshot(b"hash", b"rules", {}), txs, 1_700_000_000,
         target_balances=balances,
         target_sequences=sequences if sequences is not None else {},
@@ -98,7 +99,7 @@ def _apply(engine, txs, balances, *, sequences=None, replay_mode=False):
         proposer_pubkey=PROPOSER,
         block_height=HEIGHT,
         replay_mode=replay_mode,
-    )
+    ), txs)
 
 
 def _reason(result, tx_id):
@@ -340,7 +341,7 @@ def _apply_block(*, proposal_mode):
                           transactions=_block_txs(), proposer_pubkey=PROPOSER,
                           timestamp=1_700_000_000,
                           state_hash=result.next_snapshot.state_hash)
-    return result, sealed
+    return by_label(result, block.transactions), sealed
 
 
 def test_proposal_and_direct_apply_give_the_same_block_hash(temp_database):
