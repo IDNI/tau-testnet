@@ -14,6 +14,7 @@ import tempfile
 from commands import sendtx
 from consensus.engine import TauConsensusEngine
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 import chain_state
 import tau_manager
 from bls_keys import SK_ALICE, pubkey_hex, sign_payload, sign_tx
@@ -189,7 +190,7 @@ class TestCustomInputs(unittest.TestCase):
             snapshot = TauStateSnapshot(b"hash", b"rules", {})
             tx = sign_tx({"tx_id": f"tx_{key}", "sender_pubkey": SENDER,
                           "operations": {key: "5"}})
-            result = engine.apply(snapshot, [tx], 1700000000, target_sequences={})
+            result = by_label(engine.apply(snapshot, [tx], 1700000000, target_sequences={}), [tx])
             self.assertEqual(len(result.rejected_transactions), 1, msg=f"key {key} not rejected")
             receipt = result.receipts[f"tx_{key}"]
             self.assertEqual(receipt["status"], "failed")
@@ -295,7 +296,7 @@ class TestCustomInputs(unittest.TestCase):
             "chain_state.get_application_rules_state",
             return_value="always ( o13[t]:bv[24] = i1[t]:bv[24] ).",
         ):
-            result = engine.apply(snapshot, [tx], 1700000000, target_sequences={})
+            result = by_label(engine.apply(snapshot, [tx], 1700000000, target_sequences={}), [tx])
 
         receipt = result.receipts["tx1"]
         logs = receipt["logs"]
@@ -336,7 +337,7 @@ class TestCustomInputs(unittest.TestCase):
         # Mock communicate_with_tau to return Error
         self.mock_communicate.return_value = "(Error) Invalid input"
         
-        result = engine.apply(snapshot, [tx], 1700000000, target_sequences={})
+        result = by_label(engine.apply(snapshot, [tx], 1700000000, target_sequences={}), [tx])
         
         # New behavior: Tx execution fails on Tau Error, but is accepted into block (nonce consumed)
         self.assertEqual(len(result.accepted_transactions), 1)
@@ -552,7 +553,7 @@ class TestKey12Rejection(unittest.TestCase):
         snapshot = TauStateSnapshot(b"hash", b"rules", {})
         tx = sign_tx({"tx_id": "tx_spoof", "sender_pubkey": SENDER,
                       "operations": {"12": "deadbeef"}})
-        result = engine.apply(snapshot, [tx], 1700000000, target_sequences={})
+        result = by_label(engine.apply(snapshot, [tx], 1700000000, target_sequences={}), [tx])
         receipt = result.receipts["tx_spoof"]
         self.assertIn("Error", " ".join(receipt["logs"]))
         # Hard-rejected: lands in rejected_transactions, not accepted.

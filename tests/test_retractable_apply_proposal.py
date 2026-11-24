@@ -16,6 +16,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 from block import Block
+from tx_labels import by_label
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.retractable import KIND_HEIGHT, RetractableEntry
@@ -123,9 +124,9 @@ def _run_proposal(txs, lm, *, fee="0"):
     proposal = _proposal(session)
     with patch("tau_manager.tau_ready") as ready:
         ready.is_set.return_value = True
-        result = _engine().apply_block(
+        result = by_label(_engine().apply_block(
             _view(), _block(txs), _parent(lm), session=session, proposal=proposal,
-        )
+        ), txs)
     return proposal, result
 
 
@@ -139,7 +140,8 @@ def _run_plain(txs, lm, *, fee="0"):
          patch("tau_manager.communicate_with_tau_multi", side_effect=multi), \
          patch("chain_state.get_application_rules_state", return_value=""):
         ready.is_set.return_value = True
-        return TauConsensusEngine().apply_block(_view(), _block(txs), _parent(lm))
+        return by_label(TauConsensusEngine().apply_block(_view(), _block(txs), _parent(lm)),
+                        txs)
 
 
 def _fingerprint(snapshot):
@@ -206,9 +208,9 @@ def test_the_parent_is_untouched_by_candidate_evaluation(temp_database):
     proposal = _proposal(session)
     with patch("tau_manager.tau_ready") as ready:
         ready.is_set.return_value = True
-        result = _engine().apply_block(
+        result = by_label(_engine().apply_block(
             _view(), _block([park, retract]), parent, session=session, proposal=proposal,
-        )
+        ), [park, retract])
 
     assert set(result.accepted_tx_ids) == {park["tx_id"], retract["tx_id"]}
     assert _fingerprint(parent) == before

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 
 from consensus.rule_fragment import MAX_WIDTH
 from consensus.serialization import compute_update_id
+from consensus.tx_form import known_tx_type, tx_field
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.retractable import RetractableBook
 
@@ -395,7 +396,7 @@ def parse_consensus_rule_update(tx: Dict[str, Any]) -> Optional[ConsensusRuleUpd
     Read rule_revisions, activate_at_height and host_contract_patch from ROOT
     fields only; a nested `payload` is unsigned data.
     """
-    if tx.get("tx_type") != "consensus_rule_update":
+    if known_tx_type(tx) != "consensus_rule_update":
         return None
 
     revisions = tx.get("rule_revisions")
@@ -429,7 +430,7 @@ def parse_consensus_rule_vote(tx: Dict[str, Any]) -> Optional[ConsensusRuleVote]
     Parse a transaction dictionary into a ConsensusRuleVote if it matches the schema.
     Read update_id and approve from ROOT fields only; a nested `payload` is unsigned data.
     """
-    if tx.get("tx_type") != "consensus_rule_vote":
+    if known_tx_type(tx) != "consensus_rule_vote":
         return None
 
     update_id_str = tx.get("update_id")
@@ -443,7 +444,7 @@ def parse_consensus_rule_vote(tx: Dict[str, Any]) -> Optional[ConsensusRuleVote]
     except ValueError:
         return None
 
-    approve = tx.get("approve", True)  # Default to true for approvals
+    approve = tx_field(tx, "approve")
     if not isinstance(approve, bool):
         if str(approve).lower() == "false" or approve == 0:
             approve = False
