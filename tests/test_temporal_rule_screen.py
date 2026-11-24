@@ -29,6 +29,7 @@ from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.rule_offers import STATUS_OFFERED, RuleOffer
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 from consensus.tx_signing import signing_message_bytes
 from tau_native import TauInterface
 
@@ -301,7 +302,7 @@ def _apply(tx, lm, *, replay_mode=False):
         ready.is_set.return_value = True
         result = TauConsensusEngine().apply_block(
             view, block, parent, replay_mode=replay_mode)
-    return result, result.next_snapshot.metadata["lifecycle_manager"], fed
+    return by_label(result, [tx]), result.next_snapshot.metadata["lifecycle_manager"], fed
 
 
 def _outcome(result, tx_id):

@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import tau_defs
+from consensus.tx_form import known_tx_type, tx_field
 
 # --- Transaction type names -------------------------------------------------
 
@@ -438,7 +439,7 @@ class TransferVote:
 
 def parse_approval_request(tx: Dict[str, Any]) -> Optional[ApprovalRequest]:
     """Read every field from ROOT fields only; a nested `payload` is unsigned data."""
-    if tx.get("tx_type") != TX_TYPE_APPROVAL_REQUEST:
+    if known_tx_type(tx) != TX_TYPE_APPROVAL_REQUEST:
         return None
 
     sender = tx.get("sender_pubkey")
@@ -484,13 +485,13 @@ def parse_approval_request(tx: Dict[str, Any]) -> Optional[ApprovalRequest]:
 
 def parse_transfer_vote(tx: Dict[str, Any]) -> Optional[TransferVote]:
     """Read every field from ROOT fields only; a nested `payload` is unsigned data."""
-    if tx.get("tx_type") != TX_TYPE_TRANSFER_VOTE:
+    if known_tx_type(tx) != TX_TYPE_TRANSFER_VOTE:
         return None
 
     voter = tx.get("sender_pubkey")
     request_id_hex = tx.get("request_id")
-    approve = tx.get("approve", True)
-    reason = tx.get("reason", "")
+    approve = tx_field(tx, "approve")
+    reason = tx_field(tx, "reason")
 
     if not isinstance(request_id_hex, str):
         return None
@@ -597,7 +598,7 @@ def parse_rule_change_request_checked(
         is_neutral_clause_body,
     )
 
-    if tx.get("tx_type") != TX_TYPE_RULE_CHANGE_REQUEST:
+    if known_tx_type(tx) != TX_TYPE_RULE_CHANGE_REQUEST:
         return None, "not a rule_change_request"
 
     kind = tx.get("kind")
@@ -609,7 +610,7 @@ def parse_rule_change_request_checked(
     if kind not in _RULE_CHANGE_KINDS:
         return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}"
 
-    rule_text = tx.get("rule_text", "")
+    rule_text = tx_field(tx, "rule_text")
     if rule_text is None:
         rule_text = ""
     if not isinstance(rule_text, str):
@@ -626,7 +627,7 @@ def parse_rule_change_request_checked(
     if not has_body and rule_text != "":
         return None, "this kind carries no rule_text"
 
-    offer_id = tx.get("offer_id", "")
+    offer_id = tx_field(tx, "offer_id")
     if offer_id is None:
         offer_id = ""
     if not isinstance(offer_id, str):
@@ -673,7 +674,7 @@ def parse_rule_change_request(tx: Dict[str, Any]) -> Optional[RuleChangeRequest]
 
 def parse_rule_change_cancel(tx: Dict[str, Any]) -> Optional[RuleChangeCancel]:
     """Read every field from ROOT fields only; a nested `payload` is unsigned data."""
-    if tx.get("tx_type") != TX_TYPE_RULE_CHANGE_CANCEL:
+    if known_tx_type(tx) != TX_TYPE_RULE_CHANGE_CANCEL:
         return None
     request_id_hex = tx.get("request_id")
     if not isinstance(request_id_hex, str):

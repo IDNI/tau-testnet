@@ -33,6 +33,7 @@ from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.rule_offers import RuleOffer
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 
 
 def _native_available():
@@ -190,6 +191,7 @@ def _run(transactions):
             proposal=proposal,
             session=proposal.session,
         )
+    result = by_label(result, transactions)
     # A rejection that stepped the evaluator leaves the proposal owing a
     # reconstruction. Doing it here is what the block builder would do before
     # promoting the worker, and it is the point at which the two runs become
@@ -253,6 +255,7 @@ def test_b_really_did_contaminate_before_it_was_rejected(temp_database):
             proposer_pubkey=PROPOSER, block_height=1,
             proposal=proposal, session=proposal.session,
         )
+        result = by_label(result, [TX_A, TX_B, TX_C, TX_D])
         logs = " ".join(result.receipts["B"]["logs"])
         assert "o5 clause registered" in logs, (
             f"B never registered its clause, so it contaminated nothing: {logs}"

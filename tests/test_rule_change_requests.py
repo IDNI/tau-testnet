@@ -9,6 +9,7 @@ import pytest
 import chain_state
 import tau_defs
 from block import Block
+from tx_labels import by_label
 from bls_keys import FAR_FUTURE, SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_tx
 from consensus import engine as engine_module
 from consensus.admission import TipAdmissionView, validate_mempool_admission
@@ -190,7 +191,8 @@ def _apply(txs, lm=None, *, height=HEIGHT, fee=0, balances=None, sequences=None)
                side_effect=lambda: "\n".join(persisted)), \
          patch("tau_manager.tau_ready") as ready:
         ready.is_set.return_value = True
-        result = TauConsensusEngine().apply_block(view, block, parent)
+        result = by_label(TauConsensusEngine().apply_block(view, block, parent),
+                          block.transactions)
     meta = result.next_snapshot.metadata
     return result, meta["lifecycle_manager"], meta
 

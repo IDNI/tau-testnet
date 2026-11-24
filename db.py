@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import config
 import block as block_module
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
+from consensus.tx_form import known_tx_type, tx_field, tx_type_of
 from errors import DatabaseError
 
 
@@ -1495,7 +1496,7 @@ def pending_retract_tx_hashes(sender_pubkey: str, retractable_id: str) -> List[s
             data = json.loads(payload)
         except Exception:
             continue
-        if (data.get('tx_type') == 'retract_transfer'
+        if (known_tx_type(data) == 'retract_transfer'
                 and data.get('sender_pubkey') == sender_pubkey
                 and data.get('retractable_id') == retractable_id):
             found.append(tx_hash)
@@ -1791,13 +1792,14 @@ def get_mempool_txs_for_address(address: str) -> List[Dict]:
         if isinstance(exp, int) and exp < now_s:
             continue  # expired but not yet pruned; excluded from pending view
         sender = data.get("sender_pubkey")
+        tx_type = known_tx_type(data)
         # Apply reads `operations` for a user_tx only.
-        operations = data.get("operations") if data.get("tx_type", "user_tx") == "user_tx" else None
+        operations = tx_field(data, "operations") if tx_type == "user_tx" else None
         transfers = operations.get("1") if isinstance(operations, dict) else None
         amount_out = 0
         amount_in = 0
         touches = (sender == address)
-        if data.get("tx_type") == "retractable_transfer":
+        if tx_type == "retractable_transfer":
             # A queued park debits its sender when mined; the recipient gets
             # nothing until release, so it never counts as incoming.
             try:
@@ -1831,7 +1833,7 @@ def get_mempool_txs_for_address(address: str) -> List[Dict]:
             "estimated_fee": estimated_fee,
             "sender_pubkey": sender,
             "sequence_number": data.get("sequence_number"),
-            "tx_type": data.get("tx_type", "user_tx"),
+            "tx_type": tx_type_of(data),
             "expiration_time": exp,
             "amount_out": amount_out,
             "amount_in": amount_in,

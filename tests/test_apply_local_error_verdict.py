@@ -21,7 +21,9 @@ import tau_proposal as tp
 import tau_reconstruction as tr
 import tau_shrink
 import tau_speculation as spec
+from block import tx_keys
 from bls_keys import SK_ALICE, SK_CAROL, pubkey_hex, sign_tx
+from tx_labels import by_label
 from consensus import engine as engine_mod
 from consensus import local_errors, sender_policy
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
@@ -131,6 +133,11 @@ def _rule_tx(tx_id="tx1", rule=RULE):
     })
 
 
+def _key(tx):
+    """The key of `tx` alone in a block: the owner of its local errors."""
+    return tx_keys([tx])[0]
+
+
 def _apply(tx, session, replay_mode=False, proposer=PROPOSER, lifecycle=None,
            store=None):
     if store is None:
@@ -144,7 +151,7 @@ def _apply(tx, session, replay_mode=False, proposer=PROPOSER, lifecycle=None,
         replay_mode=replay_mode, proposer_pubkey=proposer, block_height=1,
         session=session,
     )
-    return result, store
+    return by_label(result, [tx]), store
 
 
 def _stops(exc_type, tx, session, match=None, **kwargs):
@@ -192,7 +199,7 @@ def test_a_local_error_at_the_transfer_step_stops_the_block(name, replay_mode):
     raised = _stops(type(exc), _transfer_tx(), FakeSession(step_exc=exc),
                     replay_mode=replay_mode)
     assert raised is exc
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_transfer_tx())
 
 
 @pytest.mark.parametrize("replay_mode", [False, True])
@@ -201,21 +208,21 @@ def test_a_local_error_at_the_rule_step_stops_the_block(name, replay_mode):
     exc = LOCAL_ERRORS[name]()
     raised = _stops(type(exc), _rule_tx(), FakeSession(rule_exc=exc),
                     replay_mode=replay_mode)
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_rule_tx())
 
 
 @pytest.mark.parametrize("name", ["OSError", "ShrinkUnavailable", "SpeculationError"])
 def test_a_local_error_at_the_feeless_transfer_step_stops_the_block(name):
     exc = LOCAL_ERRORS[name]()
     raised = _stops(type(exc), _transfer_tx(), FakeSession(step_exc=exc), proposer=None)
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_transfer_tx())
 
 
 @pytest.mark.parametrize("name", ["OSError", "ShrinkUnavailable", "SpeculationError"])
 def test_a_local_error_at_the_fee_query_step_stops_the_block(name):
     exc = LOCAL_ERRORS[name]()
     raised = _stops(type(exc), _rule_tx(), FakeSession(step_exc=exc, multi_only=True))
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_rule_tx())
 
 
 def test_a_local_error_in_the_sender_policy_clause_stops_the_block():
@@ -230,7 +237,7 @@ def test_a_local_error_in_the_sender_policy_clause_stops_the_block():
         raised = _stops(OSError, _transfer_tx(), FakeSession(), lifecycle=lm)
     finally:
         sender_policy.set_evaluator("apply", None)
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_transfer_tx())
 
 
 def _second_read_fails(exc):
@@ -252,10 +259,10 @@ def test_a_local_error_reading_the_landed_rules_stops_the_block(caplog):
          patch("chain_state.get_application_rules_state",
                side_effect=_second_read_fails(sqlite3.OperationalError("disk I/O error"))):
         raised = _stops(sqlite3.OperationalError, _rule_tx(), session)
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_rule_tx())
     logs = [r.getMessage() for r in caplog.records if "Node-local error" in r.getMessage()]
     assert len(logs) == 1, logs
-    assert "rule step of tx tx1" in logs[0]
+    assert f"rule step of tx {_key(_rule_tx())}" in logs[0]
 
 
 def test_an_ordinary_error_reading_the_landed_rules_is_not_landed():
@@ -267,7 +274,8 @@ def test_an_ordinary_error_reading_the_landed_rules_is_not_landed():
 def test_the_log_names_the_step_and_the_transaction(caplog):
     with caplog.at_level("ERROR", logger="consensus.engine"):
         _stops(OSError, _transfer_tx(), FakeSession(step_exc=OSError(28, "full")))
-    assert any("Node-local error in the transfer step of tx tx1" in r.getMessage()
+    step = f"Node-local error in the transfer step of tx {_key(_transfer_tx())}"
+    assert any(step in r.getMessage()
                and "no verdict" in r.getMessage() for r in caplog.records)
 
 
@@ -705,15 +713,17 @@ def test_the_proposer_finds_the_owner_with_the_key_function_of_the_engine(
         clean_deferrals):
     from commands import createblock
 
-    assert createblock.tx_receipt_key is engine_mod.tx_receipt_key
     tx = sign_tx({
         "tx_type": "user_tx", "sender_pubkey": SENDER, "sequence_number": 0,
         "fee_limit": "50", "operations": {"1": [[SENDER, RECIPIENT, 5]]},
     })
-    assert "tx_id" not in tx
-    raised = _stops(OSError, tx, FakeSession(step_exc=OSError(28, "full")))
-    assert local_errors.owner_of(raised) == engine_mod.tx_receipt_key(tx, 0)
-    createblock._defer_local(raised, [tx], [7], [{"id": 7, "tx_hash": "h1"}])
+    # The unsigned tx_id names the other queued row. The owner key ignores it.
+    raised = _stops(OSError, dict(tx, tx_id="h2"),
+                    FakeSession(step_exc=OSError(28, "full")))
+    assert local_errors.owner_of(raised) == _key(tx) == tp.branch_ids([tx])[0]
+    batch = [dict(tx, tx_id="h1"), _transfer_tx("h2")]
+    createblock._defer_local(raised, batch, [7, 8],
+                             [{"id": 7, "tx_hash": "h1"}, {"id": 8, "tx_hash": "h2"}])
     assert set(clean_deferrals) == {"h1"}
 
 
@@ -735,7 +745,7 @@ def test_a_local_error_in_the_o5_clause_routing_names_its_transaction():
         raised = _stops(OSError, _rule_tx(rule=O5_RULE), FakeSession())
     finally:
         sender_policy.set_evaluator("apply", None)
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_rule_tx(rule=O5_RULE))
 
 
 def test_a_clause_that_does_not_build_keeps_its_reject_in_the_routing():
@@ -821,7 +831,7 @@ def test_a_local_error_in_an_uncaught_call_of_the_second_transaction_names_it():
     finally:
         sender_policy.set_evaluator("apply", None)
     store.commit.assert_not_called()
-    assert local_errors.owner_of(info.value) == "tx2"
+    assert local_errors.owner_of(info.value) == tx_keys(txs)[1]
 
 
 def test_a_local_error_outside_a_transaction_has_no_owner():
@@ -970,7 +980,7 @@ def test_a_local_error_reading_the_rules_before_the_transaction_stops_the_block(
 
     with patch("chain_state.get_application_rules_state", side_effect=_first_read_fails):
         raised = _stops(OSError, _transfer_tx(), FakeSession())
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_transfer_tx())
 
 
 def test_an_ordinary_error_reading_the_rules_before_the_transaction_is_skipped():
@@ -999,7 +1009,7 @@ def test_a_local_error_reading_the_rules_after_the_rule_stops_the_block():
          patch("chain_state.get_application_rules_state",
                side_effect=_landed_rule_reads(sqlite3.OperationalError("disk I/O error"))):
         raised = _stops(sqlite3.OperationalError, _rule_tx(), session)
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_rule_tx())
 
 
 def test_an_ordinary_error_reading_the_rules_after_the_rule_keeps_the_rule():
@@ -1016,7 +1026,7 @@ def test_an_ordinary_error_reading_the_rules_after_the_rule_keeps_the_rule():
 def test_a_local_error_at_the_custom_input_step_stops_the_block():
     exc = OSError(28, "No space left on device")
     raised = _stops(OSError, _rule_tx(), FakeSession(step_exc=exc, single_only=True))
-    assert local_errors.owner_of(raised) == "tx1"
+    assert local_errors.owner_of(raised) == _key(_rule_tx())
 
 
 def test_an_ordinary_error_at_the_custom_input_step_keeps_the_transaction():
