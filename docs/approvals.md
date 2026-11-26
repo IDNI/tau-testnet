@@ -615,7 +615,7 @@ reaches that verdict from the block bytes alone.
 - **Weighted or threshold-of-N voting** ("any two of three") as a shipped
   template. The form itself works — a within-step disjunction of conjunctions
   over the slots expresses it, and does not need cross-step accumulation — but
-  it costs `C(M,N)` terms, so the 32-comparison clause limit and the 8192-byte
+  it costs `C(M,N)` terms, so the 32-comparison clause limit and the 16384-byte
   `TAU_MAX_USER_TX_BYTES` gossip cap put the practical ceiling near `M<=5` at
   `N=3`. Nothing ships to help you write one.
 - **Approvers attaching data**, beyond the decline reason.
