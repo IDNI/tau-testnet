@@ -131,7 +131,7 @@ def execute(raw_command: str, container):
             "clause_body": clause["clause_body"],
         }
         for clause in own
-        if int(clause["target_stream"]) != guard_index
+        if not tau_defs.is_authority_index(int(clause["target_stream"]))
     ]
     guard = next(
         (c["clause_body"] for c in own if int(c["target_stream"]) == guard_index),

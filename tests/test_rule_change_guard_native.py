@@ -92,7 +92,8 @@ def _guard_body(name, **keys):
 
 def _blocked(body, kind, voted=None):
     blocked, detail = sender_policy.rule_change_blocked(
-        lambda who, idx: body, SENDER, kind, TIMESTAMP, pool="apply", voted=voted)
+        lambda who, idx: body if idx == tau_defs.RULE_CHANGE_GUARD_INDEX else None,
+        SENDER, kind, TIMESTAMP, pool="apply", voted=voted)
     return blocked
 
 
