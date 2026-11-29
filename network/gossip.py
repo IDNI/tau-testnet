@@ -18,6 +18,7 @@ from .libp2p_compat import (
 )
 from .protocols import REQUEST_READ_TIMEOUT, TAU_PROTOCOL_GOSSIP
 from .host import HostManager
+from .tasks import run_contained
 from .dht_manager import DHTManager
 
 logger = logging.getLogger(__name__)
@@ -221,39 +222,34 @@ class GossipManager:
         # Let's add a `receive_subscriptions` method and `receive_message` separately?
         # Or keep `receive` logic for data messages.
         
-        msg_id = envelope.get("message_id")
+        if not isinstance(envelope, dict):
+            logger.debug("Dropping non-object gossip envelope")
+            return
 
-        
         if self._route_observer:
             try:
                 self._route_observer(envelope, "incoming")
             except Exception:
                 pass
-        
-        if not msg_id or msg_id in self._seen:
-            return
-        
-        self._seen[msg_id] = time.time()
+
+        msg_id = envelope.get("message_id")
         topic = envelope.get("topic")
-        
-        # Notify handlers
-        if topic in self._handlers:
-            for handler in self._handlers[topic]:
+        if not isinstance(msg_id, str) or not msg_id or not isinstance(topic, str) or not topic:
+            logger.debug("Dropping gossip envelope without string message_id and topic")
+            return
+
+        if msg_id in self._seen:
+            return
+
+        self._seen[msg_id] = time.time()
+
+        for key in (topic, "*"):
+            for handler in self._handlers.get(key, ()):
                 try:
                     if self._nursery:
-                        self._nursery.start_soon(handler, envelope)
-                    else:
-                        # Fallback?
-                        pass
-                except Exception:
-                    pass
-        
-        # Notify wildcard handlers
-        if "*" in self._handlers:
-            for handler in self._handlers["*"]:
-                try:
-                    if self._nursery:
-                        self._nursery.start_soon(handler, envelope)
+                        name = getattr(handler, "__qualname__", None) or repr(handler)
+                        label = f"gossip handler {name} topic={topic[:64]!r} message={msg_id[:64]!r}"
+                        self._nursery.start_soon(run_contained, label, handler, envelope)
                 except Exception:
                     pass
 
@@ -303,12 +299,18 @@ class GossipManager:
         """
         Process an incoming GossipRPC dictionary.
         """
+        if not isinstance(rpc_data, dict):
+            return
+
         # 1. Handle Subscriptions
-        if "subscriptions" in rpc_data:
-            for sub in rpc_data["subscriptions"]:
+        subscriptions = rpc_data.get("subscriptions")
+        if isinstance(subscriptions, list):
+            for sub in subscriptions:
+                if not isinstance(sub, dict):
+                    continue
                 topic = sub.get("topic")
                 is_sub = sub.get("subscribe", False)
-                if topic:
+                if isinstance(topic, str) and topic and isinstance(is_sub, bool):
                     if is_sub:
                         self._peer_topics.setdefault(sender_peer_id, set()).add(topic)
                         logger.debug("Peer %s joined topic %s", sender_peer_id, topic)
@@ -318,6 +320,7 @@ class GossipManager:
                             logger.debug("Peer %s left topic %s", sender_peer_id, topic)
 
         # 2. Handle Messages
-        if "messages" in rpc_data:
-            for msg in rpc_data["messages"]:
+        messages = rpc_data.get("messages")
+        if isinstance(messages, list):
+            for msg in messages:
                 await self.receive(msg)
