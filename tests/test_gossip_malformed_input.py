@@ -15,7 +15,18 @@ from conftest import connect_peers, wait_for_addrs
 from network.config import NetworkConfig
 from network.gossip import GossipManager
 from network.libp2p_compat import generate_seed, keypair_from_seed, read_json_object
-from network.protocols import TAU_PROTOCOL_HANDSHAKE, TAU_PROTOCOL_SYNC
+from network.gossip_payloads import block_announce, decode_tx_payload, peer_advert
+from network.protocols import (
+    TAU_GOSSIP_TOPIC_APPROVALS,
+    TAU_GOSSIP_TOPIC_BLOCKS,
+    TAU_GOSSIP_TOPIC_GOVERNANCE,
+    TAU_GOSSIP_TOPIC_PEERS,
+    TAU_GOSSIP_TOPIC_RETRACTABLE,
+    TAU_GOSSIP_TOPIC_RULES,
+    TAU_GOSSIP_TOPIC_TRANSACTIONS,
+    TAU_PROTOCOL_HANDSHAKE,
+    TAU_PROTOCOL_SYNC,
+)
 from network.service import NetworkService
 
 pytestmark = pytest.mark.trio
@@ -90,7 +101,7 @@ async def test_failing_handler_does_not_end_the_nursery(gm, caplog):
     async with trio.open_nursery() as nursery:
         gm.set_nursery(nursery)
         nursery.start_soon(sibling)
-        await gm.receive({"message_id": "m1", "topic": "tau/test/1", "payload": 123})
+        await gm.receive({"message_id": "m1", "topic": "tau/test/1", "payload": {}})
 
     assert sibling_done.is_set()
     assert len(_warnings(caplog, "AttributeError")) == 1
@@ -299,17 +310,19 @@ async def _two_nodes(*, prepare_attacker=None):
 
 
 async def _send_frame(attacker, victim, topic, payload):
+    message_id = uuid.uuid4().hex
     frame = json.dumps(
         {
             "peer_id": "attacker",
             "rpc": {
                 "messages": [
-                    {"message_id": uuid.uuid4().hex, "topic": topic, "payload": payload}
+                    {"message_id": message_id, "topic": topic, "payload": payload}
                 ]
             },
         }
     ).encode()
     await attacker._gossip_manager._send_gossip(victim.host.get_id(), frame)
+    return message_id
 
 
 async def _assert_victim_answers_probe(attacker, victim, probe_seen):
@@ -369,3 +382,256 @@ async def test_malformed_sync_reply_leaves_node_serving():
             await served.wait()
         await trio.sleep(0.5)
         await _assert_victim_answers_probe(attacker, victim, probe_seen)
+
+
+# --------------------------------------------------------------------------
+# Relay gate
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def relay_gm():
+    host = MagicMock()
+    host.get_id.return_value = "self-peer"
+    host.get_connected_peers.return_value = ["peerB"]
+    host_manager = MagicMock()
+    host_manager.host = host
+    manager = GossipManager(host_manager, MagicMock())
+    manager._send_gossip = AsyncMock()
+    return manager
+
+
+async def _deliver(manager, topic, payload, *, validator=None, message_id="m"):
+    seen = []
+
+    async def handler(envelope):
+        seen.append(envelope["payload"])
+
+    manager.subscribe(topic, handler, validator=validator)
+    async with trio.open_nursery() as nursery:
+        manager.set_nursery(nursery)
+        await manager.receive({"message_id": message_id, "topic": topic, "payload": payload})
+    return seen
+
+
+def _assert_dropped(manager, seen, message_id="m"):
+    assert seen == []
+    assert manager._send_gossip.await_count == 0
+    assert message_id not in manager._seen
+
+
+def _assert_relayed_once(manager, seen, payload):
+    assert seen == [payload]
+    assert manager._send_gossip.await_count == 1
+    assert manager._send_gossip.await_args.args[0] == "peerB"
+
+
+@pytest.mark.parametrize(
+    ("topic", "validator", "payload"),
+    [
+        *(
+            pytest.param(TAU_GOSSIP_TOPIC_BLOCKS, block_announce, p, id=f"block-{p!r}")
+            for p in (123, [1], "5", "[1]", "null")
+        ),
+        pytest.param(TAU_GOSSIP_TOPIC_PEERS, peer_advert, 7, id="advert-int"),
+        pytest.param(TAU_GOSSIP_TOPIC_PEERS, peer_advert, [1], id="advert-list"),
+        pytest.param(TAU_GOSSIP_TOPIC_PEERS, peer_advert, "{}", id="advert-empty-json"),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS, peer_advert, '{"dht_peers": []}', id="advert-no-providers"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS, peer_advert, {"dht_providers": 5}, id="advert-providers-int"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS, peer_advert, {"dht_providers": None}, id="advert-providers-none"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS, peer_advert, {"dht_providers": [5]}, id="advert-provider-int"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS,
+            peer_advert,
+            {"dht_providers": [{"key": "k", "providers": 5}]},
+            id="advert-list-int",
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS,
+            peer_advert,
+            {"dht_providers": [{"key": "k", "providers": "ab"}]},
+            id="advert-list-str",
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS,
+            peer_advert,
+            {"dht_providers": [{"key": "k", "providers": [5]}]},
+            id="advert-entry-int",
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_GOVERNANCE,
+            decode_tx_payload,
+            json.dumps(["update_id", "approve", {"tx_type": "consensus_rule_vote"}]),
+            id="governance-list",
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_RETRACTABLE,
+            decode_tx_payload,
+            json.dumps(["recipient_pubkey", "amount", {"tx_type": "retractable_transfer"}]),
+            id="retractable-list",
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_TRANSACTIONS,
+            decode_tx_payload,
+            '{"a": "\ud800"}',
+            id="transaction-lone-surrogate",
+        ),
+    ],
+)
+async def test_malformed_core_payload_is_neither_handled_nor_relayed(
+    relay_gm, topic, validator, payload
+):
+    seen = await _deliver(relay_gm, topic, payload, validator=validator)
+    _assert_dropped(relay_gm, seen)
+
+
+@pytest.mark.parametrize(
+    ("topic", "validator", "payload"),
+    [
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS, peer_advert, {"dht_peers": [], "dht_providers": []}, id="advert-empty"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_PEERS,
+            peer_advert,
+            {"dht_providers": [{"key": "/state/x", "providers": [{"peer_id": "p", "addrs": []}]}]},
+            id="advert-provider",
+        ),
+        pytest.param(TAU_GOSSIP_TOPIC_BLOCKS, block_announce, {}, id="block-empty-dict"),
+        pytest.param(TAU_GOSSIP_TOPIC_BLOCKS, block_announce, "{}", id="block-empty-json"),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_BLOCKS,
+            block_announce,
+            {"headers": [], "tip_hash": "ab"},
+            id="block-headers",
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_TRANSACTIONS, decode_tx_payload, {"tx_type": "user_tx"}, id="tx-dict"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_TRANSACTIONS, decode_tx_payload, '{"tx_type": "user_tx"}', id="tx-json"
+        ),
+        pytest.param(
+            TAU_GOSSIP_TOPIC_TRANSACTIONS,
+            decode_tx_payload,
+            'json:{"tx_type": "user_tx"}',
+            id="tx-prefixed-json",
+        ),
+    ],
+)
+async def test_valid_core_payload_is_handled_and_relayed(relay_gm, topic, validator, payload):
+    seen = await _deliver(relay_gm, topic, payload, validator=validator)
+    _assert_relayed_once(relay_gm, seen, payload)
+
+
+@pytest.mark.parametrize("payload", [5, "[1]", "x"])
+async def test_core_topic_without_validator_drops_non_objects(relay_gm, payload):
+    seen = await _deliver(relay_gm, "tau/test/9/1.0.0", payload)
+    _assert_dropped(relay_gm, seen)
+
+
+@pytest.mark.parametrize("payload", [{"a": 1}, '{"a": 1}'])
+async def test_core_topic_without_validator_relays_objects(relay_gm, payload):
+    seen = await _deliver(relay_gm, "tau/test/9/1.0.0", payload)
+    _assert_relayed_once(relay_gm, seen, payload)
+
+
+async def test_non_core_topic_is_not_validated(relay_gm):
+    relay_gm._peer_topics["peerB"] = {"other/topic/1"}
+    seen = await _deliver(relay_gm, "other/topic/1", 5)
+    _assert_relayed_once(relay_gm, seen, 5)
+
+
+async def test_subscribing_without_a_validator_keeps_the_existing_one(relay_gm):
+    first_seen = []
+    second_seen = []
+
+    async def first(envelope):
+        first_seen.append(envelope["payload"])
+
+    async def second(envelope):
+        second_seen.append(envelope["payload"])
+
+    relay_gm.subscribe(TAU_GOSSIP_TOPIC_PEERS, first, validator=peer_advert)
+    relay_gm.subscribe(TAU_GOSSIP_TOPIC_PEERS, second)
+    async with trio.open_nursery() as nursery:
+        relay_gm.set_nursery(nursery)
+        await relay_gm.receive(
+            {"message_id": "m", "topic": TAU_GOSSIP_TOPIC_PEERS, "payload": {"dht_providers": 5}}
+        )
+    assert first_seen == [] and second_seen == []
+    assert relay_gm._send_gossip.await_count == 0
+
+
+async def test_raising_validator_rejects_the_message(relay_gm):
+    def explode(payload):
+        raise RuntimeError("boom")
+
+    seen = await _deliver(relay_gm, "tau/test/10/1.0.0", {"a": 1}, validator=explode)
+    _assert_dropped(relay_gm, seen)
+
+
+@asynccontextmanager
+async def _line_of_three():
+    listen = multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")
+    a, b, c = (
+        NetworkService(NetworkConfig(network_id="testnet", listen_addrs=[listen]))
+        for _ in range(3)
+    )
+    started = []
+    try:
+        for node in (a, b, c):
+            await node.start()
+            started.append(node)
+            await wait_for_addrs(node.host)
+        await connect_peers(a.host, b.host)
+        await connect_peers(c.host, b.host)
+        yield a, b, c
+    finally:
+        for node in started:
+            await node.stop()
+
+
+@pytest.mark.usefixtures("isolate_db")
+async def test_relay_forwards_valid_adverts_and_drops_malformed_ones():
+    async with _line_of_three() as (a, b, c):
+        assert b._gossip_manager._validators == {
+            TAU_GOSSIP_TOPIC_TRANSACTIONS: decode_tx_payload,
+            TAU_GOSSIP_TOPIC_GOVERNANCE: decode_tx_payload,
+            TAU_GOSSIP_TOPIC_RULES: decode_tx_payload,
+            TAU_GOSSIP_TOPIC_APPROVALS: decode_tx_payload,
+            TAU_GOSSIP_TOPIC_RETRACTABLE: decode_tx_payload,
+            TAU_GOSSIP_TOPIC_BLOCKS: block_announce,
+            TAU_GOSSIP_TOPIC_PEERS: peer_advert,
+        }
+
+        sent_to_c = []
+        original_send = b._gossip_manager._send_gossip
+
+        async def recording_send(peer_id, payload):
+            if str(peer_id) == str(c.host.get_id()):
+                frame = json.loads(payload)
+                sent_to_c.extend(m["message_id"] for m in frame["rpc"]["messages"])
+            await original_send(peer_id, payload)
+
+        b._gossip_manager._send_gossip = recording_send
+
+        malformed_id = await _send_frame(
+            a, b, TAU_GOSSIP_TOPIC_PEERS, {"dht_peers": [], "dht_providers": 5}
+        )
+        valid_id = await _send_frame(
+            a, b, TAU_GOSSIP_TOPIC_PEERS, {"dht_peers": [], "dht_providers": []}
+        )
+        with trio.fail_after(10):
+            while valid_id not in sent_to_c:
+                await trio.sleep(0.05)
+        await trio.sleep(0.5)
+        assert malformed_id not in sent_to_c

@@ -96,7 +96,7 @@ def test_both_types_are_in_the_snapshot_set():
 def test_the_topic_is_joined_at_startup_with_its_own_handler():
     assert hasattr(NetworkService, "_on_retractable_gossip")
     src = inspect.getsource(NetworkService)
-    assert "join_topic(TAU_GOSSIP_TOPIC_RETRACTABLE, self._on_retractable_gossip)" in src
+    assert "join_topic(TAU_GOSSIP_TOPIC_RETRACTABLE, self._on_retractable_gossip, validator=decode_tx_payload)" in src
 
 
 def test_byte_caps_and_quota():

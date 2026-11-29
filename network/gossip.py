@@ -20,8 +20,13 @@ from .protocols import REQUEST_READ_TIMEOUT, TAU_PROTOCOL_GOSSIP
 from .host import HostManager
 from .tasks import run_contained
 from .dht_manager import DHTManager
+from .gossip_payloads import decode_json_object
 
 logger = logging.getLogger(__name__)
+
+
+def _is_core_topic(topic: Any) -> bool:
+    return isinstance(topic, str) and topic.startswith("tau/")
 
 
 class GossipManager:
@@ -29,6 +34,7 @@ class GossipManager:
         self._host_manager = host_manager
         self._dht_manager = dht_manager
         self._handlers: Dict[str, List[Callable[[Dict[str, Any]], Any]]] = {}
+        self._validators: Dict[str, Callable[[Any], Any]] = {}
         self._seen: Dict[str, float] = {}
         self._local_topics: Set[str] = set()
         self._peer_topics: Dict[str, Set[str]] = {}
@@ -47,13 +53,28 @@ class GossipManager:
     def set_route_observer(self, observer: Callable[[Dict[str, Any], str], None]) -> None:
         self._route_observer = observer
 
-    def subscribe(self, topic: str, handler: Callable[[Dict[str, Any]], Any]) -> None:
+    def subscribe(
+        self,
+        topic: str,
+        handler: Callable[[Dict[str, Any]], Any],
+        validator: Optional[Callable[[Any], Any]] = None,
+    ) -> None:
         if not topic or not callable(handler):
             raise ValueError("Invalid topic or handler")
+        if validator is not None and not callable(validator):
+            raise ValueError("Invalid validator")
+        # A handler added without a validator must not weaken the topic's existing check.
+        if validator is not None:
+            self._validators[topic] = validator
         self._handlers.setdefault(topic, []).append(handler)
 
-    async def join_topic(self, topic: str, handler: Callable[[Dict[str, Any]], Any]) -> None:
-        self.subscribe(topic, handler)
+    async def join_topic(
+        self,
+        topic: str,
+        handler: Callable[[Dict[str, Any]], Any],
+        validator: Optional[Callable[[Any], Any]] = None,
+    ) -> None:
+        self.subscribe(topic, handler, validator)
         if topic in self._local_topics:
             return
         self._local_topics.add(topic)
@@ -142,7 +163,7 @@ class GossipManager:
             # Our "tau/*" topics are treated as core network channels; to avoid brittle races
             # during initial subscription exchange (and to keep the shim simple), we broadcast
             # these to all connected peers. Non-core topics remain subscription-filtered.
-            is_core_topic = isinstance(topic, str) and topic.startswith("tau/")
+            is_core_topic = _is_core_topic(topic)
             # Additionally, if we have no active connections and are attempting opportunistic
             # re-dials via the peerstore fallback list, we avoid subscription filtering since
             # our subscription view may be stale.
@@ -197,6 +218,18 @@ class GossipManager:
         except Exception:
             pass
 
+    def _payload_accepted(self, topic: str, payload: Any) -> bool:
+        validator = self._validators.get(topic)
+        if validator is None:
+            if not _is_core_topic(topic):
+                return True
+            # Core topics carry JSON objects even without a topic-specific validator.
+            validator = decode_json_object
+        try:
+            return validator(payload) is not None
+        except Exception:
+            return False
+
     async def receive(self, envelope: Dict[str, Any]) -> None:
         import time
         self._metrics_received_total += 1
@@ -239,6 +272,11 @@ class GossipManager:
             return
 
         if msg_id in self._seen:
+            return
+
+        # Rejected copies stay unseen so a malformed copy cannot shadow the genuine message.
+        if not self._payload_accepted(topic, envelope.get("payload")):
+            logger.debug("Dropping gossip message %r on %r: payload rejected", msg_id[:64], topic[:64])
             return
 
         self._seen[msg_id] = time.time()
