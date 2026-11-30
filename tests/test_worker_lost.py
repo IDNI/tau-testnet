@@ -74,14 +74,14 @@ class _LostSession:
         self.disposed = True
 
 
-def _proposal(session, label="proposal"):
+def _proposal(session, label="proposal", rebuild=None):
     plan = tr.plan_representation(candidate_rules=[RULE])
     return tp.ProposalContext(
         session=session,
         journal=tj.Journal(authoritative=False),
         allocator=alloc.Allocator(alloc.DbMappingSnapshot(), width=plan.width,
                                   label="proposal"),
-        plan=plan,
+        plan=plan, rebuild=rebuild,
         lifecycle=MagicMock(
             approval_slots_active=False, faucet_amount=0,
             shared_rule_limits=DEFAULT_SHARED_RULE_LIMITS,
