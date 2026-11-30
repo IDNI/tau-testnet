@@ -223,7 +223,8 @@ class Rig:
                    for c in self.offers(who, node)["accepted_clauses"])
 
     def guard(self, who, node=None):
-        return self.offers(who, node).get("rule_change_guard")
+        rules = self.offers(who, node).get("authority_rules") or []
+        return next((r["body"] for r in rules if r["level"] == 1), None)
 
     def rule_change_id(self, payload):
         from consensus.approvals import parse_rule_change_request
