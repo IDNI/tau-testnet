@@ -61,13 +61,9 @@ TAU_MEMPOOL_SNAPSHOT_MAX_APPROVAL_TXS = 32
 TAU_MAX_RETRACTABLE_TRANSFER_BYTES = 4096
 TAU_MAX_RETRACT_TRANSFER_BYTES = 4096
 TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS = 32
-# A request carries up to 8 KiB of Tau text and 8 approvers, like a rule offer.
-# A cancel carries only a request id.
-TAU_MAX_RULE_CHANGE_REQUEST_BYTES = 24576
-TAU_MAX_RULE_CHANGE_CANCEL_BYTES = 4096
 
 # Gossip drops a payload over the cap of its type. Mempool admission refuses
-# it too, so a node never admits a transaction that its peers drop.
+# it too, except a user_tx: admission does not check its size.
 TAU_MAX_TX_BYTES_BY_TYPE = {
     "user_tx": TAU_MAX_USER_TX_BYTES,
     "consensus_rule_update": TAU_MAX_GOVERNANCE_UPDATE_BYTES,

@@ -116,6 +116,48 @@ def test_admission_accepts_a_rule_change_request_at_its_cap():
     assert sendtx._check_tx_envelope(_at_cap_request(1))["code"] == "TX_TOO_LARGE"
 
 
+def _user_tx(n_transfers):
+    return sign_tx({
+        "tx_type": "user_tx",
+        "sender_pubkey": ALICE,
+        "sequence_number": 0,
+        "expiration_time": FAR_FUTURE,
+        "expire_at_height": 500,
+        "fee_limit": "100",
+        "operations": {"1": [[ALICE, BOB, 1]] * n_transfers},
+    })
+
+
+def test_admission_does_not_cap_a_user_tx_at_its_gossip_cap():
+    tx = _user_tx(120)
+    assert _blob_size(tx) > protocols.TAU_MAX_USER_TX_BYTES
+    verdict = sendtx._check_tx_envelope(tx)
+    assert verdict is None or verdict["code"] != "TX_TOO_LARGE"
+
+
+def _cancel_of_size(size):
+    def cancel(padding):
+        return sign_tx({
+            "tx_type": "rule_change_cancel",
+            "sender_pubkey": ALICE,
+            "sequence_number": 1,
+            "expiration_time": FAR_FUTURE,
+            "expire_at_height": 5000,
+            "fee_limit": "0",
+            "request_id": "ab" * 32,
+            "padding": padding,
+        })
+
+    tx = cancel("x" * (size - _blob_size(cancel(""))))
+    assert _blob_size(tx) == size
+    return tx
+
+
+def test_admission_accepts_a_rule_change_cancel_of_5000_bytes():
+    assert protocols.TAU_MAX_TX_BYTES_BY_TYPE["rule_change_cancel"] == 8192
+    assert sendtx._check_tx_envelope(_cancel_of_size(5000)) is None
+
+
 def test_admission_refuses_a_rule_offer_over_its_cap():
     tx = sign_tx({
         "tx_type": "rule_offer",

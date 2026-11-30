@@ -652,15 +652,16 @@ def _check_tx_envelope(payload: dict) -> dict | None:
             tx_type=tx_type,
         )
 
-    size = len(_canonicalize_transaction(payload).encode("utf-8"))
-    cap = TAU_MAX_TX_BYTES_BY_TYPE[tx_type]
-    if size > cap:
-        return _qt_err(
-            "TX_TOO_LARGE",
-            f"Transaction is {size} bytes; peers drop a {tx_type} over {cap} bytes.",
-            size=size,
-            limit=cap,
-        )
+    if tx_type != "user_tx":
+        size = len(_canonicalize_transaction(payload).encode("utf-8"))
+        cap = TAU_MAX_TX_BYTES_BY_TYPE[tx_type]
+        if size > cap:
+            return _qt_err(
+                "TX_TOO_LARGE",
+                f"Transaction is {size} bytes; peers drop a {tx_type} over {cap} bytes.",
+                size=size,
+                limit=cap,
+            )
 
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
