@@ -509,6 +509,7 @@ _genesis_eligibility_mode: str = ""
 _genesis_fee_beneficiary: str = ""
 _genesis_faucet_amount: int = 0
 _genesis_approval_slots_active: bool = False
+_genesis_recipient_policy_active: bool = False
 # Genesis rule text, re-seeded on full rebuild so the replayed state hash
 # matches the mined chain (the reorg path replays only the new suffix, not
 # the genesis block, so its rules would otherwise be lost).
@@ -657,6 +658,7 @@ def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
         approval_requests=lm.approval_requests.snapshot_requests(),
         rule_change_requests=lm.approval_requests.snapshot_rule_change_requests(),
         approval_slots_active=lm.approval_slots_active,
+        recipient_policy_active=getattr(lm, "recipient_policy_active", False),
         retractable_transfers=_retractable_state(lm),
         eligibility_mode=lm.eligibility_mode,
         fee_beneficiary=lm.fee_beneficiary,
@@ -1215,6 +1217,8 @@ def _replay_chain(start_block, path_hashes):
             _lifecycle_manager.faucet_amount = _genesis_faucet_amount
             if _genesis_approval_slots_active:
                 _lifecycle_manager.activate_approval_slots()
+            if _genesis_recipient_policy_active:
+                _lifecycle_manager.activate_recipient_policy()
             _lifecycle_manager.recompute_approval_threshold()
             _tau_engine_state_hash = ""
             _canonical_head_hash = ''
@@ -1558,7 +1562,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     # regardless of whether the DB is fresh or already provisioned.
     global _genesis_accounts_state, _genesis_active_validators, _genesis_vote_quorum
     global _genesis_eligibility_mode, _genesis_fee_beneficiary, _genesis_faucet_amount
-    global _genesis_approval_slots_active
+    global _genesis_approval_slots_active, _genesis_recipient_policy_active
     global _genesis_application_rules, _genesis_consensus_rules
     _genesis_accounts_state = {
         k: int(v) for k, v in genesis_data.get("accounts_state", {}).items()
@@ -1577,6 +1581,9 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     _genesis_faucet_amount = _faucet
     _genesis_approval_slots_active = (
         (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("approval_slots_active") is True
+    )
+    _genesis_recipient_policy_active = (
+        (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("recipient_policy_active") is True
     )
     _genesis_application_rules = genesis_data.get("application_rules", "")
     _genesis_consensus_rules = genesis_data.get("consensus_rules", "")
@@ -1639,6 +1646,15 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 except Exception:
                     logger.warning(
                         "could not persist approval_slots_active from genesis",
+                        exc_info=True)
+            # Likewise the receive record (scripts/gen_genesis.py --recipient-policy).
+            if _genesis_recipient_policy_active:
+                _lifecycle_manager.activate_recipient_policy()
+                try:
+                    db.set_chain_state_value("recipient_policy_active", "1")
+                except Exception:
+                    logger.warning(
+                        "could not persist recipient_policy_active from genesis",
                         exc_info=True)
             _lifecycle_manager.recompute_approval_threshold()
 
@@ -2468,6 +2484,19 @@ def load_state_from_db() -> bool:
                     logger.warning(
                         "could not persist approval_slots_active from genesis",
                         exc_info=True)
+        # The receive record's flag, rehydrated the same way and as early.
+        persisted_receive = db.get_chain_state_value("recipient_policy_active", _MISSING)
+        if _genesis_recipient_policy_active or (
+            persisted_receive is not _MISSING and str(persisted_receive) == "1"
+        ):
+            _lifecycle_manager.activate_recipient_policy()
+            if str(persisted_receive) != "1":
+                try:
+                    db.set_chain_state_value("recipient_policy_active", "1")
+                except Exception:
+                    logger.warning(
+                        "could not persist recipient_policy_active from genesis",
+                        exc_info=True)
 
         for p in pending_updates:
             update = ConsensusRuleUpdate(
@@ -2520,6 +2549,8 @@ def commit_state_to_db(block_hash: str, block_number: int):
             _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
         )
         approval_slots_active_snapshot = _lifecycle_manager.approval_slots_active
+        recipient_policy_active_snapshot = getattr(
+            _lifecycle_manager, "recipient_policy_active", False)
         retractable_snapshot = _retractable_state(_lifecycle_manager)
 
     db.save_canonical_state_atomically(
@@ -2539,6 +2570,7 @@ def commit_state_to_db(block_hash: str, block_number: int):
         approval_requests=approval_requests_list,
         rule_change_requests=rule_change_requests_list,
         approval_slots_active=approval_slots_active_snapshot,
+        recipient_policy_active=recipient_policy_active_snapshot,
         retractable_transfers=retractable_snapshot,
     )
 
@@ -3067,6 +3099,8 @@ def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> boo
                     _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
                 ),
                 approval_slots_active=_lifecycle_manager.approval_slots_active,
+                recipient_policy_active=getattr(
+                    _lifecycle_manager, "recipient_policy_active", False),
                 retractable_transfers=_retractable_state(_lifecycle_manager),
             )
     except Exception as exc:
