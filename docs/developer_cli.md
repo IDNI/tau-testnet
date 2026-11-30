@@ -524,12 +524,28 @@ tau-testnet policy change request --key alice --kind accept --offer-id <offer_id
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 
-`guard set` and `guard revoke` are rule-change requests of kind 4 and 5; `change
-request --kind` is `set`, `revoke` or `accept`. All request commands take `--body`
+`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1;
+`--level N` (1 to 4) sets or revokes a higher authority rule instead, and `guard
+show` lists every level present. `change request --kind` is `set`, `revoke` or
+`accept`. All request commands take `--body`
 in place of `--file`, `--fee`, `--expire-in N` (default 2000 blocks, so the
 1000-block time escape can apply), `--expire-at-height`, `--preview` (ask the node,
 send nothing) and `--dry-run`, and print the request id. `cancel` is feeless.
 They exit like the other transaction commands.
+
+The slots a change needs belong to the rule that judges it, which is not always the
+rule it replaces. Ask the node before declaring approvers:
+
+```bash
+tau-testnet approval slots <address> --kind K
+tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
+```
+
+Without `--fee`, the commands ask the node for a fee estimate. If the node refuses
+the transaction at admission, they print `error: the node refused this transaction:
+<CODE message>`; the hint to give `--fee` appears only when the node produced no
+estimate. Levels, judges, escapes and a worked example are in
+[approvals.md](approvals.md#authority-chains).
 
 ## Retractable transfers
 
