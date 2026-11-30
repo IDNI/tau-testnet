@@ -289,7 +289,7 @@ def test_kinds_without_a_body_hash_the_empty_string():
 
 @pytest.mark.parametrize("mutate", [
     lambda t: t.update(kind=0),
-    lambda t: t.update(kind=6),
+    lambda t: t.update(kind=12),
     lambda t: t.update(kind=True),
     lambda t: t.update(kind="1"),
     lambda t: t.update(sequence_number="0"),

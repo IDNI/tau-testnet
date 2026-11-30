@@ -55,10 +55,23 @@ def describe_rule_change(request: dict) -> str:
     ]
     if request.get("offer_id"):
         lines.append(f"  offer      {request['offer_id']}")
+    if request.get("target_level") is not None:
+        judge = request.get("judge_level")
+        verdict = request.get("judge_status")
+        if verdict == "invalid":
+            tail = ", invalid for the account's current rules"
+        elif verdict == "none":
+            tail = ", no judge"
+        elif verdict == "judge" and judge is not None:
+            tail = f", judged by R{judge}"
+        else:
+            tail = ""
+        lines.append(f"  targets    R{request['target_level']}{tail}")
+    escape = request.get("escape_height")
     lines += [
         f"  body       {shown}",
-        f"  escape at  height {request.get('escape_height', '?')} "
-        f"(releases without approvals)",
+        f"  escape at  height {escape} (releases without approvals)"
+        if escape is not None else "  escape     no time escape",
         f"  expires    at height {request.get('expire_at_height', '?')}",
     ]
     return "\n".join(lines)

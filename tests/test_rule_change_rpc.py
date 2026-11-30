@@ -304,7 +304,7 @@ def test_preview_with_no_guard_executes_immediately():
     _persist(guard=False)
     data = _data(_preview(_draft(KIND_SET)))
     assert data["request_type"] == "rule_change"
-    assert data["has_guard"] is False
+    assert data["judge_status"] == "none" and data["judge_level"] is None
     assert data["executes_immediately"] is True
     assert data["escape_delay_blocks"] == tau_defs.RULE_CHANGE_DELAY_BLOCKS
     assert data["screen"] == {"ok": True, "error": None}
@@ -321,7 +321,7 @@ def test_preview_with_a_permissive_guard_executes_immediately(evaluator):
     _persist()
     _set_verdict(evaluator, lambda inputs: "1")
     data = _data(_preview(_draft(KIND_SET, approvers={"18": BOB})))
-    assert data["has_guard"] is True
+    assert data["judge_status"] == "judge" and data["judge_level"] == 1
     assert data["executes_immediately"] is True
     assert data["required_slots"] == []
 
@@ -330,7 +330,7 @@ def test_preview_names_the_slot_subsets_that_satisfy_the_guard(evaluator):
     _persist()
     _set_verdict(evaluator, _needs(BOB))
     data = _data(_preview(_draft(KIND_SET, approvers={"18": BOB, "19": CAROL})))
-    assert data["has_guard"] is True
+    assert data["judge_level"] == 1
     assert data["executes_immediately"] is False
     assert data["satisfiable"] is True
     assert data["required_slots"] == [18]
@@ -404,7 +404,7 @@ def test_preview_revoke_policy_passes_the_screen_with_a_policy():
 
 
 @pytest.mark.parametrize("draft", [
-    _draft(9),
+    _draft(12),
     _draft(KIND_SET, rule_text=""),
     _draft(KIND_REVOKE, rule_text=SET_TEXT),
     _draft(KIND_ACCEPT, offer_id="nothex"),
@@ -444,8 +444,7 @@ def test_a_transfer_draft_takes_the_transfer_path():
 def test_slots_report_the_guard_beside_the_unchanged_fields():
     _persist(guard=True, policy=True)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["has_rule_change_guard"] is True
-    assert data["rule_change_guard"] == GUARD_BODY
+    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
     assert data["has_clause"] is True
     assert {"advisory", "slots", "unreadable", "note", "address"} <= set(data)
 
@@ -453,14 +452,14 @@ def test_slots_report_the_guard_beside_the_unchanged_fields():
 def test_slots_report_no_guard():
     _persist(guard=False, policy=True)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["has_rule_change_guard"] is False
-    assert data["rule_change_guard"] is None
+    assert data["authority_rules"] == []
 
 
 def test_the_guard_is_not_mistaken_for_the_policy_clause():
     _persist(guard=True, policy=False)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["has_clause"] is False and data["has_rule_change_guard"] is True
+    assert data["has_clause"] is False
+    assert [r["level"] for r in data["authority_rules"]] == [1]
 
 
 # --- getruleoffers / getruleconflict ---------------------------
@@ -468,7 +467,7 @@ def test_the_guard_is_not_mistaken_for_the_policy_clause():
 def test_getruleoffers_returns_the_guard_separately(container):
     _persist(guard=True, policy=True)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
-    assert data["rule_change_guard"] == GUARD_BODY
+    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
     assert data["accepted_clauses"] == [{"target_stream": 5, "clause_body": _OFF}]
     assert GUARD_INDEX not in data["supported_target_streams"]
     assert GUARD_INDEX not in [c["target_stream"] for c in data["accepted_clauses"]]
@@ -477,7 +476,7 @@ def test_getruleoffers_returns_the_guard_separately(container):
 def test_getruleoffers_without_a_guard(container):
     _persist(guard=False, policy=True)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
-    assert data["rule_change_guard"] is None
+    assert data["authority_rules"] == []
     assert len(data["accepted_clauses"]) == 1
 
 
@@ -485,7 +484,7 @@ def test_getruleoffers_guard_only_account_has_no_accepted_clauses(container):
     _persist(guard=True, policy=False)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
     assert data["accepted_clauses"] == []
-    assert data["rule_change_guard"] == GUARD_BODY
+    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
 
 
 def test_getruleconflict_never_reports_the_guard(container):

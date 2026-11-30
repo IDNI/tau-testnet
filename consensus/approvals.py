@@ -520,7 +520,7 @@ def parse_transfer_vote(tx: Dict[str, Any]) -> Optional[TransferVote]:
 
 @dataclass
 class RuleChangeRequest:
-    """A parked change to an account's o5 policy or rule-change guard."""
+    """A parked change to an account's o5 policy or authority rule."""
 
     sender_pubkey: str
     sequence_number: int
@@ -577,14 +577,12 @@ class RuleChangeCancel:
         return self.request_id.hex()
 
 
-_RULE_CHANGE_BODY_KINDS = frozenset({
-    tau_defs.RULE_CHANGE_KIND_SET_POLICY,
-    tau_defs.RULE_CHANGE_KIND_SET_GUARD,
-    tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
-})
 _RULE_CHANGE_KINDS = frozenset(range(
-    tau_defs.RULE_CHANGE_KIND_SET_POLICY, tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD + 1
+    tau_defs.RULE_CHANGE_KIND_SET_POLICY, tau_defs.RULE_CHANGE_KIND_MAX + 1
 ))
+_RULE_CHANGE_BODY_KINDS = frozenset(
+    k for k in _RULE_CHANGE_KINDS if tau_defs.kind_target(k)[1] != "revoke"
+)
 
 
 def parse_rule_change_request_checked(
@@ -609,7 +607,7 @@ def parse_rule_change_request_checked(
         if isinstance(val, bool) or not isinstance(val, int):
             return None, "kind, sequence_number and expire_at_height must be integers"
     if kind not in _RULE_CHANGE_KINDS:
-        return None, "kind must be 1..5"
+        return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}"
 
     rule_text = tx.get("rule_text", "")
     if rule_text is None:
@@ -1238,6 +1236,7 @@ class ApprovalRequestLifecycleManager:
         due = sorted(
             rid for rid, e in self.open_rule_changes().items()
             if not e.ready
+            and tau_defs.escape_eligible(e.kind)
             and height >= e.created_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
         )
         for rid in due:
