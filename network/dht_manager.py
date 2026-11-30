@@ -54,9 +54,9 @@ class DHTManager:
 
         return None
 
-    def __init__(self, config: NetworkConfig) -> None:
+    def __init__(self, config: NetworkConfig, addr_policy: Optional[PeerAddrPolicy] = None) -> None:
         self._config = config
-        self._addr_policy = PeerAddrPolicy.from_config(config)
+        self._addr_policy = addr_policy or PeerAddrPolicy.from_config(config)
         self._dht: Optional[KadDHT] = None
         self._host: Optional[Any] = None
         self._dht_manager: Optional[Any] = None

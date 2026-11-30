@@ -1,5 +1,9 @@
 """A node does not store, dial or send non-public addrs of public peers."""
 
+import logging
+import socket
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +19,7 @@ from libp2p.peer.peerstore import PeerStore
 from network.config import BootstrapPeer, NetworkConfig
 from network.discovery import DiscoveryManager
 from network.host import HostManager
+from network import peer_addrs
 from network.libp2p_compat import seed_peerstore_persisted
 from network.peer_addrs import FilteringPeerStore, PeerAddrPolicy, is_public_addr
 from network.service import NetworkService
@@ -344,3 +349,172 @@ def test_dht_self_provider_entry_holds_only_usable_addrs():
     assert dm.put_record_sync(b"state:abc", b"v")
     (_, provider), _ = dm._dht.provider_store.add_provider.call_args
     assert [str(a) for a in provider.addrs] == [PUBLIC]
+
+
+def _dns_boot_config(*addrs: str, allow=None) -> NetworkConfig:
+    return _config(
+        bootstrap=[BootstrapPeer(str(_new_pid()), [multiaddr.Multiaddr(a) for a in addrs])], allow=allow
+    )
+
+
+def _resolver(table):
+    calls = []
+
+    def resolve(name, family):
+        calls.append((name, family))
+        if name not in table:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return table[name]
+
+    resolve.calls = calls
+    return resolve
+
+
+def _policy_lines(caplog, level):
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == "network.peer_addrs" and r.levelno == level
+    ]
+
+
+@pytest.mark.parametrize(
+    "addr,family,ip",
+    [
+        ("/dns4/bootnode/tcp/4001", socket.AF_INET, "172.18.0.2"),
+        ("/dns6/bootnode/tcp/4001", socket.AF_INET6, "fd00::2"),
+        ("/dns/bootnode/tcp/4001", socket.AF_UNSPEC, "172.18.0.2"),
+    ],
+)
+def test_dns_bootstrap_name_at_private_ip_means_local_network(caplog, addr, family, ip):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+    resolve = _resolver({"bootnode": ["not an ip", ip]})
+    policy = PeerAddrPolicy.from_config(_dns_boot_config(addr), resolve=resolve)
+    assert policy.allow_private is True
+    assert resolve.calls == [("bootnode", family)]
+    assert _policy_lines(caplog, logging.INFO) == [
+        f"Peer addr policy allow_private=True (bootstrap address {addr} resolves to {ip})"
+    ]
+
+
+def test_dns_bootstrap_name_at_public_ip_keeps_public_policy(caplog):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+    resolve = _resolver({"boot.example.org": ["34.251.82.246"]})
+    policy = PeerAddrPolicy.from_config(_dns_boot_config("/dns4/boot.example.org/tcp/4001"), resolve=resolve)
+    assert policy.allow_private is False
+    assert _policy_lines(caplog, logging.WARNING) == []
+    assert _policy_lines(caplog, logging.INFO) == [
+        "Peer addr policy allow_private=False (no private listen or bootstrap address)"
+    ]
+
+
+def test_unresolved_bootstrap_name_logs_a_warning(caplog):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+    resolve = _resolver({})
+    policy = PeerAddrPolicy.from_config(_dns_boot_config("/dns4/bootnode/tcp/4001"), resolve=resolve)
+    assert policy.allow_private is False
+    assert _policy_lines(caplog, logging.WARNING) == [
+        "Bootstrap name bootnode does not resolve; peer addr policy allow_private=False"
+    ]
+
+
+def test_private_ip_bootstrap_after_a_dns_addr_decides_with_no_lookup(caplog):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+    resolve = _resolver({})
+    cfg = _dns_boot_config("/dns4/bootnode/tcp/4001", PRIVATE)
+    assert PeerAddrPolicy.from_config(cfg, resolve=resolve).allow_private is True
+    assert resolve.calls == []
+    assert _policy_lines(caplog, logging.WARNING) == []
+    assert _policy_lines(caplog, logging.INFO) == [
+        f"Peer addr policy allow_private=True (bootstrap address {PRIVATE})"
+    ]
+
+
+def test_hung_resolver_is_bounded(caplog, monkeypatch):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+    monkeypatch.setattr(peer_addrs, "BOOTSTRAP_RESOLVE_TIMEOUT", 0.2)
+    release = threading.Event()
+
+    def hung(name, family):
+        release.wait(10)
+        return ["172.18.0.2"]
+
+    started = time.monotonic()
+    try:
+        policy = PeerAddrPolicy.from_config(_dns_boot_config("/dns4/bootnode/tcp/4001"), resolve=hung)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert policy.allow_private is False
+    assert elapsed < 0.2 + 1
+    assert _policy_lines(caplog, logging.WARNING) == [
+        "Bootstrap name bootnode does not resolve within 0.2 s; peer addr policy allow_private=False"
+    ]
+
+
+def test_hung_name_does_not_hide_a_later_private_name(monkeypatch):
+    monkeypatch.setattr(peer_addrs, "BOOTSTRAP_RESOLVE_TIMEOUT", 0.2)
+    release = threading.Event()
+
+    def resolve(name, family):
+        if name == "hung":
+            release.wait(10)
+        return ["172.18.0.2"]
+
+    cfg = _dns_boot_config("/dns4/hung/tcp/4001", "/dns4/bootnode/tcp/4001")
+    try:
+        policy = PeerAddrPolicy.from_config(cfg, resolve=resolve)
+    finally:
+        release.set()
+    assert policy.allow_private is True
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_explicit_setting_does_not_resolve(caplog, allow):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+
+    def resolve(name, family):
+        raise AssertionError("resolver called")
+
+    policy = PeerAddrPolicy.from_config(_dns_boot_config("/dns4/bootnode/tcp/4001", allow=allow), resolve=resolve)
+    assert policy.allow_private is allow
+    assert _policy_lines(caplog, logging.INFO) == [
+        f"Peer addr policy allow_private={allow} (setting TAU_ALLOW_PRIVATE_PEER_ADDRS)"
+    ]
+
+
+def test_listen_addr_reason():
+    with patch("network.peer_addrs.logger") as log:
+        PeerAddrPolicy.from_config(_config(listen=[LOOPBACK]))
+    log.info.assert_called_once_with(
+        "Peer addr policy allow_private=%s (%s)", True, f"listen address {LOOPBACK}"
+    )
+
+
+def test_default_resolver_raises_oserror_for_a_bad_name(monkeypatch):
+    def bad_name(*args, **kwargs):
+        raise UnicodeError("label too long")
+
+    monkeypatch.setattr(peer_addrs.socket, "getaddrinfo", bad_name)
+    with pytest.raises(OSError):
+        peer_addrs._resolve_ips("x", socket.AF_INET)
+
+
+@pytest.mark.trio
+async def test_node_start_decides_and_logs_one_time(caplog, monkeypatch):
+    caplog.set_level(logging.INFO, logger="network.peer_addrs")
+    calls = []
+
+    def getaddrinfo(name, port, family=0, type=0, *args):
+        calls.append(name)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.18.0.2", 0))]
+
+    monkeypatch.setattr(peer_addrs.socket, "getaddrinfo", getaddrinfo)
+    cfg = _dns_boot_config("/dns4/bootnode/tcp/4001")
+    cfg.listen_addrs = [multiaddr.Multiaddr("/ip4/0.0.0.0/tcp/0")]
+    svc = NetworkService(cfg)
+    await svc._host_manager.start()
+    assert svc._host_manager.host.get_peerstore().addr_policy is svc._addr_policy
+    assert svc._dht_manager._addr_policy is svc._addr_policy
+    assert svc._addr_policy.allow_private is True
+    assert calls == ["bootnode"]
+    assert len(_policy_lines(caplog, logging.INFO)) == 1

@@ -136,8 +136,8 @@ class NetworkService:
         self._submit_tx: Optional[Callable[..., Any]] = tx_submitter
         
         # Initialize Managers
-        self._host_manager = HostManager(config, self._on_host_event)
-        self._dht_manager = DHTManager(config)
+        self._host_manager = HostManager(config, self._on_host_event, addr_policy=self._addr_policy)
+        self._dht_manager = DHTManager(config, addr_policy=self._addr_policy)
         self._discovery_manager = DiscoveryManager(config, self._host_manager, self._dht_manager)
         self._gossip_manager = GossipManager(self._host_manager, self._dht_manager)
         self._gossip_manager.set_route_observer(self._record_route)

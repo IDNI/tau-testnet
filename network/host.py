@@ -34,8 +34,11 @@ class NetworkListenError(RuntimeError):
 
 
 class HostManager:
-    def __init__(self, config: NetworkConfig, event_callback=None) -> None:
+    def __init__(
+        self, config: NetworkConfig, event_callback=None, addr_policy: Optional[PeerAddrPolicy] = None
+    ) -> None:
         self._config = config
+        self._addr_policy = addr_policy
         self._host: Optional[IHost] = None
         self._host_context: Optional[Any] = None
         self._peerstore_persist = PeerstorePersistence(config.peerstore_path)
@@ -85,7 +88,7 @@ class HostManager:
             key_pair=key_pair,
             listen_addrs=self._config.listen_addrs,
             resource_manager=resource_manager,
-            peerstore_opt=FilteringPeerStore(PeerAddrPolicy.from_config(self._config)),
+            peerstore_opt=FilteringPeerStore(self._addr_policy or PeerAddrPolicy.from_config(self._config)),
         )
         attach_resource_manager(self._host, resource_manager)
         self._host.get_network().register_notifee(self._notifee)
