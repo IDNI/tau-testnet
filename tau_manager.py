@@ -462,7 +462,7 @@ def _handle_width_overflow(exc: "tau_shrink.ShrinkWidthOverflow"):
     after restart. Tests set TAU_NO_WIDTH_REEXEC=1 (or run in tau_test_mode) to
     observe the exception instead of replacing the process."""
     import sys
-    if tau_test_mode or os.environ.get("TAU_NO_WIDTH_REEXEC") == "1":
+    if _width_reexec_disabled():
         raise exc
     required = getattr(exc, "required_id", None)
     if required is not None:
@@ -483,6 +483,100 @@ def reexec_on_width_overflow():
         yield
     except tau_shrink.ShrinkWidthOverflow as exc:
         _handle_width_overflow(exc)
+
+
+def _width_reexec_disabled() -> bool:
+    return tau_test_mode or os.environ.get("TAU_NO_WIDTH_REEXEC") == "1"
+
+
+#: Seconds a deferred width re-exec waits for the transport that owes an answer.
+WIDTH_REEXEC_GRACE = 2.0
+_deferred_width_overflow = None
+_deferred_width_timer = None
+_deferred_width_owners = 0
+_deferred_width_lock = threading.Lock()
+_width_reexec_claim = threading.local()
+
+
+def defer_width_reexec(exc: "tau_shrink.ShrinkWidthOverflow") -> None:
+    """Re-exec for a width step after each client that hit it has its answer.
+
+    The request in this thread owns a claim. Its transport gives the claim back
+    after the send, and the last owner runs the re-exec. The timer runs it when
+    an owner never gives its claim back.
+    """
+    global _deferred_width_overflow, _deferred_width_timer, _deferred_width_owners
+    if _width_reexec_disabled():
+        logger.warning("tau_shrink: %s -- the width re-exec is disabled.", exc)
+        return
+    with _deferred_width_lock:
+        joined = not getattr(_width_reexec_claim, "owed", False)
+        if joined:
+            _width_reexec_claim.owed = True
+            _deferred_width_owners += 1
+        if _deferred_width_overflow is None:
+            _deferred_width_overflow = exc
+        elif not joined:
+            return
+        # A new owner gets the full grace for its own answer.
+        if _deferred_width_timer is not None:
+            _deferred_width_timer.cancel()
+        timer = threading.Timer(WIDTH_REEXEC_GRACE, lambda: _run_deferred(timer))
+        timer.daemon = True
+        _deferred_width_timer = timer
+        timer.start()
+
+
+def clear_width_reexec_claim() -> None:
+    _width_reexec_claim.owed = False
+
+
+def take_width_reexec_claim() -> bool:
+    """Whether a request in this thread deferred a re-exec. Clears the claim."""
+    owed = getattr(_width_reexec_claim, "owed", False)
+    _width_reexec_claim.owed = False
+    return owed
+
+
+def give_back_width_reexec_claim() -> None:
+    """A transport sent the answer of its owning request, or failed to send it."""
+    global _deferred_width_owners
+    with _deferred_width_lock:
+        _deferred_width_owners = max(0, _deferred_width_owners - 1)
+        last = _deferred_width_owners == 0
+    if last:
+        run_deferred_width_reexec()
+
+
+def run_deferred_width_reexec() -> None:
+    _run_deferred(None)
+
+
+def _run_deferred(expected_timer) -> None:
+    global _deferred_width_overflow, _deferred_width_timer, _deferred_width_owners
+    with _deferred_width_lock:
+        # A timer that a new owner replaced can still fire. It must not re-exec.
+        if expected_timer is not None and expected_timer is not _deferred_width_timer:
+            return
+        exc, _deferred_width_overflow = _deferred_width_overflow, None
+        if _deferred_width_timer is not None:
+            _deferred_width_timer.cancel()
+            _deferred_width_timer = None
+        _deferred_width_owners = 0
+    if exc is not None:
+        _handle_width_overflow(exc)
+
+
+def reset_deferred_width_reexec() -> None:
+    """Tests: forget a deferred re-exec and stop its timer, without the re-exec."""
+    global _deferred_width_overflow, _deferred_width_timer, _deferred_width_owners
+    with _deferred_width_lock:
+        if _deferred_width_timer is not None:
+            _deferred_width_timer.cancel()
+            _deferred_width_timer = None
+        _deferred_width_overflow = None
+        _deferred_width_owners = 0
+    clear_width_reexec_claim()
 
 
 def _set_unless_stopped(event: threading.Event) -> None:

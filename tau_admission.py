@@ -29,6 +29,7 @@ transaction may run first. That is a property of the block, not of admission.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -52,10 +53,25 @@ class EstimateBusy(AdmissionUnavailable):
     """The fee estimate slot is taken. The caller retries; it does not queue."""
 
 
+class WidthStep(AdmissionUnavailable):
+    """The shrink width must grow. The node re-execs after the client has its answer."""
+
+
 from tau_session import StepRefused  # noqa: E402 - re-exported: the engine refused
 # one step's inputs. The same inputs against the same history are refused
 # wherever they run, so it is about the request, not the node.
 from tau_speculation import WorkerLost  # noqa: E402
+
+
+@contextlib.contextmanager
+def _width_step():
+    import tau_manager
+    import tau_shrink
+    try:
+        yield
+    except tau_shrink.ShrinkWidthOverflow as exc:
+        tau_manager.defer_width_reexec(exc)
+        raise WidthStep(f"the shrink width grows: {exc}") from exc
 
 
 #: A standby replays the history since the last reset, which no request is asked
@@ -183,11 +199,12 @@ class AdmissionContext:
         representation the authority runs under. Returns the normalized receipt
         (`accepted`, `outcome`, diagnostics).
         """
-        import tau_manager
         self._check()
         try:
-            with tau_manager.reexec_on_width_overflow():
+            with _width_step():
                 self._session.apply_rule(rule_text, target=0, record=False)
+        except WidthStep:
+            raise
         except (Exception, WorkerLost) as exc:
             # Preparation that cannot represent the rule, a capacity overflow, a
             # dead worker: all node-local, none of them the author's fault.
@@ -196,12 +213,11 @@ class AdmissionContext:
 
     def step(self, inputs: dict) -> dict:
         """One evaluation step; the indexed outputs, or StepRefused."""
-        import tau_manager
         self._check()
         try:
-            with tau_manager.reexec_on_width_overflow():
+            with _width_step():
                 return self._session.evaluate(inputs, multi=True, record=False)
-        except StepRefused:
+        except (StepRefused, WidthStep):
             raise
         except (Exception, WorkerLost) as exc:
             raise self._operational(exc) from exc
@@ -243,9 +259,8 @@ def _conflicts(plan, candidate_rules) -> bool:
     test that decides whether the authority can be lent."""
     if not candidate_rules:
         return False
-    import tau_manager
     import tau_reconstruction
-    with tau_manager.reexec_on_width_overflow():
+    with _width_step():
         needs = tau_reconstruction.plan_representation(candidate_rules=list(candidate_rules))
     return bool(set(needs.plain) & set(plan.interned))
 
@@ -271,8 +286,7 @@ def _plan_for(anchor, entries, candidate_rules):
             return committed
     history = [e.rule_text for e in entries
                if e.kind == tau_journal.REVISION and e.rule_text]
-    import tau_manager
-    with tau_manager.reexec_on_width_overflow():
+    with _width_step():
         return tau_reconstruction.plan_representation(
             history_rules=history, candidate_rules=list(candidate_rules or ()),
         )
@@ -420,11 +434,17 @@ class _Standby:
                                   .committed_anchor(rows=False))
         except Exception:
             current = None
-        if current != key or _conflicts(plan, candidate_rules):
-            try:
-                session.dispose()
-            except Exception:
-                pass
+        usable = False
+        try:
+            usable = current == key and not _conflicts(plan, candidate_rules)
+        finally:
+            # Also when _conflicts raises: nobody else holds this session.
+            if not usable:
+                try:
+                    session.dispose()
+                except Exception:
+                    pass
+        if not usable:
             return None
         return session, anchor, plan
 
