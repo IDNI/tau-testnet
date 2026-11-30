@@ -180,18 +180,24 @@ class Harness:
     def proposal(self):
         plan = tr.plan_representation(candidate_rules=[])
 
-        def rebuild(journal, current_plan):
-            session = ts.WorkerSession.spawn(self.router, cwd=REPO, env=worker_env(),
-                                             plan=current_plan)
-            session.begin_proposal(alloc.Allocator(
-                self.snapshot, width=tau_shrink.allocator_width(current_plan)))
-            for entry in journal.entries():
-                if entry.kind == tj.REVISION:
-                    session.apply_rule(entry.rule_text, record=False,
-                                       accumulate=entry.accumulate)
-                else:
-                    session.evaluate(entry.inputs, multi=True, record=False)
-            return session
+        def rebuild(journal, current_plan, *, allocation=None, on_spawn=None, extra=()):
+            allocation = allocation or alloc.Allocator(
+                self.snapshot, width=tau_shrink.allocator_width(current_plan))
+
+            def spawn():
+                fresh = ts.WorkerSession.spawn(self.router, cwd=REPO, env=worker_env(),
+                                               plan=current_plan)
+                if on_spawn is not None:
+                    on_spawn(fresh)
+                return fresh.begin_proposal(allocation)
+
+            session = spawn()
+            try:
+                return ts.replay_entries(session, list(journal.entries()) + list(extra),
+                                         respawn=spawn)
+            except BaseException:
+                session.dispose()
+                raise
 
         return tp.ProposalContext(
             session=rebuild(tj.Journal(authoritative=False), plan),

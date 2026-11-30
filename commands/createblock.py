@@ -315,29 +315,33 @@ def _speculative_proposal(candidate_rules=()):
 
     snapshot = tau_allocator.DbMappingSnapshot()
 
-    def _spawn(replay_trace, current_plan):
+    def _spawn(replay_trace, current_plan, allocation=None, on_spawn=None):
         session = tau_session.WorkerSession.spawn(
             baseline, trace=replay_trace, plan=current_plan,
-            allocation=tau_allocator.Allocator(
+            allocation=allocation or tau_allocator.Allocator(
                 snapshot, width=tau_shrink.allocator_width(current_plan), label="proposal"),
         )
+        if on_spawn is not None:
+            on_spawn(session)
         return session
 
-    def rebuild(proposal_journal, current_plan):
+    def rebuild(proposal_journal, current_plan, *, allocation=None, on_spawn=None,
+                extra=()):
         """Re-run the accepted prefix after a rejection stepped the evaluator.
 
         The committed history is replayed first, then the block-local prefix the
         proposal journal holds -- which by construction never contained the
-        rejected transaction.
+        rejected transaction -- then `extra`.
         """
-        session = _spawn(trace, current_plan)
-        for entry in proposal_journal.entries():
-            if entry.kind == tau_journal.REVISION:
-                session.apply_rule(entry.rule_text, record=False,
-                                   accumulate=entry.accumulate)
-            else:
-                session.evaluate(entry.inputs, multi=True, record=False)
-        return session
+        session = _spawn(trace, current_plan, allocation, on_spawn)
+        try:
+            return tau_session.replay_entries(
+                session, list(proposal_journal.entries()) + list(extra),
+                respawn=lambda: _spawn([], current_plan, allocation, on_spawn),
+            )
+        except BaseException:
+            session.dispose()
+            raise
 
     try:
         session = _spawn(trace, plan)
