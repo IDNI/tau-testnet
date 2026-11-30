@@ -1,6 +1,7 @@
 import pytest
 import json
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from consensus.governance import ConsensusRuleUpdate, ConsensusLifecycleManager
 
@@ -26,6 +27,14 @@ class MockChainState:
     class DummyLock:
         def __enter__(self): pass
         def __exit__(self, exc_type, exc_val, exc_tb): pass
+
+    def committed_view(self):
+        return SimpleNamespace(
+            lifecycle=self._lifecycle_manager,
+            active_consensus_id=self._active_consensus_id,
+            consensus_rules=self._consensus_rules_state,
+            application_rules=self._application_rules_state,
+        )
 
 class MockDB:
     def get_canonical_head_block(self):

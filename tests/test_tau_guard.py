@@ -27,6 +27,26 @@ def test_a_mutable_canonical_read_is_refused():
     assert guard.violations[0]["kind"] == "read"
 
 
+@pytest.mark.parametrize("attribute, args", [
+    ("get_live_stake_balance", ("ab",)),
+    ("get_committed_balance_view", ("ab",)),
+    ("get_committed_spendable_balance", ("ab",)),
+    ("get_committed_sequence_number", ("ab",)),
+    ("get_committed_lifecycle_manager", ()),
+    ("get_committed_application_rules_state", ()),
+    ("get_committed_consensus_rules_state", ()),
+    ("get_committed_rules_state", ()),
+    ("committed_view", ()),
+])
+def test_a_committed_admission_read_is_refused(attribute, args):
+    """The committed copy serves admission, never a proposal built from its own parent."""
+    import chain_state
+    with tau_guard.ProposalIsolationGuard() as guard:
+        with pytest.raises(tau_guard.GlobalStateLeak):
+            getattr(chain_state, attribute)(*args)
+    assert guard.calls() == [f"chain_state.{attribute}"]
+
+
 def test_the_authoritative_evaluator_is_refused():
     import tau_manager
     with tau_guard.ProposalIsolationGuard():

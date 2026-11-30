@@ -24,8 +24,9 @@ class TipAdmissionView:
         
         # If there's a dynamic validator set managed by the host contract, fetch it from chain_state
         # For v1, falling back to config for boot:
-        if getattr(chain_state, "_lifecycle_manager", None):
-            state_vals = chain_state._lifecycle_manager.active_validators
+        lm = chain_state.get_committed_lifecycle_manager()
+        if lm:
+            state_vals = lm.active_validators
             if state_vals:
                 if len(state_vals) == 1 and "00000000000000000000000000000000" in list(state_vals)[0]:
                     return set(validators)
@@ -39,7 +40,7 @@ class TipAdmissionView:
         Admission needs it because i13 is a reserved consensus stream only under
         tau_validator_set (the sole mode that feeds it) and an ordinary custom
         stream otherwise."""
-        lm = getattr(chain_state, "_lifecycle_manager", None)
+        lm = chain_state.get_committed_lifecycle_manager()
         if lm is None:
             return ""
         return getattr(lm, "effective_eligibility_mode", lambda: "")()
@@ -55,7 +56,7 @@ class TipAdmissionView:
     @property
     def current_consensus_rules(self) -> str:
         """Returns the exact UTF-8 bytes of current live consensus_rules at canonical tip."""
-        return chain_state.get_rules_state() or ""
+        return chain_state.get_committed_rules_state() or ""
 
     @property
     def host_contract(self) -> dict:
@@ -186,17 +187,17 @@ class TipAdmissionView:
     def approval_slots_active(self) -> bool:
         """Whether i18..i25 are reserved and fed at the canonical tip.
 
-        Read from the canonical lifecycle manager, the source block apply reads,
-        so admission refuses what apply refuses. Apply mutates only a copy and
+        Read from the committed lifecycle manager, so admission refuses what
+        apply refuses at the committed head. Apply mutates only a copy and
         publishes it by swapping the reference, so this read sees one tip.
         """
-        lm = getattr(chain_state, "_lifecycle_manager", None)
+        lm = chain_state.get_committed_lifecycle_manager()
         return getattr(lm, "approval_slots_active", False) is True
 
     @property
     def shared_rule_budget(self) -> Optional[tuple]:
         """(limits, accepted rule count, node total) at the canonical tip, or None before boot."""
-        lm = getattr(chain_state, "_lifecycle_manager", None)
+        lm = chain_state.get_committed_lifecycle_manager()
         if lm is None:
             return None
         return (lm.shared_rule_limits, lm.shared_rule_count, lm.shared_rule_nodes)
