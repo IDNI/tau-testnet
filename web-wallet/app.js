@@ -2326,6 +2326,12 @@ function renderPolicyRequests(data) {
         meta.textContent = `targets R${row.target_level}${judge}, ${escape}, expires at ${row.expire_at_height}`
             + (states ? `; ${states}` : '; no approvers');
         item.append(head, id, meta);
+        if (row.failure_reason) {
+            const why = document.createElement('div');
+            why.className = 'small';
+            why.textContent = `Why it failed: ${row.failure_reason}`;
+            item.appendChild(why);
+        }
         if (row.status === 'open') {
             const btn = document.createElement('button');
             btn.className = 'btn-sm danger-btn';

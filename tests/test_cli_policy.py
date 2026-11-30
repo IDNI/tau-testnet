@@ -320,3 +320,13 @@ def test_approve_on_a_rule_change_id_builds_a_plain_vote(alice):
     assert tx["tx_type"] == "transfer_vote"
     assert tx["request_id"] == REQ_ID
     assert tx["approve"] is True
+
+
+def test_a_failed_rule_change_row_shows_why():
+    row = _rc_row()
+    row["status"] = "failed"
+    row["failure_reason"] = "another authority change for this account was written at height 9"
+    assert any("why it failed: another authority change" in line
+               for line in cli.render_rule_change_row(row))
+    assert not any("why it failed" in line
+                   for line in cli.render_rule_change_row(_rc_row()))

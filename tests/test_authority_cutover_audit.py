@@ -155,6 +155,27 @@ def test_render_states_the_single_timestamp_caveat():
     assert "one timestamp" in text and "result: PASS" in text
 
 
+def test_replay_narration_goes_to_a_log_file_not_to_the_streams(tmp_path, capsys):
+    import logging
+    import sys
+
+    log = tmp_path / "replay.log"
+    with audit.replay_log(log):
+        print("narration on stdout")
+        print("narration on stderr", file=sys.stderr)
+        logging.getLogger("tau_authority").warning(
+            "authoritative evaluator unavailable: superseded by rebuilt block #7")
+    captured = capsys.readouterr()
+    text = log.read_text()
+    assert "narration on stdout" in text and "narration on stderr" in text
+    assert "superseded by rebuilt block #7" in text
+    assert captured.out == ""
+    assert captured.err.strip() == f"replay narration: {log}"
+    root = logging.getLogger()
+    assert not any(getattr(h, "stream", None) is not None and h.stream.closed
+                   for h in root.handlers)
+
+
 def test_a_mock_replay_is_refused(node_db, tmp_path, monkeypatch):
     monkeypatch.setenv("TAU_FORCE_TEST", "1")
     copy = audit.copy_database(node_db, tmp_path / "work")

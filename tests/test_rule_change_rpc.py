@@ -24,6 +24,7 @@ from consensus.approvals import (
     MAX_PREVIEW_SLOTS,
     STATUS_CANCELLED,
     STATUS_EXECUTED,
+    STATUS_FAILED,
     ApprovalRequest,
     ApprovalRequestLifecycleManager,
     RuleChangeRequest,
@@ -639,3 +640,86 @@ def test_sendtx_forwards_request_expired_on_cancel(evaluator):
     mgr.submit_rule_change(req, 0)
     _persist(mgr)
     _assert_code(_send(_cancel_tx(req.request_id_hex)), "REQUEST_EXPIRED")
+
+
+def test_a_failed_request_carries_its_reason_and_an_open_one_has_none():
+    failed = _req(KIND_SET, seq=1)
+    still_open = _req(KIND_SET, seq=2, text=SET_TEXT.replace("000000", "000002"))
+    mgr = ApprovalRequestLifecycleManager()
+    for r in (failed, still_open):
+        mgr.submit_rule_change(r, 12)
+    mgr.resolve_rule_change(failed.request_id, STATUS_FAILED, "superseded at height 14")
+    _persist(mgr)
+
+    out = _data(getapprovalrequests.execute(
+        "getapprovalrequests " + ALICE + " out", None))["outgoing"]
+    reason = {r["request_id"]: r["failure_reason"] for r in out}
+    assert reason == {failed.request_id_hex: "superseded at height 14",
+                      still_open.request_id_hex: None}
+    one = _data(getapprovalrequest.execute(
+        "getapprovalrequest " + failed.request_id_hex, None))
+    assert one["status"] == "failed"
+    assert one["failure_reason"] == "superseded at height 14"
+
+
+def test_the_failure_reason_does_not_change_the_state_root():
+    roots = []
+    for why in ("one reason", "another", ""):
+        mgr = ApprovalRequestLifecycleManager()
+        req = _req(KIND_SET, seq=1)
+        mgr.submit_rule_change(req, 12)
+        mgr.resolve_rule_change(req.request_id, STATUS_FAILED, why)
+        roots.append(mgr.requests_root())
+    assert len(set(roots)) == 1
+
+
+def test_a_database_from_before_the_failure_reason_column_is_upgraded(tmp_path):
+    import sqlite3
+
+    import config
+
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.execute('''
+        CREATE TABLE rule_change_requests_v1 (
+            request_id TEXT PRIMARY KEY, sender_pubkey TEXT NOT NULL,
+            kind INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '',
+            offer_id TEXT NOT NULL DEFAULT '', approvers_json TEXT NOT NULL DEFAULT '{}',
+            voted_json TEXT NOT NULL DEFAULT '{}', declined_json TEXT NOT NULL DEFAULT '[]',
+            ready INTEGER NOT NULL DEFAULT 0, created_height INTEGER NOT NULL DEFAULT 0,
+            expire_at_height INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0
+        )''')
+    old.execute(
+        "INSERT INTO rule_change_requests_v1 (request_id, sender_pubkey, kind, "
+        "expire_at_height, status) VALUES (?, ?, 1, 50, 3)", ("11" * 32, ALICE))
+    old.commit()
+    old.close()
+
+    original = config.STRING_DB_PATH
+    if getattr(db, "_db_conn", None) is not None:
+        db._db_conn.close()
+        db._db_conn = None
+    config.set_database_path(str(path))
+    try:
+        db.init_db()
+        cols = {r[1] for r in db._db_conn.execute(
+            "PRAGMA table_info(rule_change_requests_v1)").fetchall()}
+        assert "failure_reason" in cols
+        rows = db.load_rule_change_requests()
+        assert [r["failure_reason"] for r in rows] == [""]
+        assert rows[0]["status"] == 3
+
+        mgr = ApprovalRequestLifecycleManager()
+        req = _req(KIND_SET, seq=1)
+        mgr.submit_rule_change(req, 12)
+        mgr.resolve_rule_change(req.request_id, STATUS_FAILED, "why not")
+        with db._db_lock:
+            db._write_canonical_state_rows(
+                "0" * 64, 0, {}, {}, "", "", "", [], [], [], [],
+                rule_change_requests=mgr.snapshot_rule_change_requests())
+        loaded = db.load_rule_change_requests()
+        assert [r["failure_reason"] for r in loaded] == ["why not"]
+    finally:
+        db._db_conn.close()
+        db._db_conn = None
+        config.set_database_path(original)

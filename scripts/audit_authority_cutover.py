@@ -12,6 +12,7 @@ a top rule that lets a key holder take over. Replay needs the native engine.
 import argparse
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -72,6 +73,24 @@ def require_native():
             f"refusing to replay: the native tau module is not importable ({exc})")
 
 
+@contextlib.contextmanager
+def replay_log(path):
+    """Send the replay's stdout, stderr and logging records to `path`."""
+    path = Path(path)
+    root = logging.getLogger()
+    with open(path, "w", encoding="utf-8") as sink:
+        handler = logging.StreamHandler(sink)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        root.addHandler(handler)
+        try:
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                yield
+        finally:
+            root.removeHandler(handler)
+            handler.flush()
+    print(f"replay narration: {path}", file=sys.stderr)
+
+
 def replay(db_copy, genesis_path, tip=None):
     """Rebuild the state of the copy under the current code, through the tip or
     `tip`. Returns the RebuildResult and the replayed accepted-clause registry."""
@@ -84,8 +103,8 @@ def replay(db_copy, genesis_path, tip=None):
     config.set_database_path(str(db_copy))
     db._db_conn = None
     db.init_db()
-    # chain_state narrates the replay on stdout, which --json must keep clean.
-    with contextlib.redirect_stdout(sys.stderr):
+    # The narration would bury the result lines and must keep --json stdout clean.
+    with replay_log(Path(db_copy).parent / "replay.log"):
         chain_state.load_genesis(str(genesis_path), authority=True)
         owner = tau_authority.owner()
         owner.initialize(

@@ -425,6 +425,9 @@ def _sign_with_fee(args: argparse.Namespace, payload: dict, sk_int) -> dict:
 
 
 def _no_fee_estimate(exc: RuntimeError) -> int:
+    if isinstance(exc, tx_mod.EstimateRefused):
+        print_error(f"the node refused this transaction: {exc}")
+        return EXIT_APP_ERROR
     print_error(
         f"the node gave no fee estimate ({exc}); give the fee limit with --fee"
     )
@@ -1750,6 +1753,8 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         f"{indent}  status: {row.get('status', '?')}"
         + (" (ready to release)" if row.get("ready") else ""),
     ]
+    if row.get("failure_reason"):
+        lines.append(f"{indent}  why it failed: {row['failure_reason']}")
     body = row.get("body") or ""
     if row.get("offer_id"):
         lines.append(f"{indent}  offer: {row['offer_id']}")
@@ -1939,7 +1944,7 @@ def _add_approval_subparsers(sub) -> None:
 
     # --- approve / decline ---
     p_ok = asub.add_parser("approve", parents=common,
-                           help="Approve a parked transfer")
+                           help="Approve a parked transfer or rule-change request")
     _key_group(p_ok)
     p_ok.add_argument("request_id", help="Request id (64 hex)")
     p_ok.add_argument("--code", help="TOTP code -- goes to the BOT, never on chain")
@@ -1949,7 +1954,7 @@ def _add_approval_subparsers(sub) -> None:
 
     p_no = asub.add_parser(
         "decline", parents=common,
-        help="Decline to sign (does NOT cancel the request)",
+        help="Decline to sign a transfer or rule-change request (does NOT cancel it)",
     )
     _key_group(p_no)
     p_no.add_argument("request_id", help="Request id (64 hex)")
