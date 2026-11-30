@@ -168,6 +168,11 @@ class ServiceContainer:
             except Exception as exc:
                 self.logger.warning("Skipping invalid DHT bootstrap peer %s: %s", entry, exc)
 
+        isolated = bool(getattr(self.settings.network, "isolated", False))
+        if isolated:
+            bootstrap_peers = []
+            dht_bootstrap_peers = []
+
         identity_key_bytes = None
         if not self.overrides.get("ephemeral_identity"):
             key_path = self.settings.network.identity_key_path or os.path.join(config.DATA_DIR, "identity.key")
@@ -233,6 +238,7 @@ class ServiceContainer:
             bootstrap_peers=bootstrap_peers,
             announce_addrs=announce_addrs,
             peerstore_path=self.settings.network.peerstore_path,
+            isolated=isolated,
             identity_key=identity_key_bytes,
             dht_record_ttl=self.settings.dht.record_ttl,
             dht_validator_namespaces=list(self.settings.dht.validator_namespaces),

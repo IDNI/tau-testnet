@@ -39,6 +39,7 @@ def test_test_implies_miner_and_isolated():
     assert env["TAU_FORCE_TEST"] == "1"
     assert env["TAU_MINING_ENABLED"] == "true"
     assert env["TAU_BOOTSTRAP_PEERS"] == "[]"
+    assert env["TAU_NETWORK_ISOLATED"] == "true"
 
 
 def test_test_with_no_miner_disables_mining():
@@ -54,6 +55,7 @@ def test_test_with_no_isolated_drops_bootstrap_override():
     env = _apply(["--test", "--no-isolated"])
     assert env["TAU_MINING_ENABLED"] == "true"
     assert "TAU_BOOTSTRAP_PEERS" not in env
+    assert "TAU_NETWORK_ISOLATED" not in env
 
 
 def test_test_with_no_miner_no_isolated_only_sets_env_flags():
@@ -84,6 +86,7 @@ def test_explicit_miner_without_test():
 def test_explicit_isolated_without_test():
     env = _apply(["--isolated"])
     assert env["TAU_BOOTSTRAP_PEERS"] == "[]"
+    assert env["TAU_NETWORK_ISOLATED"] == "true"
     assert "TAU_MINING_ENABLED" not in env
 
 
@@ -122,9 +125,15 @@ def test_explicit_no_miner_overrides_shell_env():
 def test_explicit_isolated_overrides_shell_env():
     env = _apply(
         ["--isolated"],
-        shell_env={"TAU_BOOTSTRAP_PEERS": '["abc"]'},
+        shell_env={"TAU_BOOTSTRAP_PEERS": '["abc"]', "TAU_NETWORK_ISOLATED": "false"},
     )
     assert env["TAU_BOOTSTRAP_PEERS"] == "[]"
+    assert env["TAU_NETWORK_ISOLATED"] == "true"
+
+
+def test_shell_env_wins_for_implicit_isolation():
+    env = _apply(["--test"], shell_env={"TAU_NETWORK_ISOLATED": "false"})
+    assert env["TAU_NETWORK_ISOLATED"] == "false"
 
 
 # --------------------------------------------------------------------------- #

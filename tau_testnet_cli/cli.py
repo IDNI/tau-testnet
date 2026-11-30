@@ -1046,8 +1046,10 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
     if isolated:
         if isolated_explicit:
             env["TAU_BOOTSTRAP_PEERS"] = "[]"
+            env["TAU_NETWORK_ISOLATED"] = "true"
         else:
             env.setdefault("TAU_BOOTSTRAP_PEERS", "[]")
+            env.setdefault("TAU_NETWORK_ISOLATED", "true")
     # `isolated == False` (explicit --no-isolated or default without --test):
     # don't touch TAU_BOOTSTRAP_PEERS — let the shell or config default win.
 
@@ -1381,8 +1383,10 @@ def _add_node_subparsers(sub) -> None:
         "--isolated",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Toggle TAU_BOOTSTRAP_PEERS=[] (no peer bootstrap). "
-        "--no-isolated lets the node use the configured bootstrap list. "
+        help="Toggle TAU_BOOTSTRAP_PEERS=[] and TAU_NETWORK_ISOLATED=true "
+        "(no peer bootstrap, and the peers stored in the database are not dialed). "
+        "--no-isolated lets the node use the configured bootstrap list, "
+        "but a shell value TAU_NETWORK_ISOLATED=true still wins. "
         "Default: implied true by --test, otherwise defer to env/config.",
     )
     p_run.add_argument(
@@ -1459,7 +1463,8 @@ def _add_node_subparsers(sub) -> None:
     p_drun.add_argument(
         "--isolated",
         action="store_true",
-        help="Inject -e TAU_BOOTSTRAP_PEERS=[] (do not join the public testnet)",
+        help="Inject -e TAU_BOOTSTRAP_PEERS=[] and -e TAU_NETWORK_ISOLATED=true "
+        "(do not join the public testnet, do not dial stored peers)",
     )
     p_drun.add_argument(
         "--env",

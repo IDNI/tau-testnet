@@ -121,7 +121,7 @@ export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
 tau-testnet node run --miner --isolated        # real-Tau isolated dev chain
 ```
 
-`tau-testnet node run` wraps `server.py` (you can also run `python server.py` directly with the same `TAU_*` env vars). Useful flags: `--miner/--no-miner`, `--isolated/--no-isolated`, `--listen <multiaddr|host:port>`, `--ephemeral-identity`, `--fresh`, `--open-governance` (isolated dev only), `--port`, `--host`.
+`tau-testnet node run` wraps `server.py` (you can also run `python server.py` directly with the same `TAU_*` env vars). Useful flags: `--miner/--no-miner`, `--isolated/--no-isolated`, `--listen <multiaddr|host:port>`, `--ephemeral-identity`, `--fresh`, `--open-governance` (isolated dev only), `--port`, `--host`. An `--isolated` node also does not dial the peers stored in its database.
 
 ---
 
@@ -379,6 +379,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | `TAU_BOOTSTRAP_PEERS` | `[]` | JSON `[{"peer_id":…,"addrs":[…]}]` for discovery. |
 | `TAU_IDENTITY_KEY_PATH` | `data/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
 | `TAU_PEERSTORE_PATH` | `data/peerstore` | Persisted known-peer store. |
+| `TAU_NETWORK_ISOLATED` | `false` | Dial no peer: ignore the bootstrap lists, the stored peers and the addresses learned from peers. Inbound peers can still connect. When an inbound peer disconnects, the node forgets its addresses. The `peers` table stays unchanged. `--isolated` sets it. |
 
 **Mining / validator**
 
