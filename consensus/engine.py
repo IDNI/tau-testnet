@@ -297,7 +297,9 @@ def _release_rule_changes(lm, height, timestamp, timeout) -> List[Tuple[str, str
         processed += 1
         problem = _write_rule_change(lm, rid, entry, int(height), timeout)
         if problem:
-            approvals.resolve_rule_change(rid, STATUS_FAILED)
+            approvals.resolve_rule_change(
+                rid, STATUS_FAILED, f"could not be written at release: {problem}"
+            )
             logger.info("Rule-change request %s failed at release: %s", rid.hex(), problem)
             events.append((rid.hex(), "failed"))
             continue
@@ -372,7 +374,9 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
 
     if tau_defs.is_authority_kind(kind):
         approvals.resolve_open_rule_changes_for_sender(
-            sender, STATUS_FAILED, except_id=rid
+            sender, STATUS_FAILED, except_id=rid,
+            reason=(f"another authority change for this account was written "
+                    f"at height {int(height)} (request {rid.hex()})"),
         )
     else:
         approvals.resolve_all_for_sender(sender, STATUS_FAILED)
@@ -2436,7 +2440,11 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         approvals.get_rule_change(vote.request_id).sender_pubkey,
                                         approvals.get_rule_change(vote.request_id).kind,
                                     ).status == sender_policy.JUDGE_INVALID):
-                                approvals.resolve_rule_change(vote.request_id, STATUS_FAILED)
+                                approvals.resolve_rule_change(
+                                    vote.request_id, STATUS_FAILED,
+                                    "the account's authority chain changed; "
+                                    "no rule judges this request any more",
+                                )
                                 tx_receipt["logs"].append(
                                     "Rule-change request failed, authority chain changed: "
                                     + vote.request_id_hex

@@ -2268,6 +2268,7 @@ def _restore_rule_change_requests(lm) -> None:
             voted=_index_map(row.get("voted_json")),
             declined=_slot_set(row.get("declined_json")),
             ready=bool(row.get("ready")),
+            failure_reason=row.get("failure_reason") or "",
         )
     lm.approval_requests.rule_change_requests = entries
 

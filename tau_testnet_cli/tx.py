@@ -266,6 +266,16 @@ def submit_tx(
 ESTIMATE_BUSY_BACKOFF = (0.5, 1.0, 2.0)
 
 
+#: Codes that mean the node could not estimate, as opposed to refusing the tx.
+ESTIMATE_UNAVAILABLE_CODES = frozenset(
+    {"ESTIMATE_BUSY", "ADMISSION_UNAVAILABLE", "ADMISSION_TIMEOUT"}
+)
+
+
+class EstimateRefused(RuntimeError):
+    """The node refused the transaction at admission, so it has no fee for it."""
+
+
 def estimate_fee(
     payload: dict,
     *,
@@ -295,9 +305,10 @@ def estimate_fee(
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
                 time.sleep(delay)
                 continue
-            raise RuntimeError(
-                f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
-            )
+            text = f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
+            if not err.get("code") or err.get("code") in ESTIMATE_UNAVAILABLE_CODES:
+                raise RuntimeError(text)
+            raise EstimateRefused(text)
         fee = (parsed.get("data") or {}).get("estimated_fee")
         if not isinstance(fee, str) or not fee.isdigit():
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")

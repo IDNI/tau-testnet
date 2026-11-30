@@ -743,6 +743,8 @@ class RuleChangeRequestEntry:
     # The sender's guard allowed it (or the delay passed): the next release
     # sweep writes it.
     ready: bool = False
+    # Node-local, never hashed: why a failed request failed. Replay re-derives it.
+    failure_reason: str = ""
 
     @property
     def body_hash(self) -> bytes:
@@ -1305,16 +1307,20 @@ class ApprovalRequestLifecycleManager:
             return False, "request has expired"
         return True, ""
 
-    def resolve_rule_change(self, request_id: bytes, status: int) -> bool:
+    def resolve_rule_change(
+        self, request_id: bytes, status: int, reason: str = ""
+    ) -> bool:
         """Move an OPEN request to a terminal status. False when it was not open."""
         entry = self.rule_change_requests.get(request_id)
         if entry is None or entry.status != STATUS_OPEN:
             return False
         entry.status = status
+        entry.failure_reason = reason
         return True
 
     def resolve_open_rule_changes_for_sender(
-        self, pubkey: str, status: int, *, except_id: Optional[bytes] = None
+        self, pubkey: str, status: int, *, except_id: Optional[bytes] = None,
+        reason: str = "",
     ) -> List[bytes]:
         """Terminate every open rule-change request of one sender, in id order."""
         target = _normalize_pubkey(pubkey)
@@ -1323,7 +1329,7 @@ class ApprovalRequestLifecycleManager:
             if e.sender_pubkey == target and rid != except_id
         )
         for rid in doomed:
-            self.resolve_rule_change(rid, status)
+            self.resolve_rule_change(rid, status, reason)
         return doomed
 
     # -- persistence helpers ------------------------------------------------
@@ -1398,5 +1404,6 @@ class ApprovalRequestLifecycleManager:
                 "created_height": entry.created_height,
                 "expire_at_height": entry.expire_at_height,
                 "status": entry.status,
+                "failure_reason": entry.failure_reason,
             })
         return rows
