@@ -377,8 +377,9 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | `TAU_NETWORK_LISTEN` | `/ip4/0.0.0.0/tcp/0` | libp2p bind multiaddr(s); use a fixed port (e.g. `/ip4/0.0.0.0/tcp/4001`) to be reachable. |
 | `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). |
 | `TAU_BOOTSTRAP_PEERS` | `[]` | JSON `[{"peer_id":…,"addrs":[…]}]` for discovery. |
-| `TAU_IDENTITY_KEY_PATH` | `data/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
-| `TAU_PEERSTORE_PATH` | `data/peerstore` | Persisted known-peer store. |
+| `TAU_IDENTITY_KEY_PATH` | `<TAU_DATA_DIR>/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
+| `TAU_PEERSTORE_PATH` | `<TAU_DATA_DIR>/peerstore` | Persisted known-peer store. |
+| `TAU_DATA_DIR` | `data` | Node state folder: status file, watchdog log, and the default peerstore and identity key. |
 
 **Mining / validator**
 
