@@ -17,7 +17,7 @@ from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from errors import DatabaseError
-from block import Block
+from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
 
@@ -144,6 +144,12 @@ _sequence_lock = threading.Lock()
 # In-memory sequence numbers table: maps address to sequence number
 _sequence_numbers = {}
 
+# The sequences of the last committed head while a rebuild replays the chain.
+# The replay starts `_sequence_numbers` again at genesis.
+# Guarded by _sequence_lock.
+_committed_sequences: Optional[dict] = None
+_rebuild_depth = 0
+
 # Block timestamp of each account's previous transfer, 0/absent = never sent
 # (issue #21). Guarded by _sequence_lock rather than a fourth lock: it is written
 # in the same commit paths, and adding another lock to the
@@ -169,7 +175,14 @@ _shadow_unavailable = False  # construction failed once; do not retry per block
 _application_rules_state = ""
 _consensus_rules_state = ""
 _active_consensus_id = "tau_poa_v1"
-from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate, normalize_validator_set
+from consensus.governance import (
+    ConsensusLifecycleManager,
+    ConsensusRuleUpdate,
+    SharedRuleLimits,
+    normalize_validator_set,
+    validate_shared_rule_limits,
+)
+from dataclasses import asdict
 _lifecycle_manager = ConsensusLifecycleManager()
 
 _canonical_head_hash = ""
@@ -1018,6 +1031,42 @@ def get_clauses_root() -> str | None:
         return None
 
 
+def _shared_rule_budget_state(lm) -> dict:
+    return {
+        "limits": asdict(lm.shared_rule_limits),
+        "count": lm.shared_rule_count,
+        "nodes": lm.shared_rule_nodes,
+    }
+
+
+def _restore_shared_rule_budget(lm, missing) -> None:
+    """Reload the shared-rule limits and counters, ignoring malformed rows."""
+    raw = db.get_chain_state_value("shared_rule_limits", missing)
+    if raw != missing:
+        try:
+            limits = json.loads(raw)
+            err = validate_shared_rule_limits(limits)
+            if err:
+                raise ValueError(err)
+            lm.shared_rule_limits = SharedRuleLimits(**limits)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring malformed shared_rule_limits chain_state entry %r", raw)
+    for key, attr in (
+        ("shared_rule_count", "shared_rule_count"),
+        ("shared_rule_nodes", "shared_rule_nodes"),
+    ):
+        raw = db.get_chain_state_value(key, missing)
+        if raw == missing:
+            continue
+        try:
+            value = int(raw)
+            if value < 0:
+                raise ValueError(raw)
+            setattr(lm, attr, value)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring malformed %s chain_state entry %r", key, raw)
+
+
 def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
     """The canonical rows for a block, computed from its SNAPSHOT.
 
@@ -1056,6 +1105,7 @@ def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
         rule_offers=lm.rule_offers.snapshot_offers(),
         rule_clauses=lm.rule_offers.clause_plan(),
         max_rule_txs_per_block=lm.max_rule_txs_per_block,
+        shared_rule_budget=_shared_rule_budget_state(lm),
         approval_requests=lm.approval_requests.snapshot_requests(),
         rule_change_requests=lm.approval_requests.snapshot_rule_change_requests(),
         approval_slots_active=lm.approval_slots_active,
@@ -1550,7 +1600,8 @@ def _process_new_block_locked(block: Block) -> bool:
             if _consensus_rules_state != _cons_rules_before:
                 reload_consensus_interpreter_from_state(source_prefix="activation")
 
-            # Optional: mempool eviction triggers could be mapped here using `apply_result.mempool_hints`
+            _evict_settled_from_mempool(
+                compute_tx_hash(tx) for tx in (block.transactions or []) if isinstance(tx, dict))
             return True
         else:
             # Reorg or Orphan Path (delegates to legacy ingest and rebuild)
@@ -1571,8 +1622,11 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
     Rebuilds or updates the chain state by replaying transactions from the database.
     If start_block is 0, it clears existing state.
     """
-    
-    
+    with _sequences_held_for_admission():
+        return _replay_chain(start_block, path_hashes)
+
+
+def _replay_chain(start_block, path_hashes):
     print(f"[INFO][chain_state] Starting blockchain state reconstruction from block {start_block}...")
     global _canonical_head_hash, _tau_engine_state_hash, _application_rules_state, _consensus_rules_state
     global _active_consensus_id, _lifecycle_manager
@@ -2194,6 +2248,31 @@ def get_sequence_number(address_hex: str) -> int:
     with _sequence_lock:
         return _sequence_numbers.get(address_hex, 0)
 
+
+def get_committed_sequence_number(address_hex: str) -> int:
+    """The sequence number of the last committed head, also while a rebuild runs."""
+    with _sequence_lock:
+        sequences = _committed_sequences if _committed_sequences is not None else _sequence_numbers
+        return sequences.get(address_hex, 0)
+
+
+@contextmanager
+def _sequences_held_for_admission():
+    """Keep the committed sequences for admission while a rebuild rewrites them."""
+    global _committed_sequences, _rebuild_depth
+    with _sequence_lock:
+        if _rebuild_depth == 0:
+            _committed_sequences = dict(_sequence_numbers)
+        _rebuild_depth += 1
+    try:
+        yield
+    finally:
+        with _sequence_lock:
+            _rebuild_depth -= 1
+            if _rebuild_depth == 0:
+                _committed_sequences = None
+
+
 def increment_sequence_number(address_hex: str):
     """Increments the sequence number for the given address."""
     grant = faucet.amount(_lifecycle_manager)
@@ -2680,6 +2759,7 @@ def _restore_rule_change_requests(lm) -> None:
             voted=_index_map(row.get("voted_json")),
             declined=_slot_set(row.get("declined_json")),
             ready=bool(row.get("ready")),
+            failure_reason=row.get("failure_reason") or "",
         )
     lm.approval_requests.rule_change_requests = entries
 
@@ -2819,6 +2899,7 @@ def load_state_from_db() -> bool:
                     "Ignoring malformed max_rule_txs_per_block chain_state entry %r",
                     persisted_budget,
                 )
+        _restore_shared_rule_budget(_lifecycle_manager, _MISSING)
         _lifecycle_manager.recompute_approval_threshold()
 
         # Rehydrate rule sharing. Both structures are bound into
@@ -2890,6 +2971,7 @@ def commit_state_to_db(block_hash: str, block_number: int):
         rule_offers_list = _lifecycle_manager.rule_offers.snapshot_offers()
         rule_clauses_list = _lifecycle_manager.rule_offers.clause_plan()
         max_rule_txs_snapshot = _lifecycle_manager.max_rule_txs_per_block
+        shared_rule_budget_snapshot = _shared_rule_budget_state(_lifecycle_manager)
         approval_requests_list = _lifecycle_manager.approval_requests.snapshot_requests()
         rule_change_requests_list = (
             _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
@@ -2910,6 +2992,7 @@ def commit_state_to_db(block_hash: str, block_number: int):
         rule_offers=rule_offers_list,
         rule_clauses=rule_clauses_list,
         max_rule_txs_per_block=max_rule_txs_snapshot,
+        shared_rule_budget=shared_rule_budget_snapshot,
         approval_requests=approval_requests_list,
         rule_change_requests=rule_change_requests_list,
         approval_slots_active=approval_slots_active_snapshot,
@@ -3215,9 +3298,8 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
     head reached `new_head_hash`.
     """
     import db
-    from block import Block, compute_tx_hash
 
-    applied = []
+    applied = 0
     for block_hash in new_suffix:
         data = db.get_block_by_hash(block_hash)
         try:
@@ -3231,12 +3313,18 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
                 "not commit", new_head_hash[:16], block_hash[:16],
             )
             break
-        applied.append(data)
-    included = [compute_tx_hash(tx) for data in applied
-                for tx in (data.get("transactions") or []) if isinstance(tx, dict)]
-    if included:
-        db.remove_mempool_by_hashes(included)
-    return len(applied) == len(new_suffix)
+        applied += 1
+    return applied == len(new_suffix)
+
+
+def _evict_settled_from_mempool(tx_hashes) -> None:
+    """Remove the mempool rows that the applied chain settles: the transactions
+    it holds, and each row whose sequence number its sender already used."""
+    import db
+    db.remove_mempool_by_hashes(list(tx_hashes))
+    with _sequence_lock:
+        sequences = dict(_sequence_numbers)
+    db.remove_mempool_stale_sequences(sequences)
 
 
 def _restore_prior_head(old_path, old_head_hash) -> None:
@@ -3340,6 +3428,31 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     new_path = shared + new_suffix
     old_path = shared + old_suffix
 
+    # The hold also covers the restore of the prior head after an abort.
+    with _sequences_held_for_admission():
+        committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
+    if not committed:
+        return False
+
+    # Phase 5: Mempool Restore
+    _evict_settled_from_mempool(new_txs)
+
+    orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
+    if orphaned:
+        try:
+            from commands import sendtx
+            sendtx.readmit_orphaned_transactions(orphaned)
+        except Exception as e:
+            logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
+
+    return True
+
+
+def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> bool:
+    """Replay `new_path` and save it as the canonical state (phases 3 and 4 of
+    `reorg_to`). Returns False after an abort that restored the prior head."""
+    import db
+
     rebuild = _rebuild_state_from_blockchain_internal(0, path_hashes=new_path)
 
     # Phase 3b: Abort guard (Bug B). If the replay failed, the in-memory state
@@ -3405,6 +3518,7 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
                 rule_offers=rule_offers_list,
                 rule_clauses=rule_clauses_list,
                 max_rule_txs_per_block=_lifecycle_manager.max_rule_txs_per_block,
+                shared_rule_budget=_shared_rule_budget_state(_lifecycle_manager),
                 approval_requests=_lifecycle_manager.approval_requests.snapshot_requests(),
                 rule_change_requests=(
                     _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
@@ -3420,18 +3534,5 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         )
         _restore_prior_head(old_path, old_head_hash)
         return False
-
-    # Phase 5: Mempool Restore
-    if new_txs:
-        db.remove_mempool_by_hashes(list(new_txs))
-
-    orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
-    if orphaned:
-        try:
-            from commands import sendtx
-            sendtx.readmit_orphaned_transactions(orphaned)
-        except Exception as e:
-            logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
-
     return True
 
