@@ -73,13 +73,15 @@ def test_other_value_error_names_its_type(native, monkeypatch, caplog):
     assert "Governance activation failed" not in text
 
 
-def test_activation_raises_the_governance_error():
-    from consensus.governance import GovernanceActivationError
-
+def test_activation_that_empties_the_set_is_skipped_and_logs_its_cause(caplog):
     only_validator = PROPOSER
     manager = ConsensusLifecycleManager(active_validators=[only_validator])
     update = ConsensusRuleUpdate(["test"], 10, {"validator_removals": [only_validator]})
     manager.submit_update(update)
     manager.submit_vote(ConsensusRuleVote(update.update_id, True), only_validator)
-    with pytest.raises(GovernanceActivationError, match=NO_VALIDATORS):
-        manager.process_height_transitions(10)
+    with caplog.at_level(logging.WARNING, logger="consensus.governance"):
+        assert manager.process_height_transitions(10) == []
+    assert manager.active_validators == {only_validator}
+    assert manager.scheduled_updates == []
+    assert update.update_id in manager.archival_updates
+    assert NO_VALIDATORS in caplog.text
