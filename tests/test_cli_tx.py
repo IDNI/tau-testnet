@@ -93,15 +93,17 @@ def test_assemble_operations_refuses_an_amount_out_of_range(amount):
 
 
 def test_parse_transfer_flag_ok_and_invalid():
-    addr, amt = tx_mod.parse_transfer_flag("0xabc:42")
-    assert addr == "0xabc"
+    addr, amt = tx_mod.parse_transfer_flag("ab" * 48 + ":42")
+    assert addr == "ab" * 48
     assert amt == 42
     with pytest.raises(ValueError):
         tx_mod.parse_transfer_flag("not-a-valid-format")
     with pytest.raises(ValueError):
         tx_mod.parse_transfer_flag(":42")
     with pytest.raises(ValueError):
-        tx_mod.parse_transfer_flag("0xabc:notanumber")
+        tx_mod.parse_transfer_flag("ab" * 48 + ":notanumber")
+    with pytest.raises(ValueError):
+        tx_mod.parse_transfer_flag("0xabc:42")
 
 
 def test_sign_tx_matches_canonical_chain():
