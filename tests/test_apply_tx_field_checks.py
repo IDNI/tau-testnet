@@ -280,6 +280,46 @@ def test_admission_refuses_an_update_with_a_bad_patch(node, case):  # noqa: F811
     assert error in result["message"], result
 
 
+# --- vote_quorum count:N has one form ---------------------------------------
+
+QUORUM_FORMS = [("count:3", True), ("count:3\n", False)]
+
+
+@pytest.mark.parametrize("policy,ok", QUORUM_FORMS)
+def test_apply_takes_only_one_form_of_a_count_quorum(policy, ok):
+    patch_value = {"vote_quorum": policy, "validator_additions": [ap.BOB, ap.AUTH]}
+    result, lm = _apply_block(_update_tx(patch_value))
+    assert ("update" in result.accepted_tx_ids) is ok, _outcome(result, "update")
+    assert len(lm.pending_updates) == (1 if ok else 0)
+    if not ok:
+        log = " | ".join(_outcome(result, "update").receipt_logs)
+        assert "Update rejected (host_contract_patch: Unsupported vote_quorum" in log
+
+
+@pytest.mark.parametrize("policy,ok", QUORUM_FORMS)
+def test_admission_takes_only_one_form_of_a_count_quorum(node, policy, ok):  # noqa: F811
+    sendtx, _ = node
+    patch_value = {"vote_quorum": policy, "validator_additions": [ad.RECIPIENT, ad.APPROVER]}
+    tx = ad._envelope("consensus_rule_update", ad.SENDER, "1000",
+                      rule_revisions=[GOOD_REVISION], activate_at_height=1000,
+                      host_contract_patch=patch_value)
+    with patch.object(TipAdmissionView, "active_validators",
+                      new_callable=PropertyMock, return_value={ad.SENDER}):
+        result = sendtx.queue_transaction(
+            json.dumps(sign_payload(tx, AD_SK_ALICE)), propagate=False)
+    assert result["ok"] is ok, result
+    if not ok:
+        assert result["code"] == "TX_REJECTED", result
+        assert "Unsupported vote_quorum inside host_contract_patch" in result["message"], result
+
+
+def test_activation_refuses_a_count_quorum_with_a_newline():
+    lm = ap._lm()
+    with pytest.raises(ValueError, match="vote_quorum"):
+        lm.apply_host_contract_patch({"vote_quorum": "count:1\n"})
+    assert lm.quorum_policy == ""
+
+
 # --- rule text screens: an index or a width that no node may int() ----------
 
 @pytest.mark.parametrize("digits", [11, 4301])
