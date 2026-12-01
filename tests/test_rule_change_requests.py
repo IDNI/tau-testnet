@@ -413,6 +413,41 @@ def test_admission_and_apply_reach_the_same_verdict(name):
     assert (stored is not None) is expected
 
 
+def _one_letter_upper(key):
+    i = next(i for i, c in enumerate(key) if c.isalpha())
+    return key[:i] + key[i].upper() + key[i + 1:]
+
+
+APPROVER_FORMS = {
+    "canonical": lambda key: key,
+    "upper": str.upper,
+    "one-letter-upper": _one_letter_upper,
+    "leading-space": lambda key: " " + key,
+    "trailing-newline": lambda key: key + "\n",
+}
+
+
+@pytest.mark.parametrize("form", list(APPROVER_FORMS))
+def test_an_approver_key_is_lowercase_hex_at_admission_and_apply(form):
+    tx = _tx(_request())
+    tx["approvers"] = {"18": APPROVER_FORMS[form](BOB)}
+    tx = sign_tx({k: v for k, v in tx.items() if k != "signature"}, SK_ALICE)
+    control = sign_tx({"tx_id": "control", "tx_type": "user_tx", "sender_pubkey": MALLORY,
+                       "sequence_number": 0, "expiration_time": FAR_FUTURE,
+                       "expire_at_height": 5000, "fee_limit": "0", "operations": {}},
+                      SK_MALLORY)
+    admitted = _admit(tx, _lm())
+    result, _, _ = _apply([tx, control], _lm())
+    if form == "canonical":
+        assert admitted.is_valid, admitted.error
+        assert result.accepted_tx_ids == [tx["tx_id"], "control"]
+        return
+    assert admitted.is_valid is False
+    assert "Invalid approver" in admitted.error
+    assert result.accepted_tx_ids == ["control"]
+    assert _outcome(result, tx["tx_id"]).reason == "invalid_recipient_key"
+
+
 def test_admission_reports_a_rule_change_code_for_shape_failures():
     result = _admit(_tx(_request(KIND_SET, approvers={17: BOB})), _lm())
     assert result.code == "INVALID_RULE_CHANGE_REQUEST"
