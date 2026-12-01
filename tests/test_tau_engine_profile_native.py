@@ -75,7 +75,7 @@ for spec in SPECS:
         tau.get_interpreter(spec)
     except Exception:
         pass
-print(SENTINEL + json.dumps({
+print("\n" + SENTINEL + json.dumps({
     "options": read,
     "path": os.environ.get("PATH", ""),
     "env_left": sorted(k for k in os.environ if k in (
