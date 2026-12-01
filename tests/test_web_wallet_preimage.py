@@ -280,3 +280,64 @@ def test_wallet_policy_signer_signs_the_full_preimage():
     body = _function_source(APP_JS.read_text(encoding="utf-8"), "signPolicyTx")
     assert "sha256(txSigningPreimage(signingDict, networkGenesisHash))" in body
     assert "if (!networkGenesisHash) throw" in body
+
+
+# The page state of onSendTransaction. The user accepts each dialog.
+_SEND_STUBS = """
+const calls = { confirm: 0, sign: 0, rpc: [], logs: [] };
+const field = (v) => ({ value: v, textContent: v });
+let currentKeyPair = { priv: new Uint8Array(32), pub: new Uint8Array(48).fill(0xaa) };
+let isConnected = true;
+let pendingSequence = 0;
+let tipHeight = 5;
+const DEFAULT_EXPIRY_BLOCKS = 1000;
+let networkGenesisHash = null;
+const txRecipient = field('b'.repeat(96)), txAmount = field('5'), txRule = field(''), txCustom = field('');
+const txFeeLimit = field('10'), statSequence = field('0');
+const ruleEditor = null, customEditor = null, addressBook = {};
+function log(msg) { calls.logs.push(msg); }
+async function customConfirm() { calls.confirm++; return true; }
+function sendRpc(cmd) { calls.rpc.push(cmd); }
+function validateRuleSyntax() { return true; }
+const bls = { sign: () => { calls.sign++; return new Uint8Array(96); } };
+const sha256 = (bytes) => bytes;
+const bytesToHex = (bytes) => Buffer.from(bytes).toString('hex');
+"""
+
+
+def _js_send_transfer(genesis_hash: bytes | None) -> dict:
+    src = APP_JS.read_text(encoding="utf-8")
+    send = re.search(r"^async function onSendTransaction\(.*?^\}\n", src, re.S | re.M)
+    assert send, "function onSendTransaction not found in app.js"
+    script = (
+        _const_source(src, "TAU_BV_WIDTH")
+        + _const_source(src, "MAX_TAU_TRANSFER_AMOUNT")
+        + _const_source(src, "TX_SIGNATURE_VERSION")
+        + _function_source(src, "txSigningPreimage")
+        + _function_source(src, "asciiJson")
+        + _function_source(src, "canonicalize")
+        + _SEND_STUBS
+        + send.group(0)
+        + "const g = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
+        + "if (g) networkGenesisHash = Uint8Array.from(Buffer.from(g, 'hex'));\n"
+        + "onSendTransaction().then(() => process.stdout.write(JSON.stringify(calls)));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps(genesis_hash.hex() if genesis_hash else None).encode(),
+        capture_output=True, check=True, timeout=60,
+    )
+    return json.loads(res.stdout)
+
+
+def test_web_wallet_signs_a_transfer_after_the_confirm_dialog():
+    calls = _js_send_transfer(GENESIS)
+    assert calls["confirm"] == 1 and calls["sign"] == 1
+    assert [c.split(" ", 1)[0] for c in calls["rpc"]] == ["sendtx"]
+
+
+def test_web_wallet_without_a_genesis_hash_refuses_before_the_confirm_dialog():
+    calls = _js_send_transfer(None)
+    assert calls["confirm"] == 0
+    assert calls["sign"] == 0 and calls["rpc"] == []
+    assert calls["logs"] == ["Cannot send: the node gave no genesis hash (getnetwork). Reconnect to the node."]
