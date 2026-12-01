@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from commands import sendtx
+
 from .protocols import TAU_GOSSIP_MAX_RAW_TX_BYTES
 
 
@@ -59,8 +61,9 @@ def decode_tx_payload(payload: Any) -> Optional[tuple[str, dict]]:
     if not payload:
         return None
     if isinstance(payload, dict):
+        # Admission measures this form, so a peer must measure it too.
         try:
-            text = json.dumps(payload)
+            text = sendtx._canonicalize_transaction(payload)
         except (TypeError, ValueError, RecursionError):
             return None
     elif isinstance(payload, str):
@@ -79,3 +82,19 @@ def decode_tx_payload(payload: Any) -> Optional[tuple[str, dict]]:
     except (ValueError, RecursionError):
         return None
     return (text, obj) if isinstance(obj, dict) else None
+
+
+def tx_type_of(obj: dict) -> Optional[str]:
+    # Only the top-level key counts.
+    # A user_tx operation can also have a "tx_type" key.
+    tx_type = obj.get("tx_type", "user_tx")
+    return tx_type if isinstance(tx_type, str) else None
+
+
+def decode_tx_gossip(payload: Any) -> Optional[tuple[str, dict, str]]:
+    decoded = decode_tx_payload(payload)
+    if decoded is None:
+        return None
+    text, obj = decoded
+    tx_type = tx_type_of(obj)
+    return None if tx_type is None else (text, obj, tx_type)
