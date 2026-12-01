@@ -37,6 +37,7 @@ import threading
 from dataclasses import dataclass, replace
 
 import db
+import tau_allocator
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +67,6 @@ _width_pinned: bool = False
 _VERDICT_OUTPUT_STREAMS = frozenset({0, 1, 5, 6, 7})
 
 
-def _max_usable_id(width: int) -> int:
-    # 0 is the empty value, and the top value is the grow boundary.
-    return (1 << width) - 2
-
-
 def width_for_count(count: int) -> int:
     """Smallest byte-multiple bv width whose usable range [1, 2^W-2] holds `count`
     ids and the next one.
@@ -79,7 +75,7 @@ def width_for_count(count: int) -> int:
     on the next id sees the same count: a full width here would never grow.
     """
     w = DEFAULT_SHRINK_WIDTH
-    while count + 1 > _max_usable_id(w):
+    while count + 1 > tau_allocator.usable_ceiling(w):
         w += 8
     return w
 
@@ -282,7 +278,6 @@ class speculative_allocation:
         if self._explicit is not None:
             self.allocator = self._explicit
         else:
-            import tau_allocator
             snapshot = tau_allocator.DbMappingSnapshot()
             self.allocator = tau_allocator.Allocator(
                 snapshot, width=_current_shrink_width, label="proposal"
@@ -323,7 +318,6 @@ def intern_value(hex_digits: str, width: int) -> int:
         # hides the mismatch.
         if type(exc).__name__ == "ReconstructionMismatch":
             raise
-        import tau_allocator
         if isinstance(exc, tau_allocator.AllocatorCapacityExceeded):
             raise ShrinkWidthOverflow(
                 f"interned id {exc.required_id} exceeds bv[{exc.width}] usable range; "
@@ -333,7 +327,7 @@ def intern_value(hex_digits: str, width: int) -> int:
         raise ShrinkUnavailable(f"intern failed: {exc}") from exc
     if id_num < 0:
         raise ShrinkUnavailable(f"interned id {id_num} is negative")
-    if id_num > _max_usable_id(_current_shrink_width):
+    if id_num > tau_allocator.usable_ceiling(_current_shrink_width):
         raise ShrinkWidthOverflow(
             f"interned id {id_num} exceeds bv[{_current_shrink_width}] usable range; "
             f"process must re-exec to widen",
