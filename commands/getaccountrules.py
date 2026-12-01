@@ -31,6 +31,8 @@ absence, made explicit, is the answer to "is my rule still protecting
 me?". Registry-routed units are never in the ledger -- they never enter
 the shadow -- and stay reported in the registry half only.
 """
+import hashlib
+
 import api_response
 import db
 import tau_defs
@@ -81,16 +83,38 @@ def execute(raw_command: str, container):
         if (clause.get("acceptor_pubkey") or "").lower() == address
     ]
     guard_index = tau_defs.RULE_CHANGE_GUARD_INDEX
+    # Authority chains (main c8ce172): level L sits at guard_index - (L-1),
+    # up to MAX_AUTHORITY_LEVELS levels. Authority entries are reported in
+    # their own list, lowest level first, never as ordinary clauses.
+    max_levels = getattr(tau_defs, "MAX_AUTHORITY_LEVELS", 4)
+
+    def authority_level(index):
+        level = guard_index - index + 1
+        return level if 1 <= level <= max_levels else None
+
     accepted = [
         {
             "target_stream": clause["target_stream"],
             "clause_body": clause["clause_body"],
         }
         for clause in own
-        if int(clause["target_stream"]) != guard_index
+        if authority_level(int(clause["target_stream"])) is None
     ]
+    authority_rules = sorted(
+        (
+            {
+                "level": authority_level(int(c["target_stream"])),
+                "clause_body": c["clause_body"],
+                "sha256": hashlib.sha256(
+                    c["clause_body"].encode("utf-8")).hexdigest(),
+            }
+            for c in own
+            if authority_level(int(c["target_stream"])) is not None
+        ),
+        key=lambda entry: entry["level"],
+    )
     guard = next(
-        (c["clause_body"] for c in own if int(c["target_stream"]) == guard_index),
+        (e["clause_body"] for e in authority_rules if e["level"] == 1),
         None,
     )
     clauses_root = None
@@ -112,6 +136,7 @@ def execute(raw_command: str, container):
         "address": address,
         "registry": {
             "accepted_clauses": accepted,
+            "authority_rules": authority_rules,
             "rule_change_guard": guard,
             "rule_clauses_root": clauses_root,
         },
