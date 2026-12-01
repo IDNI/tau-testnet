@@ -70,7 +70,9 @@ class RuleOfferShapeError(ValueError):
 
 _ALWAYS_UNIT_RE = re.compile(r"^always\s*\((?P<body>.*)\)\s*\.$", re.DOTALL)
 _TEMPORAL_RE = re.compile(r"\b(?:always|sometimes)\b")
-_OUTPUT_WRITE_RE = re.compile(r"\bo(\d+)\s*\[")
+# ASCII digits with a bound: int() of a longer index raises at the digit limit
+# of the node, and that limit is a node setting.
+_OUTPUT_WRITE_RE = re.compile(r"\bo([0-9]{1,10})\s*\[")
 _DIRECTIVE_RE = re.compile(r"^\s*(?:#\s*tau\b|tau\s)")
 
 

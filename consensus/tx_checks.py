@@ -54,6 +54,25 @@ def check_transfer(transfer: Any, sender_pubkey: Any) -> Optional[str]:
     return None
 
 
+def lone_surrogate_error(tx: Any) -> Optional[str]:
+    """Error text when a string of `tx`, a key or a value at any depth, is not
+    valid UTF-8, else None. JSON decoding gives a lone surrogate for "\\ud800"."""
+    stack = [tx]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                return f"a string holds the lone surrogate {item[exc.start]!r}"
+    return None
+
+
 def _recipient_keys(tx: dict) -> list:
     tx_type = known_tx_type(tx)
     if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RETRACTABLE_TRANSFER):
