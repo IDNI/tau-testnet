@@ -200,6 +200,15 @@ BAD_PATCHES = {
     "quorum-text": ({"vote_quorum": "x"}, "Unsupported vote_quorum"),
     "unknown-key": ({"zzz": 1}, "Unknown host_contract_patch key(s): zzz"),
     "delta-not-a-list": ({"validator_additions": "x"}, "validator_additions must be a list"),
+    "removal-not-a-key": ({"validator_removals": ["zz"]}, "validator_removals: validator pubkey"),
+    "eligibility-mode": ({"eligibility_mode": "pos"}, "Unsupported eligibility_mode"),
+    "fee-beneficiary": ({"fee_beneficiary": 5}, "Unsupported fee_beneficiary"),
+    "max-rule-txs": ({"max_rule_txs_per_block": "x"}, "Unsupported max_rule_txs_per_block"),
+    "shared-rule-limits": ({"shared_rule_limits": {}}, "Unsupported shared_rule_limits"),
+    "slots-off": ({"approval_slots_active": False}, "approval_slots_active: must be true"),
+    "proof-scheme": ({"proof_scheme": "x"}, "Unsupported proof_scheme"),
+    "fork-choice": ({"fork_choice_scheme": "x"}, "Unsupported fork_choice_scheme"),
+    "contract-version": ({"input_contract_version": 2}, "Unsupported input_contract_version"),
 }
 
 
@@ -250,6 +259,73 @@ def test_admission_refuses_with_a_refusal_code(node, name):  # noqa: F811
         result = sendtx.queue_transaction(json.dumps(_admission_tx(name)), propagate=False)
     assert result["ok"] is False, result
     assert result["code"] == CASES[name][0], result
+
+
+GOOD_REVISION = "always (o6[t]:bv[16] = i10[t]:bv[16])."
+
+
+@pytest.mark.parametrize("case", list(BAD_PATCHES))
+def test_admission_refuses_an_update_with_a_bad_patch(node, case):  # noqa: F811
+    sendtx, _ = node
+    patch_value, error = BAD_PATCHES[case]
+    tx = ad._envelope("consensus_rule_update", ad.SENDER, "1000",
+                      rule_revisions=[GOOD_REVISION], activate_at_height=1000,
+                      host_contract_patch=patch_value)
+    with patch.object(TipAdmissionView, "active_validators",
+                      new_callable=PropertyMock, return_value={ad.SENDER}):
+        result = sendtx.queue_transaction(
+            json.dumps(sign_payload(tx, AD_SK_ALICE)), propagate=False)
+    assert result["ok"] is False, result
+    assert result["code"] == "TX_REJECTED", result
+    assert error in result["message"], result
+
+
+# --- rule text screens: an index or a width that no node may int() ----------
+
+@pytest.mark.parametrize("digits", [11, 4301])
+def test_the_text_screens_ignore_a_long_index(digits):
+    from consensus import approvals
+    n = "1" * digits
+    for screen in (approvals.screen_slot_widths, approvals.screen_policy_widths,
+                   approvals.screen_stream_widths):
+        assert screen(f"(i{n}[t]:bv[16] = o{n}[t]:bv[16])") is None, screen
+
+
+def test_the_text_screens_refuse_a_long_width():
+    from consensus import approvals
+    assert "i18" in approvals.screen_slot_widths("(i18[t]:bv[" + BIG + "] = 0)")
+    assert approvals.screen_policy_widths("(o5[t]:bv[" + BIG + "] = 0)") is not None
+    assert approvals.screen_policy_widths(
+        "(o5[t]:bv[24] = { 0 }:bv[" + BIG + "])") is not None
+    assert "i30" in approvals.screen_stream_widths("(i30[t]:bv[" + BIG + "] = 0)")
+
+
+def test_the_conflict_report_ignores_a_long_index_or_width():
+    from commands import getruleconflict
+    text = f"(i{BIG}[t]:bv[16] = i30[t]:bv[{BIG}]) && (i31[t]:bv[16] = 0)"
+    assert getruleconflict._stream_widths(text) == {"i31": {16}}
+
+
+def test_apply_ignores_a_revision_with_a_long_index():
+    revision = "always (o" + BIG + "[t]:bv[16] = i10[t]:bv[16])."
+    tx = _update_tx(None)
+    tx["rule_revisions"] = [revision]
+    del tx["host_contract_patch"]
+    result, lm = _apply_block(ap._sign(tx, ap.SK_ALICE))
+    log = " | ".join(_outcome(result, "update").receipt_logs)
+    assert "Update ignored (consensus rule revision: " in log
+    assert not lm.pending_updates
+
+
+def test_a_long_key_names_only_its_first_12_characters():
+    from consensus.approvals import parse_rule_change_request_checked
+    tx = {"tx_type": "rule_change_request", "sender_pubkey": ap.ALICE,
+          "sequence_number": 0, "kind": 2, "rule_text": "", "offer_id": "",
+          "expire_at_height": 500, "approvers": {BIG: ap.AUTH}}
+    request, reason = parse_rule_change_request_checked(tx)
+    assert request is None
+    assert "'111111111111' is not a stream index" in reason
+    assert len(reason) < 200
 
 
 # --- the shared check -------------------------------------------------------

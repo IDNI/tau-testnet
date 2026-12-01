@@ -276,6 +276,7 @@ def _release_due_retractables(lm, balances, sequences, height, timestamp) -> Lis
 TEMPORAL_REFERENCE_REASON = "temporal_reference"
 RULE_FRAGMENT_REASON = "rule_fragment"
 RULE_CHANGE_NEEDS_APPROVAL_REASON = "rule_change_needs_approval"
+TX_APPLY_ERROR_REASON = "tx_apply_error"
 
 
 def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tuple[str, str]]:
@@ -1589,132 +1590,22 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             execution_success = True
             tx_receipt = {"logs": []}
 
-            # Expiration recheck against the deterministic block timestamp
-            # (admission checks wall clock; this is the consensus-side gate).
-            expiration_time = tx.get('expiration_time')
-            if block_timestamp and isinstance(expiration_time, int) and block_timestamp > expiration_time:
-                if not replay_mode:
-                    accepted_in_block = False
-                    hard_reject = True
-                execution_success = False
-                tx_receipt["logs"].append("Transaction expired at block timestamp")
-
-            # The same question asked of the height, which the proposer cannot
-            # choose: `block_timestamp` above is picked by whoever builds the
-            # block, within the clock tolerance, so the timestamp gate alone
-            # lets a proposer hold a transaction past its deadline or bury a
-            # live one. Absent means a transaction written before heights
-            # existed: those still replay, and admission is what refuses a new
-            # one without it.
-            expire_at_height = tx.get('expire_at_height')
-            if (block_height is not None and isinstance(expire_at_height, int)
-                    and not isinstance(expire_at_height, bool)
-                    and int(block_height) >= expire_at_height):
-                if not replay_mode:
-                    accepted_in_block = False
-                    hard_reject = True
-                execution_success = False
-                tx_receipt["logs"].append(
-                    f"Transaction expired at height {expire_at_height} "
-                    f"(block {block_height})"
-                )
-
-            # Sequence number handling: only increment if the tx is included/accepted.
-            sequence_number = tx.get('sequence_number')
+            # The rejection tail reads these. A transaction that raises before
+            # it sets them must not see the values of the transaction before it.
             should_increment_seq = False
-            if sequence_number is not None and isinstance(sender, str) and sender:
-                if target_sequences is not None:
-                    current_seq = target_sequences.get(sender, 0)
-                else:
-                    current_seq = _sequence_of(sender)
-                    
-                if sequence_number == current_seq:
-                    should_increment_seq = True
-                else:
-                    logger.warning(
-                        "Sequence mismatch for %s: expected %s, got %s",
-                        sender,
-                        current_seq,
-                        sequence_number,
-                    )
-                    accepted_in_block = False
-                    hard_reject = True
-                    execution_success = False
-                    tx_receipt["logs"].append(
-                        f"Invalid sequence number: expected {current_seq}, got {sequence_number}"
-                    )
-
-            # Every branch and every account-scoped policy below trusts sender_pubkey.
-            # Replay rejects too: the state hash binds the tx as rejected.
-            precheck_rejected = False
-            if not hard_reject:
-                sig_ok, sig_reason = verify_tx_signature(tx)
-                if not sig_ok:
-                    logger.error("Tx %s signature rejected at apply: %s", tx_id, sig_reason)
-                    accepted_in_block = False
-                    hard_reject = True
-                    execution_success = False
-                    precheck_rejected = True
-                    operations = {}
-                    tx_receipt["reason"] = "invalid_signature"
-                    tx_receipt["logs"].append(f"Transaction signature invalid: {sig_reason}")
-
-            # The admission checks of transfers and recipient keys, again: a
-            # proposer can put a transaction into a block that never passed admission.
-            if not hard_reject:
-                tx_error = apply_tx_error(tx)
-                if tx_error is not None:
-                    logger.error("Tx %s rejected at apply: %s", tx_id, tx_error[1])
-                    accepted_in_block = False
-                    hard_reject = True
-                    execution_success = False
-                    precheck_rejected = True
-                    operations = {}
-                    tx_receipt["reason"], detail = tx_error
-                    tx_receipt["logs"].append(f"Error: {detail}")
-
-            if not hard_reject:
-                surrogate_error = lone_surrogate_error(tx)
-                if surrogate_error is not None:
-                    logger.error("Tx %s rejected at apply: %s", tx_id, surrogate_error)
-                    accepted_in_block = False
-                    hard_reject = True
-                    execution_success = False
-                    precheck_rejected = True
-                    operations = {}
-                    tx_receipt["logs"].append(f"Error: Invalid transaction text: {surrogate_error}")
-
-            # Process operations
-            # Parse operations first to establish deterministic order:
-            # 1. Rule update (key "0")
-            # 2. Custom inputs (keys >= 5)
-            # 3. Transfers (key "1") - applied last to state, though input validation happened upstream
-
-            tx_type = known_tx_type(tx)
-
-            # --- Fee preamble ---
-            # Governance txs are exempt by design so validators never need
-            # funds to govern. The rule-sharing types are NOT exempt: they are
-            # user-initiated and expensive, and exempting them would make rule
-            # spam free. They carry no transfers, so the transfer-less
-            # fee-query step below covers them.
-            charge_fee = (
-                fees_enabled and tx_type in FEE_BEARING_TX_TYPES
-                and not precheck_rejected
-            )
-            fee_limit_int: Optional[int] = None
-            fee_components: List[int] = []
             staged_writes: Dict[str, int] = {}
-            # An approval_request prices itself with the REAL transfer inputs, so
-            # the generic transfer-less fee-query step (which feeds the canonical
-            # mocked i1=i2=i3=i4=0) must not run for it as well and charge twice.
-            fee_already_measured = False
             # Set when this tx parked an approval request. The fee settles after
             # the park and can still reject the tx, so the request is withdrawn below.
             parked_request_id: Optional[bytes] = None
             parked_rule_change_id: Optional[bytes] = None
             pending_retractable_park = None
             pending_retract_id: Optional[bytes] = None
+            released_sender: Optional[str] = None
+            transfers_op_data = None
+            _rule_prior_rules_state = None
+            _rule_prior_tau_bytes = current_tau_bytes
+            _rule_touched_canonical = False
+            _shared_rule_nodes = None
 
             def _read_bal(addr: str) -> int:
                 """Balance as seen through this tx's staged writes."""
@@ -2083,1163 +1974,1284 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     return False
                 return True
 
-            if charge_fee:
-                # Absent field -> cap 0: legacy/feeless txs stay valid while
-                # the fee model is inactive (total fee 0) and are rejected
-                # by the cap check once it is active. Only a PRESENT but
-                # malformed value is structurally invalid.
-                raw_fee_limit = tx.get('fee_limit')
-                fee_limit_int = 0 if raw_fee_limit is None else fees.parse_fee_limit(raw_fee_limit)
-                if fee_limit_int is None:
-                    if replay_mode:
-                        # Stored blocks are canonical; never re-litigate.
-                        logger.error(
-                            "Replay: tx %s has malformed fee_limit %r; fee skipped.",
-                            tx_id, tx.get('fee_limit'),
-                        )
-                        tx_receipt["logs"].append("Replay: malformed fee_limit; fee skipped")
-                        charge_fee = False
-                    else:
-                        accepted_in_block = False
-                        hard_reject = True
-                        execution_success = False
-                        tx_receipt["reason"] = "invalid_fee_limit"
-                        tx_receipt["logs"].append(
-                            f"Invalid fee_limit: {tx.get('fee_limit')!r}"
-                        )
-
-            rule_op_data = None
-            transfers_op_data = None
-            custom_tau_inputs: dict[int, list[str]] = {}
-            reserved_error = None
-            reserved_reason = None
-
-            from consensus.governance import parse_consensus_rule_update, parse_consensus_rule_vote
-
-            if tx_type in _LIFECYCLE_TX_TYPES and accepted_in_block and not hard_reject:
-                _lifecycle_for_write()
-            if tx_type in _LIFECYCLE_TX_TYPES and not (accepted_in_block and not hard_reject):
-                # Already rejected: the lifecycle branches below must not run.
-                tx_receipt["logs"].append(
-                    "Lifecycle action skipped: transaction already rejected"
-                )
-            elif tx_type == 'consensus_rule_update':
-                update = parse_consensus_rule_update(tx)
-                if update:
-                    # Consensus-enforced activation delay. Mirrors the mempool
-                    # admission floor (admission.validate_consensus_rule_update_payload)
-                    # so a crafted block — which never passed admission — cannot
-                    # submit a governance update that activates before the
-                    # validator set has had time to react; in the limit, reaching
-                    # quorum and activating in the same block. The reference
-                    # height is the inclusion height, so the floor is identical
-                    # on every node applying this block. Breach is a soft no-op
-                    # (block stays valid, update is simply not recorded), matching
-                    # forged-vote / unknown-update handling and keeping replay
-                    # deterministic.
-                    min_activation = (
-                        block_height + len(lifecycle_mgr.active_validators)
-                        if block_height is not None else None
-                    )
-                    # Lazy: consensus.admission imports chain_state, which imports this module.
-                    from consensus.admission import (
-                        _check_host_contract_patch,
-                        revision_fragment_error,
-                        revision_policy_width_error,
-                    )
-
-                    fragment_error = revision_fragment_error(update.rule_revisions)
-                    width_error = revision_policy_width_error(update.rule_revisions)
-                    patch_error = (
-                        _check_host_contract_patch(
-                            update.host_contract_patch,
-                            lifecycle_mgr.active_validators,
-                            audit_tip=False,
-                        )
-                        if update.host_contract_patch is not None else None
-                    )
-                    if min_activation is not None and update.activate_at_height < min_activation:
-                        tx_receipt["logs"].append(
-                            "Update ignored (activation delay breached): "
-                            f"{update.activate_at_height} < {min_activation}"
-                        )
-                    elif fragment_error:
-                        tx_receipt["logs"].append(
-                            f"Update ignored (consensus rule revision: {fragment_error})"
-                        )
-                    elif width_error:
-                        tx_receipt["logs"].append(
-                            f"Update ignored (consensus rule revision: {width_error})"
-                        )
-                    elif patch_error:
-                        tx_receipt["logs"].append(
-                            f"Update rejected (host_contract_patch: {patch_error})"
-                        )
-                        accepted_in_block = False
-                        hard_reject = True
-                        execution_success = False
-                    elif lifecycle_mgr.can_admit_update(update, is_mempool=False):
-                        if lifecycle_mgr.submit_update(update):
-                            tx_receipt["logs"].append("Update submitted: " + update.update_id_hex)
-                        else:
-                            tx_receipt["logs"].append("Duplicate update ignored: " + update.update_id_hex)
-                    else:
-                        tx_receipt["logs"].append("Update rejected by strict admission")
-                        accepted_in_block = False
-                        hard_reject = True
-                        execution_success = False
-                else:
-                    tx_receipt["logs"].append("Invalid update format")
-                    accepted_in_block = False # Structural invalidity rejects entirely in most chains
-
-            elif tx_type in RULE_OFFER_TX_TYPES:
-                # Bound breaches are SOFT no-ops with a receipt log,
-                # matching the activation-delay handling above: the block stays
-                # valid and the offer simply is not recorded, so replay is
-                # deterministic regardless of tip state. Only a clause that
-                # does not build hard-rejects.
-                offers = lifecycle_mgr.rule_offers
-
-                if tx_type == TX_TYPE_RULE_OFFER:
-                    offer = parse_rule_offer(tx)
-                    if offer is None:
-                        tx_receipt["logs"].append("Invalid rule offer format")
-                        accepted_in_block = False
-                    elif not isinstance(sender, str) or sender.lower() != offer.offerer_pubkey:
-                        tx_receipt["logs"].append("Rule offer offerer is not the sender")
-                        accepted_in_block = False
-                    else:
-                        # The reference height is the INCLUSION height, which
-                        # is what admission's tip_view.next_block_height()
-                        # resolved to for this same transaction. Using anything
-                        # else would let admission and apply disagree about
-                        # whether an offer is still in its window.
-                        ok, reason = offers.can_admit_offer(
-                            offer,
-                            next_height=block_height if block_height is not None else 0,
-                        )
-                        rejection = (
-                            _clause_domain_rejection(clause_body_v1(offer.rule_text))
-                            if ok else None
-                        )
-                        if not ok:
-                            tx_receipt["logs"].append(f"Offer ignored ({reason})")
-                        elif rejection:
-                            domain_error, domain_reason = rejection
-                            accepted_in_block = False
-                            hard_reject = True
-                            execution_success = False
-                            tx_receipt["reason"] = domain_reason
-                            tx_receipt["logs"].append(f"Error: {domain_error}")
-                        elif offers.submit_offer(offer):
-                            tx_receipt["logs"].append("Offer submitted: " + offer.offer_id_hex)
-                        else:
-                            tx_receipt["logs"].append(
-                                "Duplicate offer ignored: " + offer.offer_id_hex
-                            )
-                else:
-                    accept = tx_type == TX_TYPE_RULE_OFFER_ACCEPT
-                    decision = (
-                        parse_rule_offer_accept(tx) if accept
-                        else parse_rule_offer_reject(tx)
-                    )
-                    if decision is None:
-                        tx_receipt["logs"].append("Invalid rule offer decision format")
-                        accepted_in_block = False
-                    elif not isinstance(sender, str) or sender.lower() != decision.actor_pubkey:
-                        tx_receipt["logs"].append("Rule offer decision actor is not the sender")
-                        accepted_in_block = False
-                    else:
-                        ok, reason = offers.can_admit_decision(decision)
-                        accepted_body = (
-                            clause_body_v1(decision.rule_text) if ok and accept else None
-                        )
-                        rejection = (
-                            _clause_domain_rejection(accepted_body)
-                            if accepted_body is not None else None
-                        )
-                        if accepted_body is not None and not rejection:
-                            builds, build_error = sender_policy.clause_builds(
-                                accepted_body, pool="apply",
-                                timeout=getattr(_session, "request_budget", None),
-                            )
-                            if not builds:
-                                rejection = (build_error, "rule_not_applied")
-                        guard_blocked, guard_detail = False, ""
-                        if accepted_body is not None and not rejection:
-                            guard_blocked, guard_detail = sender_policy.rule_change_blocked(
-                                lambda who, idx: offers.accepted_clauses.get((who, idx)),
-                                decision.actor_pubkey,
-                                tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
-                                int(block_timestamp or 0),
-                                pool="apply",
-                                timeout=getattr(_session, "request_budget", None),
-                            )
-                        if not ok:
-                            tx_receipt["logs"].append(
-                                f"Offer decision ignored ({reason})"
-                            )
-                        elif rejection:
-                            domain_error, domain_reason = rejection
-                            accepted_in_block = False
-                            hard_reject = True
-                            execution_success = False
-                            tx_receipt["reason"] = domain_reason
-                            tx_receipt["logs"].append(f"Error: {domain_error}")
-                        elif guard_blocked:
-                            accepted_in_block = False
-                            hard_reject = True
-                            execution_success = False
-                            tx_receipt["reason"] = RULE_CHANGE_NEEDS_APPROVAL_REASON
-                            tx_receipt["logs"].append(
-                                f"Offer accept ignored (rule-change guard blocks: {guard_detail})"
-                            )
-                        else:
-                            target_stream = offers.submit_decision(decision)
-                            if target_stream is None:
-                                tx_receipt["logs"].append(
-                                    "Offer resolved: " + decision.offer_id_hex
-                                )
-                            else:
-                                if target_stream == tau_defs.USER_POLICY_STREAM_INDEX:
-                                    # A request snapshots its approvers but
-                                    # re-evaluates the CURRENT clause, so a
-                                    # changed clause would change what its
-                                    # recorded votes mean.
-                                    book = lifecycle_mgr.approval_requests
-                                    doomed = book.resolve_all_for_sender(
-                                        decision.actor_pubkey, STATUS_FAILED
-                                    )
-                                    if doomed:
-                                        tx_receipt["logs"].append(
-                                            "Policy change failed %d open approval "
-                                            "request(s)" % len(doomed)
-                                        )
-                                tx_receipt["logs"].append(
-                                    f"Offer accepted, o{target_stream} clause registered: "
-                                    + decision.offer_id_hex
-                                )
-
-            elif tx_type in RULE_CHANGE_TX_TYPES:
-                # Failures are SOFT no-ops with a receipt log, like approval
-                # requests: the tx is not included and pays nothing.
-                operations = {}
-                approvals = lifecycle_mgr.approval_requests
-                offers = lifecycle_mgr.rule_offers
-                height_now = int(block_height or 0)
-
-                if tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
-                    request, parse_error = parse_rule_change_request_checked(tx)
-                    problem = None
-                    if request is None:
-                        problem = (parse_error, "rule_change_request_invalid")
-                    elif not isinstance(sender, str) or sender.lower() != request.sender_pubkey:
-                        problem = ("sender is not the signer", "rule_change_request_invalid")
-                    elif request.approvers and not approval_slots_on:
-                        problem = (
-                            "approval slots are not active",
-                            "rule_change_request_invalid",
-                        )
-                    else:
-                        ok, reason = approvals.can_admit_rule_change(request, height_now)
-                        if not ok:
-                            problem = (reason, "rule_change_request_invalid")
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-                            rejection = _clause_domain_rejection(request.body)
-                            if rejection:
-                                problem = rejection
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
-                            rejection = _clause_domain_rejection(request.body, guard=True)
-                            if rejection:
-                                problem = rejection
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
-                            rejection = _clause_domain_rejection(
-                                clause_body_v1(request.rule_text))
-                            if rejection:
-                                problem = rejection
-                    if request is not None and problem is None:
-                        precondition = None
-                        if request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-                            if not offers.clause_for(
-                                    request.sender_pubkey, tau_defs.USER_POLICY_STREAM_INDEX):
-                                precondition = "there is no registered o5 policy to revoke"
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-                            if not offers.clause_for(
-                                    request.sender_pubkey, tau_defs.RULE_CHANGE_GUARD_INDEX):
-                                precondition = "there is no registered rule-change guard to revoke"
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
-                            offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
-                            if offer_entry is None:
-                                precondition = "the offer is not open"
-                            elif offer_entry.recipient_pubkey != request.sender_pubkey:
-                                precondition = "only the offer recipient may park its acceptance"
-                            elif offer_entry.expire_at_height <= height_now:
-                                precondition = "the offer expires at or before the next block"
-                            else:
-                                accepted, why = offers.can_admit_decision(RuleOfferDecision(
-                                    offer_id=bytes.fromhex(request.offer_id),
-                                    actor_pubkey=request.sender_pubkey,
-                                    accept=True, rule_text=request.rule_text))
-                                if not accepted:
-                                    precondition = why
-                        if precondition:
-                            problem = (precondition, "rule_change_request_invalid")
-                    if problem is not None:
-                        tx_receipt["logs"].append(f"Rule-change request ignored ({problem[0]})")
-                        tx_receipt["reason"] = problem[1]
-                        accepted_in_block = False
-                    elif approvals.submit_rule_change(request, height_now):
-                        parked_rule_change_id = request.request_id
-                        tx_receipt["logs"].append(
-                            "Rule-change request parked: " + request.request_id_hex
-                        )
-                        blocked, _detail = sender_policy.rule_change_blocked(
-                            lambda who, idx: offers.accepted_clauses.get((who, idx)),
-                            request.sender_pubkey, request.kind,
-                            int(block_timestamp or 0),
-                            pool="apply",
-                            timeout=getattr(_session, "request_budget", None),
-                        )
-                        if not blocked:
-                            approvals.mark_rule_change_ready(request.request_id)
-                            tx_receipt["logs"].append(
-                                "Rule-change request ready: " + request.request_id_hex
-                            )
-                    else:
-                        tx_receipt["logs"].append(
-                            "Duplicate rule-change request ignored: " + request.request_id_hex
-                        )
-                        tx_receipt["reason"] = "rule_change_request_invalid"
-                        accepted_in_block = False
-
-                else:  # TX_TYPE_RULE_CHANGE_CANCEL
-                    cancel = parse_rule_change_cancel(tx)
-                    if cancel is None:
-                        reason = "invalid rule-change cancel format"
-                    elif not isinstance(sender, str) or sender.lower() != cancel.sender_pubkey:
-                        reason = "sender is not the signer"
-                    else:
-                        ok, reason = approvals.can_cancel_rule_change(cancel, height_now)
-                        if ok:
-                            approvals.resolve_rule_change(cancel.request_id, STATUS_CANCELLED)
-                            tx_receipt["logs"].append(
-                                "Rule-change request cancelled: " + cancel.request_id_hex
-                            )
-                    if cancel is None or reason:
-                        tx_receipt["logs"].append(f"Rule-change cancel ignored ({reason})")
-                        tx_receipt["reason"] = "rule_change_cancel_invalid"
-                        accepted_in_block = False
-
-            elif tx_type in APPROVAL_TX_TYPES:
-                # Bounds and state disagreements are SOFT no-ops with a receipt
-                # log, matching the rule-offer branch: the block stays valid and
-                # the action simply is not recorded, so replay is deterministic
-                # regardless of tip state. Only a Tau failure hard-rejects.
-                approvals = lifecycle_mgr.approval_requests
-                offers_book = lifecycle_mgr.rule_offers
-
-                if not approval_slots_on:
-                    tx_receipt["logs"].append(
-                        "Approval transaction ignored: approval slots are not active"
-                    )
-                    accepted_in_block = False
-                else:
-                    if tx_type == TX_TYPE_APPROVAL_REQUEST:
-                        request = parse_approval_request(tx)
-                        if request is None:
-                            tx_receipt["logs"].append("Invalid approval request format")
-                            accepted_in_block = False
-                        elif not isinstance(sender, str) or sender.lower() != request.sender_pubkey:
-                            tx_receipt["logs"].append("Approval request sender is not the signer")
-                            accepted_in_block = False
-                        else:
-                            ok, reason = approvals.can_admit_request(request, int(block_height or 0))
-                            if not ok:
-                                tx_receipt["logs"].append(f"Approval request ignored ({reason})")
-                                accepted_in_block = False
-                            else:
-                                # Price it, and confirm the sender's own policy
-                                # really does gate this amount with no votes in.
-                                allows, parked_fee = _measure_parked_transfer(
-                                    request.sender_pubkey, request.recipient_pubkey,
-                                    request.amount, request.custom_inputs,
-                                    _approval_slot_values(),
-                                )
-                                if allows:
-                                    # Nothing to wait for: parking it would strand
-                                    # funds behind approvers the policy never asks
-                                    # for. Soft, so the block stays valid.
-                                    tx_receipt["logs"].append(
-                                        "Approval request ignored: the sender's policy "
-                                        "allows this transfer with no votes -- send it "
-                                        "as an ordinary transfer"
-                                    )
-                                    accepted_in_block = False
-                                elif approvals.submit_request(request):
-                                    # This is the ONLY charge for the parked
-                                    # transfer: releasing it later is free, so
-                                    # there is no second fee to drift against a
-                                    # fee rule that changed while it sat open.
-                                    # Which is exactly why the parking has to be
-                                    # withdrawn if this tx fails to pay it --
-                                    # see `parked_request_id` after settlement.
-                                    fee_components.append(parked_fee)
-                                    fee_already_measured = True
-                                    parked_request_id = request.request_id
-                                    tx_receipt["logs"].append(
-                                        "Approval request parked: " + request.request_id_hex
-                                    )
-                                else:
-                                    tx_receipt["logs"].append(
-                                        "Duplicate approval request ignored: "
-                                        + request.request_id_hex
-                                    )
-                                    accepted_in_block = False
-
-                    else:  # TX_TYPE_TRANSFER_VOTE
-                        vote = parse_transfer_vote(tx)
-                        if vote is None:
-                            tx_receipt["logs"].append("Invalid transfer vote format")
-                            accepted_in_block = False
-                        elif not isinstance(sender, str) or sender.lower() != vote.voter_pubkey:
-                            tx_receipt["logs"].append("Transfer vote voter is not the signer")
-                            accepted_in_block = False
-                        else:
-                            # Covers unknown, resolved, EXPIRED, not-a-declared-
-                            # approver and already-voted. The expiry check matters
-                            # here specifically: process_height_transitions runs
-                            # AFTER this loop, so the sweep cannot stop a vote
-                            # included at exactly the expiry height.
-                            ok, reason = approvals.can_admit_vote(vote, int(block_height or 0))
-                            if not ok:
-                                tx_receipt["logs"].append(f"Transfer vote ignored ({reason})")
-                                accepted_in_block = False
-                            elif vote.request_id in approvals.rule_change_requests:
-                                rc_entry = approvals.get_rule_change(vote.request_id)
-                                # Evaluated on the prospective slots and committed
-                                # after, so a failed evaluation records no vote.
-                                filled = approvals.prospective_rule_change_slots(
-                                    vote.request_id, vote
-                                )
-                                blocked = True
-                                if vote.approve and not rc_entry.ready:
-                                    blocked, _detail = sender_policy.rule_change_blocked(
-                                        lambda who, idx: offers_book.accepted_clauses.get(
-                                            (who, idx)),
-                                        rc_entry.sender_pubkey, rc_entry.kind,
-                                        int(block_timestamp or 0),
-                                        pool="apply",
-                                        timeout=getattr(_session, "request_budget", None),
-                                        voted=filled,
-                                    )
-                                approvals.commit_rule_change_vote(vote)
-                                tx_receipt["logs"].append(
-                                    "Rule-change vote recorded: %s %s"
-                                    % (vote.request_id_hex,
-                                       "approve" if vote.approve else "decline")
-                                )
-                                if not blocked and approvals.mark_rule_change_ready(
-                                        vote.request_id):
-                                    tx_receipt["logs"].append(
-                                        "Rule-change request ready: " + vote.request_id_hex
-                                    )
-                            else:
-                                entry = approvals.get_request(vote.request_id)
-                                # PROSPECTIVE first, commit after: a failed
-                                # measurement leaves no recorded vote.
-                                # The manager returns raw pubkeys (the right
-                                # domain value); _approval_slot_values formats
-                                # them for the wire as `{ #x.. }:bv[384]`, which
-                                # is the shape tau_shrink interns. Feeding the
-                                # raw map straight through overflowed the
-                                # interned bv[8] slot stream and wedged block
-                                # production.
-                                prospective_raw = approvals.prospective_slot_values(
-                                    vote.request_id, vote
-                                )
-                                prospective = _approval_slot_values(prospective_raw)
-                                allows, _released_fee = _measure_parked_transfer(
-                                    entry.sender_pubkey, entry.recipient_pubkey,
-                                    entry.amount, entry.custom_inputs, prospective,
-                                )
-                                approvals.commit_vote(vote)
-                                tx_receipt["logs"].append(
-                                    "Transfer vote recorded: %s %s"
-                                    % (vote.request_id_hex,
-                                       "approve" if vote.approve else "decline")
-                                )
-
-                                if allows:
-                                    # Release it through the SAME closure an
-                                    # ordinary transfer uses, so o5, the balance
-                                    # check and the staged-write discipline are
-                                    # one implementation. No fee is charged: the
-                                    # request already paid, and `charge_fee` is
-                                    # False for a vote so nothing is settled.
-                                    # No sequence increment for the request's
-                                    # sender either -- the request consumed one.
-                                    guard = (accepted_in_block, hard_reject, execution_success)
-                                    released = _execute_fee_era_transfer(
-                                        entry.sender_pubkey, entry.recipient_pubkey,
-                                        entry.amount,
-                                        slot_values=prospective,
-                                        overrides=entry.custom_inputs,
-                                    )
-                                    if released:
-                                        approvals.resolve(vote.request_id, STATUS_EXECUTED)
-                                        # Stamp the REQUEST SENDER's transfer
-                                        # history, not the voter's. The generic
-                                        # site below keys off `sender` (this tx's
-                                        # signer, i.e. the approver) and
-                                        # transfers_op_data (None for a vote), so
-                                        # it would skip a released transfer
-                                        # entirely -- leaving it invisible to
-                                        # cooldown policies and to the
-                                        # consensus-bound history state.
-                                        if target_last_transfer_ts is not None:
-                                            target_last_transfer_ts[entry.sender_pubkey] = int(
-                                                block_timestamp or 0
-                                            )
-                                        tx_receipt["logs"].append(
-                                            "Parked transfer executed: " + vote.request_id_hex
-                                        )
-                                    else:
-                                        # The closure hard-rejects on its own
-                                        # failure paths, which is right for an
-                                        # ordinary transfer but wrong here: the
-                                        # VOTE was valid and should stand, and the
-                                        # request simply cannot be honoured (the
-                                        # sender spent the money elsewhere, or
-                                        # their policy still blocks). Restore the
-                                        # verdict flags and record it terminally.
-                                        accepted_in_block, hard_reject, execution_success = guard
-                                        staged_writes.clear()
-                                        approvals.resolve(vote.request_id, STATUS_FAILED)
-                                        tx_receipt["reason"] = "parked_transfer_failed"
-                                        tx_receipt["logs"].append(
-                                            "Parked transfer could not be executed; "
-                                            "request marked failed: " + vote.request_id_hex
-                                        )
-                                elif entry.all_answered():
-                                    # Everyone the sender named has answered and
-                                    # the policy still blocks, so it never will.
-                                    approvals.resolve(vote.request_id, STATUS_FAILED)
-                                    tx_receipt["logs"].append(
-                                        "All declared approvers answered and the policy "
-                                        "still blocks; request marked failed: "
-                                        + vote.request_id_hex
-                                    )
-
-            elif tx_type in RETRACTABLE_TX_TYPES:
-                # Nothing here reads nested `payload` or `operations`: only root
-                # fields are signed, so anything else is unsigned data.
-                operations = {}
-                if accepted_in_block and not hard_reject:
-                    if tx_type == TX_TYPE_RETRACTABLE_TRANSFER:
-                        try:
-                            park = parse_retractable_transfer(tx)
-                        except RetractableShapeError as exc:
-                            park = None
-                            reason = f"invalid retractable transfer ({exc})"
-                        else:
-                            if not isinstance(sender, str) or sender != park.sender_pubkey:
-                                reason = "sender is not the signer"
-                            elif target_balances is None:
-                                reason = "no balance overlay to escrow from"
-                            else:
-                                _, reason = lifecycle_mgr.retractable_transfers.can_admit_park(
-                                    park, int(block_height or 0), int(block_timestamp or 0)
-                                )
-                        if park is None or reason:
-                            tx_receipt["logs"].append(f"Retractable transfer ignored: {reason}")
-                            tx_receipt["reason"] = "retractable_not_parked"
-                            accepted_in_block = False
-                        else:
-                            escrowed = _execute_fee_era_transfer(
-                                park.sender_pubkey, park.recipient_pubkey, park.amount,
-                                slot_values=_approval_slot_values(),
-                                overrides={},
-                                escrow=True,
-                            )
-                            fee_already_measured = True
-                            if escrowed and accepted_in_block and not hard_reject:
-                                pending_retractable_park = park
-                                tx_receipt["logs"].append(
-                                    "Retractable transfer parked: " + park.retractable_id.hex()
-                                )
-                    else:  # TX_TYPE_RETRACT_TRANSFER
-                        try:
-                            request = parse_retract_transfer(tx)
-                        except RetractableShapeError as exc:
-                            request = None
-                            reason = f"invalid retract ({exc})"
-                        else:
-                            if not isinstance(sender, str) or sender != request.sender_pubkey:
-                                reason = "sender is not the signer"
-                            elif target_balances is None:
-                                reason = "no balance overlay to refund into"
-                            else:
-                                _, reason = lifecycle_mgr.retractable_transfers.can_admit_retract(
-                                    request.retractable_id, request.sender_pubkey,
-                                    int(block_height or 0), int(block_timestamp or 0),
-                                )
-                        if request is None or reason:
-                            tx_receipt["logs"].append(f"Retract ignored: {reason}")
-                            tx_receipt["reason"] = "retract_not_applied"
-                            accepted_in_block = False
-                        else:
-                            entry = lifecycle_mgr.retractable_transfers.get(request.retractable_id)
-                            staged_writes[sender] = _read_bal(sender) + entry.amount
-                            pending_retract_id = request.retractable_id
-                            tx_receipt["logs"].append(
-                                "Retractable transfer retracted: " + request.retractable_id.hex()
-                            )
-
-            elif tx_type == 'consensus_rule_vote':
-                vote = parse_consensus_rule_vote(tx)
-                if vote and sender:
-                    if lifecycle_mgr.can_admit_vote(vote, sender, is_mempool=False):
-                        if lifecycle_mgr.submit_vote(vote, sender):
-                            tx_receipt["logs"].append(f"Vote accepted for update {vote.update_id.hex()}")
-                        else:
-                            tx_receipt["logs"].append("Vote ignored (valid no-op)")
-                    else:
-                        tx_receipt["logs"].append("Vote rejected by strict admission")
-                        accepted_in_block = False
-                        hard_reject = True
-                        execution_success = False
-                else:
-                    tx_receipt["logs"].append("Invalid vote format")
-                    accepted_in_block = False
-            else:
-                # user_tx
-                if isinstance(operations, dict):
-                    rule_op_data = operations.get("0")
-                    transfers_op_data = operations.get("1")
-                else:
-                    reserved_error = "Missing or invalid 'operations' in user_tx."
-                    operations = {}
-
-            for k, v in operations.items():
-                if k.isdigit():
-                    if not is_plain_index(k):
-                        reserved_error = (
-                            f"Invalid operation target {k[:12]!r}: a stream index "
-                            "is a plain decimal of at most 10 digits."
-                        )
-                        break
-                    idx = int(k)
-                    if idx in (0, 1):
-                        continue
-                    # i12 is the sender pubkey the node sets below; a custom
-                    # operations["12"] would override it in the merge at
-                    # tau_input_stream_values[12] and spoof the sender-scoped
-                    # o5/o8 policy stream. i14/i15 are consensus stake/mode
-                    # inputs fed at consensus evaluation; a user tx typing them
-                    # at another bv width poisons process-global stream typing.
-                    # i13 joins them only under tau_validator_set, the one mode
-                    # that feeds it — derived from the SAME helper admission and
-                    # sendtx use, since a disagreement here is a consensus split.
-                    # Reject them here (not in RESERVED_STREAMS, a
-                    # consensus-shared constant) so apply agrees with the
-                    # sendtx/admission gate. Consensus change.
-                    if idx in tau_defs.RESERVED_STREAMS or idx in tau_defs.reserved_operation_keys(
-                            getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
-                            approval_slots_active=approval_slots_on):
-                         reserved_error = f"Operation key '{k}' matches reserved stream {idx}."
-                         reserved_reason = "reserved_operation_key"
-                         break
-                    
-                    # Normalize value
-                    normalized_val = []
-                    valid_type = True
-                    if isinstance(v, (str, int)):
-                        normalized_val.append(str(v))
-                    elif isinstance(v, (list, tuple)):
-                        for item in v:
-                            if isinstance(item, (str, int)):
-                                normalized_val.append(str(item))
-                            else:
-                                valid_type = False
-                                break
-                    else:
-                        valid_type = False
-                    
-                    if not valid_type:
-                        reserved_error = f"Invalid value type for stream {idx}."
-                        break
-                    
-                    custom_tau_inputs[idx] = normalized_val
-
-            # W7: the rule path writes canonical application-rules state (and the
-            # hashed tau bytes) as soon as the engine accepts the text, while fee
-            # settlement downstream can still reject the whole transaction. A
-            # rejected transaction then kept its rule -- probe: receipt
-            # fee_limit_exceeded, fee_charged 0, transaction rejected, snapshot
-            # still carrying the new rule. Stage the canonical effect the way
-            # balance writes are already staged, and roll it back with them if the
-            # verdict goes the other way. Bound for EVERY transaction, not just the
-            # ones that reach the rule path.
-            _rule_prior_rules_state = None
-            _rule_prior_tau_bytes = current_tau_bytes
-            _rule_touched_canonical = False
-            _shared_rule_nodes = None
+            # One catch for the transaction: an error that no step below handles
+            # rejects only this transaction, through the rejection tail.
             try:
-                if hasattr(chain_state, "get_application_rules_state"):
-                    _rule_prior_rules_state = _rules_state()
-            except Exception as e:
-                if _stops_apply(e, "rules read before the transaction", tx_id):
-                    raise
-                _rule_prior_rules_state = None
-
-            if reserved_error:
-                logger.error("Transaction invalid: %s", reserved_error)
-                accepted_in_block = False
-                hard_reject = True
-                execution_success = False
-                if reserved_reason:
-                    tx_receipt["reason"] = reserved_reason
-                tx_receipt["logs"].append(f"Error: {reserved_error}")
-            else:
-                # --- Step 1: Rule Execution ---
-                # W7: the routed-clause path MUTATES -- it resolves the sender's
-                # open approval requests and replaces or removes their registered
-                # clause -- so it must not run for a transaction an earlier check
-                # already rejected. It used to be guarded only by `reserved_error`,
-                # so a transaction with (say) a stale sequence number still had its
-                # policy replaced and its pending approvals cancelled before the
-                # verdict was applied.
-                _verdict_still_open = (
-                    execution_success and accepted_in_block and not hard_reject
-                )
-                if rule_op_data is not None:
-                     if isinstance(rule_op_data, str) and rule_op_data.strip() \
-                             and _verdict_still_open \
-                             and _apply_o5_clause_routing(rule_op_data.strip()):
-                        # Registered in the clause registry, not accumulated.
-                        pass
-                     elif isinstance(rule_op_data, str) and rule_op_data.strip():
-                        rule_text = rule_op_data.strip()
-                        # Lazy: consensus.admission imports chain_state, which imports this module.
-                        from consensus.admission import (
-                            counts_toward_shared_budget,
-                            screen_shared_rule_budget,
-                            screen_user_rule_text,
-                            shared_rule_shape,
-                        )
-                        rejection = screen_user_rule_text(
-                            rule_text,
-                            getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
-                            approval_slots_on,
-                            sender,
-                        )
-                        if rejection and not hard_reject:
-                            accepted_in_block = False
-                            hard_reject = True
-                            execution_success = False
-                            tx_receipt["reason"] = rejection.reason
-                            tx_receipt["logs"].append(f"Error: {rejection.error}")
-                        if (execution_success and accepted_in_block and not hard_reject
-                                and counts_toward_shared_budget(rule_text)):
-                            _shape = shared_rule_shape(rule_text)
-                            budget_rejection = _shape and screen_shared_rule_budget(
-                                _shape,
-                                lifecycle_mgr.shared_rule_limits,
-                                lifecycle_mgr.shared_rule_count,
-                                lifecycle_mgr.shared_rule_nodes,
-                            )
-                            if budget_rejection:
-                                accepted_in_block = False
-                                hard_reject = True
-                                execution_success = False
-                                tx_receipt["reason"] = budget_rejection.reason
-                                tx_receipt["logs"].append(f"Error: {budget_rejection.error}")
-                                logger.error(
-                                    "Transaction invalid: %s", budget_rejection.error
-                                )
-                            elif _shape is not None:
-                                _shared_rule_nodes = _shape.nodes
-                        if execution_success and accepted_in_block and not hard_reject:
-                          try:
-                            # The rule goes through the evaluator SESSION rather
-                            # than straight to the manager: the same code has to be
-                            # able to drive a disposable worker, and the engine
-                            # offers no rollback, so which evaluator runs a rule
-                            # cannot be a module-level fact. Dispatch is unchanged.
-                            if not _session.ready(timeout=5):
-                                if not replay_mode:
-                                    raise FeeRuleError(
-                                        f"Tau unavailable during rule execution (tx {tx_id})"
-                                    )
-                                logger.error("Tau process not ready for rule execution")
-                                execution_success = False
-                                tx_receipt["logs"].append("Tau not ready")
-                            else:
-                                output = _session.apply_rule(rule_text, target=0)
-
-                                tx_receipt["logs"].append(f"Tau(rule) o0: {output}")
-
-                                # W6: prefer what the engine actually reported
-                                # over parsing the formatted output. A receipt
-                                # separates a genuine no-op from a rule that was
-                                # never routed -- an unsatisfiable rule is
-                                # evaluated into the no-revision branch, which the
-                                # string heuristic reads as success.
-                                receipt = _session.last_receipt()
-                                if receipt is not None:
-                                    tau_failed = not receipt.get("accepted", False)
-                                    tx_receipt["logs"].append(
-                                        f"Tau(rule) outcome: {receipt.get('outcome')}"
-                                    )
-                                else:
-                                    tau_failed = (
-                                        isinstance(output, str)
-                                        and "error" in output.lower()
-                                        and "x1001" not in output.lower()
-                                    )
-                                if tau_failed:
-                                    logger.warning("Tau rejected rule: %s", output)
-                                    execution_success = False
-                                    tx_receipt["logs"].append(
-                                        f"Error: Tau rejected rule output: {output}"
-                                    )
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
-                                        tx_receipt["reason"] = "rule_rejected"
-                                elif _session.is_speculative:
-                                    # Persistence-as-proof does not survive this
-                                    # architecture: a speculative session commits
-                                    # nothing, so asking whether the rules handler
-                                    # persisted the text can only ever answer "no".
-                                    # The receipt is the evidence of engine
-                                    # acceptance; the canonical delta is STAGED
-                                    # here and merged only if the transaction
-                                    # survives every later stage.
-                                    staged = _rules_state()
-                                    # the unit exactly as the rules handler
-                                    # appends it (save_effective_tau_spec), so
-                                    # the accumulation has one canonical form
-                                    unit = (chain_state._preprocess_tau_spec_text(rule_text)
-                                            or rule_text).strip()
-                                    units = [u for u in staged.split("\n") if u.strip()]
-                                    if unit not in units:
-                                        units.append(unit)
-                                    _set_rules_state("\n".join(units))
-                                    current_tau_bytes = "\n".join(units).encode("utf-8")
-                                    _rule_touched_canonical = True
-                                    tx_receipt["logs"].append("Rule applied (staged)")
-                                elif not _application_rule_landed(rule_text):
-                                    # Live apply: the handler did not persist, so
-                                    # this is a no-op that must not sit in the
-                                    # block or charge a fee. Replay: TAU_FORCE_TEST
-                                    # and historical blocks do not re-run the
-                                    # handler; application-rules state is restored
-                                    # from the snapshot, so dropping the tx would
-                                    # diverge reconstruction.
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
-                                        execution_success = False
-                                        tx_receipt["reason"] = "rule_not_applied"
-                                        tx_receipt["logs"].append(
-                                            "Error: rule did not persist to application-rules state"
-                                        )
-                                    else:
-                                        tx_receipt["logs"].append("Rule applied")
-                                else:
-                                    rules_text = None
-                                    try:
-                                        val = _rules_state()
-                                        if isinstance(val, str):
-                                            rules_text = val
-                                    except Exception as e:
-                                        if _stops_apply(e, "rules read after the rule", tx_id):
-                                            raise
-
-                                    if rules_text is not None:
-                                        current_tau_bytes = rules_text.encode("utf-8")
-                                    else:
-                                        current_tau_bytes += rule_op_data.encode("utf-8")
-                                    _rule_touched_canonical = True
-                                    tx_receipt["logs"].append("Rule applied")
-
-                          except FeeRuleError:
-                            raise
-                          except TauSpecRejected as e:
-                            # W9: the engine refused the AUTHOR's text. Measured to
-                            # be a clean no-op (no revision, no type established,
-                            # interpreter still usable), so it is a deterministic
-                            # per-transaction verdict every node reaches -- and it
-                            # is NOT a node crash. Hard-rejects in replay too,
-                            # because the verdict is a function of the text alone.
-                            logger.warning("Tau rejected the submitted rule: %s", e)
-                            execution_success = False
-                            tx_receipt["logs"].append(f"Error: rule rejected by Tau: {e}")
-                            accepted_in_block = False
-                            hard_reject = True
-                            tx_receipt["reason"] = "rule_rejected"
-                          except Exception as e:
-                            # ShrinkTypeConflict and TauSpecIntegrationError
-                            # pass too: the node failed, not the rule.
-                            if _stops_apply(e, "rule step", tx_id):
-                                raise
-                            logger.error("Error applying rule: %s", e)
-                            execution_success = False
-                            tx_receipt["logs"].append(f"Error: {e}")
-                            # Live apply: a rule that did not land must not sit
-                            # in the block and pay a fee. Replay keeps the
-                            # historical inclusion (only a deterministic Tau
-                            # rule refusal still hard-rejects).
-                            if not replay_mode or isinstance(e, TauSpecRejected):
-                                accepted_in_block = False
-                                hard_reject = True
-                                tx_receipt["reason"] = "rule_not_applied"
-
-                # --- Step 2 & 3: Unified Custom Inputs & Transfers ---
-                if execution_success and transfers_op_data is not None:
-                    if isinstance(transfers_op_data, list) and charge_fee:
-                        # Fee-era path: o1+o8+o9 in one roundtrip per
-                        # transfer, tx-atomic balance staging (writes commit
-                        # only if the whole tx is accepted — a mid-tx
-                        # failure must not pollute the overlay/state hash).
-                        for transfer in transfers_op_data:
-                            if not (isinstance(transfer, (list, tuple)) and len(transfer) == 3):
-                                continue
-                            from_addr, to_addr, amount_val = transfer
-                            if not _execute_fee_era_transfer(
-                                from_addr, to_addr, amount_val,
-                                slot_values=_approval_slot_values(),
-                            ):
-                                break
-                    elif isinstance(transfers_op_data, list):
-                        for transfer in transfers_op_data:
-                            if isinstance(transfer, (list, tuple)) and len(transfer) == 3:
-                                from_addr, to_addr, amount_val = transfer
-                                try:
-                                    amount = int(amount_val)
-                                    
-                                    # Simulate miner unified execution parity
-                                    # We don't need 'remaining' balance or 'IDs' accurately in replay
-                                    # because the transaction was already accepted. But to ensure
-                                    # perfect semantic parity as requested, we construct the input map.
-                                    # Replay strictly mirrors mining execution logic without actually 
-                                    # failing if Tau fails it (as block was already valid), but we run it
-                                    # to ensure identical side-effects (if any) and identical log output.
-                                    
-                                    tau_input_stream_values = {
-                                        1: str(amount),
-                                        # Same parent-snapshot i2 as the fee-era
-                                        # path above: this is the replay path for
-                                        # pre-fee-era blocks, and a different value
-                                        # here would diverge replay from mining.
-                                        2: _parent_bal(from_addr),
-                                        **({16: _since_last_transfer(from_addr)} if cooldown_active else {}),
-                                        # Real from/to pubkeys for eval/width parity
-                                        # with the fee-era path.
-                                        3: "{ #x" + str(from_addr) + " }:bv[384]",
-                                        4: "{ #x" + str(to_addr) + " }:bv[384]",
-                                    }
-                                    # i12: full 384-bit sender pubkey (bv[384]),
-                                    # mirrors the submit path so any rule that
-                                    # references i12[t] replays deterministically.
-                                    tau_input_stream_values[12] = "{ #x" + str(from_addr) + " }:bv[384]"
-                                    # NOTE: o5 user policy is consensus-enforced in the
-                                    # fee-era loop above (the live path when fees are on,
-                                    # which is the release config). This feeless legacy
-                                    # path mutates balances non-atomically and is not the
-                                    # consensus-determining path, so it does not enforce o5.
-                                    for k, v in custom_tau_inputs.items():
-                                        tau_input_stream_values[k] = v
-                                    tau_input_stream_values[5] = str(block_timestamp)
-
-                                    if _session.ready(timeout=0):
-                                        tau_output_transfer = _session.evaluate(
-                                            tau_input_stream_values, target=1,
-                                            apply_rules_update=False,
-                                        )
-                                        tx_receipt["logs"].append(f"Tau(transfer) o1: {tau_output_transfer}")
-                                    
-                                    if target_balances is not None:
-                                        # Use isolated balance tracking
-                                        current_from = _balance_of(from_addr)
-
-                                        if current_from < amount:
-                                            logger.error("Insufficient funds for %s to send %s. Has: %s.", from_addr[:10], amount, current_from)
-                                            if not replay_mode:
-                                                accepted_in_block = False
-                                                hard_reject = True
-                                            execution_success = False
-                                            tx_receipt["logs"].append("Transfer balance state failed (insufficient)")
-                                            break
-                                            
-                                        current_to = _balance_of(to_addr)
-                                        target_balances[from_addr] = current_from - amount
-                                        target_balances[to_addr] = current_to + amount
-                                    else:
-                                        if not chain_state.update_balances_after_transfer(from_addr, to_addr, amount):
-                                            if not replay_mode:
-                                                accepted_in_block = False
-                                                hard_reject = True
-                                            execution_success = False
-                                            tx_receipt["logs"].append("Transfer balance state failed")
-                                            break
-                                except Exception as e:
-                                    if _stops_apply(e, "transfer step", tx_id):
-                                        raise
-                                    logger.error("Error applying transfer: %s", e)
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
-                                    execution_success = False
-                                    break
-                        # Loop finishes, check if we broke out
-                    else:
-                        # logical error in tx format (should be caught by verify usually)
-                        pass
-                
-                # --- Step 4: Unified Custom Execution (if no transfers were present) ---
-                if execution_success and not transfers_op_data and (custom_tau_inputs or rule_op_data is not None):
-                    try:
-                         unified_inputs = {}
-                         for k, v in custom_tau_inputs.items():
-                             unified_inputs[k] = v
-                         unified_inputs[5] = str(block_timestamp)
-                         
-                         if _session.ready(timeout=0):
-                             res_eval = _session.evaluate(
-                                 unified_inputs, target=0,
-                                 apply_rules_update=False,
-                             )
-                             tx_receipt["logs"].append(f"Tau(custom_unified) o0: {res_eval}")
-                             if "error" in res_eval.lower():
-                                 tx_receipt["logs"].append(f"Custom logic error: {res_eval}")
-                                 execution_success = False
-                    except Exception as e:
-                         if _stops_apply(e, "custom-input step", tx_id):
-                             raise
-                         logger.error("Error applying unified custom log: %s", e)
-                         execution_success = False
-                         tx_receipt["logs"].append(f"Error (unified custom): {e}")
-
-            # --- Step 5: Fee settlement (charged only on inclusion) ---
-            # A transfer-less user_tx is charged via one dedicated fee-query
-            # step with the canonical mocked transfer inputs so governance
-            # fees apply uniformly to all user transactions.
-            if (charge_fee and accepted_in_block and not hard_reject
-                    and not transfers_op_data and not fee_already_measured):
-                try:
-                    fee_query_inputs = {
-                        1: "0", 2: _parent_bal(sender), 3: "0", 4: "0",
-                        **({16: _since_last_transfer(sender)} if cooldown_active else {}),
-                        # NOTE: key order here (5 before 12) intentionally
-                        # matches commands/sendtx.py's transfer-less fee query,
-                        # since insertion order is what the shrink layer sees.
-                        5: str(block_timestamp),
-                        12: "{ #x" + str(sender) + " }:bv[384]",
-                    }
-                    for k, v in custom_tau_inputs.items():
-                        fee_query_inputs[k] = v
-                    if not _session.ready(timeout=5):
-                        if replay_mode:
-                            logger.warning(
-                                "Replay without Tau: fee-query step assumed 0 for tx %s.", tx_id
-                            )
-                        else:
-                            raise FeeRuleError(
-                                f"Tau unavailable during fee-query step (tx {tx_id})"
-                            )
-                    else:
-                        with tau_manager.tau_comm_lock:
-                            fee_outputs = _session.evaluate(
-                                fee_query_inputs, multi=True,
-                                apply_rules_update=False,
-                            )
-                        fee_components.append(
-                            fees.parse_consensus_fee(
-                                fee_outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
-                                context=f"tx {tx_id} fee-query",
-                            ) + fees.parse_custom_fee(
-                                fee_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
-                                context=f"tx {tx_id} fee-query",
-                            )
-                        )
-                except FeeRuleError:
-                    raise
-                except Exception as e:
-                    if _stops_apply(e, "fee-query step", tx_id):
-                        raise
-                    logger.error("Error during fee-query step for tx %s: %s", tx_id, e)
+                # Expiration recheck against the deterministic block timestamp
+                # (admission checks wall clock; this is the consensus-side gate).
+                expiration_time = tx.get('expiration_time')
+                if block_timestamp and isinstance(expiration_time, int) and block_timestamp > expiration_time:
                     if not replay_mode:
                         accepted_in_block = False
                         hard_reject = True
                     execution_success = False
-                    tx_receipt["logs"].append(f"Error (fee query): {e}")
+                    tx_receipt["logs"].append("Transaction expired at block timestamp")
 
-            if charge_fee and accepted_in_block and not hard_reject:
-                total_fee = sum(fee_components)
-                if total_fee == 0:
-                    pass  # fee model inactive (no o9/o8): zero writes, legacy-identical
-                elif total_fee > fee_limit_int:
-                    if replay_mode:
-                        logger.error(
-                            "Replay: tx %s total fee %s exceeds fee_limit %s; fee skipped.",
-                            tx_id, total_fee, fee_limit_int,
-                        )
-                        tx_receipt["logs"].append("Replay: fee exceeds fee_limit; fee skipped")
+                # The same question asked of the height, which the proposer cannot
+                # choose: `block_timestamp` above is picked by whoever builds the
+                # block, within the clock tolerance, so the timestamp gate alone
+                # lets a proposer hold a transaction past its deadline or bury a
+                # live one. Absent means a transaction written before heights
+                # existed: those still replay, and admission is what refuses a new
+                # one without it.
+                expire_at_height = tx.get('expire_at_height')
+                if (block_height is not None and isinstance(expire_at_height, int)
+                        and not isinstance(expire_at_height, bool)
+                        and int(block_height) >= expire_at_height):
+                    if not replay_mode:
+                        accepted_in_block = False
+                        hard_reject = True
+                    execution_success = False
+                    tx_receipt["logs"].append(
+                        f"Transaction expired at height {expire_at_height} "
+                        f"(block {block_height})"
+                    )
+
+                # Sequence number handling: only increment if the tx is included/accepted.
+                sequence_number = tx.get('sequence_number')
+                if sequence_number is not None and isinstance(sender, str) and sender:
+                    if target_sequences is not None:
+                        current_seq = target_sequences.get(sender, 0)
                     else:
+                        current_seq = _sequence_of(sender)
+
+                    if sequence_number == current_seq:
+                        should_increment_seq = True
+                    else:
+                        logger.warning(
+                            "Sequence mismatch for %s: expected %s, got %s",
+                            sender,
+                            current_seq,
+                            sequence_number,
+                        )
                         accepted_in_block = False
                         hard_reject = True
                         execution_success = False
-                        tx_receipt["reason"] = "fee_limit_exceeded"
                         tx_receipt["logs"].append(
-                            f"Fee {total_fee} exceeds fee_limit {fee_limit_int}"
+                            f"Invalid sequence number: expected {current_seq}, got {sequence_number}"
                         )
-                else:
-                    # _read_bal gives a new sender its pending grant, as
-                    # admission's get_balance does, so a rule-only tx from a new
-                    # account pays its fee from the grant.
-                    sender_bal = _read_bal(sender) if sender else 0
-                    if sender is None or sender_bal < total_fee:
+
+                # Every branch and every account-scoped policy below trusts sender_pubkey.
+                # Replay rejects too: the state hash binds the tx as rejected.
+                precheck_rejected = False
+                if not hard_reject:
+                    sig_ok, sig_reason = verify_tx_signature(tx)
+                    if not sig_ok:
+                        logger.error("Tx %s signature rejected at apply: %s", tx_id, sig_reason)
+                        accepted_in_block = False
+                        hard_reject = True
+                        execution_success = False
+                        precheck_rejected = True
+                        operations = {}
+                        tx_receipt["reason"] = "invalid_signature"
+                        tx_receipt["logs"].append(f"Transaction signature invalid: {sig_reason}")
+
+                # The admission checks of transfers and recipient keys, again: a
+                # proposer can put a transaction into a block that never passed admission.
+                if not hard_reject:
+                    tx_error = apply_tx_error(tx)
+                    if tx_error is not None:
+                        logger.error("Tx %s rejected at apply: %s", tx_id, tx_error[1])
+                        accepted_in_block = False
+                        hard_reject = True
+                        execution_success = False
+                        precheck_rejected = True
+                        operations = {}
+                        tx_receipt["reason"], detail = tx_error
+                        tx_receipt["logs"].append(f"Error: {detail}")
+
+                if not hard_reject:
+                    surrogate_error = lone_surrogate_error(tx)
+                    if surrogate_error is not None:
+                        logger.error("Tx %s rejected at apply: %s", tx_id, surrogate_error)
+                        accepted_in_block = False
+                        hard_reject = True
+                        execution_success = False
+                        precheck_rejected = True
+                        operations = {}
+                        tx_receipt["logs"].append(f"Error: Invalid transaction text: {surrogate_error}")
+
+                # Process operations
+                # Parse operations first to establish deterministic order:
+                # 1. Rule update (key "0")
+                # 2. Custom inputs (keys >= 5)
+                # 3. Transfers (key "1") - applied last to state, though input validation happened upstream
+
+                tx_type = known_tx_type(tx)
+
+                # --- Fee preamble ---
+                # Governance txs are exempt by design so validators never need
+                # funds to govern. The rule-sharing types are NOT exempt: they are
+                # user-initiated and expensive, and exempting them would make rule
+                # spam free. They carry no transfers, so the transfer-less
+                # fee-query step below covers them.
+                charge_fee = (
+                    fees_enabled and tx_type in FEE_BEARING_TX_TYPES
+                    and not precheck_rejected
+                )
+                fee_limit_int: Optional[int] = None
+                fee_components: List[int] = []
+                # An approval_request prices itself with the REAL transfer inputs, so
+                # the generic transfer-less fee-query step (which feeds the canonical
+                # mocked i1=i2=i3=i4=0) must not run for it as well and charge twice.
+                fee_already_measured = False
+
+                if charge_fee:
+                    # Absent field -> cap 0: legacy/feeless txs stay valid while
+                    # the fee model is inactive (total fee 0) and are rejected
+                    # by the cap check once it is active. Only a PRESENT but
+                    # malformed value is structurally invalid.
+                    raw_fee_limit = tx.get('fee_limit')
+                    fee_limit_int = 0 if raw_fee_limit is None else fees.parse_fee_limit(raw_fee_limit)
+                    if fee_limit_int is None:
                         if replay_mode:
+                            # Stored blocks are canonical; never re-litigate.
                             logger.error(
-                                "Replay: tx %s sender cannot cover fee %s (has %s); fee skipped.",
-                                tx_id, total_fee, sender_bal,
+                                "Replay: tx %s has malformed fee_limit %r; fee skipped.",
+                                tx_id, tx.get('fee_limit'),
                             )
-                            tx_receipt["logs"].append("Replay: insufficient balance for fee; fee skipped")
+                            tx_receipt["logs"].append("Replay: malformed fee_limit; fee skipped")
+                            charge_fee = False
                         else:
                             accepted_in_block = False
                             hard_reject = True
                             execution_success = False
-                            tx_receipt["reason"] = "insufficient_funds_for_fee"
+                            tx_receipt["reason"] = "invalid_fee_limit"
                             tx_receipt["logs"].append(
-                                f"Insufficient balance for fee: need {total_fee}, have {sender_bal}"
+                                f"Invalid fee_limit: {tx.get('fee_limit')!r}"
                             )
-                    else:
-                        # Governance may route the levy to a named account
-                        # instead of the proposer (issue #25). Absent a patch
-                        # this resolves to "" and the proposer is credited, which
-                        # is the behaviour that shipped.
-                        beneficiary = fee_beneficiary or proposer_pubkey
-                        # Aliasing-safe ordering: deduct the sender first,
-                        # then credit the beneficiary THROUGH the staged view —
-                        # sender == beneficiary nets to zero because the credit
-                        # reads the already-deducted value. That now covers three
-                        # cases, not two: sender == proposer, sender ==
-                        # beneficiary, and beneficiary == proposer.
-                        staged_writes[sender] = sender_bal - total_fee
-                        staged_writes[beneficiary] = _read_bal(beneficiary) + total_fee
-                        tx_receipt["fee_charged"] = total_fee
-                        tx_receipt["logs"].append(
-                            f"Fee charged: {total_fee} -> "
-                            f"{'beneficiary' if fee_beneficiary else 'proposer'} "
-                            f"{str(beneficiary)[:10]}..."
+
+                rule_op_data = None
+                custom_tau_inputs: dict[int, list[str]] = {}
+                reserved_error = None
+                reserved_reason = None
+
+                from consensus.governance import parse_consensus_rule_update, parse_consensus_rule_vote
+
+                if tx_type in _LIFECYCLE_TX_TYPES and accepted_in_block and not hard_reject:
+                    _lifecycle_for_write()
+                if tx_type in _LIFECYCLE_TX_TYPES and not (accepted_in_block and not hard_reject):
+                    # Already rejected: the lifecycle branches below must not run.
+                    tx_receipt["logs"].append(
+                        "Lifecycle action skipped: transaction already rejected"
+                    )
+                elif tx_type == 'consensus_rule_update':
+                    update = parse_consensus_rule_update(tx)
+                    if update:
+                        # Consensus-enforced activation delay. Mirrors the mempool
+                        # admission floor (admission.validate_consensus_rule_update_payload)
+                        # so a crafted block — which never passed admission — cannot
+                        # submit a governance update that activates before the
+                        # validator set has had time to react; in the limit, reaching
+                        # quorum and activating in the same block. The reference
+                        # height is the inclusion height, so the floor is identical
+                        # on every node applying this block. Breach is a soft no-op
+                        # (block stays valid, update is simply not recorded), matching
+                        # forged-vote / unknown-update handling and keeping replay
+                        # deterministic.
+                        min_activation = (
+                            block_height + len(lifecycle_mgr.active_validators)
+                            if block_height is not None else None
+                        )
+                        # Lazy: consensus.admission imports chain_state, which imports this module.
+                        from consensus.admission import (
+                            _check_host_contract_patch,
+                            revision_fragment_error,
+                            revision_policy_width_error,
                         )
 
+                        fragment_error = revision_fragment_error(update.rule_revisions)
+                        width_error = revision_policy_width_error(update.rule_revisions)
+                        patch_error = (
+                            _check_host_contract_patch(
+                                update.host_contract_patch,
+                                lifecycle_mgr.active_validators,
+                                audit_tip=False,
+                            )
+                            if update.host_contract_patch is not None else None
+                        )
+                        if min_activation is not None and update.activate_at_height < min_activation:
+                            tx_receipt["logs"].append(
+                                "Update ignored (activation delay breached): "
+                                f"{update.activate_at_height} < {min_activation}"
+                            )
+                        elif fragment_error:
+                            tx_receipt["logs"].append(
+                                f"Update ignored (consensus rule revision: {fragment_error})"
+                            )
+                        elif width_error:
+                            tx_receipt["logs"].append(
+                                f"Update ignored (consensus rule revision: {width_error})"
+                            )
+                        elif patch_error:
+                            tx_receipt["logs"].append(
+                                f"Update rejected (host_contract_patch: {patch_error})"
+                            )
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                        elif lifecycle_mgr.can_admit_update(update, is_mempool=False):
+                            if lifecycle_mgr.submit_update(update):
+                                tx_receipt["logs"].append("Update submitted: " + update.update_id_hex)
+                            else:
+                                tx_receipt["logs"].append("Duplicate update ignored: " + update.update_id_hex)
+                        else:
+                            tx_receipt["logs"].append("Update rejected by strict admission")
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                    else:
+                        tx_receipt["logs"].append("Invalid update format")
+                        accepted_in_block = False # Structural invalidity rejects entirely in most chains
+
+                elif tx_type in RULE_OFFER_TX_TYPES:
+                    # Bound breaches are SOFT no-ops with a receipt log,
+                    # matching the activation-delay handling above: the block stays
+                    # valid and the offer simply is not recorded, so replay is
+                    # deterministic regardless of tip state. Only a clause that
+                    # does not build hard-rejects.
+                    offers = lifecycle_mgr.rule_offers
+
+                    if tx_type == TX_TYPE_RULE_OFFER:
+                        offer = parse_rule_offer(tx)
+                        if offer is None:
+                            tx_receipt["logs"].append("Invalid rule offer format")
+                            accepted_in_block = False
+                        elif not isinstance(sender, str) or sender.lower() != offer.offerer_pubkey:
+                            tx_receipt["logs"].append("Rule offer offerer is not the sender")
+                            accepted_in_block = False
+                        else:
+                            # The reference height is the INCLUSION height, which
+                            # is what admission's tip_view.next_block_height()
+                            # resolved to for this same transaction. Using anything
+                            # else would let admission and apply disagree about
+                            # whether an offer is still in its window.
+                            ok, reason = offers.can_admit_offer(
+                                offer,
+                                next_height=block_height if block_height is not None else 0,
+                            )
+                            rejection = (
+                                _clause_domain_rejection(clause_body_v1(offer.rule_text))
+                                if ok else None
+                            )
+                            if not ok:
+                                tx_receipt["logs"].append(f"Offer ignored ({reason})")
+                            elif rejection:
+                                domain_error, domain_reason = rejection
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = domain_reason
+                                tx_receipt["logs"].append(f"Error: {domain_error}")
+                            elif offers.submit_offer(offer):
+                                tx_receipt["logs"].append("Offer submitted: " + offer.offer_id_hex)
+                            else:
+                                tx_receipt["logs"].append(
+                                    "Duplicate offer ignored: " + offer.offer_id_hex
+                                )
+                    else:
+                        accept = tx_type == TX_TYPE_RULE_OFFER_ACCEPT
+                        decision = (
+                            parse_rule_offer_accept(tx) if accept
+                            else parse_rule_offer_reject(tx)
+                        )
+                        if decision is None:
+                            tx_receipt["logs"].append("Invalid rule offer decision format")
+                            accepted_in_block = False
+                        elif not isinstance(sender, str) or sender.lower() != decision.actor_pubkey:
+                            tx_receipt["logs"].append("Rule offer decision actor is not the sender")
+                            accepted_in_block = False
+                        else:
+                            ok, reason = offers.can_admit_decision(decision)
+                            accepted_body = (
+                                clause_body_v1(decision.rule_text) if ok and accept else None
+                            )
+                            rejection = (
+                                _clause_domain_rejection(accepted_body)
+                                if accepted_body is not None else None
+                            )
+                            if accepted_body is not None and not rejection:
+                                builds, build_error = sender_policy.clause_builds(
+                                    accepted_body, pool="apply",
+                                    timeout=getattr(_session, "request_budget", None),
+                                )
+                                if not builds:
+                                    rejection = (build_error, "rule_not_applied")
+                            guard_blocked, guard_detail = False, ""
+                            if accepted_body is not None and not rejection:
+                                guard_blocked, guard_detail = sender_policy.rule_change_blocked(
+                                    lambda who, idx: offers.accepted_clauses.get((who, idx)),
+                                    decision.actor_pubkey,
+                                    tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
+                                    int(block_timestamp or 0),
+                                    pool="apply",
+                                    timeout=getattr(_session, "request_budget", None),
+                                )
+                            if not ok:
+                                tx_receipt["logs"].append(
+                                    f"Offer decision ignored ({reason})"
+                                )
+                            elif rejection:
+                                domain_error, domain_reason = rejection
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = domain_reason
+                                tx_receipt["logs"].append(f"Error: {domain_error}")
+                            elif guard_blocked:
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = RULE_CHANGE_NEEDS_APPROVAL_REASON
+                                tx_receipt["logs"].append(
+                                    f"Offer accept ignored (rule-change guard blocks: {guard_detail})"
+                                )
+                            else:
+                                target_stream = offers.submit_decision(decision)
+                                if target_stream is None:
+                                    tx_receipt["logs"].append(
+                                        "Offer resolved: " + decision.offer_id_hex
+                                    )
+                                else:
+                                    if target_stream == tau_defs.USER_POLICY_STREAM_INDEX:
+                                        # A request snapshots its approvers but
+                                        # re-evaluates the CURRENT clause, so a
+                                        # changed clause would change what its
+                                        # recorded votes mean.
+                                        book = lifecycle_mgr.approval_requests
+                                        doomed = book.resolve_all_for_sender(
+                                            decision.actor_pubkey, STATUS_FAILED
+                                        )
+                                        if doomed:
+                                            tx_receipt["logs"].append(
+                                                "Policy change failed %d open approval "
+                                                "request(s)" % len(doomed)
+                                            )
+                                    tx_receipt["logs"].append(
+                                        f"Offer accepted, o{target_stream} clause registered: "
+                                        + decision.offer_id_hex
+                                    )
+
+                elif tx_type in RULE_CHANGE_TX_TYPES:
+                    # Failures are SOFT no-ops with a receipt log, like approval
+                    # requests: the tx is not included and pays nothing.
+                    operations = {}
+                    approvals = lifecycle_mgr.approval_requests
+                    offers = lifecycle_mgr.rule_offers
+                    height_now = int(block_height or 0)
+
+                    if tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
+                        request, parse_error = parse_rule_change_request_checked(tx)
+                        problem = None
+                        if request is None:
+                            problem = (parse_error, "rule_change_request_invalid")
+                        elif not isinstance(sender, str) or sender.lower() != request.sender_pubkey:
+                            problem = ("sender is not the signer", "rule_change_request_invalid")
+                        elif request.approvers and not approval_slots_on:
+                            problem = (
+                                "approval slots are not active",
+                                "rule_change_request_invalid",
+                            )
+                        else:
+                            ok, reason = approvals.can_admit_rule_change(request, height_now)
+                            if not ok:
+                                problem = (reason, "rule_change_request_invalid")
+                            elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
+                                rejection = _clause_domain_rejection(request.body)
+                                if rejection:
+                                    problem = rejection
+                            elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
+                                rejection = _clause_domain_rejection(request.body, guard=True)
+                                if rejection:
+                                    problem = rejection
+                            elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+                                rejection = _clause_domain_rejection(
+                                    clause_body_v1(request.rule_text))
+                                if rejection:
+                                    problem = rejection
+                        if request is not None and problem is None:
+                            precondition = None
+                            if request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
+                                if not offers.clause_for(
+                                        request.sender_pubkey, tau_defs.USER_POLICY_STREAM_INDEX):
+                                    precondition = "there is no registered o5 policy to revoke"
+                            elif request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
+                                if not offers.clause_for(
+                                        request.sender_pubkey, tau_defs.RULE_CHANGE_GUARD_INDEX):
+                                    precondition = "there is no registered rule-change guard to revoke"
+                            elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+                                offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
+                                if offer_entry is None:
+                                    precondition = "the offer is not open"
+                                elif offer_entry.recipient_pubkey != request.sender_pubkey:
+                                    precondition = "only the offer recipient may park its acceptance"
+                                elif offer_entry.expire_at_height <= height_now:
+                                    precondition = "the offer expires at or before the next block"
+                                else:
+                                    accepted, why = offers.can_admit_decision(RuleOfferDecision(
+                                        offer_id=bytes.fromhex(request.offer_id),
+                                        actor_pubkey=request.sender_pubkey,
+                                        accept=True, rule_text=request.rule_text))
+                                    if not accepted:
+                                        precondition = why
+                            if precondition:
+                                problem = (precondition, "rule_change_request_invalid")
+                        if problem is not None:
+                            tx_receipt["logs"].append(f"Rule-change request ignored ({problem[0]})")
+                            tx_receipt["reason"] = problem[1]
+                            accepted_in_block = False
+                        elif approvals.submit_rule_change(request, height_now):
+                            parked_rule_change_id = request.request_id
+                            tx_receipt["logs"].append(
+                                "Rule-change request parked: " + request.request_id_hex
+                            )
+                            blocked, _detail = sender_policy.rule_change_blocked(
+                                lambda who, idx: offers.accepted_clauses.get((who, idx)),
+                                request.sender_pubkey, request.kind,
+                                int(block_timestamp or 0),
+                                pool="apply",
+                                timeout=getattr(_session, "request_budget", None),
+                            )
+                            if not blocked:
+                                approvals.mark_rule_change_ready(request.request_id)
+                                tx_receipt["logs"].append(
+                                    "Rule-change request ready: " + request.request_id_hex
+                                )
+                        else:
+                            tx_receipt["logs"].append(
+                                "Duplicate rule-change request ignored: " + request.request_id_hex
+                            )
+                            tx_receipt["reason"] = "rule_change_request_invalid"
+                            accepted_in_block = False
+
+                    else:  # TX_TYPE_RULE_CHANGE_CANCEL
+                        cancel = parse_rule_change_cancel(tx)
+                        if cancel is None:
+                            reason = "invalid rule-change cancel format"
+                        elif not isinstance(sender, str) or sender.lower() != cancel.sender_pubkey:
+                            reason = "sender is not the signer"
+                        else:
+                            ok, reason = approvals.can_cancel_rule_change(cancel, height_now)
+                            if ok:
+                                approvals.resolve_rule_change(cancel.request_id, STATUS_CANCELLED)
+                                tx_receipt["logs"].append(
+                                    "Rule-change request cancelled: " + cancel.request_id_hex
+                                )
+                        if cancel is None or reason:
+                            tx_receipt["logs"].append(f"Rule-change cancel ignored ({reason})")
+                            tx_receipt["reason"] = "rule_change_cancel_invalid"
+                            accepted_in_block = False
+
+                elif tx_type in APPROVAL_TX_TYPES:
+                    # Bounds and state disagreements are SOFT no-ops with a receipt
+                    # log, matching the rule-offer branch: the block stays valid and
+                    # the action simply is not recorded, so replay is deterministic
+                    # regardless of tip state. Only a Tau failure hard-rejects.
+                    approvals = lifecycle_mgr.approval_requests
+                    offers_book = lifecycle_mgr.rule_offers
+
+                    if not approval_slots_on:
+                        tx_receipt["logs"].append(
+                            "Approval transaction ignored: approval slots are not active"
+                        )
+                        accepted_in_block = False
+                    else:
+                        if tx_type == TX_TYPE_APPROVAL_REQUEST:
+                            request = parse_approval_request(tx)
+                            if request is None:
+                                tx_receipt["logs"].append("Invalid approval request format")
+                                accepted_in_block = False
+                            elif not isinstance(sender, str) or sender.lower() != request.sender_pubkey:
+                                tx_receipt["logs"].append("Approval request sender is not the signer")
+                                accepted_in_block = False
+                            else:
+                                ok, reason = approvals.can_admit_request(request, int(block_height or 0))
+                                if not ok:
+                                    tx_receipt["logs"].append(f"Approval request ignored ({reason})")
+                                    accepted_in_block = False
+                                else:
+                                    # Price it, and confirm the sender's own policy
+                                    # really does gate this amount with no votes in.
+                                    allows, parked_fee = _measure_parked_transfer(
+                                        request.sender_pubkey, request.recipient_pubkey,
+                                        request.amount, request.custom_inputs,
+                                        _approval_slot_values(),
+                                    )
+                                    if allows:
+                                        # Nothing to wait for: parking it would strand
+                                        # funds behind approvers the policy never asks
+                                        # for. Soft, so the block stays valid.
+                                        tx_receipt["logs"].append(
+                                            "Approval request ignored: the sender's policy "
+                                            "allows this transfer with no votes -- send it "
+                                            "as an ordinary transfer"
+                                        )
+                                        accepted_in_block = False
+                                    elif approvals.submit_request(request):
+                                        # This is the ONLY charge for the parked
+                                        # transfer: releasing it later is free, so
+                                        # there is no second fee to drift against a
+                                        # fee rule that changed while it sat open.
+                                        # Which is exactly why the parking has to be
+                                        # withdrawn if this tx fails to pay it --
+                                        # see `parked_request_id` after settlement.
+                                        fee_components.append(parked_fee)
+                                        fee_already_measured = True
+                                        parked_request_id = request.request_id
+                                        tx_receipt["logs"].append(
+                                            "Approval request parked: " + request.request_id_hex
+                                        )
+                                    else:
+                                        tx_receipt["logs"].append(
+                                            "Duplicate approval request ignored: "
+                                            + request.request_id_hex
+                                        )
+                                        accepted_in_block = False
+
+                        else:  # TX_TYPE_TRANSFER_VOTE
+                            vote = parse_transfer_vote(tx)
+                            if vote is None:
+                                tx_receipt["logs"].append("Invalid transfer vote format")
+                                accepted_in_block = False
+                            elif not isinstance(sender, str) or sender.lower() != vote.voter_pubkey:
+                                tx_receipt["logs"].append("Transfer vote voter is not the signer")
+                                accepted_in_block = False
+                            else:
+                                # Covers unknown, resolved, EXPIRED, not-a-declared-
+                                # approver and already-voted. The expiry check matters
+                                # here specifically: process_height_transitions runs
+                                # AFTER this loop, so the sweep cannot stop a vote
+                                # included at exactly the expiry height.
+                                ok, reason = approvals.can_admit_vote(vote, int(block_height or 0))
+                                if not ok:
+                                    tx_receipt["logs"].append(f"Transfer vote ignored ({reason})")
+                                    accepted_in_block = False
+                                elif vote.request_id in approvals.rule_change_requests:
+                                    rc_entry = approvals.get_rule_change(vote.request_id)
+                                    # Evaluated on the prospective slots and committed
+                                    # after, so a failed evaluation records no vote.
+                                    filled = approvals.prospective_rule_change_slots(
+                                        vote.request_id, vote
+                                    )
+                                    blocked = True
+                                    if vote.approve and not rc_entry.ready:
+                                        blocked, _detail = sender_policy.rule_change_blocked(
+                                            lambda who, idx: offers_book.accepted_clauses.get(
+                                                (who, idx)),
+                                            rc_entry.sender_pubkey, rc_entry.kind,
+                                            int(block_timestamp or 0),
+                                            pool="apply",
+                                            timeout=getattr(_session, "request_budget", None),
+                                            voted=filled,
+                                        )
+                                    approvals.commit_rule_change_vote(vote)
+                                    tx_receipt["logs"].append(
+                                        "Rule-change vote recorded: %s %s"
+                                        % (vote.request_id_hex,
+                                           "approve" if vote.approve else "decline")
+                                    )
+                                    if not blocked and approvals.mark_rule_change_ready(
+                                            vote.request_id):
+                                        tx_receipt["logs"].append(
+                                            "Rule-change request ready: " + vote.request_id_hex
+                                        )
+                                else:
+                                    entry = approvals.get_request(vote.request_id)
+                                    # PROSPECTIVE first, commit after: a failed
+                                    # measurement leaves no recorded vote.
+                                    # The manager returns raw pubkeys (the right
+                                    # domain value); _approval_slot_values formats
+                                    # them for the wire as `{ #x.. }:bv[384]`, which
+                                    # is the shape tau_shrink interns. Feeding the
+                                    # raw map straight through overflowed the
+                                    # interned bv[8] slot stream and wedged block
+                                    # production.
+                                    prospective_raw = approvals.prospective_slot_values(
+                                        vote.request_id, vote
+                                    )
+                                    prospective = _approval_slot_values(prospective_raw)
+                                    allows, _released_fee = _measure_parked_transfer(
+                                        entry.sender_pubkey, entry.recipient_pubkey,
+                                        entry.amount, entry.custom_inputs, prospective,
+                                    )
+                                    approvals.commit_vote(vote)
+                                    tx_receipt["logs"].append(
+                                        "Transfer vote recorded: %s %s"
+                                        % (vote.request_id_hex,
+                                           "approve" if vote.approve else "decline")
+                                    )
+
+                                    if allows:
+                                        # Release it through the SAME closure an
+                                        # ordinary transfer uses, so o5, the balance
+                                        # check and the staged-write discipline are
+                                        # one implementation. No fee is charged: the
+                                        # request already paid, and `charge_fee` is
+                                        # False for a vote so nothing is settled.
+                                        # No sequence increment for the request's
+                                        # sender either -- the request consumed one.
+                                        guard = (accepted_in_block, hard_reject, execution_success)
+                                        released = _execute_fee_era_transfer(
+                                            entry.sender_pubkey, entry.recipient_pubkey,
+                                            entry.amount,
+                                            slot_values=prospective,
+                                            overrides=entry.custom_inputs,
+                                        )
+                                        if released:
+                                            approvals.resolve(vote.request_id, STATUS_EXECUTED)
+                                            # The tail stamps the REQUEST
+                                            # SENDER. The generic stamp keys
+                                            # off the approver, the signer.
+                                            released_sender = entry.sender_pubkey
+                                            tx_receipt["logs"].append(
+                                                "Parked transfer executed: " + vote.request_id_hex
+                                            )
+                                        else:
+                                            # The closure hard-rejects on its own
+                                            # failure paths, which is right for an
+                                            # ordinary transfer but wrong here: the
+                                            # VOTE was valid and should stand, and the
+                                            # request simply cannot be honoured (the
+                                            # sender spent the money elsewhere, or
+                                            # their policy still blocks). Restore the
+                                            # verdict flags and record it terminally.
+                                            accepted_in_block, hard_reject, execution_success = guard
+                                            staged_writes.clear()
+                                            approvals.resolve(vote.request_id, STATUS_FAILED)
+                                            tx_receipt["reason"] = "parked_transfer_failed"
+                                            tx_receipt["logs"].append(
+                                                "Parked transfer could not be executed; "
+                                                "request marked failed: " + vote.request_id_hex
+                                            )
+                                    elif entry.all_answered():
+                                        # Everyone the sender named has answered and
+                                        # the policy still blocks, so it never will.
+                                        approvals.resolve(vote.request_id, STATUS_FAILED)
+                                        tx_receipt["logs"].append(
+                                            "All declared approvers answered and the policy "
+                                            "still blocks; request marked failed: "
+                                            + vote.request_id_hex
+                                        )
+
+                elif tx_type in RETRACTABLE_TX_TYPES:
+                    # Nothing here reads nested `payload` or `operations`: only root
+                    # fields are signed, so anything else is unsigned data.
+                    operations = {}
+                    if accepted_in_block and not hard_reject:
+                        if tx_type == TX_TYPE_RETRACTABLE_TRANSFER:
+                            try:
+                                park = parse_retractable_transfer(tx)
+                            except RetractableShapeError as exc:
+                                park = None
+                                reason = f"invalid retractable transfer ({exc})"
+                            else:
+                                if not isinstance(sender, str) or sender != park.sender_pubkey:
+                                    reason = "sender is not the signer"
+                                elif target_balances is None:
+                                    reason = "no balance overlay to escrow from"
+                                else:
+                                    _, reason = lifecycle_mgr.retractable_transfers.can_admit_park(
+                                        park, int(block_height or 0), int(block_timestamp or 0)
+                                    )
+                            if park is None or reason:
+                                tx_receipt["logs"].append(f"Retractable transfer ignored: {reason}")
+                                tx_receipt["reason"] = "retractable_not_parked"
+                                accepted_in_block = False
+                            else:
+                                escrowed = _execute_fee_era_transfer(
+                                    park.sender_pubkey, park.recipient_pubkey, park.amount,
+                                    slot_values=_approval_slot_values(),
+                                    overrides={},
+                                    escrow=True,
+                                )
+                                fee_already_measured = True
+                                if escrowed and accepted_in_block and not hard_reject:
+                                    pending_retractable_park = park
+                                    tx_receipt["logs"].append(
+                                        "Retractable transfer parked: " + park.retractable_id.hex()
+                                    )
+                        else:  # TX_TYPE_RETRACT_TRANSFER
+                            try:
+                                request = parse_retract_transfer(tx)
+                            except RetractableShapeError as exc:
+                                request = None
+                                reason = f"invalid retract ({exc})"
+                            else:
+                                if not isinstance(sender, str) or sender != request.sender_pubkey:
+                                    reason = "sender is not the signer"
+                                elif target_balances is None:
+                                    reason = "no balance overlay to refund into"
+                                else:
+                                    _, reason = lifecycle_mgr.retractable_transfers.can_admit_retract(
+                                        request.retractable_id, request.sender_pubkey,
+                                        int(block_height or 0), int(block_timestamp or 0),
+                                    )
+                            if request is None or reason:
+                                tx_receipt["logs"].append(f"Retract ignored: {reason}")
+                                tx_receipt["reason"] = "retract_not_applied"
+                                accepted_in_block = False
+                            else:
+                                entry = lifecycle_mgr.retractable_transfers.get(request.retractable_id)
+                                staged_writes[sender] = _read_bal(sender) + entry.amount
+                                pending_retract_id = request.retractable_id
+                                tx_receipt["logs"].append(
+                                    "Retractable transfer retracted: " + request.retractable_id.hex()
+                                )
+
+                elif tx_type == 'consensus_rule_vote':
+                    vote = parse_consensus_rule_vote(tx)
+                    if vote and sender:
+                        if lifecycle_mgr.can_admit_vote(vote, sender, is_mempool=False):
+                            if lifecycle_mgr.submit_vote(vote, sender):
+                                tx_receipt["logs"].append(f"Vote accepted for update {vote.update_id.hex()}")
+                            else:
+                                tx_receipt["logs"].append("Vote ignored (valid no-op)")
+                        else:
+                            tx_receipt["logs"].append("Vote rejected by strict admission")
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                    else:
+                        tx_receipt["logs"].append("Invalid vote format")
+                        accepted_in_block = False
+                else:
+                    # user_tx
+                    if isinstance(operations, dict):
+                        rule_op_data = operations.get("0")
+                        transfers_op_data = operations.get("1")
+                    else:
+                        reserved_error = "Missing or invalid 'operations' in user_tx."
+                        operations = {}
+
+                for k, v in operations.items():
+                    if k.isdigit():
+                        if not is_plain_index(k):
+                            reserved_error = (
+                                f"Invalid operation target {k[:12]!r}: a stream index "
+                                "is a plain decimal of at most 10 digits."
+                            )
+                            break
+                        idx = int(k)
+                        if idx in (0, 1):
+                            continue
+                        # i12 is the sender pubkey the node sets below; a custom
+                        # operations["12"] would override it in the merge at
+                        # tau_input_stream_values[12] and spoof the sender-scoped
+                        # o5/o8 policy stream. i14/i15 are consensus stake/mode
+                        # inputs fed at consensus evaluation; a user tx typing them
+                        # at another bv width poisons process-global stream typing.
+                        # i13 joins them only under tau_validator_set, the one mode
+                        # that feeds it — derived from the SAME helper admission and
+                        # sendtx use, since a disagreement here is a consensus split.
+                        # Reject them here (not in RESERVED_STREAMS, a
+                        # consensus-shared constant) so apply agrees with the
+                        # sendtx/admission gate. Consensus change.
+                        if idx in tau_defs.RESERVED_STREAMS or idx in tau_defs.reserved_operation_keys(
+                                getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
+                                approval_slots_active=approval_slots_on):
+                             reserved_error = f"Operation key '{k}' matches reserved stream {idx}."
+                             reserved_reason = "reserved_operation_key"
+                             break
+
+                        # Normalize value
+                        normalized_val = []
+                        valid_type = True
+                        if isinstance(v, (str, int)):
+                            normalized_val.append(str(v))
+                        elif isinstance(v, (list, tuple)):
+                            for item in v:
+                                if isinstance(item, (str, int)):
+                                    normalized_val.append(str(item))
+                                else:
+                                    valid_type = False
+                                    break
+                        else:
+                            valid_type = False
+
+                        if not valid_type:
+                            reserved_error = f"Invalid value type for stream {idx}."
+                            break
+
+                        custom_tau_inputs[idx] = normalized_val
+
+                # W7: the rule step writes canonical rules state, and the fee
+                # can still reject the tx. The tail rolls back to this state.
+                # The reset block binds the other staging values.
+                try:
+                    if hasattr(chain_state, "get_application_rules_state"):
+                        _rule_prior_rules_state = _rules_state()
+                except Exception as e:
+                    if _stops_apply(e, "rules read before the transaction", tx_id):
+                        raise
+                    _rule_prior_rules_state = None
+
+                if reserved_error:
+                    logger.error("Transaction invalid: %s", reserved_error)
+                    accepted_in_block = False
+                    hard_reject = True
+                    execution_success = False
+                    if reserved_reason:
+                        tx_receipt["reason"] = reserved_reason
+                    tx_receipt["logs"].append(f"Error: {reserved_error}")
+                else:
+                    # --- Step 1: Rule Execution ---
+                    # W7: the routed-clause path MUTATES -- it resolves the sender's
+                    # open approval requests and replaces or removes their registered
+                    # clause -- so it must not run for a transaction an earlier check
+                    # already rejected. It used to be guarded only by `reserved_error`,
+                    # so a transaction with (say) a stale sequence number still had its
+                    # policy replaced and its pending approvals cancelled before the
+                    # verdict was applied.
+                    _verdict_still_open = (
+                        execution_success and accepted_in_block and not hard_reject
+                    )
+                    if rule_op_data is not None:
+                         if isinstance(rule_op_data, str) and rule_op_data.strip() \
+                                 and _verdict_still_open \
+                                 and _apply_o5_clause_routing(rule_op_data.strip()):
+                            # Registered in the clause registry, not accumulated.
+                            pass
+                         elif isinstance(rule_op_data, str) and rule_op_data.strip():
+                            rule_text = rule_op_data.strip()
+                            # Lazy: consensus.admission imports chain_state, which imports this module.
+                            from consensus.admission import (
+                                counts_toward_shared_budget,
+                                screen_shared_rule_budget,
+                                screen_user_rule_text,
+                                shared_rule_shape,
+                            )
+                            rejection = screen_user_rule_text(
+                                rule_text,
+                                getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
+                                approval_slots_on,
+                                sender,
+                            )
+                            if rejection and not hard_reject:
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = rejection.reason
+                                tx_receipt["logs"].append(f"Error: {rejection.error}")
+                            if (execution_success and accepted_in_block and not hard_reject
+                                    and counts_toward_shared_budget(rule_text)):
+                                _shape = shared_rule_shape(rule_text)
+                                budget_rejection = _shape and screen_shared_rule_budget(
+                                    _shape,
+                                    lifecycle_mgr.shared_rule_limits,
+                                    lifecycle_mgr.shared_rule_count,
+                                    lifecycle_mgr.shared_rule_nodes,
+                                )
+                                if budget_rejection:
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                    tx_receipt["reason"] = budget_rejection.reason
+                                    tx_receipt["logs"].append(f"Error: {budget_rejection.error}")
+                                    logger.error(
+                                        "Transaction invalid: %s", budget_rejection.error
+                                    )
+                                elif _shape is not None:
+                                    _shared_rule_nodes = _shape.nodes
+                            if execution_success and accepted_in_block and not hard_reject:
+                              try:
+                                # The rule goes through the evaluator SESSION rather
+                                # than straight to the manager: the same code has to be
+                                # able to drive a disposable worker, and the engine
+                                # offers no rollback, so which evaluator runs a rule
+                                # cannot be a module-level fact. Dispatch is unchanged.
+                                if not _session.ready(timeout=5):
+                                    if not replay_mode:
+                                        raise FeeRuleError(
+                                            f"Tau unavailable during rule execution (tx {tx_id})"
+                                        )
+                                    logger.error("Tau process not ready for rule execution")
+                                    execution_success = False
+                                    tx_receipt["logs"].append("Tau not ready")
+                                else:
+                                    output = _session.apply_rule(rule_text, target=0)
+
+                                    tx_receipt["logs"].append(f"Tau(rule) o0: {output}")
+
+                                    # W6: prefer what the engine actually reported
+                                    # over parsing the formatted output. A receipt
+                                    # separates a genuine no-op from a rule that was
+                                    # never routed -- an unsatisfiable rule is
+                                    # evaluated into the no-revision branch, which the
+                                    # string heuristic reads as success.
+                                    receipt = _session.last_receipt()
+                                    if receipt is not None:
+                                        tau_failed = not receipt.get("accepted", False)
+                                        tx_receipt["logs"].append(
+                                            f"Tau(rule) outcome: {receipt.get('outcome')}"
+                                        )
+                                    else:
+                                        tau_failed = (
+                                            isinstance(output, str)
+                                            and "error" in output.lower()
+                                            and "x1001" not in output.lower()
+                                        )
+                                    if tau_failed:
+                                        logger.warning("Tau rejected rule: %s", output)
+                                        execution_success = False
+                                        tx_receipt["logs"].append(
+                                            f"Error: Tau rejected rule output: {output}"
+                                        )
+                                        if not replay_mode:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            tx_receipt["reason"] = "rule_rejected"
+                                    elif _session.is_speculative:
+                                        # Persistence-as-proof does not survive this
+                                        # architecture: a speculative session commits
+                                        # nothing, so asking whether the rules handler
+                                        # persisted the text can only ever answer "no".
+                                        # The receipt is the evidence of engine
+                                        # acceptance; the canonical delta is STAGED
+                                        # here and merged only if the transaction
+                                        # survives every later stage.
+                                        staged = _rules_state()
+                                        # the unit exactly as the rules handler
+                                        # appends it (save_effective_tau_spec), so
+                                        # the accumulation has one canonical form
+                                        unit = (chain_state._preprocess_tau_spec_text(rule_text)
+                                                or rule_text).strip()
+                                        units = [u for u in staged.split("\n") if u.strip()]
+                                        if unit not in units:
+                                            units.append(unit)
+                                        _set_rules_state("\n".join(units))
+                                        current_tau_bytes = "\n".join(units).encode("utf-8")
+                                        _rule_touched_canonical = True
+                                        tx_receipt["logs"].append("Rule applied (staged)")
+                                    elif not _application_rule_landed(rule_text):
+                                        # Live apply: the handler did not persist, so
+                                        # this is a no-op that must not sit in the
+                                        # block or charge a fee. Replay: TAU_FORCE_TEST
+                                        # and historical blocks do not re-run the
+                                        # handler; application-rules state is restored
+                                        # from the snapshot, so dropping the tx would
+                                        # diverge reconstruction.
+                                        if not replay_mode:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            execution_success = False
+                                            tx_receipt["reason"] = "rule_not_applied"
+                                            tx_receipt["logs"].append(
+                                                "Error: rule did not persist to application-rules state"
+                                            )
+                                        else:
+                                            tx_receipt["logs"].append("Rule applied")
+                                    else:
+                                        rules_text = None
+                                        try:
+                                            val = _rules_state()
+                                            if isinstance(val, str):
+                                                rules_text = val
+                                        except Exception as e:
+                                            if _stops_apply(e, "rules read after the rule", tx_id):
+                                                raise
+
+                                        if rules_text is not None:
+                                            current_tau_bytes = rules_text.encode("utf-8")
+                                        else:
+                                            current_tau_bytes += rule_op_data.encode("utf-8")
+                                        _rule_touched_canonical = True
+                                        tx_receipt["logs"].append("Rule applied")
+
+                              except FeeRuleError:
+                                raise
+                              except TauSpecRejected as e:
+                                # W9: the engine refused the AUTHOR's text. Measured to
+                                # be a clean no-op (no revision, no type established,
+                                # interpreter still usable), so it is a deterministic
+                                # per-transaction verdict every node reaches -- and it
+                                # is NOT a node crash. Hard-rejects in replay too,
+                                # because the verdict is a function of the text alone.
+                                logger.warning("Tau rejected the submitted rule: %s", e)
+                                execution_success = False
+                                tx_receipt["logs"].append(f"Error: rule rejected by Tau: {e}")
+                                accepted_in_block = False
+                                hard_reject = True
+                                tx_receipt["reason"] = "rule_rejected"
+                              except Exception as e:
+                                # ShrinkTypeConflict and TauSpecIntegrationError
+                                # pass too: the node failed, not the rule.
+                                if _stops_apply(e, "rule step", tx_id):
+                                    raise
+                                logger.error("Error applying rule: %s", e)
+                                execution_success = False
+                                tx_receipt["logs"].append(f"Error: {e}")
+                                # Live apply: a rule that did not land must not sit
+                                # in the block and pay a fee. Replay keeps the
+                                # historical inclusion (only a deterministic Tau
+                                # rule refusal still hard-rejects).
+                                if not replay_mode or isinstance(e, TauSpecRejected):
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    tx_receipt["reason"] = "rule_not_applied"
+
+                    # --- Step 2 & 3: Unified Custom Inputs & Transfers ---
+                    if execution_success and transfers_op_data is not None:
+                        if isinstance(transfers_op_data, list) and charge_fee:
+                            # Fee-era path: o1+o8+o9 in one roundtrip per
+                            # transfer, tx-atomic balance staging (writes commit
+                            # only if the whole tx is accepted — a mid-tx
+                            # failure must not pollute the overlay/state hash).
+                            for transfer in transfers_op_data:
+                                if not (isinstance(transfer, (list, tuple)) and len(transfer) == 3):
+                                    continue
+                                from_addr, to_addr, amount_val = transfer
+                                if not _execute_fee_era_transfer(
+                                    from_addr, to_addr, amount_val,
+                                    slot_values=_approval_slot_values(),
+                                ):
+                                    break
+                        elif isinstance(transfers_op_data, list):
+                            for transfer in transfers_op_data:
+                                if isinstance(transfer, (list, tuple)) and len(transfer) == 3:
+                                    from_addr, to_addr, amount_val = transfer
+                                    try:
+                                        amount = int(amount_val)
+
+                                        # Simulate miner unified execution parity
+                                        # We don't need 'remaining' balance or 'IDs' accurately in replay
+                                        # because the transaction was already accepted. But to ensure
+                                        # perfect semantic parity as requested, we construct the input map.
+                                        # Replay strictly mirrors mining execution logic without actually
+                                        # failing if Tau fails it (as block was already valid), but we run it
+                                        # to ensure identical side-effects (if any) and identical log output.
+
+                                        tau_input_stream_values = {
+                                            1: str(amount),
+                                            # Same parent-snapshot i2 as the fee-era
+                                            # path above: this is the replay path for
+                                            # pre-fee-era blocks, and a different value
+                                            # here would diverge replay from mining.
+                                            2: _parent_bal(from_addr),
+                                            **({16: _since_last_transfer(from_addr)} if cooldown_active else {}),
+                                            # Real from/to pubkeys for eval/width parity
+                                            # with the fee-era path.
+                                            3: "{ #x" + str(from_addr) + " }:bv[384]",
+                                            4: "{ #x" + str(to_addr) + " }:bv[384]",
+                                        }
+                                        # i12: full 384-bit sender pubkey (bv[384]),
+                                        # mirrors the submit path so any rule that
+                                        # references i12[t] replays deterministically.
+                                        tau_input_stream_values[12] = "{ #x" + str(from_addr) + " }:bv[384]"
+                                        # NOTE: o5 user policy is consensus-enforced in the
+                                        # fee-era loop above (the live path when fees are on,
+                                        # which is the release config). This feeless legacy
+                                        # path mutates balances non-atomically and is not the
+                                        # consensus-determining path, so it does not enforce o5.
+                                        for k, v in custom_tau_inputs.items():
+                                            tau_input_stream_values[k] = v
+                                        tau_input_stream_values[5] = str(block_timestamp)
+
+                                        if _session.ready(timeout=0):
+                                            tau_output_transfer = _session.evaluate(
+                                                tau_input_stream_values, target=1,
+                                                apply_rules_update=False,
+                                            )
+                                            tx_receipt["logs"].append(f"Tau(transfer) o1: {tau_output_transfer}")
+
+                                        if target_balances is not None:
+                                            # Use isolated balance tracking
+                                            current_from = _balance_of(from_addr)
+
+                                            if current_from < amount:
+                                                logger.error("Insufficient funds for %s to send %s. Has: %s.", from_addr[:10], amount, current_from)
+                                                if not replay_mode:
+                                                    accepted_in_block = False
+                                                    hard_reject = True
+                                                execution_success = False
+                                                tx_receipt["logs"].append("Transfer balance state failed (insufficient)")
+                                                break
+
+                                            current_to = _balance_of(to_addr)
+                                            target_balances[from_addr] = current_from - amount
+                                            target_balances[to_addr] = current_to + amount
+                                        else:
+                                            if not chain_state.update_balances_after_transfer(from_addr, to_addr, amount):
+                                                if not replay_mode:
+                                                    accepted_in_block = False
+                                                    hard_reject = True
+                                                execution_success = False
+                                                tx_receipt["logs"].append("Transfer balance state failed")
+                                                break
+                                    except Exception as e:
+                                        if _stops_apply(e, "transfer step", tx_id):
+                                            raise
+                                        logger.error("Error applying transfer: %s", e)
+                                        if not replay_mode:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                        execution_success = False
+                                        break
+                            # Loop finishes, check if we broke out
+                        else:
+                            # logical error in tx format (should be caught by verify usually)
+                            pass
+
+                    # --- Step 4: Unified Custom Execution (if no transfers were present) ---
+                    if execution_success and not transfers_op_data and (custom_tau_inputs or rule_op_data is not None):
+                        try:
+                             unified_inputs = {}
+                             for k, v in custom_tau_inputs.items():
+                                 unified_inputs[k] = v
+                             unified_inputs[5] = str(block_timestamp)
+
+                             if _session.ready(timeout=0):
+                                 res_eval = _session.evaluate(
+                                     unified_inputs, target=0,
+                                     apply_rules_update=False,
+                                 )
+                                 tx_receipt["logs"].append(f"Tau(custom_unified) o0: {res_eval}")
+                                 if "error" in res_eval.lower():
+                                     tx_receipt["logs"].append(f"Custom logic error: {res_eval}")
+                                     execution_success = False
+                        except Exception as e:
+                             if _stops_apply(e, "custom-input step", tx_id):
+                                 raise
+                             logger.error("Error applying unified custom log: %s", e)
+                             execution_success = False
+                             tx_receipt["logs"].append(f"Error (unified custom): {e}")
+
+                # --- Step 5: Fee settlement (charged only on inclusion) ---
+                # A transfer-less user_tx is charged via one dedicated fee-query
+                # step with the canonical mocked transfer inputs so governance
+                # fees apply uniformly to all user transactions.
+                if (charge_fee and accepted_in_block and not hard_reject
+                        and not transfers_op_data and not fee_already_measured):
+                    try:
+                        fee_query_inputs = {
+                            1: "0", 2: _parent_bal(sender), 3: "0", 4: "0",
+                            **({16: _since_last_transfer(sender)} if cooldown_active else {}),
+                            # NOTE: key order here (5 before 12) intentionally
+                            # matches commands/sendtx.py's transfer-less fee query,
+                            # since insertion order is what the shrink layer sees.
+                            5: str(block_timestamp),
+                            12: "{ #x" + str(sender) + " }:bv[384]",
+                        }
+                        for k, v in custom_tau_inputs.items():
+                            fee_query_inputs[k] = v
+                        if not _session.ready(timeout=5):
+                            if replay_mode:
+                                logger.warning(
+                                    "Replay without Tau: fee-query step assumed 0 for tx %s.", tx_id
+                                )
+                            else:
+                                raise FeeRuleError(
+                                    f"Tau unavailable during fee-query step (tx {tx_id})"
+                                )
+                        else:
+                            with tau_manager.tau_comm_lock:
+                                fee_outputs = _session.evaluate(
+                                    fee_query_inputs, multi=True,
+                                    apply_rules_update=False,
+                                )
+                            fee_components.append(
+                                fees.parse_consensus_fee(
+                                    fee_outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
+                                    context=f"tx {tx_id} fee-query",
+                                ) + fees.parse_custom_fee(
+                                    fee_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
+                                    context=f"tx {tx_id} fee-query",
+                                )
+                            )
+                    except FeeRuleError:
+                        raise
+                    except Exception as e:
+                        if _stops_apply(e, "fee-query step", tx_id):
+                            raise
+                        logger.error("Error during fee-query step for tx %s: %s", tx_id, e)
+                        if not replay_mode:
+                            accepted_in_block = False
+                            hard_reject = True
+                        execution_success = False
+                        tx_receipt["logs"].append(f"Error (fee query): {e}")
+
+                if charge_fee and accepted_in_block and not hard_reject:
+                    total_fee = sum(fee_components)
+                    if total_fee == 0:
+                        pass  # fee model inactive (no o9/o8): zero writes, legacy-identical
+                    elif total_fee > fee_limit_int:
+                        if replay_mode:
+                            logger.error(
+                                "Replay: tx %s total fee %s exceeds fee_limit %s; fee skipped.",
+                                tx_id, total_fee, fee_limit_int,
+                            )
+                            tx_receipt["logs"].append("Replay: fee exceeds fee_limit; fee skipped")
+                        else:
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                            tx_receipt["reason"] = "fee_limit_exceeded"
+                            tx_receipt["logs"].append(
+                                f"Fee {total_fee} exceeds fee_limit {fee_limit_int}"
+                            )
+                    else:
+                        # _read_bal gives a new sender its pending grant, as
+                        # admission's get_balance does, so a rule-only tx from a new
+                        # account pays its fee from the grant.
+                        sender_bal = _read_bal(sender) if sender else 0
+                        if sender is None or sender_bal < total_fee:
+                            if replay_mode:
+                                logger.error(
+                                    "Replay: tx %s sender cannot cover fee %s (has %s); fee skipped.",
+                                    tx_id, total_fee, sender_bal,
+                                )
+                                tx_receipt["logs"].append("Replay: insufficient balance for fee; fee skipped")
+                            else:
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = "insufficient_funds_for_fee"
+                                tx_receipt["logs"].append(
+                                    f"Insufficient balance for fee: need {total_fee}, have {sender_bal}"
+                                )
+                        else:
+                            # Governance may route the levy to a named account
+                            # instead of the proposer (issue #25). Absent a patch
+                            # this resolves to "" and the proposer is credited, which
+                            # is the behaviour that shipped.
+                            beneficiary = fee_beneficiary or proposer_pubkey
+                            # Aliasing-safe ordering: deduct the sender first,
+                            # then credit the beneficiary THROUGH the staged view —
+                            # sender == beneficiary nets to zero because the credit
+                            # reads the already-deducted value. That now covers three
+                            # cases, not two: sender == proposer, sender ==
+                            # beneficiary, and beneficiary == proposer.
+                            staged_writes[sender] = sender_bal - total_fee
+                            staged_writes[beneficiary] = _read_bal(beneficiary) + total_fee
+                            tx_receipt["fee_charged"] = total_fee
+                            tx_receipt["logs"].append(
+                                f"Fee charged: {total_fee} -> "
+                                f"{'beneficiary' if fee_beneficiary else 'proposer'} "
+                                f"{str(beneficiary)[:10]}..."
+                            )
+            except (FeeRuleError, tau_session.StepRefused):
+                # A refused step can depend on the representation plan.
+                raise
+            except Exception as exc:
+                # An inner step that met a local error already named its owner.
+                if local_error_owner(exc) is not None or _stops_apply(exc, "transaction", tx_id):
+                    raise
+                # A mined block holds no transaction that raised for its miner.
+                if replay_mode:
+                    raise
+                logger.error(
+                    "Tx %s rejected at apply: %s: %s",
+                    tx_id, type(exc).__name__, str(exc)[:200],
+                )
+                accepted_in_block = False
+                hard_reject = True
+                execution_success = False
+                tx_receipt["reason"] = TX_APPLY_ERROR_REASON
+                tx_receipt["logs"].append(f"Error: {TX_APPLY_ERROR_REASON} ({type(exc).__name__})")
+
             if parked_request_id is not None and not accepted_in_block:
-                # A request whose tx paid no fee must not stay parked. Replay
-                # keeps accepted_in_block, so a request parked on the mined chain
-                # stays parked.
+                # A request whose tx paid no fee must not stay parked.
+                # Replay keeps the tx on a fee failure, and the catch raises
+                # in replay, so a request parked on the chain stays parked.
                 if _lifecycle_for_write().approval_requests.withdraw_request(parked_request_id):
                     tx_receipt["logs"].append(
                         "Approval request un-parked (its fee was not paid)"
@@ -3327,6 +3339,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 if (sender and (transfers_op_data or stamp_retractable_park)
                         and target_last_transfer_ts is not None):
                     target_last_transfer_ts[sender] = int(block_timestamp or 0)
+                if released_sender is not None and target_last_transfer_ts is not None:
+                    target_last_transfer_ts[released_sender] = int(block_timestamp or 0)
 
                 if should_increment_seq and sender:
                     try:

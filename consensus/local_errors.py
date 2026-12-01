@@ -15,6 +15,10 @@ import sqlite3
 def local_apply_errors() -> tuple[type[BaseException], ...]:
     # Imported on first use: tau_shrink loads this package through db before
     # it defines its classes.
+    import tau_authority
+    import tau_commit
+    import tau_journal
+    import tau_proposal
     import tau_reconstruction
     import tau_shrink
     import tau_speculation
@@ -24,12 +28,25 @@ def local_apply_errors() -> tuple[type[BaseException], ...]:
         TauEngineCrash,
         TauSpecIntegrationError,
     )
-    from tau_allocator import AllocatorCapacityExceeded
+    from tau_allocator import (
+        AllocationUnavailable,
+        AllocatorCapacityExceeded,
+        AllocatorConflict,
+    )
 
     return (
         tau_shrink.ShrinkUnavailable,
         tau_shrink.ShrinkWidthOverflow,
         AllocatorCapacityExceeded,
+        AllocationUnavailable,
+        AllocatorConflict,
+        tau_proposal.ProposalPoisoned,
+        tau_journal.DivergenceError,
+        tau_authority.AuthorityUnavailable,
+        tau_authority.AuthorityMismatch,
+        tau_commit.WorkerUnavailable,
+        tau_commit.CommitStateError,
+        tau_commit.StaleProposal,
         tau_shrink.ShrinkTypeConflict,
         TauSpecIntegrationError,
         tau_shrink.ShrinkAuditFailure,

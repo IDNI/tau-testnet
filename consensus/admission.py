@@ -80,6 +80,7 @@ from consensus.governance import (
     HOST_CONTRACT_PATCH_KEYS,
     validate_fee_beneficiary,
     validate_approval_slots_active,
+    validate_max_rule_txs_per_block,
     validate_shared_rule_limits,
     SharedRuleLimits,
 )
@@ -721,6 +722,10 @@ def _check_host_contract_patch(
         err = validate_fee_beneficiary(patch["fee_beneficiary"])
         if err:
             return f"Unsupported fee_beneficiary inside host_contract_patch: {err}"
+    if "max_rule_txs_per_block" in patch:
+        err = validate_max_rule_txs_per_block(patch["max_rule_txs_per_block"])
+        if err:
+            return f"Unsupported max_rule_txs_per_block inside host_contract_patch: {err}"
     if "shared_rule_limits" in patch:
         err = validate_shared_rule_limits(patch["shared_rule_limits"])
         if err:
@@ -1122,13 +1127,13 @@ def _screen_guard_domains(body: str) -> Optional[str]:
         return fragment_error
 
     scrubbed = _strip_tau_comments(body)
-    for match in re.finditer(r"\bi(\d+)\b", scrubbed):
+    for match in re.finditer(r"\bi([0-9]{1,10})\b", scrubbed):
         if int(match.group(1)) not in GUARD_READABLE_INPUTS:
             return (
                 "Rule-change guards may read only i1, i5 and the approval "
                 f"slots, found i{match.group(1)}"
             )
-    for match in re.finditer(r"\bo(\d+)\b", scrubbed):
+    for match in re.finditer(r"\bo([0-9]{1,10})\b", scrubbed):
         if int(match.group(1)) != tau_defs.USER_POLICY_STREAM_INDEX:
             return (
                 "Rule-change guards may reference only o5, "
