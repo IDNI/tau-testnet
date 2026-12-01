@@ -68,7 +68,7 @@ class RuleOfferShapeError(ValueError):
 
 # --- Frozen text canonicalization ------------------------------------------
 
-_ALWAYS_UNIT_RE = re.compile(r"^always\s*\((?P<body>.*)\)\s*\.$", re.DOTALL)
+_ALWAYS_UNIT_RE = re.compile(r"always\s*\((?P<body>.*)\)\s*\.", re.DOTALL)
 _TEMPORAL_RE = re.compile(r"\b(?:always|sometimes)\b")
 _OUTPUT_WRITE_RE = re.compile(r"\bo(\d+)\s*\[")
 _DIRECTIVE_RE = re.compile(r"^\s*(?:#\s*tau\b|tau\s)")
@@ -195,7 +195,7 @@ def clause_body_v1(rule_text: str) -> str:
     would smuggle a second unit into one clause.
     """
     unit = canonicalize_clause_v1(rule_text)
-    match = _ALWAYS_UNIT_RE.match(unit)
+    match = _ALWAYS_UNIT_RE.fullmatch(unit)
     if not match:
         raise RuleOfferShapeError(
             "rule must be exactly one `always ( ... ).` unit"
