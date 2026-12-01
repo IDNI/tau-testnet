@@ -170,13 +170,15 @@ def cmd_send(args):
     try:
         parsed = json.loads(seq_resp)
         if isinstance(parsed, dict) and parsed.get("status") == "ok":
-            seq = parsed.get("data", {}).get("sequence_number")
+            data = parsed.get("data")
+            if isinstance(data, dict):
+                seq = data.get("sequence_number")
     except (ValueError, TypeError):
         pass
-    if not isinstance(seq, int):
-        print(f"Warning: Could not get sequence number from server ({seq_resp}), falling back to history count")
-        hist = rpc_command(f"history {sender_pk}\r\n", args.host, args.port).splitlines()
-        seq = len(hist) - 1 if len(hist) > 1 else 0
+    # No other answer gives the sequence. The node refuses a guessed one.
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        print(f"Error: node gave no sequence number: {seq_resp}", file=sys.stderr)
+        sys.exit(1)
     expiration = int(time.time()) + args.expiry
 
     # The height deadline, counted from the tip that came back with the
