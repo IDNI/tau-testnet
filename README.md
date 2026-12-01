@@ -428,7 +428,7 @@ The node pins the engine configuration at startup (`tau_engine_profile.py`): eng
   **Rule syntax** (`RULE_FRAGMENT`, `TEMPORAL_REFERENCE`): every user rule, clause body and consensus revision is exactly one `always ( ... ).` unit, checked at admission and again at block apply, including for rules offered, accepted or routed as clauses.
   - Statements are comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `!<`, `!<=`, `!>`, `!>=`; not chained) of bitvector expressions, combined with `!`, `&&`, `^^`, `||`, `<-`, `->`, `<->` and `cond ? a : b` (loosest). Chains of `->`, `<-`, `<->` and nested conditionals take parentheses.
   - Expressions use `+ - * / % & | ^ !| !^ !& << >>` and a postfix `'`. Different operators in one expression take parentheses, `*`, `/` and `%` need a constant operand, and a chain is allowed only for `+ * & | ^`.
-  - A stream is written `i<N>[t]:bv[W]` or `o<N>[t]:bv[W]`: no spaces before `[`, no spaces inside `[t]`, the current step only (`i1[t-1]` or `i1[0]` is `TEMPORAL_REFERENCE`), no leading zeros in `N`.
+  - A stream is written `i<N>[t]:bv[W]` or `o<N>[t]:bv[W]`: no spaces before `[`, no spaces inside `[t]`, the current step only (`i1[t-1]` or `i1[0]` is `TEMPORAL_REFERENCE`), no leading zeros in `N`, and at most 10 digits in `N`.
   - A constant is `{ 10 }:bv[W]`, `{ #xF0 }:bv[W]` or `{ #b101 }:bv[W]` and must fit `W`; `0` and `1` may omit the type. `W` is 1 to 384 and one stream keeps one width within a rule.
   - Definitions, quantifiers, other streams (`u`, `this`) and every other construct are refused.
 
@@ -439,6 +439,7 @@ The node pins the engine configuration at startup (`tau_engine_profile.py`): eng
 - **Block proposer signature** — `Block.verify_consensus_proof()` verifies the proposer's BLS signature over the canonical header and feeds the result to Tau as `i10`; the `o6 = i10` rule then rejects an unsigned/forged block. Validator-set membership alone proves only that the named proposer is _listed_, not that the sender holds its key — the signature check is what binds them.
 - Proposer ∈ active validator set (`consensus/engine.py`).
 - Per-account sequence, expiration, `fee_limit` admission estimate, and DoS size bounds (`consensus/admission.py`).
+- Field shapes, at admission and again at block apply: each string of a transaction is valid UTF-8 (no lone surrogate), `operations` is an object, a numeric `operations`, `approvers` or `custom_inputs` key is a plain ASCII decimal of at most 10 digits, and a `host_contract_patch` passes the admission check. A bad field refuses only its transaction, not the block.
 - Canonical Tau input-stream construction (heights, timestamps, ids).
 
 **Python host enforces _after_ Tau** (applying the verdict):

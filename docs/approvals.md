@@ -504,7 +504,7 @@ the width the clause declared for that stream, the transfer is blocked.
 | `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` | `8` | Rule-change requests the end-of-block sweep writes per block. |
 | `RULE_CHANGE_GUARD_INDEX` | `0xFFFFFFFF` | Registry index of an account's rule-change guard. |
 | `MAX_APPROVAL_WINDOW_BLOCKS` | `10_000` | CLI `--expire-in` defaults to `1000`. |
-| `MAX_CUSTOM_INPUTS_PER_REQUEST` | `8` | Indices from 26 to `REQUEST_CUSTOM_INPUT_MAX`. A key is plain decimal: no sign, space, underscore or leading zero. |
+| `MAX_CUSTOM_INPUTS_PER_REQUEST` | `8` | Indices from 26 to `REQUEST_CUSTOM_INPUT_MAX`. A key is plain decimal: no sign, space, underscore or leading zero, and at most 10 digits. |
 | `REQUEST_CUSTOM_INPUT_MAX` | `0xFFFFFFFE` | The largest custom input index. |
 | `MAX_CUSTOM_INPUT_BYTES` | `256` | Per entry. |
 | `MAX_VOTE_REASON_BYTES` | `256` | Signed and merkle-covered, but excluded from the approval-state root. |

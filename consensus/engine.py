@@ -30,6 +30,7 @@ from .approvals import (
     TX_TYPE_APPROVAL_REQUEST,
     TX_TYPE_RULE_CHANGE_REQUEST,
     TX_TYPE_TRANSFER_VOTE,
+    is_plain_index,
     parse_approval_request,
     parse_rule_change_cancel,
     parse_rule_change_request_checked,
@@ -92,7 +93,7 @@ _LIFECYCLE_TX_TYPES = frozenset(
     | set(RULE_CHANGE_TX_TYPES)
 )
 from block import tx_keys
-from consensus.tx_checks import apply_tx_error
+from consensus.tx_checks import apply_tx_error, lone_surrogate_error
 from consensus.tx_form import known_tx_type, tx_field
 from consensus import bls
 from consensus.tx_signing import verify_tx_signature
@@ -1672,6 +1673,17 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     tx_receipt["reason"], detail = tx_error
                     tx_receipt["logs"].append(f"Error: {detail}")
 
+            if not hard_reject:
+                surrogate_error = lone_surrogate_error(tx)
+                if surrogate_error is not None:
+                    logger.error("Tx %s rejected at apply: %s", tx_id, surrogate_error)
+                    accepted_in_block = False
+                    hard_reject = True
+                    execution_success = False
+                    precheck_rejected = True
+                    operations = {}
+                    tx_receipt["logs"].append(f"Error: Invalid transaction text: {surrogate_error}")
+
             # Process operations
             # Parse operations first to establish deterministic order:
             # 1. Rule update (key "0")
@@ -2131,12 +2143,21 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     )
                     # Lazy: consensus.admission imports chain_state, which imports this module.
                     from consensus.admission import (
+                        _check_host_contract_patch,
                         revision_fragment_error,
                         revision_policy_width_error,
                     )
 
                     fragment_error = revision_fragment_error(update.rule_revisions)
                     width_error = revision_policy_width_error(update.rule_revisions)
+                    patch_error = (
+                        _check_host_contract_patch(
+                            update.host_contract_patch,
+                            lifecycle_mgr.active_validators,
+                            audit_tip=False,
+                        )
+                        if update.host_contract_patch is not None else None
+                    )
                     if min_activation is not None and update.activate_at_height < min_activation:
                         tx_receipt["logs"].append(
                             "Update ignored (activation delay breached): "
@@ -2150,6 +2171,13 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         tx_receipt["logs"].append(
                             f"Update ignored (consensus rule revision: {width_error})"
                         )
+                    elif patch_error:
+                        tx_receipt["logs"].append(
+                            f"Update rejected (host_contract_patch: {patch_error})"
+                        )
+                        accepted_in_block = False
+                        hard_reject = True
+                        execution_success = False
                     elif lifecycle_mgr.can_admit_update(update, is_mempool=False):
                         if lifecycle_mgr.submit_update(update):
                             tx_receipt["logs"].append("Update submitted: " + update.update_id_hex)
@@ -2685,11 +2713,21 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     accepted_in_block = False
             else:
                 # user_tx
-                rule_op_data = operations.get("0")
-                transfers_op_data = operations.get("1")
-                
+                if isinstance(operations, dict):
+                    rule_op_data = operations.get("0")
+                    transfers_op_data = operations.get("1")
+                else:
+                    reserved_error = "Missing or invalid 'operations' in user_tx."
+                    operations = {}
+
             for k, v in operations.items():
                 if k.isdigit():
+                    if not is_plain_index(k):
+                        reserved_error = (
+                            f"Invalid operation target {k[:12]!r}: a stream index "
+                            "is a plain decimal of at most 10 digits."
+                        )
+                        break
                     idx = int(k)
                     if idx in (0, 1):
                         continue
