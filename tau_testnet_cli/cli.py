@@ -26,6 +26,7 @@ from tau_testnet_cli.formatting import (
     print_error,
     print_result,
 )
+from tau_testnet_cli.pubkey import normalize_typed_pubkey
 
 EXIT_OK = 0
 EXIT_APP_ERROR = 1
@@ -335,6 +336,18 @@ def cmd_update_id(args: argparse.Namespace) -> int:
 
 class _PayloadError(Exception):
     """Local file/JSON parsing error — maps to exit code 4."""
+
+
+# Each option that holds a typed public key, by its argparse dest.
+_PUBKEY_OPTIONS = {"to": "--to", "from_pubkey": "--from-pubkey"}
+
+
+def _normalize_pubkey_options(args: argparse.Namespace) -> None:
+    """Strip and lowercase each typed key option, before the handler makes a node call."""
+    for dest, flag in _PUBKEY_OPTIONS.items():
+        value = getattr(args, dest, None)
+        if value is not None:
+            setattr(args, dest, normalize_typed_pubkey(value, flag))
 
 
 def _load_json_payload(args: argparse.Namespace) -> Any:
@@ -1655,6 +1668,18 @@ def _parse_kv_pairs(values, what, sep="="):
     return out
 
 
+def _parse_approvers(args) -> dict:
+    """`--approver 18=<pubkey>` -> {18: "<lowercase pubkey>"}."""
+    approvers = _parse_kv_pairs(getattr(args, "approver", None), "approver")
+    try:
+        return {
+            idx: normalize_typed_pubkey(key, f"--approver {idx}")
+            for idx, key in approvers.items()
+        }
+    except ValueError as exc:
+        raise _PayloadError(str(exc)) from exc
+
+
 def _tip_height(args) -> int:
     """The node's tip, from getblocks. Last resort: `getsequence` carries it.
 
@@ -1769,7 +1794,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
 def cmd_approval_request(args: argparse.Namespace) -> int:
     explicit = None
     try:
-        explicit = _parse_kv_pairs(getattr(args, "approver", None), "approver")
+        explicit = _parse_approvers(args)
         customs = _parse_kv_pairs(getattr(args, "input", None), "input")
     except _PayloadError as exc:
         print_error(str(exc))
@@ -1795,7 +1820,7 @@ def cmd_approval_request(args: argparse.Namespace) -> int:
                     "--auto to ask the node which ones this amount needs."
                 )
             approvers = _auto_discover_approvers(
-                args, sender_pubkey, int(args.amount), args.to.lower()
+                args, sender_pubkey, int(args.amount), args.to
             )
         return tx_mod.build_approval_request_tx(
             sender_pubkey=sender_pubkey,
@@ -1966,13 +1991,18 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
 
 
 def cmd_approval_request_id(args: argparse.Namespace) -> int:
+    try:
+        approvers = _parse_approvers(args)
+    except _PayloadError as exc:
+        print_error(str(exc))
+        return EXIT_LOCAL
     payload = json.dumps({
         "sender_pubkey": args.from_pubkey,
         "recipient_pubkey": args.to,
         "amount": int(args.amount),
         "sequence_number": int(args.sequence),
         "expire_at_height": int(args.expire_at_height),
-        "approvers": _parse_kv_pairs(getattr(args, "approver", None), "approver"),
+        "approvers": approvers,
     })
     return _simple_query(args, f"getrequestid {payload}")
 
@@ -2201,7 +2231,7 @@ def _submit_rule_change(
     )
 
     try:
-        approvers = _parse_kv_pairs(getattr(args, "approver", None), "approver")
+        approvers = _parse_approvers(args)
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
@@ -2522,8 +2552,8 @@ def cmd_retractable_id(args: argparse.Namespace) -> int:
     from consensus.retractable import RetractableShapeError, parse_retractable_transfer
 
     fields = {
-        "sender_pubkey": args.from_pubkey.strip().lower(),
-        "recipient_pubkey": args.to.strip().lower(),
+        "sender_pubkey": args.from_pubkey,
+        "recipient_pubkey": args.to,
         "amount": int(args.amount),
         "sequence_number": int(args.sequence),
     }
@@ -2819,6 +2849,11 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(getattr(args, "verbose", False))
 
     handler: Callable[[argparse.Namespace], int] = args.func
+    try:
+        _normalize_pubkey_options(args)
+    except ValueError as exc:
+        print_error(str(exc))
+        return EXIT_LOCAL
     try:
         return handler(args)
     except (rpc_mod.RpcConnectionError, rpc_mod.RpcTimeoutError, rpc_mod.RpcSizeLimitError) as exc:
