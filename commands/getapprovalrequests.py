@@ -20,9 +20,8 @@ from consensus.approvals import (
     RULE_CHANGE_TX_TYPES,
     STATUS_NAMES,
     STATUS_OPEN,
-    ApprovalShapeError,
-    _normalize_pubkey,
 )
+from commands.address import parse_address
 
 _CMD = "getapprovalrequests"
 _ROLES = ("in", "out", "all")
@@ -159,10 +158,9 @@ def execute(raw_command: str, container):
             _CMD, f"Usage: {_CMD} <address> [in|out|all]", "INVALID_PARAMS"
         )
 
-    try:
-        address = _normalize_pubkey(parts[1])
-    except ApprovalShapeError as exc:
-        return api_response.error_response(_CMD, str(exc), "INVALID_PARAMS")
+    address, error = parse_address(_CMD, parts[1])
+    if error:
+        return error
 
     role = parts[2].lower() if len(parts) > 2 else "all"
     if role not in _ROLES:

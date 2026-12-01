@@ -339,7 +339,8 @@ class _PayloadError(Exception):
 
 
 # Each option that holds a typed public key, by its argparse dest.
-_PUBKEY_OPTIONS = {"to": "--to", "from_pubkey": "--from-pubkey"}
+_PUBKEY_OPTIONS = {"to": "--to", "from_pubkey": "--from-pubkey", "address": "address",
+                   "address_flag": "--address"}
 
 
 def _normalize_pubkey_options(args: argparse.Namespace) -> None:
@@ -1863,8 +1864,9 @@ def cmd_approval_vote(args: argparse.Namespace, approve: bool) -> int:
 
 def _address_or_key(args):
     """Explicit address, else the address of the signing key."""
-    if getattr(args, "address", None):
-        return args.address
+    address = getattr(args, "address", None) or getattr(args, "address_flag", None)
+    if address:
+        return address
     _sk, address = _resolve_signing_key(args)
     return address
 
@@ -2631,7 +2633,8 @@ def _add_retractable_subparsers(sub) -> None:
 
     p_list = rsub.add_parser("list", parents=common,
                              help="Open retractable transfers for an address")
-    p_list.add_argument("--address", help="Address (default: your key's)")
+    p_list.add_argument("--address", dest="address_flag",
+                        help="Address (default: your key's)")
     _key_group(p_list, required=False)
     p_list.add_argument("--role", choices=["in", "out", "all"], default="all")
     p_list.set_defaults(func=cmd_retractable_list)
