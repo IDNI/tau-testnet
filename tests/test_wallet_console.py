@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 import json
 import builtins
+import io
 import sys
 import os
 import re
@@ -201,6 +202,42 @@ class TestWalletConsole(unittest.TestCase):
                 sendtx = self._send_transfer(mock_rpc, **kwargs)[1]
                 data = json.loads(sendtx[sendtx.find("'{") + 1:sendtx.rfind("}'") + 1])
                 self.assertEqual(data["operations"]["1"][0][2], "1")
+
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_failed_getsequence_stops_the_send(self, mock_sign):
+        self.mock_args.to = None
+        self.mock_args.amount = None
+        self.mock_args.rule = None
+        self.mock_args.transfer = None
+        self.mock_args.operation = ["100:x"]
+        self.mock_args.operations_json = None
+        answers = {
+            "error": ('{"status":"error","command":"getsequence","error":'
+                      '{"code":"INTERNAL","message":"no state"}}'),
+            "not-json": "Server busy",
+            "null-data": '{"status":"ok","command":"getsequence","data":null}',
+        }
+        for name, answer in answers.items():
+            with self.subTest(name):
+                mock_sign.reset_mock()
+                calls = []
+
+                def rpc(cmd, host, port):
+                    calls.append(cmd)
+                    return answer if cmd.startswith("getsequence") else "[]"
+
+                err = io.StringIO()
+                with patch('wallet.rpc_command', side_effect=rpc), \
+                     patch('sys.stdout', new=io.StringIO()), \
+                     patch('sys.stderr', new=err), \
+                     self.assertRaises(SystemExit) as cm:
+                    wallet.cmd_send(self.mock_args)
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertEqual([c.split()[0] for c in calls], ["getsequence"])
+                mock_sign.assert_not_called()
+                lines = err.getvalue().splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn(answer, lines[0])
 
 
 if __name__ == '__main__':
