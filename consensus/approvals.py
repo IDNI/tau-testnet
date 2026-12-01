@@ -126,8 +126,10 @@ def approval_slots_active(tip_view) -> bool:
 # through, and an unannotated mention is exactly what lets the engine infer some
 # other width.
 
-_SLOT_OCCURRENCE_RE = re.compile(r"\bi(\d+)\b")
-_SLOT_TYPED_RE = re.compile(r"\bi(\d+)\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*(\d+)\s*\]")
+# The stream and width bounds of rule_fragment, so that int() of a group stays
+# below the digit limit of the node.
+_SLOT_OCCURRENCE_RE = re.compile(r"\bi([0-9]{1,10})\b")
+_SLOT_TYPED_RE = re.compile(r"\bi([0-9]{1,10})\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*([0-9]{1,3})\s*\]")
 
 
 def screen_slot_widths(body: str) -> Optional[str]:
@@ -175,10 +177,10 @@ def screen_slot_widths(body: str) -> Optional[str]:
 # process-wide; a later bv[16] (or an untyped `o5[t] = 0` that lets the engine
 # infer one) poisons get_interpreter for everyone until restart.
 
-_POLICY_OCCURRENCE_RE = re.compile(r"\bo(\d+)\b")
-_POLICY_TYPED_RE = re.compile(r"\bo(\d+)\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*(\d+)\s*\]")
+_POLICY_OCCURRENCE_RE = re.compile(r"\bo([0-9]{1,10})\b")
+_POLICY_TYPED_RE = re.compile(r"\bo([0-9]{1,10})\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*([0-9]{1,3})\s*\]")
 _POLICY_ASSIGN_RE = re.compile(r"\s*=\s*")
-_POLICY_BV_LIT_RE = re.compile(r"\s*:\s*bv\s*\[\s*(\d+)\s*\]")
+_POLICY_BV_LIT_RE = re.compile(r"\s*:\s*bv\s*\[\s*([0-9]{1,3})\s*\]")
 
 
 def _policy_width_streams() -> set:
@@ -269,8 +271,8 @@ def screen_policy_widths(text: str) -> Optional[str]:
     return None
 
 
-_STREAM_MENTION_RE = re.compile(r"\b([io])(\d+)\b")
-_STREAM_TYPED_TAIL_RE = re.compile(r"\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*(\d+)\s*\]")
+_STREAM_MENTION_RE = re.compile(r"\b([io])([0-9]{1,10})\b")
+_STREAM_TYPED_TAIL_RE = re.compile(r"\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*([0-9]{1,3})\s*\]")
 
 
 def screen_stream_widths(body: str) -> Optional[str]:
@@ -396,7 +398,7 @@ def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
             raise ApprovalShapeError(f"{what} keys must be stream indices")
         # One spelling per key, so that one request id has one signed form.
         if isinstance(key, str) and not is_plain_index(key):
-            raise ApprovalShapeError(f"{what} key {key!r} is not a stream index")
+            raise ApprovalShapeError(f"{what} key {key[:12]!r} is not a stream index")
         idx = int(key)
         if idx in out:
             raise ApprovalShapeError(f"{what} names stream {idx} twice")
