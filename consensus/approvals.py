@@ -373,6 +373,9 @@ def _normalize_pubkey(value: Any) -> str:
         raise ApprovalShapeError(str(exc)) from exc
 
 
+_PLAIN_DECIMAL = re.compile(r"0|[1-9][0-9]*")
+
+
 def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
     """JSON object keys are strings; consensus needs ints in ascending NUMERIC
     order, which is not string order ("10" < "9")."""
@@ -384,10 +387,10 @@ def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
     for key, val in raw.items():
         if isinstance(key, bool) or not isinstance(key, (int, str)):
             raise ApprovalShapeError(f"{what} keys must be stream indices")
-        try:
-            idx = int(key)
-        except (TypeError, ValueError):
+        # One spelling per key, so that one request id has one signed form.
+        if isinstance(key, str) and not _PLAIN_DECIMAL.fullmatch(key):
             raise ApprovalShapeError(f"{what} key {key!r} is not a stream index")
+        idx = int(key)
         if idx in out:
             raise ApprovalShapeError(f"{what} names stream {idx} twice")
         out[idx] = val
@@ -840,6 +843,8 @@ def validate_request_shape(
                 f"custom input i{idx} is below i{tau_defs.REQUEST_CUSTOM_INPUT_MIN}; "
                 "lower streams are reserved or are approval slots"
             )
+        if idx > tau_defs.REQUEST_CUSTOM_INPUT_MAX:
+            return f"custom input i{idx} is above i{tau_defs.REQUEST_CUSTOM_INPUT_MAX}"
         if len(str(val).encode("utf-8")) > MAX_CUSTOM_INPUT_BYTES:
             return f"custom input i{idx} exceeds {MAX_CUSTOM_INPUT_BYTES} bytes"
 

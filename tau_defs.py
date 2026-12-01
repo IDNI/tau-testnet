@@ -300,6 +300,8 @@ APPROVAL_SLOT_BV_WIDTH = 384
 # become reserved under tau_validator_set and cooldown activation respectively,
 # and a parked request can outlive the mode it was admitted under.
 REQUEST_CUSTOM_INPUT_MIN = APPROVAL_SLOT_BASE + APPROVAL_SLOT_COUNT
+# The request id encodes an index as uint32. The top uint32 index is the guard.
+REQUEST_CUSTOM_INPUT_MAX = RULE_CHANGE_GUARD_INDEX - 1
 
 # Rule-text screening contexts. Slots are readable in exactly one of them.
 RULE_TEXT_CONTEXT_USER = "user_rule"

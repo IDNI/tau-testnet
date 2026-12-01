@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Dict, Tuple
 
 from consensus import bls
@@ -43,6 +44,10 @@ from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER_REJECT,
 )
 from consensus.tx_form import tx_field, tx_type_of
+
+_SIGNATURE_HEX = re.compile(r"[0-9a-f]{192}")
+_PUBKEY_HEX = re.compile(r"[0-9a-f]{96}")
+
 
 def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
     """CONSENSUS-FROZEN. Canonical bytes over the signed fields of a transaction."""
@@ -161,11 +166,15 @@ def verify_tx_signature(payload: Dict[str, Any]) -> Tuple[bool, str]:
     except (KeyError, TypeError) as exc:
         return False, f"unsignable payload: {exc}"
 
-    try:
-        sig_bytes = bytes.fromhex(signature)
-        pubkey_bytes = bytes.fromhex(sender_pubkey)
-    except ValueError:
-        return False, "signature or sender_pubkey is not valid hex"
+    # bytes.fromhex accepts other spellings of one value. Another signature
+    # spelling gives another tx hash, and another key spelling another account.
+    if not _SIGNATURE_HEX.fullmatch(signature):
+        return False, "signature is not 192 lowercase hex digits"
+    if not _PUBKEY_HEX.fullmatch(sender_pubkey):
+        return False, "sender_pubkey is not 96 lowercase hex digits"
+
+    sig_bytes = bytes.fromhex(signature)
+    pubkey_bytes = bytes.fromhex(sender_pubkey)
 
     try:
         if not bls.verify(pubkey_bytes, msg_hash, sig_bytes):
