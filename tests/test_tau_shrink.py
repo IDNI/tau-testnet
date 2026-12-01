@@ -165,6 +165,25 @@ def test_overflow_raises_widthoverflow(temp_database, monkeypatch):
     assert info.value.required_id == 9999
 
 
+@pytest.mark.parametrize("width", [8, 16, 24])
+def test_the_allocator_and_the_intern_check_share_one_ceiling(temp_database, monkeypatch, width):
+    import tau_allocator as alloc
+
+    ceiling = alloc.usable_ceiling(width)
+    full = alloc.Allocator(
+        alloc.MappingSnapshot(epoch="e0", committed={"bv384:last": ceiling - 1}), width=width)
+    assert full.id_for("bv384:top") == ceiling
+    with pytest.raises(alloc.AllocatorCapacityExceeded):
+        full.id_for("bv384:over")
+
+    monkeypatch.setattr(ts, "_current_shrink_width", width)
+    monkeypatch.setattr(db, "get_shrink_id", lambda key: ceiling)
+    assert ts.intern_value(HEX96, 384) == ceiling
+    monkeypatch.setattr(db, "get_shrink_id", lambda key: ceiling + 1)
+    with pytest.raises(ts.ShrinkWidthOverflow):
+        ts.intern_value(HEX96, 384)
+
+
 def test_the_planner_lets_a_width_overflow_reach_its_caller(temp_database, monkeypatch):
     # A committed id beyond this process width means a re-exec, not a plain stream.
     import tau_reconstruction
