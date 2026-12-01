@@ -527,3 +527,33 @@ def test_view_registry_half_and_not_recorded(temp_database, shadow_driver):
     ]
     assert data["registry"]["rule_clauses_root"] == \
         chain.lifecycle.rule_offers.clauses_root().hex()
+
+
+def test_view_lists_authority_chain_levels(temp_database):
+    """Authority entries (levels 1..4 above the policy) are reported as
+    authority_rules, lowest level first, never as ordinary clauses."""
+    guard_index = tau_defs.RULE_CHANGE_GUARD_INDEX
+    rows = [
+        (ALICE, STREAM, step1.CLAUSE_BODY),
+        (ALICE, guard_index, "guard body"),
+        (ALICE, guard_index - 1, "r2 body"),
+        (ALICE, guard_index - 3, "r4 body"),
+    ]
+    with db._db_lock:
+        for row in rows:
+            db._db_conn.execute(
+                "INSERT OR REPLACE INTO rule_clauses_v1 "
+                "(acceptor_pubkey, target_stream, clause_body) "
+                "VALUES (?, ?, ?)", row)
+        db._db_conn.commit()
+
+    data = _view()
+    registry = data["registry"]
+    assert registry["accepted_clauses"] == [
+        {"target_stream": STREAM, "clause_body": step1.CLAUSE_BODY}
+    ]
+    assert [e["level"] for e in registry["authority_rules"]] == [1, 2, 4]
+    assert [e["clause_body"] for e in registry["authority_rules"]] == [
+        "guard body", "r2 body", "r4 body"]
+    assert all(len(e["sha256"]) == 64 for e in registry["authority_rules"])
+    assert registry["rule_change_guard"] == "guard body"
