@@ -21,18 +21,23 @@ def execute(raw_command: str, container):
     db_module = container.db
 
     for entry in db_module.get_mempool_txs():
-        if entry.startswith("json:"):
-            try:
-                payload = json.loads(entry[5:])
-            except Exception:
-                logger.debug("Skipping invalid mempool json entry for history")
-                continue
+        text = entry[len("json:"):] if entry.startswith("json:") else entry
+        try:
+            payload = json.loads(text)
+        except (ValueError, RecursionError):
+            logger.debug("Skipping invalid mempool json entry for history")
+            continue
+        if not isinstance(payload, dict):
+            continue
 
-            ops = payload.get("operations", {}).get("1", [])
-            if payload.get("sender_pubkey") == history_addr or any(
-                isinstance(op, (list, tuple)) and history_addr in op for op in ops
-            ):
-                items.append(payload)
+        operations = payload.get("operations")
+        ops = operations.get("1") if isinstance(operations, dict) else None
+        if not isinstance(ops, list):
+            ops = []
+        if payload.get("sender_pubkey") == history_addr or any(
+            isinstance(op, (list, tuple)) and history_addr in op for op in ops
+        ):
+            items.append(payload)
 
     return api_response.success_response(
         "history", {"address": history_addr, "transactions": items}
