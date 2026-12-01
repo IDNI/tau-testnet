@@ -139,3 +139,65 @@ def test_full_lifecycle_field_set_roundtrips(temp_database):
     assert r.approval_threshold == 2  # min(2, 3)
     assert any(uid == update.update_id for _, uid in r.scheduled_updates)
     assert update.update_id in r.update_payloads
+
+
+PAIR = ["a" * 96, "b" * 96]
+
+
+def _schedule_removals(lm, first_at, second_at):
+    """Two scheduled updates that each remove one of the two validators."""
+    updates = []
+    for removed, at in ((PAIR[0], first_at), (PAIR[1], second_at)):
+        update = ConsensusRuleUpdate(
+            [REV], at, host_contract_patch={"validator_removals": [removed]})
+        assert lm.submit_update(update)
+        for voter in PAIR:
+            lm.submit_vote(ConsensusRuleVote(update.update_id, True), voter)
+        updates.append(update)
+    assert len(lm.scheduled_updates) == 2
+    return updates
+
+
+def _reload():
+    chain_state._lifecycle_manager = ConsensusLifecycleManager(active_validators=["d" * 96])
+    assert chain_state.load_state_from_db() is True
+    return chain_state._lifecycle_manager
+
+
+def test_the_state_after_a_skipped_activation_reloads_with_the_same_meta_hash(temp_database):
+    lm = ConsensusLifecycleManager(active_validators=PAIR)
+    _seed_state(lm)
+    _, skipped = _schedule_removals(lm, ACTIVATE_AT, ACTIVATE_AT + 10)
+    lm.process_height_transitions(ACTIVATE_AT)
+    assert lm.process_height_transitions(ACTIVATE_AT + 10) == []
+    assert skipped.update_id in lm.archival_updates
+
+    chain_state.commit_state_to_db("head-hash", ACTIVATE_AT + 10)
+    reloaded = _reload()
+
+    assert reloaded.consensus_meta_hash() == lm.consensus_meta_hash()
+    assert reloaded.scheduled_updates == lm.scheduled_updates == []
+    assert reloaded.archival_updates == lm.archival_updates
+    assert reloaded.votes == lm.votes
+    assert reloaded.active_validators == lm.active_validators == {PAIR[1]}
+
+
+def test_a_schedule_loaded_out_of_order_activates_the_lower_update_id_first(temp_database):
+    lm = ConsensusLifecycleManager(active_validators=PAIR)
+    _seed_state(lm)
+    updates = _schedule_removals(lm, ACTIVATE_AT, ACTIVATE_AT)
+    lower, higher = sorted(updates, key=lambda u: u.update_id)
+    # The database returns the rows in the order of the save.
+    lm.scheduled_updates.sort(reverse=True)
+
+    chain_state.commit_state_to_db("head-hash", 20)
+    reloaded = _reload()
+    assert [uid for _, uid in reloaded.scheduled_updates] == \
+        [higher.update_id, lower.update_id]
+
+    active = reloaded.process_height_transitions(ACTIVATE_AT)
+
+    assert [u.update_id for u in active] == [lower.update_id]
+    removed = lower.host_contract_patch["validator_removals"]
+    assert reloaded.active_validators == set(PAIR) - set(removed)
+    assert higher.update_id in reloaded.archival_updates

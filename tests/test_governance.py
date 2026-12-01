@@ -265,7 +265,7 @@ class TestGovernance(unittest.TestCase):
         manager.quorum_policy = "supermajority"
         self.assertEqual(manager.recompute_approval_threshold(), 4)
 
-    def test_validator_delta_rejects_empty_validator_set(self):
+    def test_validator_delta_that_empties_the_set_is_skipped(self):
         only_validator = f"{1:096x}"
         manager = ConsensusLifecycleManager(active_validators=[only_validator])
         update = ConsensusRuleUpdate(
@@ -277,8 +277,55 @@ class TestGovernance(unittest.TestCase):
         vote = ConsensusRuleVote(update.update_id, True)
         manager.submit_vote(vote, only_validator)
 
-        with self.assertRaises(ValueError):
-            manager.process_height_transitions(10)
+        with self.assertLogs("consensus.governance", level="WARNING") as logs:
+            active = manager.process_height_transitions(10)
+
+        self.assertEqual(active, [])
+        self.assertEqual(manager.active_validators, {only_validator})
+        self.assertEqual(manager.scheduled_updates, [])
+        self.assertIn(update.update_id, manager.archival_updates)
+        self.assertNotIn(update.update_id, manager.votes)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(update.update_id_hex, logs.output[0])
+        self.assertIn("height 10", logs.output[0])
+        self.assertIn("would leave no active validators", logs.output[0])
+
+    def test_an_update_without_a_patch_activates_without_a_fork(self):
+        from unittest.mock import patch
+        validator = f"{1:096x}"
+        manager = ConsensusLifecycleManager(active_validators=[validator])
+        update = ConsensusRuleUpdate(["test"], 10)
+        manager.submit_update(update)
+        manager.submit_vote(ConsensusRuleVote(update.update_id, True), validator)
+
+        with patch.object(ConsensusLifecycleManager, "fork",
+                          side_effect=AssertionError("fork for no patch")):
+            active = manager.process_height_transitions(10)
+
+        self.assertEqual([u.update_id for u in active], [update.update_id])
+        self.assertIn(update.update_id, manager.archival_updates)
+
+    def test_a_patch_that_raises_after_its_delta_leaves_no_partial_state(self):
+        # Only a stored update that missed the patch check has a bad value.
+        first, second = f"{1:096x}", f"{2:096x}"
+        manager = ConsensusLifecycleManager(active_validators=[first, second])
+        update = ConsensusRuleUpdate(
+            ["test"], 10, {"validator_removals": [second], "vote_quorum": "bogus"},
+        )
+        manager.submit_update(update)
+        manager.submit_vote(ConsensusRuleVote(update.update_id, True), first)
+        manager.submit_vote(ConsensusRuleVote(update.update_id, True), second)
+        before = manager.consensus_meta_hash()
+        threshold = manager.approval_threshold
+
+        with self.assertLogs("consensus.governance", level="WARNING"):
+            self.assertEqual(manager.process_height_transitions(10), [])
+
+        self.assertEqual(manager.active_validators, {first, second})
+        self.assertEqual(manager.quorum_policy, "")
+        self.assertEqual(manager.approval_threshold, threshold)
+        self.assertIn(update.update_id, manager.archival_updates)
+        self.assertNotEqual(manager.consensus_meta_hash(), before)
 
 
 class TestQuorumGrammar(unittest.TestCase):
