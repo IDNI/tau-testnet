@@ -91,7 +91,17 @@ class TestCustomInputs(unittest.TestCase):
             self.assertIn(f"Stream {key} is reserved", result["message"])
 
     def test_sendtx_names_the_reserved_transfer_stream(self):
-        for key in ("2", "3", "4", "5", "05"):
+        answers = {
+            key: ("TX_INVALID", f"Invalid operation key '{key}'. Stream {int(key)} is reserved.",
+                  {"stream": int(key)})
+            for key in ("2", "3", "4", "5")
+        }
+        answers["05"] = (
+            "TX_REJECTED",
+            "Invalid operation target '05': a stream index is a plain decimal of at most 10 digits.",
+            None,
+        )
+        for key, (code, message, details) in answers.items():
             payload = {
                 "sender_pubkey": SENDER,
                 "sequence_number": 1,
@@ -105,11 +115,9 @@ class TestCustomInputs(unittest.TestCase):
                     patch('commands.sendtx.db.add_mempool_tx') as add:
                 result = sendtx.queue_transaction(_signed(payload), propagate=False)
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["code"], "TX_INVALID")
-                self.assertEqual(
-                    result["message"],
-                    f"Invalid operation key '{key}'. Stream {int(key)} is reserved.")
-                self.assertEqual(result["details"], {"stream": int(key)})
+                self.assertEqual(result["code"], code)
+                self.assertEqual(result["message"], message)
+                self.assertEqual(result.get("details"), details)
                 add.assert_not_called()
 
     def _queue_on_moving_tip(self, key, mode_name, first, later):
