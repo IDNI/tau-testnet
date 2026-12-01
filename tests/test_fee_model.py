@@ -421,7 +421,7 @@ class TestAdmissionFees(unittest.TestCase):
         # Sequence enforcement is on; pin the sender's expected sequence to match
         # the payload (sequence_number=1) and fund the sender (no auto-faucet).
         self.seq_patcher = patch(
-            "commands.sendtx.chain_state.get_sequence_number", return_value=1
+            "commands.sendtx.chain_state.get_committed_sequence_number", return_value=1
         )
         self.seq_patcher.start()
         self.addCleanup(self.seq_patcher.stop)
@@ -523,10 +523,9 @@ class TestAdmissionFees(unittest.TestCase):
             self.assertFalse(result["ok"], msg=f"stream {stream} not screened")
             self.assertIn(stream, result["message"])
 
-    # o8 rule text must carry a sender scope. These tests target the other
-    # screens, so they wrap their body in the guard; the unscoped form is covered
-    # by TestUserRuleSenderScope in test_launch_hardening.py.
-    _SCOPE = "i12[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384]"
+    # o8 rule text must be fenced to the sender's own key; these tests target the
+    # other screens, so they wrap their body in that fence.
+    _SCOPE = "i12[t]:bv[384] = { #x" + SENDER + " }:bv[384]"
 
     def _scoped(self, body: str) -> str:
         return f"always (({self._SCOPE}) -> ({body}))."

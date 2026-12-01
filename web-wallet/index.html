@@ -222,7 +222,7 @@
                         </div>
                         <div class="editor-container">
                             <textarea class="form-control" id="tx-rule"
-                                placeholder="e.g. always (o5[t] = { #b1 }:bv)."></textarea>
+                                placeholder="e.g. always (o5[t]:bv[24] = { #x000001 }:bv[24])."></textarea>
                         </div>
                         <div id="rule-validation-status" class="form-text mt-1"></div>
                     </div>
@@ -262,6 +262,10 @@
             <div class="mb-3">
                 <label for="pc-kind" class="form-label">Kind</label>
                 <select class="form-select" id="pc-kind"></select>
+            </div>
+            <div class="mb-3" id="pc-level-group" style="display: none;">
+                <label for="pc-level" class="form-label">Authority level</label>
+                <select class="form-select" id="pc-level"></select>
             </div>
             <div class="mb-3" id="pc-body-group">
                 <div class="d-flex justify-content-between align-items-center mb-1">

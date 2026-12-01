@@ -58,12 +58,12 @@ class TestInvalidRuleRegression(unittest.TestCase):
                     "expiration_time": 9999999999,
                     "expire_at_height": 5000,
                     "operations": {
-                        "0": "invalid rule here"
+                        "0": "always ( o12[t]:bv[24] = i1[t]:bv[24] )."
                     },
                     "fee_limit": "0",
                 }, SK_ALICE)
 
-                sys.modules['chain_state'].get_sequence_number.return_value = 0
+                sys.modules['chain_state'].get_committed_sequence_number.return_value = 0
                 sys.modules['db'].get_pending_sequence.return_value = None
                 sys.modules['chain_state'].get_rules_state.return_value = None
 

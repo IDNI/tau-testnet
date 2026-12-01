@@ -18,9 +18,15 @@ from .libp2p_compat import (
 )
 from .protocols import REQUEST_READ_TIMEOUT, TAU_PROTOCOL_GOSSIP
 from .host import HostManager
+from .tasks import run_contained
 from .dht_manager import DHTManager
+from .gossip_payloads import decode_json_object
 
 logger = logging.getLogger(__name__)
+
+
+def _is_core_topic(topic: Any) -> bool:
+    return isinstance(topic, str) and topic.startswith("tau/")
 
 
 class GossipManager:
@@ -28,6 +34,7 @@ class GossipManager:
         self._host_manager = host_manager
         self._dht_manager = dht_manager
         self._handlers: Dict[str, List[Callable[[Dict[str, Any]], Any]]] = {}
+        self._validators: Dict[str, Callable[[Any], Any]] = {}
         self._seen: Dict[str, float] = {}
         self._local_topics: Set[str] = set()
         self._peer_topics: Dict[str, Set[str]] = {}
@@ -46,13 +53,28 @@ class GossipManager:
     def set_route_observer(self, observer: Callable[[Dict[str, Any], str], None]) -> None:
         self._route_observer = observer
 
-    def subscribe(self, topic: str, handler: Callable[[Dict[str, Any]], Any]) -> None:
+    def subscribe(
+        self,
+        topic: str,
+        handler: Callable[[Dict[str, Any]], Any],
+        validator: Optional[Callable[[Any], Any]] = None,
+    ) -> None:
         if not topic or not callable(handler):
             raise ValueError("Invalid topic or handler")
+        if validator is not None and not callable(validator):
+            raise ValueError("Invalid validator")
+        # A handler added without a validator must not weaken the topic's existing check.
+        if validator is not None:
+            self._validators[topic] = validator
         self._handlers.setdefault(topic, []).append(handler)
 
-    async def join_topic(self, topic: str, handler: Callable[[Dict[str, Any]], Any]) -> None:
-        self.subscribe(topic, handler)
+    async def join_topic(
+        self,
+        topic: str,
+        handler: Callable[[Dict[str, Any]], Any],
+        validator: Optional[Callable[[Any], Any]] = None,
+    ) -> None:
+        self.subscribe(topic, handler, validator)
         if topic in self._local_topics:
             return
         self._local_topics.add(topic)
@@ -141,7 +163,7 @@ class GossipManager:
             # Our "tau/*" topics are treated as core network channels; to avoid brittle races
             # during initial subscription exchange (and to keep the shim simple), we broadcast
             # these to all connected peers. Non-core topics remain subscription-filtered.
-            is_core_topic = isinstance(topic, str) and topic.startswith("tau/")
+            is_core_topic = _is_core_topic(topic)
             # Additionally, if we have no active connections and are attempting opportunistic
             # re-dials via the peerstore fallback list, we avoid subscription filtering since
             # our subscription view may be stale.
@@ -196,6 +218,18 @@ class GossipManager:
         except Exception:
             pass
 
+    def _payload_accepted(self, topic: str, payload: Any) -> bool:
+        validator = self._validators.get(topic)
+        if validator is None:
+            if not _is_core_topic(topic):
+                return True
+            # Core topics carry JSON objects even without a topic-specific validator.
+            validator = decode_json_object
+        try:
+            return validator(payload) is not None
+        except Exception:
+            return False
+
     async def receive(self, envelope: Dict[str, Any]) -> None:
         import time
         self._metrics_received_total += 1
@@ -221,39 +255,39 @@ class GossipManager:
         # Let's add a `receive_subscriptions` method and `receive_message` separately?
         # Or keep `receive` logic for data messages.
         
-        msg_id = envelope.get("message_id")
+        if not isinstance(envelope, dict):
+            logger.debug("Dropping non-object gossip envelope")
+            return
 
-        
         if self._route_observer:
             try:
                 self._route_observer(envelope, "incoming")
             except Exception:
                 pass
-        
-        if not msg_id or msg_id in self._seen:
-            return
-        
-        self._seen[msg_id] = time.time()
+
+        msg_id = envelope.get("message_id")
         topic = envelope.get("topic")
-        
-        # Notify handlers
-        if topic in self._handlers:
-            for handler in self._handlers[topic]:
+        if not isinstance(msg_id, str) or not msg_id or not isinstance(topic, str) or not topic:
+            logger.debug("Dropping gossip envelope without string message_id and topic")
+            return
+
+        if msg_id in self._seen:
+            return
+
+        # Rejected copies stay unseen so a malformed copy cannot shadow the genuine message.
+        if not self._payload_accepted(topic, envelope.get("payload")):
+            logger.debug("Dropping gossip message %r on %r: payload rejected", msg_id[:64], topic[:64])
+            return
+
+        self._seen[msg_id] = time.time()
+
+        for key in (topic, "*"):
+            for handler in self._handlers.get(key, ()):
                 try:
                     if self._nursery:
-                        self._nursery.start_soon(handler, envelope)
-                    else:
-                        # Fallback?
-                        pass
-                except Exception:
-                    pass
-        
-        # Notify wildcard handlers
-        if "*" in self._handlers:
-            for handler in self._handlers["*"]:
-                try:
-                    if self._nursery:
-                        self._nursery.start_soon(handler, envelope)
+                        name = getattr(handler, "__qualname__", None) or repr(handler)
+                        label = f"gossip handler {name} topic={topic[:64]!r} message={msg_id[:64]!r}"
+                        self._nursery.start_soon(run_contained, label, handler, envelope)
                 except Exception:
                     pass
 
@@ -303,12 +337,18 @@ class GossipManager:
         """
         Process an incoming GossipRPC dictionary.
         """
+        if not isinstance(rpc_data, dict):
+            return
+
         # 1. Handle Subscriptions
-        if "subscriptions" in rpc_data:
-            for sub in rpc_data["subscriptions"]:
+        subscriptions = rpc_data.get("subscriptions")
+        if isinstance(subscriptions, list):
+            for sub in subscriptions:
+                if not isinstance(sub, dict):
+                    continue
                 topic = sub.get("topic")
                 is_sub = sub.get("subscribe", False)
-                if topic:
+                if isinstance(topic, str) and topic and isinstance(is_sub, bool):
                     if is_sub:
                         self._peer_topics.setdefault(sender_peer_id, set()).add(topic)
                         logger.debug("Peer %s joined topic %s", sender_peer_id, topic)
@@ -318,6 +358,7 @@ class GossipManager:
                             logger.debug("Peer %s left topic %s", sender_peer_id, topic)
 
         # 2. Handle Messages
-        if "messages" in rpc_data:
-            for msg in rpc_data["messages"]:
+        messages = rpc_data.get("messages")
+        if isinstance(messages, list):
+            for msg in messages:
                 await self.receive(msg)

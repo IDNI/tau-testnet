@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+import json
+from typing import Any, Optional
+
+from .protocols import TAU_GOSSIP_MAX_RAW_TX_BYTES
+
+
+def decode_json_object(payload: Any) -> Optional[dict]:
+    if isinstance(payload, dict):
+        return payload
+    if not isinstance(payload, str):
+        return None
+    try:
+        obj = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def block_announce(payload: Any) -> Optional[dict]:
+    obj = decode_json_object(payload)
+    if obj is None:
+        return None
+    headers = obj.get("headers")
+    if headers is not None and not isinstance(headers, list):
+        return None
+    for key in ("tip_hash", "block_hash"):
+        value = obj.get(key)
+        if value is not None and not isinstance(value, str):
+            return None
+    return obj
+
+
+def peer_advert(payload: Any) -> Optional[dict]:
+    if not isinstance(payload, dict):
+        return None
+    if "dht_peers" in payload and not isinstance(payload["dht_peers"], list):
+        return None
+    if "dht_providers" in payload:
+        entries = payload["dht_providers"]
+        if not isinstance(entries, list):
+            return None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            if "key" in entry and not isinstance(entry["key"], str):
+                return None
+            if "providers" in entry:
+                providers = entry["providers"]
+                if not isinstance(providers, list):
+                    return None
+                if any(not isinstance(p, dict) for p in providers):
+                    return None
+    return payload
+
+
+def decode_tx_payload(payload: Any) -> Optional[tuple[str, dict]]:
+    if not payload:
+        return None
+    if isinstance(payload, dict):
+        try:
+            text = json.dumps(payload)
+        except (TypeError, ValueError, RecursionError):
+            return None
+    elif isinstance(payload, str):
+        text = payload[len("json:"):] if payload.startswith("json:") else payload
+    else:
+        return None
+    # A lone \ud800-style escape in the frame decodes to a str that UTF-8 cannot encode.
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+    if size > TAU_GOSSIP_MAX_RAW_TX_BYTES:
+        return None
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return (text, obj) if isinstance(obj, dict) else None

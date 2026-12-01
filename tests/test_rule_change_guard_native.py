@@ -92,7 +92,8 @@ def _guard_body(name, **keys):
 
 def _blocked(body, kind, voted=None):
     blocked, detail = sender_policy.rule_change_blocked(
-        lambda who, idx: body, SENDER, kind, TIMESTAMP, pool="apply", voted=voted)
+        lambda who, idx: body if idx == tau_defs.RULE_CHANGE_GUARD_INDEX else None,
+        SENDER, kind, TIMESTAMP, pool="apply", voted=voted)
     return blocked
 
 
@@ -456,7 +457,7 @@ def test_a_release_that_fails_ends_failed_and_the_block_is_valid(run):
 
 def test_a_body_that_does_not_build_never_reaches_a_block_through_sendtx(run):
     assert run["unbuildable_admitted"] is False
-    assert run["unbuildable_code"] == "TX_REJECTED"
+    assert run["unbuildable_code"] == "RULE_FRAGMENT"
 
 
 def test_a_release_whose_build_fails_is_soft_on_the_real_clause_builder(real):
