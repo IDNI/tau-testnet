@@ -38,6 +38,10 @@ MAX_REPRESENTATION_RETRIES = 3
 RECHECK_BUDGET_SECONDS = 60.0
 
 
+def _no_respawn():
+    raise RuntimeError("a recheck on a warm fork does not replay a RESET")
+
+
 def branch_id(tx, index: int) -> str:
     """The id a transaction's branch is opened under. consensus/engine.py spells
     the same expression; the tests pin the two together."""
@@ -429,7 +433,9 @@ class ProposalContext:
         """Step `inputs` once on a fresh full-width evaluator at this point.
 
         The evaluator replays the committed journal, this proposal's journal and
-        the journal of `branch`. Returns the outputs or raises StepRefused. The
+        the journal of `branch`. A fork of the warm worker at the committed base
+        of this proposal replaces the committed replay when one is ready.
+        Returns the outputs or raises StepRefused. The
         proposal session, journal and allocator do not change. The deadline is
         `recheck_budget`.
         """
@@ -472,10 +478,17 @@ class ProposalContext:
             timer.daemon = True
             timer.start()
         try:
-            extra = branch.journal.entries() if branch is not None else ()
+            extra = list(branch.journal.entries()) if branch is not None else []
             try:
-                session = self._rebuild(self.journal, plan, allocation=scratch,
-                                        on_spawn=watch, extra=extra)
+                session = self._warm_fork(plan, scratch, extra)
+                if session is not None:
+                    watch(session)
+                    session = tau_session.replay_entries(
+                        session, list(self.journal.entries()) + extra,
+                        respawn=_no_respawn)
+                else:
+                    session = self._rebuild(self.journal, plan, allocation=scratch,
+                                            on_spawn=watch, extra=extra)
             except tau_session.StepRefused as exc:
                 # Only the step under recheck may give a refusal verdict.
                 raise RuntimeError(
@@ -496,6 +509,18 @@ class ProposalContext:
                     session.dispose()
                 except Exception:
                     pass
+
+    def _warm_fork(self, plan, allocation, extra):
+        """A fork of the warm worker at the committed base of this proposal, or None."""
+        import tau_admission
+
+        entries = list(self.journal.entries()) + list(extra)
+        # A RESET needs a fresh worker at the program baseline.
+        if any(e.kind == tau_journal.RESET for e in entries):
+            return None
+        return tau_admission.warm_recheck_fork(
+            width=plan.width, head=self.journal.base_head, seq=self.journal.base_seq,
+            allocation=allocation)
 
     # --- outcome --------------------------------------------------------------
 

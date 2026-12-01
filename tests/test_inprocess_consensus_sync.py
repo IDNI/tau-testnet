@@ -110,9 +110,11 @@ def _boot_callback(monkeypatch, *, persisted_spec, plan):
     tm.set_state_restore_callback.side_effect = lambda cb: captured.setdefault("cb", cb)
     tm.start_manager_thread.side_effect = RuntimeError("stop here")
     with patch.object(tau_authority.AuthoritativeTauOwner, "initialize"), \
-         patch("tau_admission.enable_standby"):
+         patch("tau_admission.enable_standby"), \
+         patch("tau_admission.enable_warm_recheck") as warm:
         with pytest.raises(RuntimeError, match="stop here"):
             server._run_server(container)
+    warm.assert_called_once_with(True)
     return captured["cb"], cs, tm
 
 
