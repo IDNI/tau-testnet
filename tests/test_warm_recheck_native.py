@@ -496,3 +496,135 @@ def test_a_proposal_with_a_reset_rechecks_on_the_fresh_path(owner):
         assert len(rebuilds) == 2
     finally:
         proposal.dispose()
+
+
+def _ready_warm(owner, steps=5):
+    import tau_admission
+
+    _commit(owner, steps, rules=RULES)
+    tau_admission.enable_warm_recheck(True, cwd=REPO, env=_env())
+    _ask(8)
+    _until(lambda: tau_admission._warm.ready(8), "warm worker")
+    return tau_admission._warm
+
+
+def test_the_follow_of_a_block_reads_only_its_entries(owner):
+    import db
+
+    warm = _ready_warm(owner)
+    at = _warm(8)[2]
+    _commit(owner, 3, first=100, notify=False)
+    real = db.committed_journal_entries
+    reads = []
+
+    def counted(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        reads.append((args, kwargs, [row["seq"] for row in rows]))
+        return rows
+
+    with patch.object(db, "committed_journal_entries", counted):
+        warm.follow()
+    assert reads == [((), {"after": at - 1}, list(range(at, at + 4)))]
+    assert _warm(8)[2] == _head_seq() == at + 3
+
+
+def test_a_follow_with_a_broken_link_to_the_warm_head_rebuilds(owner):
+    import db
+
+    warm = _ready_warm(owner)
+    at = _warm(8)[2]
+    builds = _builds()
+    _commit(owner, 2, first=100, notify=False)
+    real = db.committed_journal_entries
+
+    def broken(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        for row in rows:
+            if row["seq"] == at + 1:
+                row["prev"] = "not-the-warm-head"
+        return rows
+
+    with patch.object(db, "committed_journal_entries", broken):
+        warm.follow()
+    _until(lambda: _builds() == builds + 1 and warm.ready(8), "rebuild")
+    assert _warm(8)[2] == _head_seq()
+
+
+def test_a_build_past_its_deadline_is_dropped_and_built_again(owner, monkeypatch):
+    import tau_admission
+    import tau_session
+
+    _commit(owner, 5, rules=RULES)
+    tau_admission.enable_warm_recheck(True, cwd=REPO, env=_env())
+    warm = tau_admission._warm
+    monkeypatch.setattr(tau_admission, "WARM_BUILD_BASE_SECONDS", 0.2)
+    monkeypatch.setattr(tau_admission, "WARM_BUILD_SECONDS_PER_ENTRY", 0.0)
+    real = tau_session.replay_entries
+
+    def slow(*args, **kwargs):
+        time.sleep(1.0)
+        return real(*args, **kwargs)
+
+    with patch.object(tau_session, "replay_entries", slow):
+        assert _ask(8) is None
+        began = time.monotonic()
+        assert _ask(8) is None
+        assert time.monotonic() - began < 0.5, "a fork request waited for a build"
+        _until(lambda: not warm._building, "the end of the build")
+    assert not warm.ready(8)
+
+    monkeypatch.setattr(tau_admission, "WARM_BUILD_BASE_SECONDS", 60.0)
+    assert _ask(8) is None
+    _until(lambda: warm.ready(8), "a new build")
+
+
+def test_a_build_whose_deadline_ends_with_it_keeps_no_worker(owner):
+    import tau_admission
+    import tau_session
+
+    class EndsWithTheBuild:
+        def __init__(self, seconds):
+            self.expired = False
+
+        def watch(self, session):
+            pass
+
+        def stop(self):
+            self.expired = True
+            return True
+
+    _commit(owner, 5, rules=RULES)
+    tau_admission.enable_warm_recheck(True, cwd=REPO, env=_env())
+    built = []
+    real = tau_session.WorkerSession.spawn.__func__
+
+    def spawn(cls, *args, **kwargs):
+        built.append(real(cls, *args, **kwargs))
+        return built[-1]
+
+    with patch.object(tau_admission, "_Deadline", EndsWithTheBuild), \
+            patch.object(tau_session.WorkerSession, "spawn", classmethod(spawn)):
+        assert _ask(8) is None
+        _until(lambda: built and not tau_admission._warm._building, "the end of the build")
+    assert not tau_admission._warm.ready(8)
+    assert all(session._spec._proc.poll() is not None for session in built)
+
+
+def test_a_follow_that_hangs_is_ended_by_its_deadline(owner, monkeypatch):
+    import threading
+
+    import tau_admission
+
+    warm = _ready_warm(owner)
+    builds = _builds()
+    parent = _warm(8)[0]
+    monkeypatch.setattr(tau_admission, "WARM_FOLLOW_BASE_SECONDS", 0.3)
+    _commit(owner, 2, first=100, notify=False)
+    with _hang_follow_of(parent, threading.Event(), threading.Event()):
+        began = time.monotonic()
+        warm.follow()
+        took = time.monotonic() - began
+    assert took < 10, f"the follow took {took:.1f}s"
+    assert parent._spec._proc.poll() is not None
+    _until(lambda: _builds() == builds + 1 and warm.ready(8), "rebuild")
+    assert _warm(8)[2] == _head_seq()

@@ -56,6 +56,30 @@ def _rebuild_to(fresh, anchor=ANCHOR, calls=None):
     return rebuild
 
 
+# --- the deadline ---
+
+def test_a_stopped_deadline_kills_nothing_on_a_late_fire():
+    deadline = tau_admission._Deadline(60)
+    session = Session()
+    deadline.watch(session)
+    assert deadline.stop() is False
+    deadline._fire()  # the timer thread started it just before the stop
+    assert not session.disposed and not deadline.expired
+
+
+def test_a_deadline_that_fired_answers_expired_on_stop():
+    import time
+
+    deadline = tau_admission._Deadline(0.2)
+    session = Session()
+    deadline.watch(session)
+    end = time.monotonic() + 5
+    while not deadline.expired and time.monotonic() < end:
+        time.sleep(0.01)
+    assert deadline.stop() is True
+    assert session.disposed
+
+
 # --- the context ---
 
 def test_a_refusal_that_the_recheck_confirms_is_a_refusal():

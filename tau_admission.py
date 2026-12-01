@@ -133,6 +133,7 @@ class _Deadline:
     def __init__(self, seconds: float):
         self.deadline = time.monotonic() + max(0.0, float(seconds))
         self.expired = False
+        self._stopped = False
         self._victims = []
         self._lock = threading.Lock()
         self._timer = threading.Timer(max(0.0, float(seconds)), self._fire)
@@ -152,6 +153,8 @@ class _Deadline:
 
     def _fire(self) -> None:
         with self._lock:
+            if self._stopped:
+                return
             self.expired = True
             victims = list(self._victims)
         for session in victims:
@@ -162,6 +165,16 @@ class _Deadline:
 
     def cancel(self) -> None:
         self._timer.cancel()
+
+    def stop(self) -> bool:
+        """Stop the timer, and answer whether the deadline expired before.
+
+        A fire that the timer thread already started kills nothing after this.
+        """
+        self._timer.cancel()
+        with self._lock:
+            self._stopped = True
+            return self.expired
 
 
 # --- a context --------------------------------------------------------------------
@@ -581,8 +594,40 @@ _standby = _Standby()
 
 # --- a warm worker for the recheck of a refused step --------------------------
 
+#: The deadline of a warm build: a fixed part for the worker start, and a part
+#: for each committed entry, about 4 times the measured replay rate of 5.7 ms.
+WARM_BUILD_BASE_SECONDS = 60.0
+WARM_BUILD_SECONDS_PER_ENTRY = 0.025
+#: The fixed part of the deadline of a follow. It adds the same rate per entry.
+WARM_FOLLOW_BASE_SECONDS = 60.0
+
+
+def _warm_build_seconds() -> float:
+    import tau_authority
+
+    _, entries = tau_authority.owner().store.committed_journal_head()
+    return WARM_BUILD_BASE_SECONDS + WARM_BUILD_SECONDS_PER_ENTRY * entries
+
+
 def _no_respawn():
     raise RuntimeError("a warm worker does not replay a RESET")
+
+
+def _entries_after(store, head, seq):
+    """The committed entries after (`head`, `seq`), checked as a run of the chain.
+
+    DivergenceError when the entry at `seq` is no longer `head`."""
+    import tau_journal
+
+    rows = store.committed_journal_entries(after=max(seq - 1, 0))
+    entries = tau_journal.journal_from_rows(rows).entries()
+    if seq:
+        if not entries or entries[0].seq != seq or entries[0].link != head:
+            raise tau_journal.DivergenceError(
+                f"the committed entry {seq} is not the head of the warm worker")
+        entries = entries[1:]
+    tau_journal.verify_entries(entries, start_prev=head, start_seq=seq)
+    return entries
 
 
 class _WarmRecheck:
@@ -666,9 +711,18 @@ class _WarmRecheck:
             tau_allocator.MappingSnapshot(epoch="recheck"), width=plan.width,
             label="warm-recheck")
         try:
-            session, anchor, _ = _build(
-                candidate_rules=(), label="warm-recheck", deadline=None,
-                cwd=self._cwd, env=self._env, store=None, plan=plan, allocator=scratch)
+            deadline = _Deadline(_warm_build_seconds())
+            try:
+                session, anchor, _ = _build(
+                    candidate_rules=(), label="warm-recheck", deadline=deadline,
+                    cwd=self._cwd, env=self._env, store=None, plan=plan,
+                    allocator=scratch)
+            finally:
+                # Before the worker is kept: a live timer would later kill it.
+                expired = deadline.stop()
+            if expired:
+                session.dispose()
+                raise AdmissionTimeout("the warm build ran out as it finished")
         except (Exception, tau_speculation.WorkerLost) as exc:
             logger.info("warm recheck worker not built: %s", exc)
             with self._lock:
@@ -695,35 +749,36 @@ class _WarmRecheck:
     def follow(self) -> None:
         """Step each warm worker over the entries committed after its anchor."""
         import tau_authority
-        import tau_journal
         import tau_session
         import tau_speculation
 
+        store = tau_authority.owner().store
         with self._lock:
-            if not self._ready:
-                return
-            journal = tau_journal.journal_from_rows(
-                tau_authority.owner().store.committed_journal_entries())
-            journal.verify_chain()
-            entries, fingerprints = journal.entries(), journal.fingerprints()
             for width, warm in list(self._ready.items()):
                 session, head, seq = warm
-                new = entries[seq:]
-                moved = seq > len(entries) or (seq and entries[seq - 1].link != head)
-                if moved or any(e.kind == tau_journal.RESET for e in new):
-                    self._drop(width)
-                    self._start(width)
-                    continue
                 try:
-                    tau_session.replay_entries(session, new, respawn=_no_respawn,
-                                               expected=fingerprints[seq:])
+                    new = _entries_after(store, head, seq)
+                    # A hung step holds the lock: the deadline kills it.
+                    deadline = _Deadline(WARM_FOLLOW_BASE_SECONDS
+                                         + WARM_BUILD_SECONDS_PER_ENTRY * len(new))
+                    try:
+                        deadline.watch(session)
+                        # A RESET reaches _no_respawn: a new build.
+                        tau_session.replay_entries(
+                            session, new, respawn=_no_respawn,
+                            expected=[(e.seq, e.result_fingerprint) for e in new])
+                    finally:
+                        expired = deadline.stop()
+                    if expired:
+                        raise AdmissionTimeout("the follow ran out as it finished")
                 except (Exception, tau_speculation.WorkerLost) as exc:
-                    logger.warning("warm recheck worker could not follow: %s", exc)
+                    logger.info("warm recheck worker of width %s is built again: %s",
+                                width, exc)
                     self._drop(width)
                     self._start(width)
                     continue
-                warm[1] = entries[-1].link if entries else None
-                warm[2] = len(entries)
+                if new:
+                    warm[1], warm[2] = new[-1].link, new[-1].seq
 
     def committed(self) -> None:
         threading.Thread(target=self._follow_quietly, name="warm-recheck-follow",

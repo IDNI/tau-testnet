@@ -71,6 +71,15 @@ def test_everything_becomes_durable_together(temp_database):
     assert entries[0]["accumulate"] is True
 
 
+def test_the_journal_read_from_a_sequence_gives_only_later_entries(temp_database):
+    _commit(journal_entries=[_entry(1), _entry(2, prev="link1"), _entry(3, prev="link2")],
+            journal_head="link3")
+    assert [e["seq"] for e in db.committed_journal_entries(after=1)] == [2, 3]
+    assert [e["seq"] for e in db.committed_journal_entries(after=0)] == [1, 2, 3]
+    assert db.committed_journal_entries(after=3) == []
+    assert [e["seq"] for e in db.committed_journal_entries(1, after=1)] == [2]
+
+
 def test_the_canonical_snapshot_goes_in_the_same_transaction(temp_database):
     _commit(canonical=dict(
         head_hash="tip-1", head_num=1, balances={"aa" * 48: 10},
