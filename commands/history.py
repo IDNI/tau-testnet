@@ -2,6 +2,7 @@ import json
 import logging
 
 import api_response
+from commands.address import parse_address
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +14,9 @@ def execute(raw_command: str, container):
             "history", "Usage: history <address>", "INVALID_PARAMS"
         )
 
-    history_addr = parts[1]
+    history_addr, error = parse_address("history", parts[1])
+    if error:
+        return error
     items = []
     db_module = container.db
 
