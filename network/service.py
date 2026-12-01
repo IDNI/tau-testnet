@@ -16,6 +16,8 @@ from .host import HostManager, NetworkListenError
 from .dht_manager import DHTManager
 from .discovery import DiscoveryManager
 from .gossip import GossipManager
+from .gossip_payloads import block_announce, decode_tx_payload, peer_advert
+from .tasks import run_contained
 from .protocols import REQUEST_READ_TIMEOUT
 from commands import sendtx
 
@@ -108,6 +110,8 @@ _SNAPSHOT_TX_TYPES = frozenset({
     "rule_offer_reject",
     "approval_request",
     "transfer_vote",
+    "rule_change_request",
+    "rule_change_cancel",
     "retractable_transfer",
     "retract_transfer",
 })
@@ -208,14 +212,22 @@ class NetworkService:
                 local_topics = getattr(self._gossip_manager, "_local_topics", set()) or set()
                 if local_topics:
                     subs = [{"topic": t, "subscribe": True} for t in local_topics]
-                    self._nursery.start_soon(self._gossip_manager.send_subscriptions, peer_id, subs)
+                    self._nursery.start_soon(
+                        run_contained,
+                        f"send subscriptions to {peer_id}",
+                        self._gossip_manager.send_subscriptions,
+                        peer_id,
+                        subs,
+                    )
             except Exception:
                 logger.debug("Failed to send subscriptions to %s", peer_id, exc_info=True)
 
         # Schedule handshake
         if self._nursery:
-            self._nursery.start_soon(self._perform_handshake, peer_id)
-            self._nursery.start_soon(self._send_mempool_snapshot, peer_id)
+            self._nursery.start_soon(run_contained, f"handshake with {peer_id}", self._perform_handshake, peer_id)
+            self._nursery.start_soon(
+                run_contained, f"mempool snapshot to {peer_id}", self._send_mempool_snapshot, peer_id
+            )
 
     async def _on_peer_disconnected(self, conn: Any) -> None:
         try:
@@ -396,6 +408,8 @@ class NetworkService:
                             locator = self._build_block_locator()
                             if self._nursery:
                                 self._nursery.start_soon(
+                                    run_contained,
+                                    f"handshake sync from {peer_id}",
                                     self._sync_and_ingest_from_peer,
                                     peer_id,
                                     locator,
@@ -628,7 +642,8 @@ class NetworkService:
                     if rule_txs_count >= TAU_MEMPOOL_SNAPSHOT_MAX_RULE_TXS:
                         continue
                     rule_txs_count += 1
-                elif tx_type in ("approval_request", "transfer_vote"):
+                elif tx_type in ("approval_request", "transfer_vote",
+                                 "rule_change_request", "rule_change_cancel"):
                     # Same reasoning, own quota: parked requests accumulate while
                     # they wait for signatures, so they are exactly the kind of
                     # backlog that could swallow a snapshot.
@@ -670,13 +685,13 @@ class NetworkService:
             TAU_GOSSIP_TOPIC_PEERS,
         )
         # Track our interests so we can forward them on connect.
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_TRANSACTIONS, self._on_transaction_gossip)
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_GOVERNANCE, self._on_governance_gossip)
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_RULES, self._on_rule_gossip)
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_APPROVALS, self._on_approval_gossip)
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_RETRACTABLE, self._on_retractable_gossip)
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_BLOCKS, self._handle_block_gossip)
-        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_PEERS, self._on_peer_advertisement)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_TRANSACTIONS, self._on_transaction_gossip, validator=decode_tx_payload)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_GOVERNANCE, self._on_governance_gossip, validator=decode_tx_payload)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_RULES, self._on_rule_gossip, validator=decode_tx_payload)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_APPROVALS, self._on_approval_gossip, validator=decode_tx_payload)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_RETRACTABLE, self._on_retractable_gossip, validator=decode_tx_payload)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_BLOCKS, self._handle_block_gossip, validator=block_announce)
+        await self._gossip_manager.join_topic(TAU_GOSSIP_TOPIC_PEERS, self._on_peer_advertisement, validator=peer_advert)
 
         # Start background tasks in a system task to allow start() to return.
         trio.lowlevel.spawn_system_task(self._run_loop)
@@ -898,14 +913,23 @@ class NetworkService:
     async def _on_approval_gossip(self, envelope: Dict[str, Any]) -> None:
         from .protocols import (
             TAU_MAX_APPROVAL_REQUEST_BYTES,
+            TAU_MAX_RULE_CHANGE_CANCEL_BYTES,
+            TAU_MAX_RULE_CHANGE_REQUEST_BYTES,
             TAU_MAX_TRANSFER_VOTE_BYTES,
         )
+        # Rule-change requests and cancels travel with the other co-signature
+        # traffic. Before they were listed here they fell through to the
+        # transactions topic, whose handler accepts user_tx alone, so a request
+        # reached only the node it was submitted to.
         await self._process_gossip_payload(
             envelope,
-            allowed_types={"approval_request", "transfer_vote"},
+            allowed_types={"approval_request", "transfer_vote",
+                           "rule_change_request", "rule_change_cancel"},
             type_limits={
                 "approval_request": TAU_MAX_APPROVAL_REQUEST_BYTES,
                 "transfer_vote": TAU_MAX_TRANSFER_VOTE_BYTES,
+                "rule_change_request": TAU_MAX_RULE_CHANGE_REQUEST_BYTES,
+                "rule_change_cancel": TAU_MAX_RULE_CHANGE_CANCEL_BYTES,
             },
         )
 
@@ -924,27 +948,13 @@ class NetworkService:
         )
 
     async def _process_gossip_payload(self, envelope: Dict[str, Any], allowed_types: set, type_limits: dict) -> None:
-        import json
-        from .protocols import TAU_GOSSIP_MAX_RAW_TX_BYTES
-        
-        payload = envelope.get("payload")
-        if not payload:
+        decoded = decode_tx_payload(envelope.get("payload"))
+        if decoded is None:
+            logger.debug("Gossip payload rejected: undecodable, oversized or not an object")
             return
-            
-        if isinstance(payload, dict):
-            payload_str = json.dumps(payload)
-            payload_bytes = payload_str.encode('utf-8')
-        else:
-            payload_str = str(payload)
-            if payload_str.startswith("json:"):
-                payload_str = payload_str[5:]
-            payload_bytes = payload_str.encode('utf-8')
+        payload_str, p_dict = decoded
+        payload_bytes = payload_str.encode("utf-8")
 
-        # Stage 1: Absolute raw limit
-        if len(payload_bytes) > TAU_GOSSIP_MAX_RAW_TX_BYTES:
-            logger.warning("Gossip payload rejected: exceeds max bounds (%s > %s)", len(payload_bytes), TAU_GOSSIP_MAX_RAW_TX_BYTES)
-            return
-            
         # Lightweight tx_type extraction
         import re
         tx_type = "user_tx"
@@ -969,11 +979,6 @@ class NetworkService:
             return
             
         # Stage 3: Lightweight Structural Check
-        try:
-            p_dict = json.loads(payload_str)
-        except Exception:
-            return
-            
         if tx_type == "consensus_rule_update":
             if "rule_revisions" not in p_dict or "activate_at_height" not in p_dict:
                 logger.debug("Gossip rejected: consensus_rule_update missing required structural fields")
@@ -1010,6 +1015,15 @@ class NetworkService:
         elif tx_type == "transfer_vote":
             if "request_id" not in p_dict:
                 logger.debug("Gossip rejected: transfer_vote missing request_id")
+                return
+        elif tx_type == "rule_change_request":
+            missing = [f for f in ("kind", "expire_at_height") if f not in p_dict]
+            if missing:
+                logger.debug("Gossip rejected: rule_change_request missing %s", missing)
+                return
+        elif tx_type == "rule_change_cancel":
+            if "request_id" not in p_dict:
+                logger.debug("Gossip rejected: rule_change_cancel missing request_id")
                 return
         elif tx_type == "retractable_transfer":
             if "recipient_pubkey" not in p_dict or "amount" not in p_dict:
@@ -1172,7 +1186,12 @@ class NetworkService:
                                 await self._dht_manager.dht.routing_table.add_peer(pi)
                                 # Trigger lookup to verify/refresh (satisfies test expectation)
                                 if self._nursery:
-                                    self._nursery.start_soon(self._dht_manager.dht.peer_routing.find_peer, pid)
+                                    self._nursery.start_soon(
+                                        run_contained,
+                                        f"find peer {pid}",
+                                        self._dht_manager.dht.peer_routing.find_peer,
+                                        pid,
+                                    )
                             import time
                             self._opportunistic_peers[str(pid)] = time.time()
                         except Exception:
@@ -1482,7 +1501,7 @@ class NetworkService:
             res = await trio.to_thread.run_sync(
                 functools.partial(self._queue_tx, req.get("tx"))
             )
-            resp = {"ok": True, "result": res}
+            resp = {"ok": True, "result": sendtx.public_result(res)}
             await stream.write(json.dumps(resp).encode())
         except Exception:
             pass
@@ -1644,7 +1663,8 @@ class NetworkService:
             return TAU_GOSSIP_TOPIC_GOVERNANCE
         if tx_type in ("rule_offer", "rule_offer_accept", "rule_offer_reject"):
             return TAU_GOSSIP_TOPIC_RULES
-        if tx_type in ("approval_request", "transfer_vote"):
+        if tx_type in ("approval_request", "transfer_vote",
+                       "rule_change_request", "rule_change_cancel"):
             return TAU_GOSSIP_TOPIC_APPROVALS
         if tx_type in ("retractable_transfer", "retract_transfer"):
             return TAU_GOSSIP_TOPIC_RETRACTABLE
@@ -1875,7 +1895,10 @@ class NetworkService:
             self._opportunistic_peers[str(pid_obj)] = time.time()
 
     async def _on_peer_advertisement(self, envelope: Dict[str, Any]) -> None:
-        payload = envelope.get("payload") or {}
+        payload = peer_advert(envelope.get("payload"))
+        if payload is None:
+            logger.debug("Peer advertisement rejected: malformed payload")
+            return
         peers = payload.get("dht_peers", [])
         providers = payload.get("dht_providers", [])
         try:
@@ -1902,7 +1925,12 @@ class NetworkService:
                         except Exception:
                             pass
                         if self._nursery:
-                            self._nursery.start_soon(self._dht.peer_routing.find_peer, pid_obj)
+                            self._nursery.start_soon(
+                                run_contained,
+                                f"find peer {pid_obj}",
+                                self._dht.peer_routing.find_peer,
+                                pid_obj,
+                            )
                     except Exception:
                         pass
 
@@ -1922,17 +1950,14 @@ class NetworkService:
         React to block gossip by attempting a header sync from the announcing peer
         (or the via peer if provided).
         """
-        payload = envelope.get("payload") or {}
-        if isinstance(payload, str):
-            import json
-            try:
-                payload = json.loads(payload)
-            except Exception:
-                payload = {}
+        payload = block_announce(envelope.get("payload"))
+        if payload is None:
+            logger.debug("Block announce rejected: malformed payload")
+            return
         via = envelope.get("via")
         origin = envelope.get("origin")
         peer_id = via or origin
-        if not peer_id:
+        if not isinstance(peer_id, str) or not peer_id:
             return
 
         headers = payload.get("headers") or []
@@ -2049,6 +2074,10 @@ class NetworkService:
             headers = resp.get("headers") or []
         except Exception:
             logger.warning("Failed to sync headers from %s", peer_id, exc_info=True)
+            return 0, False
+
+        if not isinstance(headers, list):
+            logger.warning("Header sync from %s: headers is not a list", peer_id)
             return 0, False
 
         if not headers:

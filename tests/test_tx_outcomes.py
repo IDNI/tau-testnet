@@ -191,7 +191,7 @@ def test_a_failed_release_records_why(guard_needs_slot):
     result = chain.block(rel._vote(req.request_id))
     (release,) = result.next_snapshot.metadata["rule_change_releases"]
     assert release["status"] == "failed"
-    assert release["detail"] == "no policy to revoke"
+    assert release["detail"] == "there is no registered o5 policy to revoke"
 
 
 def test_the_clause_diff_names_each_change():
@@ -259,7 +259,7 @@ def test_history_is_canonical_newest_first_and_includes_releases(temp_database):
         "tx_hash": "02" * 32, "index": 0, "status": "applied",
         "rule_effects": [_effect("replaced", "bb" * 32)]}],
         [{"request_id": "rr" * 16, "account": ALICE, "status": "failed",
-          "detail": "no policy to revoke"}])
+          "detail": "there is no registered o5 policy to revoke"}])
     db.record_tx_outcomes(fork.block_hash, 2, [{
         "tx_hash": "03" * 32, "index": 0, "status": "applied",
         "rule_effects": [_effect("revoked")]}])
@@ -268,7 +268,7 @@ def test_history_is_canonical_newest_first_and_includes_releases(temp_database):
     assert [(h["block_number"], h["action"]) for h in history] == [
         (2, "release_failed"), (2, "replaced"), (1, "registered")]
     assert history[0]["request_id"] == "rr" * 16
-    assert history[0]["detail"] == "no policy to revoke"
+    assert history[0]["detail"] == "there is no registered o5 policy to revoke"
     assert history[1]["tx_hash"] == "02" * 32
     assert db.get_canonical_rule_effects(ALICE, limit=1) == history[:1]
     assert db.get_canonical_rule_effects(BOB) == []

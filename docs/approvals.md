@@ -361,14 +361,27 @@ per block, and a request that fails counts toward that cap.
   `request_type: "rule_change"`, `kind`, `kind_name`, `body` (for kind 3, the exact
   offered text), `body_hash`, `offer_id`, `approvers` with each slot's state
   (`awaiting`, `approved`, `declined`), `voted`, `declined`, `ready`,
-  `created_height`, `escape_height`, `expire_at_height` and `status`
-  (`open`, `executed`, `expired`, `failed` or `cancelled`).
+  `created_height`, `escape_height`, `expire_at_height`, `status`
+  (`open`, `executed`, `expired`, `failed` or `cancelled`) and `failure_reason`.
+  `failure_reason` is a string on a request that failed after it was queued, and
+  null otherwise:
+  - `another authority change for this account was written at height H (request <id>)`:
+    a release of kinds 4 to 11 failed this request (see
+    [Sibling invalidation](#sibling-invalidation));
+  - `could not be written at release: <problem>`: the release found the body no
+    longer passes the screen, or nothing left to revoke;
+  - `the account's authority chain changed; no rule judges this request any more`.
+
+  The reason is node-local and advisory: it is not part of any committed root, so
+  another node may show null for the same request, and so does a request that failed
+  before the node recorded reasons. The CLI prints it as `why it failed: …` and the
+  wallet as `Why it failed: …`.
 - `getapprovalpreview` accepts `"request_type": "rule_change"` with `kind`,
   `rule_text`, `offer_id` and `approvers`, and reports whether the change would
   execute at once, which approvers it needs, the screen result and the escape
   delay. It is advisory and node-local.
 - `getruleoffers <address>` and `getapprovalslots <address>` return the account's
-  guard as `rule_change_guard`; the guard is not listed with the account's
+  guard as `authority_rules` (level 1); the guard is not listed with the account's
   `accepted_clauses`.
 
 ### CLI
@@ -388,6 +401,12 @@ accepts `--preview` (ask the node what it would need and send nothing),
 `--dry-run` (sign and print), `--fee`, `--expire-in` (default 2000) and
 `--expire-at-height`, and prints the request id. `--kind accept` fetches the offered
 text from the node, which keeps it only as node-local data.
+
+Without `--fee`, the command asks the node for a fee estimate. If the node refuses
+the transaction at admission, for example with `RULE_CHANGE_NEEDS_APPROVAL` or
+`INVALID_RULE_CHANGE_REQUEST`, the command prints `error: the node refused this
+transaction: <CODE message>` and sends nothing. It asks for `--fee` only when the
+node could not produce an estimate at all (busy, unavailable or timed out).
 
 ### Bots and rule changes
 
@@ -411,11 +430,250 @@ editor menu cover three guards. Replace each placeholder key with the co-signer'
 |---|---|---|
 | Any policy change needs co-signer X | `i18` | Every kind is blocked until X has voted. |
 | 2 of 3 co-signers for any policy change | `i18`, `i19`, `i20` | Every kind is blocked until any two of the three have voted. |
-| Revoking needs a co-signer (weaker) | `i18` | Only revoking a policy (kind 2) or a guard (kind 5) is blocked. Setting a policy, accepting an offer and setting a guard are allowed with no approval. |
+| Revoking needs a co-signer (weaker) | `i18` | Setting a policy (kind 1), accepting an offer (kind 3) and replacing R1 (kind 4) are allowed with no approval; every other kind needs X. |
 
 The weaker template does **not** stop a thief: they can replace the policy with a
-permissive one, or replace the guard itself, and then drain the account. Use it
-only to stop accidental or lone revocations.
+permissive one, or replace R1 itself, and then drain the account. Use it
+only to stop accidental or lone revocations. See
+[Authority chains](#authority-chains) for what it judges at each level.
+
+## Authority chains
+
+One guard can be the weakest point of an account: whoever can change the guard can
+remove it. An **authority chain** puts a second rule above the first, and a third
+above that, up to four levels. Each level protects the one below it.
+
+### Shape
+
+R0 is the account's `o5` policy, registered at index 5. The authority rules are
+registered at the reserved indices below the guard index: R(L) lives at
+`0xFFFFFFFF - (L - 1)`, for L = 1 to 4. R1 is the guard of the previous section.
+Levels are contiguous: R(L) exists only while R(L-1) does. The highest present level
+is the account's **top**. An account with no authority rule behaves exactly as before.
+
+Every authority rule is written like the guard: it reads `i1`, `i5` and the slots
+`i18`–`i25`, writes `o5`, and is judged for its author only.
+
+| `i1` | Kind | Change |
+|---|---|---|
+| 1 | set policy | Register the `o5` clause (R0). |
+| 2 | revoke policy | Remove the `o5` clause. |
+| 3 | accept offer | Accept a rule offer as the `o5` clause. |
+| 4, 5 | set, revoke R1 | Register or replace R1; remove R1. |
+| 6, 7 | set, revoke R2 | As above for R2. |
+| 8, 9 | set, revoke R3 | As above for R3. |
+| 10, 11 | set, revoke R4 | As above for R4. |
+
+For L = 1 to 4, setting R(L) is kind `2L + 2` and revoking it is kind `2L + 3`.
+
+### Validity and the judge
+
+A change is checked for validity first, against the chain as it stands:
+
+- setting R(L) needs L no higher than top + 1, so a level cannot be skipped;
+- revoking R(L) needs L equal to top, so a rule cannot be removed from under the one
+  above it.
+
+An invalid change is refused at admission and fails when it is applied.
+
+A valid change is judged by **R(min(target + 1, top))**, where the target is 0 for
+kinds 1 to 3 and L for the kinds that set or revoke R(L). Changes to the policy are
+judged by R1; changes to R1 by R2; and so on, until the top, which judges itself and
+the creation of the level above it. With no authority rule at all, nothing judges
+and the change executes at once. Only the judge's body is evaluated, with the slots
+the request declares.
+
+A request is judged against the chain in force at each vote, so creating or removing
+a level changes what an existing request needs.
+
+### The escape follows the target
+
+The time escape of the previous section applies by what a change targets, not by who
+judges it. Kinds 1 to 5, which change the policy or R1, can still be released after
+`RULE_CHANGE_DELAY_BLOCKS` (1000) blocks. Kinds 6 to 11, which change R2 and above,
+**never escape**: only the judge's approvals release them. A row for such a request
+reports `escape_eligible: false` and a null `escape_height`.
+
+### Sibling invalidation
+
+A release of any authority write (kinds 4 to 11) fails the sender's other open
+rule-change requests, because they were judged by rules that may no longer exist.
+Transfer requests are untouched. Pending requests are discarded, not re-judged, and
+must be sent again.
+
+### Finding the slots
+
+The slots a change needs belong to the rule that judges it, which is not always the
+rule it replaces.
+
+- `getapprovalslots <address> --kind K` returns the slots read by the judge of kind
+  K, `judge_status` (`none`, `judge` or `invalid`) and `judge_level`.
+- `getapprovalslots <address> --request-id R` does the same for an existing request,
+  and for a request with a fixed target level, that level's slots.
+- `getruleoffers` and `getapprovalslots` list every authority rule as
+  `authority_rules: [{level, body}]`; they are not listed with `accepted_clauses`.
+- Each rule-change row carries `target_level`, `judge_status`, `judge_level` and
+  `escape_eligible`, and `escape_height`, which is null above R1.
+
+### CLI
+
+```bash
+tau-testnet policy guard set    --level 2 --key alice --file r2.tau --approver 18=<ypub> --approver 19=<zpub>
+tau-testnet policy guard revoke --level 2 --key alice
+tau-testnet policy guard show   [<address>]
+```
+
+`--level N` (1 to 4, default 1) selects the level to set or revoke; `guard show`
+prints every level present. The request commands print the judging level and warn
+when a request has no escape.
+
+### Wallet
+
+The Policy Change Request panel has a level selector for the kinds that set or
+revoke an authority rule, and shows the judging level and the escape for each
+request. The guard templates apply to whichever level they are installed at. The
+weaker template allows kinds 1, 3 and 4 without anyone, so:
+
+- at R1 it protects against lone revocations only: creating R2 needs X, but
+  replacing R1 does not, and neither does setting a policy;
+- at R2 or above it protects nothing below it, because it allows replacing R1
+  without approval, and R1 judges the policy.
+
+### Example: recovery keys
+
+Alice guards her policy with co-signer X. She wants a second layer, so that a lost
+X can be replaced, but only with the agreement of two recovery keys, Y and Z.
+
+**Step 1. R1: X must approve every change.** This is the first template in the
+[wallet table](#wallet-templates), registered with `guard set` (level 1). X is
+declared in slot 18.
+
+```tau
+always ( (i18[t]:bv[384] = { #x<xpub> }:bv[384])
+    ? (o5[t]:bv[24] = { #x000001 }:bv[24])
+    : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).
+```
+
+```bash
+tau-testnet policy guard set --key alice --file r1.tau --approver 18=<xpub>
+```
+
+**Step 2. Add R2: Y and Z must both approve.**
+
+```tau
+always ( ((i18[t]:bv[384] = { #x<ypub> }:bv[384]) && (i19[t]:bv[384] = { #x<zpub> }:bv[384]))
+    ? (o5[t]:bv[24] = { #x000001 }:bv[24])
+    : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).
+```
+
+Creating R2 is kind 6, judged by R(min(2 + 1, top)) = R1, because R2 does not exist
+yet. Ask which slots that judge reads before declaring anyone:
+
+```bash
+tau-testnet approval slots <alice-address> --kind 6
+```
+
+It reports `judge_level` 1 and slot 18. Alice declares X there; X approves.
+
+```bash
+tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
+tau-testnet approval approve --key x <request_id>
+```
+
+The request row shows `judge_level: 1` and a null `escape_height`: kinds 6 to 11
+never escape, so only X can release it. When it is written, R2 is the top and R1 is
+no longer the account's last line of defence.
+
+**Step 3. X loses their key.** Alice requests a replacement of R1 (kind 4) that
+names a new co-signer, X2, in the new body (`r1-new.tau`, the same text as step 1
+with `<x2pub>`). R2 is now the top and judges changes to R1, so the slots to declare
+are R2's:
+
+```bash
+tau-testnet approval slots <alice-address> --kind 4
+tau-testnet policy guard set --key alice --file r1-new.tau \
+    --approver 18=<ypub> --approver 19=<zpub>
+tau-testnet approval approve --key y <request_id>
+tau-testnet approval approve --key z <request_id>
+```
+
+The row shows `judge_level: 2` and an `escape_height` 1000 blocks after the request
+was mined. Y and Z fill slots 18 and 19, so the request is ready and is written in
+the block of the second vote. X is not a declared approver, so a vote from X's old
+key is refused (`NOT_AN_APPROVER`) and would fill nothing. The release fails
+Alice's other open rule-change requests; send them again if still wanted.
+
+R2 protects against a quick replacement of R1, not against a patient one. A request
+for kind 4 or 5 is still released by the 1000-block time escape, whoever holds the
+key. The window is the protection: the owner sees the request and can cancel it
+(`tau-testnet policy change cancel --key alice --request-id <request_id>`) before
+the escape height. Changes to R2 itself, with no escape, are the ones that need Y
+and Z.
+
+### Risks
+
+- **R1 can still escape.** Changes to R1 are kinds 4 and 5, which escape after 1000
+  blocks even when R2 judges them. R2 protects R1 against a quick replacement, not
+  against a patient one.
+- **A top rule at R2 or above can freeze.** Kinds 6 to 11 never escape. If the
+  approvers a top rule needs are lost, that level can never be replaced or revoked.
+  Keep the approvers of R2 and above in better custody than those of R1.
+- **A top rule that allows its own parent with no approval is a takeover.** An
+  attacker creates a permissive R(top+1) at once and owns the account. The cutover
+  audit flags this as UNSAFE.
+- **Sibling invalidation can discard pending requests.** Every release of kinds 4
+  to 11 fails the sender's other open rule-change requests.
+- **Policy-worker cost.** Each level is a registered clause with its own worker
+  build, and each judge evaluation costs a clause step. Four levels per account
+  multiply the registry and the evaluation work; keep bodies small.
+
+### Cutover
+
+Accounts with a guard installed before authority chains were introduced must be
+audited before the upgrade, because the new code applies requests the old code
+ignored. A guard that enumerates the kinds it blocks (for example kinds 2 and 5)
+allows kind 6 with no approval, and so lets a key holder create a permissive R2.
+
+`scripts/audit_authority_cutover.py` runs the checks on a copy of a node database.
+It opens the source read-only, never modifies it, needs the native engine, and
+exits 1 unless the replay is ok, no stored request has an old-invalid kind, and no
+account is UNSAFE.
+
+```bash
+python scripts/audit_authority_cutover.py data/node.db --work-dir work/audit \
+    --genesis data/genesis.json [--tip N] [--json]
+```
+
+Run it with the native engine environment and without a shell `timeout`. The
+replay's own output goes to `<work-dir>/replay.log`; stderr shows one line,
+`replay narration: <path>`, so `--json` leaves stdout as clean JSON.
+
+1. **Fix the cutover tip and pause production.** Choose the block height the upgrade
+   is based on and stop block production, so the audited chain is the one that
+   upgrades. Pass it as `--tip`.
+2. **Replay on a copy.** The tool copies the database and replays the chain
+   through the tip under the current code, with the native engine. Any mismatch is
+   reported with its block, the computed and stored hashes and the reason.
+3. **Scan.** Every stored `rule_change_request` of a kind outside 1 to 5 is listed
+   with block, transaction index, sender and kind. The old code ignored them as
+   invalid; the new code applies them, so a non-empty list changes history.
+4. **Audit the installed bodies.** The tool lists every authority entry in the
+   registry, and classifies each account's top body with the real engine, with empty
+   slots and the timestamp of the block after the tip. UNSAFE means the body allows
+   creating the next level with zero approvals while blocking some other kind it
+   judges; OPEN means it blocks nothing, as it did before; SAFE is anything else.
+   A `warning: replaceable with no approvals` line (`self_replaceable: true` in the
+   `--json` entry for the account) means the top body lets anyone replace itself with
+   no approval, a weakness that existed before the chain. It changes neither the
+   verdict nor the exit code, and does not block the cutover.
+   Time-dependent bodies are evaluated at that one timestamp only. Updating the
+   shipped template does not change a body that is already installed.
+5. **Fix or reset.** Replace each UNSAFE body with one that needs approval for every
+   kind, including creating the level above, or reset the chain. A fix is itself a
+   rule change and needs the approvals its own judge requires.
+6. **Upgrade every node together.** Nodes on the old and the new code disagree on
+   whether a kind of 6 or more is valid, so a mixed network forks. Upgrade all
+   validators and followers at the cutover tip, then resume production.
 
 ## Stream and slot map
 
@@ -544,9 +802,17 @@ on how many accounts hold clauses.
 | `REQUEST_RESOLVED` | Already `executed` or `failed`. |
 | `UNKNOWN_REQUEST` | No such request id. |
 | `RULE_CHANGE_NEEDS_APPROVAL` | The sender's rule-change guard blocks a direct `o5` change (op-0 rule or offer accept) with empty slots. Block apply gives the receipt reason `rule_change_needs_approval`. |
-| `INVALID_RULE_CHANGE_REQUEST` | A `rule_change_request` is malformed, its body fails the screen or does not build, its precondition fails (nothing to revoke, or the offer is not open, not addressed to the sender, or its text does not match), or it names approvers while approval slots are inactive. |
+| `INVALID_RULE_CHANGE_REQUEST` | A `rule_change_request` is malformed, its body fails the screen or does not build, its precondition fails (nothing to revoke, or the offer is not open, not addressed to the sender, or its text does not match), it names approvers while approval slots are inactive, or it breaks the authority chain's validity rules. The chain reasons are listed below the table. |
 | `INVALID_RULE_CHANGE_CANCEL` | A `rule_change_cancel` is malformed. |
 | `NOT_REQUEST_SENDER` | Only the request's sender may cancel it. |
+
+An `INVALID_RULE_CHANGE_REQUEST` that breaks the rules of an [authority chain](#authority-chains) carries one of these reasons:
+
+- `R{L} needs R{L-1} first`: a level was skipped; set the lower level first.
+- `only the top rule R{top} can be revoked`: revoke from the top down.
+- `there is no registered R{L} authority rule to revoke`: that level is not installed.
+- `there is no registered rule-change guard to revoke`: the same for R1.
+- `kind must be 1..11`: the kind is outside the table.
 
 ## Activation
 

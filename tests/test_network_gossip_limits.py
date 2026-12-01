@@ -168,3 +168,45 @@ async def test_protocol_version_gate(network_service):
     stream = MockStream()
     await network_service._handle_handshake(stream)
     assert stream.closed is True
+
+
+@pytest.mark.trio
+async def test_governance_vote_sent_as_json_array_is_not_queued(network_service):
+    payload = json.dumps(["update_id", "approve", {"tx_type": "consensus_rule_vote"}])
+    await network_service._on_governance_gossip({"payload": payload})
+    network_service._queue_tx.assert_not_called()
+
+
+@pytest.mark.trio
+async def test_retractable_transfer_sent_as_json_array_is_not_queued(network_service):
+    payload = json.dumps(["recipient_pubkey", "amount", {"tx_type": "retractable_transfer"}])
+    await network_service._on_retractable_gossip({"payload": payload})
+    network_service._queue_tx.assert_not_called()
+
+
+@pytest.mark.trio
+@pytest.mark.parametrize("payload", [5, [1]], ids=["int", "list"])
+async def test_non_object_transaction_payload_is_not_queued(network_service, payload):
+    await network_service._on_transaction_gossip({"payload": payload})
+    network_service._queue_tx.assert_not_called()
+
+
+@pytest.mark.trio
+async def test_transaction_payload_with_lone_surrogate_is_not_queued(network_service):
+    tx = {"tx_type": "user_tx", "sender_pubkey": "ab" * 48, "memo": "\ud800"}
+    await network_service._on_transaction_gossip({"payload": json.dumps(tx, ensure_ascii=False)})
+    network_service._queue_tx.assert_not_called()
+
+
+@pytest.mark.trio
+@pytest.mark.parametrize("form", ["dict", "json-string", "prefixed-json-string"])
+async def test_user_tx_payload_forms_are_queued_once(network_service, form):
+    tx = {"tx_type": "user_tx", "sender_pubkey": "ab" * 48}
+    payload = {
+        "dict": tx,
+        "json-string": json.dumps(tx),
+        "prefixed-json-string": "json:" + json.dumps(tx),
+    }[form]
+    await network_service._on_transaction_gossip({"payload": payload})
+    network_service._queue_tx.assert_called_once()
+    assert not network_service._queue_tx.call_args.args[0].startswith("json:")

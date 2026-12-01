@@ -4,6 +4,7 @@ A rule offer, a rule accept, a rule reject and an approval request carry no
 transfer leg. Apply still charges them a fee, so admission must estimate that
 fee and refuse a fee_limit below it.
 """
+import contextlib
 import json
 from unittest.mock import PropertyMock, patch
 
@@ -42,7 +43,7 @@ def node(temp_database, mock_policy_evaluators, monkeypatch):
         patch("tau_manager.tau_ready"),
         patch("tau_manager.communicate_with_tau", return_value="x1001"),
         patch("tau_manager.communicate_with_tau_multi", side_effect=multi),
-        patch("commands.sendtx.chain_state.get_sequence_number", return_value=1),
+        patch("commands.sendtx.chain_state.get_committed_sequence_number", return_value=1),
         patch("tau_native.compile_revisions_isolated_subprocess", return_value=None),
         patch.dict("os.environ", {"TAU_FORCE_TEST": "0"}),
         patch.object(TipAdmissionView, "next_block_height",
@@ -52,13 +53,12 @@ def node(temp_database, mock_policy_evaluators, monkeypatch):
         patch.object(TipAdmissionView, "approval_slots_active",
                      new_callable=PropertyMock, return_value=True),
     ]
-    mocks = [p.start() for p in patches]
-    mocks[0].is_set.return_value = True
-    monkeypatch.setitem(chain_state._balances, SENDER, 1_000_000)
-    monkeypatch.setitem(chain_state._balances, RECIPIENT, 1_000_000)
-    yield sendtx, script
-    for p in reversed(patches):
-        p.stop()
+    with contextlib.ExitStack() as stack:
+        mocks = [stack.enter_context(p) for p in patches]
+        mocks[0].is_set.return_value = True
+        monkeypatch.setitem(chain_state._balances, SENDER, 1_000_000)
+        monkeypatch.setitem(chain_state._balances, RECIPIENT, 1_000_000)
+        yield sendtx, script
 
 
 def _envelope(tx_type, sender, fee_limit, **fields):
