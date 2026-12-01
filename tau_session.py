@@ -351,6 +351,13 @@ class WorkerSession(EvaluatorSession):
         self.journal = tau_journal.Journal(authoritative=False)
         return self
 
+    def fork(self, *, allocation):
+        """A session on a fork of this worker, at its current state. This session
+        does not change. The fork gets its own `allocation`: with this session's,
+        it would intern into an overlay that it does not own."""
+        return WorkerSession(self._spec.fork(), normalize=self._normalize,
+                             allocation=allocation, plan=self.plan)
+
     def dispose(self):
         try:
             self._spec.kill()
