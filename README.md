@@ -255,7 +255,7 @@ tau-testnet keys list
 tau-testnet status
 tau-testnet balance <pubkey>
 tau-testnet sequence <pubkey>
-tau-testnet history <pubkey>
+tau-testnet history <pubkey>      # queued (mempool) transactions only
 tau-testnet blocks --limit 10
 tau-testnet blocks                # the whole chain, read in pages
 tau-testnet mempool
