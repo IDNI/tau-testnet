@@ -10,7 +10,7 @@ from consensus.retractable import (
 )
 
 _CMD = "getretractable"
-_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_ID_RE = re.compile(r"[0-9a-f]{64}")
 _TERMINAL = {
     "released": RETRACTABLE_STATUS_RELEASED,
     "retracted": RETRACTABLE_STATUS_RETRACTED,
@@ -52,7 +52,7 @@ def execute(raw_command: str, container):
             _CMD, f"Usage: {_CMD} <retractable_id>", "INVALID_PARAMS"
         )
     rid = parts[1].strip().lower()
-    if not _ID_RE.match(rid):
+    if not _ID_RE.fullmatch(rid):
         return api_response.error_response(
             _CMD, "retractable_id must be 64 hex characters.", "INVALID_PARAMS"
         )
