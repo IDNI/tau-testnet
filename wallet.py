@@ -14,9 +14,11 @@ import json
 import time
 import secrets
 import hashlib
+import sys
 from py_ecc.bls import G2Basic
 from commands.sendtx import _get_signing_message_bytes
 from tau_testnet_cli import rpc
+from tau_testnet_cli.pubkey import PubkeyError, normalize_typed_pubkey
 
 # Matches the genesis consensus fee rule (o9); keep in sync with the
 # network's active fee rule. See README: Transaction Fees.
@@ -137,7 +139,31 @@ def cmd_send(args):
     # Convert bytes to integer (the actual private key)
     private_key_int = int.from_bytes(raw_bytes, 'big')
     sender_pk = G2Basic.SkToPk(private_key_int).hex()
-    
+
+    # Transfers (operation "1") come before any node call.
+    transfers = []
+
+    # Backwards compatibility: if --to and --amount are provided, use them
+    if hasattr(args, 'to') and hasattr(args, 'amount') and args.to and args.amount is not None:
+        _validate_transfer_amount(args.amount)
+        to_addr = normalize_typed_pubkey(args.to, "--to")
+        transfers.append([sender_pk, to_addr, str(args.amount)])
+        print(f"Adding transfer: {args.amount} to {to_addr}")
+
+    # Add transfers from --transfer arguments
+    if hasattr(args, 'transfer') and args.transfer:
+        for transfer_str in args.transfer:
+            try:
+                # Parse transfer string in format "to_address:amount"
+                to_addr, amount_str = transfer_str.split(':', 1)
+                amount = int(amount_str)
+                _validate_transfer_amount(amount)
+            except ValueError as e:
+                raise ValueError(f"Invalid transfer format '{transfer_str}'. Use 'to_address:amount'") from e
+            to_addr = normalize_typed_pubkey(to_addr, "--transfer to_address")
+            transfers.append([sender_pk, to_addr, str(amount)])
+            print(f"Adding transfer: {amount} to {to_addr}")
+
     # Get the current sequence number from the server
     seq_resp = rpc_command(f"getsequence {sender_pk}\r\n", args.host, args.port).strip()
     seq = None
@@ -184,28 +210,6 @@ def cmd_send(args):
     if hasattr(args, 'rule') and args.rule:
         operations["0"] = args.rule
         print(f"Adding rule: {args.rule}")
-    
-    # Handle transfers (operation "1")
-    transfers = []
-    
-    # Backwards compatibility: if --to and --amount are provided, use them
-    if hasattr(args, 'to') and hasattr(args, 'amount') and args.to and args.amount is not None:
-        _validate_transfer_amount(args.amount)
-        transfers.append([sender_pk, args.to, str(args.amount)])
-        print(f"Adding transfer: {args.amount} to {args.to}")
-    
-    # Add transfers from --transfer arguments
-    if hasattr(args, 'transfer') and args.transfer:
-        for transfer_str in args.transfer:
-            try:
-                # Parse transfer string in format "to_address:amount"
-                to_addr, amount_str = transfer_str.split(':', 1)
-                amount = int(amount_str)
-                _validate_transfer_amount(amount)
-                transfers.append([sender_pk, to_addr.strip(), str(amount)])
-                print(f"Adding transfer: {amount} to {to_addr.strip()}")
-            except ValueError as e:
-                raise ValueError(f"Invalid transfer format '{transfer_str}'. Use 'to_address:amount'") from e
     
     if transfers:
         operations["1"] = transfers
@@ -317,7 +321,11 @@ def main():
     p_taustate.set_defaults(func=cmd_gettaustate)
     
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except PubkeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
