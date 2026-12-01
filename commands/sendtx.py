@@ -17,7 +17,7 @@ from errors import TauCommunicationError
 from consensus import fees, sender_policy
 from consensus.fees import FeeRuleError
 from consensus.lanes import classify_lane
-from consensus.tx_checks import check_transfer, validate_bls_pubkey
+from consensus.tx_checks import check_transfer, lone_surrogate_error, validate_bls_pubkey
 from consensus.tx_signing import signing_message_bytes, verify_tx_signature
 from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER,
@@ -644,6 +644,10 @@ def _check_tx_envelope(payload: dict) -> dict | None:
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
             return _qt_err("INVALID_PARAMS", "Missing or invalid 'operations' in user_tx.")
+
+    surrogate_error = lone_surrogate_error(payload)
+    if surrogate_error:
+        return _qt_err("INVALID_PARAMS", f"Invalid transaction text: {surrogate_error}.")
 
     if 'signature' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'signature' in transaction.")

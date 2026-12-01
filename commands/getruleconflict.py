@@ -63,7 +63,7 @@ _CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 64
 
-_WIDTH_RE = re.compile(r"\b([io])(\d+)\s*\[[^\]]*\]\s*:\s*bv\[\s*(\d+)\s*\]")
+_WIDTH_RE = re.compile(r"\b([io])([0-9]{1,10})\s*\[[^\]]*\]\s*:\s*bv\[\s*([0-9]{1,3})\s*\]")
 
 VERDICT_CLEAN = "clean"
 VERDICT_WARN = "warn"

@@ -66,24 +66,9 @@ DEFAULT_ELIGIBILITY_MODE = "validator_set"
 # gate with o7 pinned to 1 by the rule.
 TAU_AUTHORITATIVE_ELIGIBILITY_MODES = ("stake", "tau_validator_set")
 
-# Every key a host_contract_patch may carry. Single source of truth: admission
-# screens against this, and apply_host_contract_patch below reads exactly these.
-#
-# An unrecognised key used to be admitted, folded into the update_id, voted on,
-# activated — and then silently ignored, because apply only reads known keys. So
-# a proposal could look like it passed while doing nothing. There is no
-# forward-compat argument for keeping that: a newer client's key would be honoured
-# by upgraded nodes and ignored by older ones, which is a silent divergence with
-# no hash mismatch to catch it. input_contract_version is equality-checked
-# against 1 and has never been bumped, so there is no negotiation to lean on.
-#
-# NOTE: this is screened at ADMISSION only (one caller,
-# consensus/admission._check_host_contract_patch). Block apply uses
-# can_admit_update, which validates no patch — so an unknown key inside an
-# already-scheduled update still activates-and-does-nothing, and a block carrying
-# such a tx is still accepted. Closing that needs a symmetric check inside
-# apply_host_contract_patch, which IS consensus-binding and needs an activation
-# height. Tracked separately; deliberately not bundled here.
+# apply_host_contract_patch reads exactly these keys. Admission and block apply
+# refuse another key, so a proposal cannot pass and then do nothing, and an
+# older node cannot ignore a key that a newer node reads.
 HOST_CONTRACT_PATCH_KEYS = frozenset({
     "proof_scheme",
     "fork_choice_scheme",
@@ -396,7 +381,7 @@ def parse_consensus_rule_update(tx: Dict[str, Any]) -> Optional[ConsensusRuleUpd
         return None
 
     revisions = tx.get("rule_revisions")
-    if not isinstance(revisions, list):
+    if not isinstance(revisions, list) or not all(isinstance(r, str) for r in revisions):
         return None
 
     activate_at = tx.get("activate_at_height")
@@ -682,10 +667,8 @@ class ConsensusLifecycleManager:
             self.eligibility_mode = mode
         if "fee_beneficiary" in patch:
             beneficiary = patch["fee_beneficiary"]
-            # This raise is the ONLY consensus-binding validation of the value:
-            # _check_host_contract_patch runs at mempool admission only, and block
-            # apply reaches here without it. So validate completely, not as a
-            # duplicate-for-nicety of the admission screen.
+            # Validate completely: a stored update can carry a patch that the
+            # screen of admission and apply refuses.
             err = validate_fee_beneficiary(beneficiary)
             if err:
                 raise ValueError(f"fee_beneficiary: {err}")
@@ -706,9 +689,7 @@ class ConsensusLifecycleManager:
             self.shared_rule_limits = SharedRuleLimits(**limits)
 
         if "approval_slots_active" in patch:
-            # Same "only consensus-binding validation" reasoning as
-            # fee_beneficiary above: _check_host_contract_patch runs at mempool
-            # admission only and block apply reaches here without it.
+            # Validate completely, for the reason of fee_beneficiary above.
             err = validate_approval_slots_active(patch["approval_slots_active"])
             if err:
                 raise ValueError(f"approval_slots_active: {err}")

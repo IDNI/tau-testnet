@@ -39,6 +39,7 @@ from consensus.rule_fragment import (
 from consensus.approvals import (
     MAX_APPROVAL_WINDOW_BLOCKS,
     audit_stream_collisions,
+    is_plain_index,
     MAX_PENDING_REQUESTS_PER_APPROVER,
     approval_slots_active,
     MAX_PENDING_REQUESTS_PER_SENDER,
@@ -79,6 +80,7 @@ from consensus.governance import (
     HOST_CONTRACT_PATCH_KEYS,
     validate_fee_beneficiary,
     validate_approval_slots_active,
+    validate_max_rule_txs_per_block,
     validate_shared_rule_limits,
     SharedRuleLimits,
 )
@@ -468,6 +470,12 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
                     f"Transaction invalid. Transfer #{index + 1}: {err}",
                     code="TX_INVALID",
                 )
+    for key in operations:
+        if str(key).isdigit() and not is_plain_index(key):
+            return format_error(
+                f"Invalid operation target {str(key)[:12]!r}: a stream index is a "
+                "plain decimal of at most 10 digits."
+            )
     custom_stream_count = sum(1 for k in operations if str(k).isdigit() and int(k) not in (0, 1))
     if custom_stream_count > MAX_CUSTOM_INPUT_STREAMS:
         return format_error(
@@ -633,8 +641,13 @@ def _tip_effective_spec_texts():
     return texts
 
 
-def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = None) -> Optional[str]:
-    """Static checks for host contract parameters to ensure future-proofing definitions."""
+def _check_host_contract_patch(
+    patch: dict, active_validators: Optional[Any] = None, *, audit_tip: bool = True
+) -> Optional[str]:
+    """Static checks for host contract parameters to ensure future-proofing definitions.
+
+    Block apply passes `audit_tip=False`: the collision audit reads the local tip
+    and the disk, so its verdict is not the same on each node."""
     # Reject anything apply_host_contract_patch would not read. Without this an
     # unknown key rides through the whole lifecycle — admitted, bound into the
     # update_id, voted on, activated — and then does nothing, so the proposal
@@ -675,7 +688,7 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
         # only place a collision can be reported loudly: at the activation height
         # a raise would invalidate every block from there on and freeze the
         # chain, so the second phase can only decline to flip the flag.
-        findings = audit_stream_collisions(_tip_effective_spec_texts())
+        findings = audit_tip and audit_stream_collisions(_tip_effective_spec_texts())
         if findings:
             return (
                 "approval_slots_active cannot be activated on this chain: "
@@ -709,6 +722,10 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
         err = validate_fee_beneficiary(patch["fee_beneficiary"])
         if err:
             return f"Unsupported fee_beneficiary inside host_contract_patch: {err}"
+    if "max_rule_txs_per_block" in patch:
+        err = validate_max_rule_txs_per_block(patch["max_rule_txs_per_block"])
+        if err:
+            return f"Unsupported max_rule_txs_per_block inside host_contract_patch: {err}"
     if "shared_rule_limits" in patch:
         err = validate_shared_rule_limits(patch["shared_rule_limits"])
         if err:
@@ -1110,13 +1127,13 @@ def _screen_guard_domains(body: str) -> Optional[str]:
         return fragment_error
 
     scrubbed = _strip_tau_comments(body)
-    for match in re.finditer(r"\bi(\d+)\b", scrubbed):
+    for match in re.finditer(r"\bi([0-9]{1,10})\b", scrubbed):
         if int(match.group(1)) not in GUARD_READABLE_INPUTS:
             return (
                 "Rule-change guards may read only i1, i5 and the approval "
                 f"slots, found i{match.group(1)}"
             )
-    for match in re.finditer(r"\bo(\d+)\b", scrubbed):
+    for match in re.finditer(r"\bo([0-9]{1,10})\b", scrubbed):
         if int(match.group(1)) != tau_defs.USER_POLICY_STREAM_INDEX:
             return (
                 "Rule-change guards may reference only o5, "
