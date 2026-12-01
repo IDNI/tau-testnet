@@ -98,7 +98,7 @@ def test_a_leak_in_setupclass_fails_at_the_end_of_the_class(tmp_path):
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
-        p for p in (os.path.dirname(tests_dir), env.get("PYTHONPATH")) if p)
+        p for p in (os.path.dirname(tests_dir), tests_dir, env.get("PYTHONPATH")) if p)
     env["COLUMNS"] = "1000"
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-rfE", "--tb=no", "-p", "no:cacheprovider",
