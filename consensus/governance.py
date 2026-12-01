@@ -23,14 +23,14 @@ VALIDATOR_DELTA_FIELDS = ("validator_additions", "validator_removals")
 # with N a decimal integer in [1, 999999999] (no leading zero, sign, or
 # whitespace). The strict regex gives each semantic value exactly ONE byte
 # representation, so update_ids and the consensus meta hash stay byte-stable.
-QUORUM_COUNT_RE = re.compile(r"^count:([1-9][0-9]{0,8})$")
+QUORUM_COUNT_RE = re.compile(r"count:([1-9][0-9]{0,8})")
 
 
 def quorum_count(policy: str) -> Optional[int]:
     """Return N for a canonical 'count:N' policy, else None."""
     if not isinstance(policy, str):
         return None
-    m = QUORUM_COUNT_RE.match(policy)
+    m = QUORUM_COUNT_RE.fullmatch(policy)
     return int(m.group(1)) if m else None
 
 
