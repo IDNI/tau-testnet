@@ -40,7 +40,7 @@ FULL_UNIT_1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] )."
 UNIT_O27 = "always ( o27[t]:bv[24] = { 9 }:bv[24] )."
 UNSAT_UNIT = (
     "always ( o26[t]:bv[24] = "
-    "o26[t]:bv[24]*{ 3 }:bv[24]+{ 1 }:bv[24] )."
+    "(o26[t]:bv[24]*{ 3 }:bv[24])+{ 1 }:bv[24] )."
 )
 
 

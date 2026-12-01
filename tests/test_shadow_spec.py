@@ -51,13 +51,14 @@ PROBE_UNIT_1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:b
 PROBE_UNIT_2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
 MIRROR_UNIT = (
     "always ( (o26[t]:bv[24] > { 5 }:bv[24]) "
-    "-> (o26[t]:bv[24] = o26[t]:bv[24]*{ 3 }:bv[24]+{ 1 }:bv[24]) )."
+    "-> (o26[t]:bv[24] = (o26[t]:bv[24]*{ 3 }:bv[24])+{ 1 }:bv[24]) )."
 )
 # The mirror clause in force, in the normalized form measured on the real
-# engine in the issue thread (andrei-idni, 2026-09-27).
+# engine in the issue thread (andrei-idni, 2026-09-27), parenthesized for
+# the admitted syntax upstream now screens for.
 MIRROR_NORMALIZED = (
     "always ( { 5 }:bv[24] !< o26[t]:bv[24] "
-    "|| o26[t]:bv[24]*{ 3 }:bv[24]+{ 1 }:bv[24] = o26[t]:bv[24] )."
+    "|| (o26[t]:bv[24]*{ 3 }:bv[24])+{ 1 }:bv[24] = o26[t]:bv[24] )."
 )
 
 _ASSIGN_RE = re.compile(
@@ -466,7 +467,7 @@ def test_mirror_satisfiable_rule_in_force(temp_database, shadow_driver):
     assert data["status"] == "recorded"
     text = data["shared_spec"]["normalized_text"]
     assert MIRROR_NORMALIZED in text
-    assert "!<" in text and "o26[t]:bv[24]*{ 3 }:bv[24]+{ 1 }:bv[24] = o26[t]:bv[24]" in text
+    assert "!<" in text and "(o26[t]:bv[24]*{ 3 }:bv[24])+{ 1 }:bv[24] = o26[t]:bv[24]" in text
     # Not quoted back as submitted: the implication form the user sent is
     # not what the engine runs.
     assert "->" not in text
@@ -553,7 +554,83 @@ def test_view_lists_authority_chain_levels(temp_database):
         {"target_stream": STREAM, "clause_body": step1.CLAUSE_BODY}
     ]
     assert [e["level"] for e in registry["authority_rules"]] == [1, 2, 4]
-    assert [e["clause_body"] for e in registry["authority_rules"]] == [
+    assert [e["body"] for e in registry["authority_rules"]] == [
         "guard body", "r2 body", "r4 body"]
     assert all(len(e["sha256"]) == 64 for e in registry["authority_rules"])
     assert registry["rule_change_guard"] == "guard body"
+
+
+def test_view_labels_tip_registry_at_historical_height(temp_database):
+    """A historical shared-spec answer never presents the tip registry
+    as if it were the registry at that height."""
+    with db._db_lock:
+        db._db_conn.execute(
+            "INSERT OR REPLACE INTO rule_clauses_v1 "
+            "(acceptor_pubkey, target_stream, clause_body) VALUES (?, ?, ?)",
+            (ALICE, STREAM, step1.CLAUSE_BODY))
+        db._db_conn.commit()
+    db.set_chain_state_value("canonical_head_number", "5")
+
+    historical = _view(height=3)["registry"]
+    assert historical["registry_height"] == 5
+    assert historical["registry_at_requested_height"] is False
+
+    at_tip = _view(height=5)["registry"]
+    assert at_tip["registry_height"] == 5
+    assert at_tip["registry_at_requested_height"] is True
+
+    current = _view()["registry"]
+    assert current["registry_height"] == 5
+    assert current["registry_at_requested_height"] is True
+
+
+def test_view_lists_open_rule_changes(temp_database):
+    """Open requests sent by the account appear beside its registry
+    rules, with upstream kind, target, judge and escape fields."""
+    guard_index = tau_defs.RULE_CHANGE_GUARD_INDEX
+    with db._db_lock:
+        db._db_conn.execute(
+            "INSERT OR REPLACE INTO rule_clauses_v1 "
+            "(acceptor_pubkey, target_stream, clause_body) VALUES (?, ?, ?)",
+            (ALICE, guard_index, "guard body"))
+        requests = [
+            ("req-policy", ALICE, tau_defs.RULE_CHANGE_KIND_SET_POLICY,
+             "policy body", "", "{}", "{}", "[]", 0, 10, 2000, 0, ""),
+            ("req-r2", ALICE, tau_defs.authority_kind("set", 2),
+             "r2 body", "", "{}", "{}", "[]", 1, 11, 2000, 0, ""),
+            ("req-closed", ALICE, tau_defs.RULE_CHANGE_KIND_SET_POLICY,
+             "old body", "", "{}", "{}", "[]", 0, 9, 2000, 1, ""),
+            ("req-other", "cd" * 32, tau_defs.RULE_CHANGE_KIND_SET_POLICY,
+             "other body", "", "{}", "{}", "[]", 0, 12, 2000, 0, ""),
+        ]
+        db._db_conn.executemany(
+            "INSERT OR REPLACE INTO rule_change_requests_v1 "
+            "(request_id, sender_pubkey, kind, body, offer_id, "
+            "approvers_json, voted_json, declined_json, ready, "
+            "created_height, expire_at_height, status, failure_reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", requests)
+        db._db_conn.commit()
+
+    changes = _view()["registry"]["open_rule_changes"]
+    assert [entry["request_id"] for entry in changes] == [
+        "req-policy", "req-r2"]
+
+    policy, r2 = changes
+    assert policy["kind"] == tau_defs.RULE_CHANGE_KIND_SET_POLICY
+    assert policy["kind_name"] == "set_policy"
+    assert policy["target_level"] == 0
+    assert policy["judge_status"] == "judge"
+    assert policy["judge_level"] == 1
+    assert policy["escape_eligible"] is True
+    assert policy["escape_height"] == (
+        10 + tau_defs.RULE_CHANGE_DELAY_BLOCKS)
+    assert policy["status"] == "open"
+
+    assert r2["kind"] == tau_defs.authority_kind("set", 2)
+    assert r2["kind_name"] == "set_guard_r2"
+    assert r2["target_level"] == 2
+    assert r2["judge_status"] == "judge"
+    assert r2["judge_level"] == 1
+    assert r2["escape_eligible"] is False
+    assert r2["escape_height"] is None
+    assert r2["ready"] is True
