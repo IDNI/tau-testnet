@@ -544,8 +544,8 @@ class _Standby:
                 finally:
                     # Before the context is stored: a live timer would later
                     # kill the standby that is waiting for a request.
-                    deadline.cancel()
-                if deadline.expired:
+                    expired = deadline.stop()
+                if expired:
                     session.dispose()
                     raise AdmissionTimeout("the standby budget ran out as the build finished")
             except (Exception, WorkerLost) as exc:
