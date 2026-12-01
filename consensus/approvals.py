@@ -396,6 +396,11 @@ def _normalize_pubkey(value: Any) -> str:
 _PLAIN_DECIMAL = re.compile(r"0|[1-9][0-9]{0,9}")
 
 
+def is_plain_index(key: Any) -> bool:
+    """True when `key` is a stream index in its one signed spelling."""
+    return isinstance(key, str) and _PLAIN_DECIMAL.fullmatch(key) is not None
+
+
 def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
     """JSON object keys are strings; consensus needs ints in ascending NUMERIC
     order, which is not string order ("10" < "9")."""
@@ -408,7 +413,7 @@ def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
         if isinstance(key, bool) or not isinstance(key, (int, str)):
             raise ApprovalShapeError(f"{what} keys must be stream indices")
         # One spelling per key, so that one request id has one signed form.
-        if isinstance(key, str) and not _PLAIN_DECIMAL.fullmatch(key):
+        if isinstance(key, str) and not is_plain_index(key):
             raise ApprovalShapeError(f"{what} key {key!r} is not a stream index")
         idx = int(key)
         if idx in out:
