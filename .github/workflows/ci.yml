@@ -43,6 +43,24 @@ jobs:
           mv test_miner.key test_miner.pub data/
           mkdir -p data_local && cp data/test_miner.key data/test_miner.pub data_local/
 
+      # tests/test_web_wallet_browser.py needs Chrome.
+      # Use the build that the local dependency store pins.
+      - name: Cache Chrome for Testing
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/chrome-for-testing
+          key: chrome-for-testing-${{ runner.os }}-150.0.7871.24
+
+      - name: Install Chrome for Testing
+        run: |
+          npx --yes @puppeteer/browsers@3.2.0 install chrome@150.0.7871.24 --path ~/.cache/chrome-for-testing
+          ~/.cache/chrome-for-testing/chrome/linux-150.0.7871.24/chrome-linux64/chrome --version
+          echo ~/.cache/chrome-for-testing/chrome/linux-150.0.7871.24/chrome-linux64 >> "$GITHUB_PATH"
+          # Ubuntu blocks the user namespaces that the Chrome sandbox needs.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Run test suite
         run: >
           python -m pytest tests/
