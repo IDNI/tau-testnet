@@ -52,7 +52,7 @@ MAX_RELEASE_WINDOW_SECONDS = 7_776_000
 
 ZERO_ACC = bytes(32)
 
-_PUBKEY_RE = re.compile(r"^[0-9a-f]{96}$")
+_PUBKEY_RE = re.compile(r"[0-9a-f]{96}")
 _ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _U64_MAX = 0xFFFFFFFFFFFFFFFF
 
@@ -97,7 +97,7 @@ def _is_int(value: Any) -> bool:
 
 def _pubkey_field(tx: Dict[str, Any], name: str) -> str:
     value = tx.get(name)
-    if not isinstance(value, str) or not _PUBKEY_RE.match(value):
+    if not isinstance(value, str) or not _PUBKEY_RE.fullmatch(value):
         raise RetractableShapeError(f"{name} must be 96 lowercase hex characters")
     return value
 

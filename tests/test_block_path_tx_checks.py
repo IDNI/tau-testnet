@@ -219,7 +219,7 @@ def test_a_rule_offer_to_an_invalid_key_is_refused_at_apply(engine, replay_mode)
     ([CAROL, ALICE, "1"], "does not match sender_pubkey"),
     ([ALICE, INT_ADDRESS, "1"], "'to' address"),
     ([ALICE, ALICE, "1"], "'to' address is the sender"),
-    ([ALICE, ALICE.upper(), "1"], "'to' address is the sender"),
+    ([ALICE, ALICE.upper(), "1"], "Invalid 'to' address"),
     ([ALICE, CAROL, "0"], "amount must be positive"),
     ([ALICE, CAROL, -1], "amount must be positive"),
     ([ALICE, CAROL, 2 ** 256], "amount must be positive"),
