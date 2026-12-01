@@ -4,8 +4,14 @@ Answers the wallet's question -- "what is actually protecting me right
 now?" -- from engine-produced state only, per apply path:
 
 * Registry half: the account's accepted clauses from the persisted
-  rule-clause tables (the same source `getruleoffers` reads), plus the
-  clause-registry root at the tip.
+  rule-clause tables (the same source `getruleoffers` reads), its open
+  rule-change requests from the persisted request table, plus the
+  clause-registry root at the tip. The persisted registry tables are
+  tip-only state, so this half is labeled with `registry_height` (the
+  canonical head it describes) and `registry_at_requested_height`;
+  the latter is false when a requested historical height is below that
+  tip, rather than silently mixing today's registry with a historical
+  shared spec.
 * Shared-spec half: the normalized spec from the node's shadow replay
   (consensus/shadow_spec.py), served from the persisted per-block
   snapshots (db.spec_snapshots) -- NEVER from the append-only accumulation
@@ -17,8 +23,10 @@ now?" -- from engine-produced state only, per apply path:
 Every answer carries the snapshot it was derived from -- height, block
 hash, shadow revision and sha256 of the normalized text -- so two nodes'
 answers can be compared byte-for-byte. An optional height serves the
-newest snapshot at or before it; a height the node has no snapshot for is
-answered `not_recorded`, never reconstructed from submitted text.
+newest shared-spec snapshot at or before it; a height the node has no
+snapshot for is answered `not_recorded`, never reconstructed from
+submitted text. That height does not rewind the registry half: its
+`registry_height` label says which tip the registry rows describe.
 
 The shared-spec half also carries `unit_status`: this account's
 per-submitted-unit survival ledger (db.get_survival_ledger, recomputed
@@ -39,6 +47,81 @@ import tau_defs
 from consensus.rule_offers import RuleOfferShapeError, normalize_acceptor_pubkey
 
 _CMD = "getaccountrules"
+
+
+def _registry_height(database):
+    """Canonical head number the persisted registry tables describe."""
+    getter = getattr(database, "get_chain_state_value", None)
+    if getter is None:
+        return None
+    try:
+        return int(getter("canonical_head_number", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _open_rule_changes(database, clauses, address):
+    """The account's open rule-change requests at the registry tip.
+
+    Rows come from the same persisted request table `getapprovalrequests`
+    reads. The judge is selected with upstream's `rule_change_judge`, fed
+    by the clause rows already loaded for this answer so the judge and
+    the registry half describe the same tip.
+    """
+    loader = getattr(database, "load_rule_change_requests", None)
+    if loader is None:
+        return []
+
+    from commands.getapprovalrequests import KIND_NAMES
+    from consensus import sender_policy
+    from consensus.approvals import STATUS_NAMES, STATUS_OPEN
+
+    clause_map = {
+        ((clause.get("acceptor_pubkey") or "").lower(),
+         int(clause["target_stream"])): clause["clause_body"]
+        for clause in clauses
+    }
+
+    def clause_for(sender, target_stream):
+        return clause_map.get((sender.lower(), int(target_stream)))
+
+    entries = []
+    for row in loader() or []:
+        if str(row.get("sender_pubkey", "")).lower() != address:
+            continue
+        status = int(row.get("status", 0))
+        if status != STATUS_OPEN:
+            continue
+        kind = int(row["kind"])
+        created = int(row.get("created_height", 0))
+        choice = sender_policy.rule_change_judge(clause_for, address, kind)
+        try:
+            target_level = tau_defs.kind_target(kind)[0]
+            escape_eligible = tau_defs.escape_eligible(kind)
+        except ValueError:
+            target_level = None
+            escape_eligible = False
+        entries.append({
+            "request_id": row["request_id"],
+            "kind": kind,
+            "kind_name": KIND_NAMES.get(kind, "unknown"),
+            "target_level": target_level,
+            "judge_status": choice.status,
+            "judge_level": (
+                choice.level
+                if choice.status == sender_policy.JUDGE_PRESENT else None
+            ),
+            "escape_eligible": escape_eligible,
+            "escape_height": (
+                created + tau_defs.RULE_CHANGE_DELAY_BLOCKS
+                if escape_eligible else None
+            ),
+            "created_height": created,
+            "expire_at_height": int(row.get("expire_at_height", 0)),
+            "ready": bool(row.get("ready")),
+            "status": STATUS_NAMES.get(status, "unknown"),
+        })
+    return entries
 
 
 def execute(raw_command: str, container):
@@ -82,40 +165,43 @@ def execute(raw_command: str, container):
         clause for clause in clauses
         if (clause.get("acceptor_pubkey") or "").lower() == address
     ]
-    guard_index = tau_defs.RULE_CHANGE_GUARD_INDEX
-    # Authority chains (main c8ce172): level L sits at guard_index - (L-1),
-    # up to MAX_AUTHORITY_LEVELS levels. Authority entries are reported in
-    # their own list, lowest level first, never as ordinary clauses.
-    max_levels = getattr(tau_defs, "MAX_AUTHORITY_LEVELS", 4)
-
-    def authority_level(index):
-        level = guard_index - index + 1
-        return level if 1 <= level <= max_levels else None
-
+    # Authority chains (main c8ce172): authority entries are reported in
+    # their own list, lowest level first, never as ordinary clauses. The
+    # entry body field matches upstream `getruleoffers`.
     accepted = [
         {
             "target_stream": clause["target_stream"],
             "clause_body": clause["clause_body"],
         }
         for clause in own
-        if authority_level(int(clause["target_stream"])) is None
+        if not tau_defs.is_authority_index(int(clause["target_stream"]))
     ]
     authority_rules = sorted(
         (
             {
-                "level": authority_level(int(c["target_stream"])),
-                "clause_body": c["clause_body"],
+                "level": tau_defs.authority_level(int(c["target_stream"])),
+                "body": c["clause_body"],
                 "sha256": hashlib.sha256(
                     c["clause_body"].encode("utf-8")).hexdigest(),
             }
             for c in own
-            if authority_level(int(c["target_stream"])) is not None
+            if tau_defs.is_authority_index(int(c["target_stream"]))
         ),
         key=lambda entry: entry["level"],
     )
     guard = next(
-        (e["clause_body"] for e in authority_rules if e["level"] == 1),
+        (e["body"] for e in authority_rules if e["level"] == 1),
         None,
+    )
+    try:
+        open_rule_changes = _open_rule_changes(database, clauses, address)
+    except Exception as exc:
+        return api_response.error_response(
+            _CMD, f"Failed to read rule changes: {exc}", "INTERNAL_ERROR"
+        )
+    registry_height = _registry_height(database)
+    registry_at_requested_height = height is None or (
+        registry_height is not None and height >= registry_height
     )
     clauses_root = None
     if chain_state is not None and hasattr(chain_state, "get_clauses_root"):
@@ -138,6 +224,9 @@ def execute(raw_command: str, container):
             "accepted_clauses": accepted,
             "authority_rules": authority_rules,
             "rule_change_guard": guard,
+            "open_rule_changes": open_rule_changes,
+            "registry_height": registry_height,
+            "registry_at_requested_height": registry_at_requested_height,
             "rule_clauses_root": clauses_root,
         },
     }
@@ -152,8 +241,8 @@ def execute(raw_command: str, container):
         return api_response.success_response(_CMD, data)
 
     # --- survival ledger: this account's submitted units, at the same
-    # height the snapshot serves, so the two halves of the answer always
-    # describe the same chain state ---
+    # height the snapshot serves. The registry half remains tip state and
+    # is labeled as such above when that differs from the snapshot. ---
     try:
         ledger = database.get_survival_ledger(
             height=snap["height"], account=address)
