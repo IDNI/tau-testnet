@@ -16,6 +16,7 @@ from .governance import (
     is_tau_authoritative_eligibility_mode,
 )
 from . import faucet, fees
+from .lanes import user_tx_carries_rule
 from . import sender_policy
 from .fees import FeeRuleError
 from .approvals import (
@@ -90,6 +91,7 @@ _LIFECYCLE_TX_TYPES = frozenset(
 )
 from consensus.tx_checks import apply_tx_error
 from consensus import bls
+from consensus.clause_registry import clause_corpus_label
 from consensus.tx_signing import verify_tx_signature
 import tau_native
 import tau_advisory
@@ -246,6 +248,7 @@ def _release_due_retractables(lm, balances, sequences, height, timestamp) -> Lis
 
 
 TEMPORAL_REFERENCE_REASON = "temporal_reference"
+RULE_FRAGMENT_REASON = "rule_fragment"
 RULE_CHANGE_NEEDS_APPROVAL_REASON = "rule_change_needs_approval"
 
 
@@ -256,6 +259,7 @@ def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tupl
         _screen_clause_domains,
         _screen_guard_domains,
         _width_mismatch_details,
+        is_rule_fragment_error,
         is_temporal_reference_error,
     )
 
@@ -264,6 +268,8 @@ def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tupl
         return None
     if is_temporal_reference_error(error):
         return error, TEMPORAL_REFERENCE_REASON
+    if is_rule_fragment_error(error):
+        return error, RULE_FRAGMENT_REASON
     if _width_mismatch_details(error):
         return error, "width_mismatch"
     return error, "rule_not_applied"
@@ -291,7 +297,9 @@ def _release_rule_changes(lm, height, timestamp, timeout) -> List[Tuple[str, str
         processed += 1
         problem = _write_rule_change(lm, rid, entry, int(height), timeout)
         if problem:
-            approvals.resolve_rule_change(rid, STATUS_FAILED)
+            approvals.resolve_rule_change(
+                rid, STATUS_FAILED, f"could not be written at release: {problem}"
+            )
             logger.info("Rule-change request %s failed at release: %s", rid.hex(), problem)
             events.append((rid.hex(), "failed"))
             continue
@@ -309,8 +317,13 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
     approvals = lm.approval_requests
     sender = entry.sender_pubkey
     kind = entry.kind
-    policy_key = (sender, tau_defs.USER_POLICY_STREAM_INDEX)
-    guard_key = (sender, tau_defs.RULE_CHANGE_GUARD_INDEX)
+    try:
+        target, op = tau_defs.kind_target(kind)
+    except ValueError:
+        return f"unknown kind {kind}"
+    stream = (tau_defs.USER_POLICY_STREAM_INDEX if target == 0
+              else tau_defs.authority_index(target))
+    key = (sender, stream)
 
     def _screen_and_build(body, *, guard=False):
         rejection = _clause_domain_rejection(body, guard=guard)
@@ -322,15 +335,10 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         return None if builds else f"does not build: {build_error}"
 
     decision = None
-    if kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-        problem = _screen_and_build(entry.body)
-    elif kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
-        problem = _screen_and_build(entry.body, guard=True)
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-        problem = None if offers.clause_for(*policy_key) else "no policy to revoke"
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-        problem = None if offers.clause_for(*guard_key) else "no guard to revoke"
-    elif kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+    problem = sender_policy.rule_change_state_error(offers.clause_for, sender, kind)
+    if problem is None and op == "set":
+        problem = _screen_and_build(entry.body, guard=target > 0)
+    elif problem is None and op == "accept":
         offer_id = bytes.fromhex(entry.offer_id)
         offer = offers.offered.get(offer_id)
         text = entry.body
@@ -351,28 +359,24 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
                     problem = _screen_and_build(clause_body_v1(text))
                 except RuleOfferShapeError as exc:
                     problem = str(exc)
-    else:
-        problem = f"unknown kind {kind}"
     if problem:
         return problem
 
-    if kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-        offers.accepted_clauses[policy_key] = entry.body
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-        offers.accepted_clauses.pop(policy_key, None)
-    elif kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
-        offers.accepted_clauses[guard_key] = entry.body
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-        offers.accepted_clauses.pop(guard_key, None)
+    if op == "set":
+        offers.accepted_clauses[key] = entry.body
+    elif op == "revoke":
+        offers.accepted_clauses.pop(key, None)
     else:
         try:
             offers.submit_decision(decision)
         except RuleOfferShapeError as exc:
             return str(exc)
 
-    if kind in (tau_defs.RULE_CHANGE_KIND_SET_GUARD, tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD):
+    if tau_defs.is_authority_kind(kind):
         approvals.resolve_open_rule_changes_for_sender(
-            sender, STATUS_FAILED, except_id=rid
+            sender, STATUS_FAILED, except_id=rid,
+            reason=(f"another authority change for this account was written "
+                    f"at height {int(height)} (request {rid.hex()})"),
         )
     else:
         approvals.resolve_all_for_sender(sender, STATUS_FAILED)
@@ -578,23 +582,15 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
     @classmethod
     def _counts_against_rule_budget(cls, tx: dict) -> bool:
-        """Whether this transaction costs a clause build.
+        """Whether this transaction costs an interpreter or clause build.
 
-        The rule-sharing types always do, and so does a user_tx carrying an o5
-        policy rule, because every such rule registers a clause.
+        Rule-sharing types and every user_tx with an op-0 rule do: an o5 rule
+        registers a clause, any other rule rebuilds the shared spec.
         """
         tx_type = tx.get("tx_type", "user_tx")
         if tx_type in RULE_OFFER_TX_TYPES or tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
             return True
-        if tx_type != "user_tx":
-            return False
-        operations = tx.get("operations")
-        if not isinstance(operations, dict):
-            return False
-        rule_text = operations.get("0")
-        if not isinstance(rule_text, str) or not rule_text.strip():
-            return False
-        return tau_defs.USER_POLICY_STREAM_INDEX in clause_output_streams(rule_text)
+        return user_tx_carries_rule(tx)
 
     def verify_block_header(self, *args, **kwargs) -> bool:
         """
@@ -653,8 +649,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         # on (COMM_TIMEOUT, then a watchdog kill).
         # This is consensus, not policy: over-budget blocks are invalid.
         #
-        # Counts the rule-sharing types and every user_tx carrying an o5 rule:
-        # each one builds a clause.
+        # Counts the rule-sharing types and every user_tx carrying an op-0 rule.
         if block is not None and active_view is not None:
             budget = self._view_rule_tx_budget(active_view)
             if budget is not None:
@@ -1008,7 +1003,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             except Exception:  # noqa: BLE001 - the audit is best-effort on disk reads
                 logger.warning("Could not read builtin rules for the activation audit")
             texts.extend(
-                ("clause_%s_o%d" % (acceptor[:10], stream), body)
+                (clause_corpus_label(acceptor, stream), body)
                 for (acceptor, stream), body in
                 sorted(getattr(lm.rule_offers, "accepted_clauses", {}).items())
             )
@@ -2143,22 +2138,20 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     )
                     # Lazy: consensus.admission imports chain_state, which imports this module.
                     from consensus.admission import (
-                        _temporal_backreference,
+                        revision_fragment_error,
                         revision_policy_width_error,
                     )
 
-                    temporal_ref = _temporal_backreference(update.rule_revisions)
+                    fragment_error = revision_fragment_error(update.rule_revisions)
                     width_error = revision_policy_width_error(update.rule_revisions)
                     if min_activation is not None and update.activate_at_height < min_activation:
                         tx_receipt["logs"].append(
                             "Update ignored (activation delay breached): "
                             f"{update.activate_at_height} < {min_activation}"
                         )
-                    elif temporal_ref:
-                        # Activation would reset into a spec with lookback.
+                    elif fragment_error:
                         tx_receipt["logs"].append(
-                            "Update ignored (consensus rule revision reads a "
-                            f"previous step): {temporal_ref}"
+                            f"Update ignored (consensus rule revision: {fragment_error})"
                         )
                     elif width_error:
                         tx_receipt["logs"].append(
@@ -2334,7 +2327,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             rejection = _clause_domain_rejection(request.body)
                             if rejection:
                                 problem = rejection
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
+                        elif tau_defs.is_authority_set_kind(request.kind):
                             rejection = _clause_domain_rejection(request.body, guard=True)
                             if rejection:
                                 problem = rejection
@@ -2344,16 +2337,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if rejection:
                                 problem = rejection
                     if request is not None and problem is None:
-                        precondition = None
-                        if request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-                            if not offers.clause_for(
-                                    request.sender_pubkey, tau_defs.USER_POLICY_STREAM_INDEX):
-                                precondition = "there is no registered o5 policy to revoke"
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-                            if not offers.clause_for(
-                                    request.sender_pubkey, tau_defs.RULE_CHANGE_GUARD_INDEX):
-                                precondition = "there is no registered rule-change guard to revoke"
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+                        precondition = sender_policy.rule_change_state_error(
+                            offers.clause_for, request.sender_pubkey, request.kind)
+                        if precondition is None and \
+                                request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
                             if offer_entry is None:
                                 precondition = "the offer is not open"
@@ -2500,6 +2487,21 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if not ok:
                                 tx_receipt["logs"].append(f"Transfer vote ignored ({reason})")
                                 accepted_in_block = False
+                            elif vote.request_id in approvals.rule_change_requests and (
+                                    sender_policy.rule_change_judge(
+                                        offers_book.clause_for,
+                                        approvals.get_rule_change(vote.request_id).sender_pubkey,
+                                        approvals.get_rule_change(vote.request_id).kind,
+                                    ).status == sender_policy.JUDGE_INVALID):
+                                approvals.resolve_rule_change(
+                                    vote.request_id, STATUS_FAILED,
+                                    "the account's authority chain changed; "
+                                    "no rule judges this request any more",
+                                )
+                                tx_receipt["logs"].append(
+                                    "Rule-change request failed, authority chain changed: "
+                                    + vote.request_id_hex
+                                )
                             elif vote.request_id in approvals.rule_change_requests:
                                 rc_entry = approvals.get_rule_change(vote.request_id)
                                 # Evaluated on the prospective slots and committed
@@ -2759,6 +2761,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             _rule_prior_rules_state = None
             _rule_prior_tau_bytes = current_tau_bytes
             _rule_touched_canonical = False
+            _shared_rule_nodes = None
             try:
                 if hasattr(chain_state, "get_application_rules_state"):
                     _rule_prior_rules_state = _rules_state()
@@ -2794,11 +2797,17 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                      elif isinstance(rule_op_data, str) and rule_op_data.strip():
                         rule_text = rule_op_data.strip()
                         # Lazy: consensus.admission imports chain_state, which imports this module.
-                        from consensus.admission import screen_user_rule_text
+                        from consensus.admission import (
+                            counts_toward_shared_budget,
+                            screen_shared_rule_budget,
+                            screen_user_rule_text,
+                            shared_rule_shape,
+                        )
                         rejection = screen_user_rule_text(
                             rule_text,
                             getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
                             approval_slots_on,
+                            sender,
                         )
                         if rejection and not hard_reject:
                             accepted_in_block = False
@@ -2806,6 +2815,26 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             execution_success = False
                             tx_receipt["reason"] = rejection.reason
                             tx_receipt["logs"].append(f"Error: {rejection.error}")
+                        if (execution_success and accepted_in_block and not hard_reject
+                                and counts_toward_shared_budget(rule_text)):
+                            _shape = shared_rule_shape(rule_text)
+                            budget_rejection = _shape and screen_shared_rule_budget(
+                                _shape,
+                                lifecycle_mgr.shared_rule_limits,
+                                lifecycle_mgr.shared_rule_count,
+                                lifecycle_mgr.shared_rule_nodes,
+                            )
+                            if budget_rejection:
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = budget_rejection.reason
+                                tx_receipt["logs"].append(f"Error: {budget_rejection.error}")
+                                logger.error(
+                                    "Transaction invalid: %s", budget_rejection.error
+                                )
+                            elif _shape is not None:
+                                _shared_rule_nodes = _shape.nodes
                         if execution_success and accepted_in_block and not hard_reject:
                           try:
                             # The rule goes through the evaluator SESSION rather
@@ -3303,6 +3332,11 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     "the live interpreter still holds the rolled-back rule until "
                     "it is next reconstructed from canonical state"
                 )
+
+            if _shared_rule_nodes is not None and accepted_in_block and not hard_reject:
+                _usage = _lifecycle_for_write()
+                _usage.shared_rule_count += 1
+                _usage.shared_rule_nodes += _shared_rule_nodes
 
             if accepted_in_block and not hard_reject:
                 # Record this sender's transfer time for the cooldown stream
