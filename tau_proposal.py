@@ -437,6 +437,7 @@ class ProposalContext:
 
         import tau_allocator
         import tau_session
+        import tau_speculation
 
         self._check_usable()
         if self._rebuild is None:
@@ -482,7 +483,8 @@ class ProposalContext:
             return session.evaluate(inputs, multi=True, record=False)
         except tau_session.StepRefused:
             raise
-        except Exception as exc:
+        # The timer kills the worker, and a killed worker raises WorkerLost.
+        except (Exception, tau_speculation.WorkerLost) as exc:
             if expired.is_set():
                 raise TimeoutError(f"the recheck ran out of its {budget}s budget") from exc
             raise

@@ -13,6 +13,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 import tau_session
+import tau_speculation
 import test_apply_local_error_verdict as le
 import test_approval_apply as ap
 from consensus import local_errors
@@ -254,6 +255,43 @@ def test_a_session_that_starts_after_the_deadline_is_disposed_at_once():
     proposal = _proposal(le.FakeSession(), rebuild)
     proposal.recheck_budget = 0.01
     with pytest.raises(TimeoutError):
+        proposal.recheck_step({1: "5"})
+
+
+class KilledRebuild(Rebuild):
+    """A real worker that the timer kills raises WorkerLost, not an Exception."""
+
+    def __call__(self, journal, plan, *, allocation=None, on_spawn=None, extra=()):
+        import time
+
+        session = super().__call__(journal, plan, allocation=allocation,
+                                   on_spawn=on_spawn, extra=extra)
+        end = time.monotonic() + 10
+        while not session.disposed and time.monotonic() < end:
+            time.sleep(0.01)
+        raise tau_speculation.WorkerLost("worker closed the result channel")
+
+
+def test_a_recheck_worker_that_the_timer_kills_stops_only_this_step():
+    proposal = _proposal(le.FakeSession(step_exc=_refused()), KilledRebuild())
+    proposal.recheck_budget = 0.05
+    with pytest.raises(tau_session.StepRefusedLocally,
+                       match="ran out of its 0.05s budget") as info:
+        with tp.boundary(proposal):
+            _apply(proposal, le._transfer_tx())
+    assert local_errors.owner_of(info.value) == "tx1"
+    assert not proposal.poisoned
+
+    proposal.session.step_exc = None
+    result = _apply(proposal, le._transfer_tx("tx2"))
+    assert [t["tx_id"] for t in result.accepted_transactions] == ["tx2"]
+
+
+def test_a_lost_recheck_worker_with_no_expired_timer_stays_lost():
+    proposal = _proposal(le.FakeSession(),
+                         Rebuild(raises=tau_speculation.WorkerLost("gone")))
+    proposal.recheck_budget = 60
+    with pytest.raises(tau_speculation.WorkerLost):
         proposal.recheck_step({1: "5"})
 
 
