@@ -122,11 +122,14 @@ def test_the_identity_pubkey_with_the_identity_signature_fails():
     assert verify_tx_signature(tx) == (False, "signature does not verify against sender_pubkey")
 
 
-@pytest.mark.parametrize("field", ["signature", "sender_pubkey"])
-def test_malformed_hex_fails(field):
+@pytest.mark.parametrize("field,reason", [
+    ("signature", "signature is not 192 lowercase hex digits"),
+    ("sender_pubkey", "sender_pubkey is not 96 lowercase hex digits"),
+])
+def test_malformed_hex_fails(field, reason):
     tx = _tx()
     tx[field] = "zz" * 40
-    assert verify_tx_signature(tx) == (False, "signature or sender_pubkey is not valid hex")
+    assert verify_tx_signature(tx) == (False, reason)
 
 
 def test_a_missing_signature_fails():
