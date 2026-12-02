@@ -224,7 +224,7 @@ Advertise a reachable address (the node still binds `TAU_NETWORK_LISTEN` locally
 export TAU_ANNOUNCE_ADDRS='/ip4/<YOUR_PUBLIC_IP>/tcp/4001'   # Docker: -e TAU_ANNOUNCE_ADDRS=...
 ```
 
-> **Must be identical on every node, or the network forks:** `TAU_NETWORK_ID` and the three genesis artifacts (which pin the validator set, the `vote_quorum` policy, and the base fee). Keep `TAU_GOVERNANCE_OPEN_ADMISSION=false` on a public network. The `vote_quorum` policy is read from **genesis, not per-node config**, and is bound into the state hash — a misconfigured node surfaces as a hash mismatch, not a silent fork.
+> **Must be identical on every node, or the network forks:** `TAU_NETWORK_ID` and the three genesis artifacts (which pin the validator set, the `vote_quorum` policy, and the base fee). Keep `TAU_GOVERNANCE_OPEN_ADMISSION=false` on a public network. The `vote_quorum` policy is read from **genesis, not per-node config**, and is bound into the state hash — a misconfigured node surfaces as a hash mismatch, not a silent fork. A node refuses to start when the genesis `vote_quorum` or the stored `quorum_policy` holds a value other than `majority`, `supermajority` or `count:N`. A missing or empty value means `supermajority`.
 
 ### Rebuilding the Docker image against a specific tau-lang
 
