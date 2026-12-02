@@ -23,6 +23,7 @@ import tau_manager
 from chain_state import GENESIS_BALANCE
 from block import Block
 from bls_keys import SK_ALICE, pubkey_hex
+from state_hash_helpers import ChainStates
 
 FUNDED_ACCOUNT = pubkey_hex(SK_ALICE)
 BAD_HASH = "f" * 64
@@ -53,6 +54,7 @@ class CanonicalHeightsTestCase(unittest.TestCase):
             'consensus.engine.TauConsensusEngine.verify_block_header', return_value=True))
         self.enterContext(patch.object(tau_manager.tau_ready, 'wait', return_value=False))
         self.genesis_hash = db.get_genesis_hash()
+        self.states = ChainStates(self.genesis_hash)
 
     def tearDown(self):
         config.set_database_path(self.original_db_path)
@@ -63,15 +65,21 @@ class CanonicalHeightsTestCase(unittest.TestCase):
             if os.path.exists(self.db_path + suffix):
                 os.remove(self.db_path + suffix)
 
-    @staticmethod
-    def extend(parent_hash, parent_number, count, proposer="a", state_hash=None):
+    def extend(self, parent_hash, parent_number, count, proposer="a", state_hash=None):
+        """`count` blocks on `parent_hash`, with the state hash of their replay.
+
+        A `state_hash` goes to the last block instead.
+        """
         blocks = []
         prev = parent_hash
         for n in range(parent_number + 1, parent_number + count + 1):
-            extra = {"state_hash": state_hash} if state_hash and n == parent_number + count else {}
+            last = n == parent_number + count
+            extra = {"state_hash": state_hash} if state_hash and last else {}
             blk = Block.create(block_number=n, previous_hash=prev, transactions=[],
                                proposer_pubkey=proposer * 96,
                                consensus_proof="c" * 192, **extra)
+            if not extra:
+                self.states.seal(blk)
             blocks.append(blk)
             prev = blk.block_hash
         return blocks
