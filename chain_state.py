@@ -197,6 +197,7 @@ from consensus.governance import (
     GovernanceActivationError,
     SharedRuleLimits,
     normalize_validator_set,
+    validate_quorum_policy,
     validate_shared_rule_limits,
 )
 from dataclasses import asdict
@@ -1808,6 +1809,15 @@ def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -
 def _hex_bytes(h: str) -> bytes:
     return bytes.fromhex(h)
 
+def _checked_quorum_policy(policy, name: str):
+    # validate_quorum_policy refuses "", the sentinel "genesis did not pin".
+    if policy == "":
+        return policy
+    err = validate_quorum_policy(policy)
+    if err:
+        raise ValueError(f"FATAL: {name} {err}: {policy!r}")
+    return policy
+
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
     import os
@@ -1831,7 +1841,9 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     }
     _gmeta = genesis_data.get("consensus_meta", {}) or {}
     _genesis_active_validators = list(_gmeta.get("active_validators", []) or [])
-    _genesis_vote_quorum = (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("vote_quorum", "")
+    _genesis_vote_quorum = _checked_quorum_policy(
+        (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("vote_quorum", ""),
+        "genesis vote_quorum")
     _genesis_eligibility_mode = (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("eligibility_mode", "")
     _genesis_fee_beneficiary = (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("fee_beneficiary", "")
     from consensus.faucet import DEFAULT_FAUCET_AMOUNT, validate_faucet_amount
@@ -1889,7 +1901,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
             )
             _lifecycle_manager.active_validators = normalize_validator_set(meta["active_validators"])
             # Genesis may pin the quorum policy network-wide; overrides the local config knob.
-            _lifecycle_manager.quorum_policy = meta.get("mechanism_specific_metadata", {}).get("vote_quorum", "")
+            _lifecycle_manager.quorum_policy = _genesis_vote_quorum
             _lifecycle_manager.eligibility_mode = meta.get("mechanism_specific_metadata", {}).get("eligibility_mode", "")
             _lifecycle_manager.fee_beneficiary = meta.get("mechanism_specific_metadata", {}).get("fee_beneficiary", "")
             _lifecycle_manager.faucet_amount = _genesis_faucet_amount
@@ -2781,7 +2793,8 @@ def load_state_from_db() -> bool:
         _MISSING = "\x00missing"
         persisted_quorum = db.get_chain_state_value("quorum_policy", _MISSING)
         _lifecycle_manager.quorum_policy = (
-            _genesis_vote_quorum if persisted_quorum == _MISSING else persisted_quorum
+            _genesis_vote_quorum if persisted_quorum == _MISSING
+            else _checked_quorum_policy(persisted_quorum, "stored quorum_policy")
         )
         persisted_mode = db.get_chain_state_value("eligibility_mode", _MISSING)
         _lifecycle_manager.eligibility_mode = (
