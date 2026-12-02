@@ -95,6 +95,8 @@ def test_default_keeps_bootstrap_lists(monkeypatch):
 
 LEARNED_PEER_ID = "12D3KooWGDLLqCzoFGDoSaT5N8rVUd2Cy38udv1NNbKJm6JM8Dqd"
 LEARNED_PEER_ADDR = "/ip4/10.0.0.7/tcp/4001"
+# The address policy drops a loopback address that a peer sends in dht_peers.
+DHT_PEER_PUBLIC_ADDR = "/ip4/34.251.82.246/tcp/4001"
 GENESIS = "genesis_local"
 
 
@@ -176,7 +178,7 @@ def test_inbound_handshake_learns_dht_peers_only_when_not_isolated(isolated):
     payload = {
         "network_id": "test-net",
         "genesis_hash": GENESIS,
-        "dht_peers": [{"peer_id": STORED_PEER_ID, "addrs": [STORED_PEER_ADDR]}],
+        "dht_peers": [{"peer_id": STORED_PEER_ID, "addrs": [DHT_PEER_PUBLIC_ADDR]}],
     }
 
     trio.run(svc._handle_handshake, _inbound_handshake_stream(payload, LEARNED_PEER_ID))
