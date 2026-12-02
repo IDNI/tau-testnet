@@ -147,6 +147,260 @@ def test_a_context_with_no_rebuild_cannot_recheck():
         ctx.step({1: "9"}, recheck=True)
 
 
+def _fork_to(child, calls):
+    def fork(**kwargs):
+        calls.append(kwargs)
+        return child
+    return fork
+
+
+@pytest.mark.parametrize("full_refuses", [True, False])
+def test_the_recheck_forks_the_warm_worker_at_the_anchor_of_the_context(full_refuses):
+    child = Session(refuses={"9"} if full_refuses else ())
+    forks, rebuilds = [], []
+    ctx = _context(Session(refuses={"9"}), _rebuild_to(Session(), calls=rebuilds))
+    ctx.step({1: "1"})
+    with patch.object(tau_admission, "warm_recheck_fork", _fork_to(child, forks)):
+        if full_refuses:
+            with pytest.raises(tau_admission.StepRefused):
+                ctx.step({1: "9"}, recheck=True)
+        else:
+            with pytest.raises(tau_admission.AdmissionUnavailable, match="only the shrunk"):
+                ctx.step({1: "9"}, recheck=True)
+    assert [(f["width"], f["head"], f["seq"]) for f in forks] == [(8, "h", 0)]
+    assert forks[0]["allocation"].epoch == "recheck"
+    assert forks[0]["allocation"].width == 8
+    assert rebuilds == []
+    assert child.fed == [("step", {1: "1"}), ("step", {1: "9"})]
+    assert child.disposed
+
+
+@pytest.mark.parametrize("fork", [False, True])
+def test_a_context_with_no_rebuild_rechecks_only_on_a_fork(fork):
+    child = Session(refuses={"9"})
+    forks = []
+    ctx = _context(Session(refuses={"9"}), None)
+    with patch.object(tau_admission, "warm_recheck_fork",
+                      _fork_to(child if fork else None, forks)):
+        if fork:
+            with pytest.raises(tau_admission.StepRefused):
+                ctx.step({1: "9"}, recheck=True)
+        else:
+            with pytest.raises(tau_admission.AdmissionUnavailable,
+                               match="cannot be checked again"):
+                ctx.step({1: "9"}, recheck=True)
+    assert len(forks) == 1
+    assert child.disposed is fork
+
+
+def test_a_recheck_with_no_fork_replays_the_committed_journal():
+    forks, rebuilds = [], []
+    fresh = Session(refuses={"9"})
+    ctx = _context(Session(refuses={"9"}), _rebuild_to(fresh, calls=rebuilds))
+    with patch.object(tau_admission, "warm_recheck_fork", _fork_to(None, forks)):
+        with pytest.raises(tau_admission.StepRefused):
+            ctx.step({1: "9"}, recheck=True)
+    assert len(forks) == 1
+    assert rebuilds == [tr.RepresentationPlan.no_shrink(8)]
+    assert fresh.disposed
+
+
+def test_a_fork_after_the_deadline_is_disposed_and_unavailable():
+    child = Session(refuses={"9"})
+    deadline = tau_admission._Deadline(60)
+    ctx = tau_admission.AdmissionContext(
+        Session(refuses={"9"}), anchor=ANCHOR, plan=PLAN, label="admission",
+        deadline=deadline, release=None, rebuild=None)
+    ctx.step({1: "1"})
+    deadline._fire()
+    deadline.cancel()
+    with patch.object(tau_admission, "warm_recheck_fork", _fork_to(child, [])):
+        with pytest.raises(tau_admission.AdmissionUnavailable) as info:
+            ctx._recheck({1: "9"}, tau_admission.StepRefused("refused"))
+    assert type(info.value) is tau_admission.AdmissionUnavailable
+    assert child.disposed and child.fed == []
+
+
+@pytest.mark.parametrize("broken", ["recheck_representation", "warm_recheck_fork"])
+def test_a_recheck_whose_fork_setup_fails_is_unavailable(broken):
+    rebuilds = []
+    ctx = _context(Session(refuses={"9"}), _rebuild_to(Session(), calls=rebuilds))
+    failure = RuntimeError("can't start new thread")
+    with patch.object(tau_admission, broken, side_effect=failure):
+        with pytest.raises(tau_admission.AdmissionUnavailable,
+                           match="can't start new thread") as info:
+            ctx.step({1: "9"}, recheck=True)
+    assert type(info.value) is tau_admission.AdmissionUnavailable
+    assert rebuilds == []
+
+
+def test_a_fork_whose_feed_fails_is_disposed_and_unavailable():
+    child = Session(refuses={"9"})
+
+    def broken(rule_text, *, target, record):
+        raise RuntimeError("the fork child lost its channel")
+
+    child.apply_rule = broken
+    ctx = _context(Session(refuses={"9"}), _rebuild_to(Session()))
+    ctx.revise("always ( o5[t]:bv[24] = { #x000001 }:bv[24] ).")
+    with patch.object(tau_admission, "warm_recheck_fork", _fork_to(child, [])):
+        with pytest.raises(tau_admission.AdmissionUnavailable, match="lost its channel"):
+            ctx.step({1: "9"}, recheck=True)
+    assert child.disposed
+
+
+def test_the_recheck_feeds_a_revision_to_the_fork():
+    child = Session(refuses={"9"})
+    rule = "always ( o5[t]:bv[24] = { #x000001 }:bv[24] )."
+    ctx = _context(Session(refuses={"9"}), _rebuild_to(Session()))
+    ctx.revise(rule)
+    ctx.step({1: "1"})
+    with patch.object(tau_admission, "warm_recheck_fork", _fork_to(child, [])):
+        with pytest.raises(tau_admission.StepRefused):
+            ctx.step({1: "9"}, recheck=True)
+    assert child.fed == [("rule", rule), ("step", {1: "1"}), ("step", {1: "9"})]
+
+
+# --- the standby and a reset ---
+
+class _ResetBeforeTheLock:
+    """A lock that runs a reset of `standby` before its first acquire: the
+    reset then falls between the call of refill and its locked block."""
+
+    def __init__(self, standby):
+        self._lock = standby._lock
+        self._standby = standby
+        self._armed = True
+
+    def __enter__(self):
+        if self._armed:
+            self._armed = False
+            self._standby.reset()
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+class _HeldBuild:
+    """A standby build that waits for `release`, then returns or raises."""
+
+    def __init__(self, fail=False):
+        import threading
+
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.fail = fail
+        self.sessions = []
+        self.thread = None
+
+    def __call__(self, **kwargs):
+        import threading
+
+        self.thread = threading.current_thread()
+        self.started.set()
+        assert self.release.wait(10)
+        if self.fail:
+            raise RuntimeError("the build failed")
+        session = Session()
+        self.sessions.append(session)
+        return session, dict(ANCHOR), PLAN
+
+    def ended(self):
+        return self.thread is not None and not self.thread.is_alive()
+
+
+def _until(check, seconds=10):
+    import time
+
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.fixture
+def standby():
+    tau_admission.reset()
+    yield tau_admission._standby
+    tau_admission.reset()
+
+
+def test_a_standby_build_that_ends_after_a_reset_keeps_no_worker(standby):
+    build = _HeldBuild()
+    with patch.object(tau_admission, "_build", build):
+        standby.enabled = True
+        standby.refill()
+        assert build.started.wait(10)
+        tau_admission.reset()
+        assert standby._building is False
+        build.release.set()
+        assert _until(build.ended)
+    assert build.sessions[0].disposed
+    assert standby._ready is None
+
+
+def test_a_standby_build_that_ends_while_the_standby_is_off_keeps_no_worker(standby):
+    build = _HeldBuild()
+    with patch.object(tau_admission, "_build", build):
+        tau_admission.enable_standby(True)
+        assert build.started.wait(10)
+        tau_admission.enable_standby(False)
+        build.release.set()
+        assert _until(build.ended)
+    assert not standby._building
+    assert build.sessions[0].disposed
+    assert standby._ready is None
+
+
+def test_a_refill_that_races_with_a_reset_starts_no_build(standby):
+    build = _HeldBuild()
+    standby.enabled = True
+    with patch.object(tau_admission, "_build", build), \
+            patch.object(standby, "_lock", _ResetBeforeTheLock(standby)):
+        standby.refill()
+        started = build.started.wait(0.5)
+        build.release.set()
+    assert not started
+    assert standby._building is False
+    assert standby._ready is None
+
+
+def test_a_failed_standby_build_lets_the_next_refill_build(standby):
+    failed, next_build = _HeldBuild(fail=True), _HeldBuild()
+    with patch.object(tau_admission, "_build", failed):
+        tau_admission.enable_standby(True)
+        assert failed.started.wait(10)
+        failed.release.set()
+        assert _until(failed.ended)
+    assert standby._building is False
+    with patch.object(tau_admission, "_build", next_build):
+        standby.refill()
+        assert next_build.started.wait(10)
+        next_build.release.set()
+        assert _until(lambda: standby._ready is not None)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_an_old_standby_build_leaves_the_build_of_a_new_generation(standby, fail):
+    old, new = _HeldBuild(fail=fail), _HeldBuild()
+    with patch.object(tau_admission, "_build", old):
+        tau_admission.enable_standby(True)
+        assert old.started.wait(10)
+    tau_admission.reset()
+    with patch.object(tau_admission, "_build", new):
+        tau_admission.enable_standby(True)
+        assert new.started.wait(10)
+        old.release.set()
+        assert _until(old.ended)
+        assert fail or old.sessions[0].disposed
+        assert standby._building is True
+        new.release.set()
+        assert _until(lambda: standby._ready is not None)
+    assert standby._ready[1] is new.sessions[0]
+
+
 def test_a_recheck_context_is_built_under_the_plan_it_is_given(monkeypatch):
     from types import SimpleNamespace
 

@@ -253,17 +253,23 @@ class AdmissionContext:
 
     def _recheck(self, inputs, refused) -> None:
         """Return when the full-width evaluator refuses `inputs` too."""
-        import tau_reconstruction
-
-        if self._rebuild is None:
-            raise AdmissionUnavailable(
-                f"{self.label}: a refused step cannot be checked again") from refused
         session = None
         try:
-            session, anchor, _ = self._rebuild(
-                tau_reconstruction.RepresentationPlan.no_shrink(self.plan.width))
-            if _anchor_key(anchor) != _anchor_key(self.anchor):
-                raise AdmissionUnavailable("a block committed during the recheck")
+            plan, scratch = recheck_representation(self.plan.width,
+                                                   label="admission-recheck")
+            session = warm_recheck_fork(
+                width=plan.width, head=self.anchor.get("journal_head"),
+                seq=self.anchor.get("journal_sequence"), allocation=scratch)
+            if session is not None:
+                if self._deadline is not None:
+                    self._deadline.watch(session)
+            elif self._rebuild is None:
+                raise AdmissionUnavailable(
+                    f"{self.label}: a refused step cannot be checked again")
+            else:
+                session, anchor, _ = self._rebuild(plan)
+                if _anchor_key(anchor) != _anchor_key(self.anchor):
+                    raise AdmissionUnavailable("a block committed during the recheck")
             for kind, item in self._feed:
                 if kind == "rule":
                     session.apply_rule(item, target=0, record=False)
@@ -494,6 +500,8 @@ class _Standby:
         self._lock = threading.Lock()
         self._ready = None          # (anchor_key, session, anchor, plan)
         self._building = False
+        # A reset starts a new generation. An older build keeps nothing.
+        self._generation = 0
         self.enabled = False
 
     def take(self, *, store=None, candidate_rules=()):
@@ -526,12 +534,12 @@ class _Standby:
         return session, anchor, plan
 
     def refill(self, *, store=None, cwd=None, env=None) -> None:
-        if not self.enabled:
-            return
         with self._lock:
-            if self._building or self._ready is not None:
+            # Under the lock, so a refill beside a reset starts no build.
+            if not self.enabled or self._building or self._ready is not None:
                 return
             self._building = True
+            generation = self._generation
 
         def _run():
             deadline = _Deadline(STANDBY_BUDGET_FACTOR * default_budget())
@@ -554,12 +562,18 @@ class _Standby:
                 else:
                     logger.info("admission standby not built: %s", exc)
                 with self._lock:
-                    self._building = False
+                    if generation == self._generation:
+                        self._building = False
                 return
             with self._lock:
-                self._building = False
-                stale, self._ready = self._ready, (_anchor_key(anchor), session,
-                                                   anchor, plan)
+                current = generation == self._generation
+                if current:
+                    self._building = False
+                if current and self.enabled:
+                    stale, self._ready = self._ready, (_anchor_key(anchor), session,
+                                                       anchor, plan)
+                else:
+                    stale = (None, session)
             if stale is not None:
                 try:
                     stale[1].dispose()
@@ -588,6 +602,14 @@ class _Standby:
             except Exception:
                 pass
 
+    def reset(self) -> None:
+        """Off, and no build that runs now stores its worker."""
+        with self._lock:
+            self.enabled = False
+            self._generation += 1
+            self._building = False
+        self.discard()
+
 
 _standby = _Standby()
 
@@ -600,6 +622,19 @@ WARM_BUILD_BASE_SECONDS = 60.0
 WARM_BUILD_SECONDS_PER_ENTRY = 0.025
 #: The fixed part of the deadline of a follow. It adds the same rate per entry.
 WARM_FOLLOW_BASE_SECONDS = 60.0
+
+
+def recheck_representation(width, *, label):
+    """The plan and the allocator of a full-width recheck: (plan, allocator).
+
+    The warm worker runs under them, so each fork of it must get the same."""
+    import tau_allocator
+    import tau_reconstruction
+
+    plan = tau_reconstruction.RepresentationPlan.no_shrink(width)
+    scratch = tau_allocator.Allocator(
+        tau_allocator.MappingSnapshot(epoch="recheck"), width=plan.width, label=label)
+    return plan, scratch
 
 
 def _warm_build_seconds() -> float:
@@ -701,15 +736,9 @@ class _WarmRecheck:
                          name=f"warm-recheck-{width}", daemon=True).start()
 
     def _build_one(self, width) -> None:
-        import tau_allocator
-        import tau_reconstruction
         import tau_speculation
 
-        plan = tau_reconstruction.RepresentationPlan.no_shrink(width)
-        # The allocator of a fresh recheck: empty, at full width.
-        scratch = tau_allocator.Allocator(
-            tau_allocator.MappingSnapshot(epoch="recheck"), width=plan.width,
-            label="warm-recheck")
+        plan, scratch = recheck_representation(width, label="warm-recheck")
         try:
             deadline = _Deadline(_warm_build_seconds())
             try:
@@ -832,8 +861,7 @@ def committed() -> None:
 
 def reset() -> None:
     """Tests and shutdown."""
-    _standby.enabled = False
-    _standby.discard()
+    _standby.reset()
     _warm.enable(False)
     with _stats_lock:
         for key in list(stats):

@@ -628,3 +628,169 @@ def test_a_follow_that_hangs_is_ended_by_its_deadline(owner, monkeypatch):
     assert parent._spec._proc.poll() is not None
     _until(lambda: _builds() == builds + 1 and warm.ready(8), "rebuild")
     assert _warm(8)[2] == _head_seq()
+
+
+# --- the recheck at admission ---
+
+def _admission_context():
+    import tau_admission
+
+    ctx = tau_admission.open_context(candidate_rules=(), cwd=REPO, env=_env())
+    assert ctx.plan.width == 8
+    return ctx
+
+
+def _no_rebuild(plan):
+    raise AssertionError("the recheck replayed the committed journal")
+
+
+def _gone(pid):
+    """A killed fork child stays a zombie until the warm parent reaps it."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except FileNotFoundError:
+        return True
+
+
+def test_the_recheck_at_admission_forks_the_warm_worker(owner):
+    import tau_admission
+
+    _ready_warm(owner)
+    parent = _warm(8)[0]
+    before = _forks()
+    ctx = _admission_context()
+    try:
+        ctx._rebuild = _no_rebuild
+        ctx.step(_step(0), recheck=True)
+        with pytest.raises(tau_admission.StepRefused):
+            ctx.step(dict(REFUSED), recheck=True)
+    finally:
+        ctx.dispose()
+    assert _forks() == before + 1
+    assert parent._spec._proc.poll() is None
+
+
+def test_a_recheck_at_admission_past_its_deadline_kills_only_the_fork(owner):
+    import tau_admission
+
+    _ready_warm(owner)
+    parent, head, seq = _warm(8)
+    real_fork = tau_admission.warm_recheck_fork
+    children = []
+
+    def fork(**kwargs):
+        child = real_fork(**kwargs)
+        children.append(child)
+        real_evaluate = child.evaluate
+
+        def hang(*args, **kw):
+            end = time.monotonic() + 30
+            while not child._spec._closed and time.monotonic() < end:
+                time.sleep(0.02)
+            return real_evaluate(*args, **kw)
+
+        child.evaluate = hang
+        return child
+
+    ctx = _admission_context()
+    try:
+        ctx._deadline.cancel()
+        deadline = ctx._deadline = tau_admission._Deadline(0.5)
+        ctx._rebuild = _no_rebuild
+        with patch.object(tau_admission, "warm_recheck_fork", fork):
+            began = time.monotonic()
+            with pytest.raises(tau_admission.AdmissionUnavailable) as info:
+                ctx.step(dict(REFUSED), recheck=True)
+            took = time.monotonic() - began
+    finally:
+        ctx.dispose()
+    assert type(info.value) is tau_admission.AdmissionUnavailable
+    assert took < 10, f"the recheck took {took:.1f}s"
+    [child] = children
+    assert deadline.expired and child._spec._closed
+    _until(lambda: _gone(child._spec.pid), "the end of the fork child")
+    assert all(victim is not parent for victim in deadline._victims)
+    assert parent._spec._proc.poll() is None
+    assert _warm(8)[0] is parent
+    _, scratch = tau_admission.recheck_representation(8, label="after")
+    again = tau_admission.warm_recheck_fork(width=8, head=head, seq=seq, allocation=scratch)
+    assert again is not None
+    again.dispose()
+
+
+def _recording_fork(on_first_step=None):
+    """The real fork, with a record of what the recheck feeds the child."""
+    import tau_admission
+
+    real_fork = tau_admission.warm_recheck_fork
+    fed = []
+
+    def fork(**kwargs):
+        child = real_fork(**kwargs)
+        if child is None:
+            return None
+        real_rule, real_evaluate = child.apply_rule, child.evaluate
+
+        def apply_rule(rule_text, **kw):
+            fed.append(("rule", rule_text))
+            return real_rule(rule_text, **kw)
+
+        def evaluate(inputs, **kw):
+            if on_first_step is not None and not any(k == "step" for k, _ in fed):
+                on_first_step()
+            fed.append(("step", dict(inputs)))
+            return real_evaluate(inputs, **kw)
+
+        child.apply_rule, child.evaluate = apply_rule, evaluate
+        return child
+
+    return fork, fed
+
+
+CANDIDATE = "always ( o9[t]:bv[24] = { #x000002 }:bv[24] )."
+
+
+def test_the_recheck_at_admission_feeds_a_revision_to_the_fork(owner):
+    import tau_admission
+
+    _ready_warm(owner)
+    fork, fed = _recording_fork()
+    before = _forks()
+    ctx = _admission_context()
+    try:
+        ctx._rebuild = _no_rebuild
+        assert ctx.revise(CANDIDATE)["accepted"]
+        ctx.step(_step(0))
+        with patch.object(tau_admission, "warm_recheck_fork", fork):
+            with pytest.raises(tau_admission.StepRefused):
+                ctx.step(dict(REFUSED), recheck=True)
+    finally:
+        ctx.dispose()
+    assert _forks() == before + 1
+    assert fed == [("rule", CANDIDATE), ("step", _step(0)), ("step", REFUSED)]
+
+
+def test_a_block_that_commits_during_a_fork_recheck_changes_no_answer(owner):
+    import tau_admission
+
+    _ready_warm(owner)
+    parent = _warm(8)[0]
+    anchor_seq = _head_seq()
+
+    def commit_a_block():
+        _commit(owner, 2, first=100)
+        _until(lambda: _warm(8)[2] == _head_seq(), "follow of the block")
+
+    fork, fed = _recording_fork(on_first_step=commit_a_block)
+    ctx = _admission_context()
+    try:
+        ctx._rebuild = _no_rebuild
+        with patch.object(tau_admission, "warm_recheck_fork", fork):
+            with pytest.raises(tau_admission.StepRefused):
+                ctx.step(dict(REFUSED), recheck=True)
+    finally:
+        ctx.dispose()
+    assert fed == [("step", REFUSED)]
+    assert _head_seq() > anchor_seq == ctx.anchor["journal_sequence"]
+    assert _warm(8)[0] is parent and _warm(8)[2] == _head_seq()

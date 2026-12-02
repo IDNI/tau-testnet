@@ -441,18 +441,15 @@ class ProposalContext:
         """
         import threading
 
-        import tau_allocator
+        import tau_admission
         import tau_session
         import tau_speculation
 
         self._check_usable()
         if self._rebuild is None:
             raise ProposalPoisoned("no reconstruction available for this proposal")
-        plan = tau_reconstruction.RepresentationPlan.no_shrink(self.plan.width)
-        scratch = tau_allocator.Allocator(
-            tau_allocator.MappingSnapshot(epoch="recheck"), width=plan.width,
-            label="recheck",
-        )
+        plan, scratch = tau_admission.recheck_representation(self.plan.width,
+                                                             label="recheck")
         spawned = []
         expired = threading.Event()
         lock = threading.Lock()

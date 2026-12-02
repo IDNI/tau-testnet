@@ -248,8 +248,10 @@ process uses about 55 MB of resident memory. The memory grows with the
 committed specification.
 
 The node also keeps one warm worker at the committed head for each shrink
-width. It starts at the first recheck of a refused step at apply, and it follows
-each commit. A recheck forks it and replays only its own block. Each worker has
+width. It starts at the first recheck of a refused step, and it follows each
+commit. A recheck at apply forks it and replays only its own block. A recheck at
+admission forks it and feeds only the steps of its own request. When no fork is
+ready, the recheck replays the committed journal. Each worker has
 at most four fork children at the same time. A child shares the pages of its
 worker and keeps only the pages that it writes.
 
