@@ -18,7 +18,8 @@ from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
-from errors import ChainStateRefused, GenesisFileMissing, GenesisFileUnreadable
+from errors import (ChainStateRefused, DatabaseError, GenesisDatabaseRefused,
+                    GenesisFileMissing, GenesisFileUnreadable)
 from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
@@ -1582,6 +1583,66 @@ def _checked_quorum_policy(policy, name: str):
         raise ChainStateRefused(f"FATAL: {name} {err}: {policy!r}")
     return policy
 
+def _require_genesis(condition, path, key, shape):
+    if not condition:
+        raise ChainStateRefused(f"FATAL: genesis artifact {path!r} key {key!r} must be {shape}")
+
+
+def _check_genesis_seeds(data, path):
+    _require_genesis(isinstance(data, dict), path, "$", "an object")
+    _require_genesis(isinstance(data.get("accounts_state", {}), dict), path, "accounts_state", "an object")
+    meta = data.get("consensus_meta", {}) or {}
+    _require_genesis(isinstance(meta, dict), path, "consensus_meta", "an object or an empty value")
+    validators = meta.get("active_validators", []) or []
+    _require_genesis(isinstance(validators, (list, dict, str)), path,
+                     "consensus_meta.active_validators",
+                     "an array, an object, a string or an empty value")
+    mechanism = meta.get("mechanism_specific_metadata", {}) or {}
+    _require_genesis(isinstance(mechanism, dict), path,
+                     "consensus_meta.mechanism_specific_metadata", "an object or an empty value")
+
+
+def _checked_genesis_block(data, path):
+    _require_genesis("block_0" in data, path, "block_0", "present")
+    block = data["block_0"]
+    _require_genesis(isinstance(block, dict), path, "block_0", "an object")
+    _require_genesis(isinstance(block.get("header", {}), dict), path, "block_0.header", "an object")
+    return block
+
+
+def _check_genesis_meta(data, path):
+    _require_genesis("consensus_meta" in data, path, "consensus_meta", "present")
+    _require_genesis(isinstance(data["consensus_meta"], dict), path, "consensus_meta", "an object")
+
+
+def _check_genesis_new_chain(data, path):
+    header = _checked_genesis_block(data, path).get("header", {})
+    for key in ("block_number", "timestamp"):
+        value = header.get(key)
+        _require_genesis(not value or isinstance(value, (int, float, str)), path,
+                         f"block_0.header.{key}", "a number, a numeric string, or an empty value")
+    for key in ("accounts_state", "application_rules", "consensus_rules"):
+        _require_genesis(key in data, path, key, "present")
+    _check_genesis_meta(data, path)
+    meta = data["consensus_meta"]
+    _require_genesis("active_validators" in meta, path, "consensus_meta.active_validators", "present")
+    mechanism = meta.get("mechanism_specific_metadata", {})
+    _require_genesis(isinstance(mechanism, dict), path,
+                     "consensus_meta.mechanism_specific_metadata", "an object")
+    for key in ("application_rules", "consensus_rules"):
+        _require_genesis(isinstance(data[key], (str, int, float)), path, key, "a string or a number")
+    for key in ("eligibility_mode", "fee_beneficiary"):
+        value = mechanism.get(key, "")
+        _require_genesis(value is None or isinstance(value, (str, int, float)), path,
+                         f"consensus_meta.mechanism_specific_metadata.{key}", "a scalar or null")
+
+
+def _check_genesis_existing_chain(data, path):
+    block = _checked_genesis_block(data, path)
+    for key in ("hash", "header"):
+        _require_genesis(key in block, path, f"block_0.{key}", "present")
+
+
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
     import db
@@ -1595,8 +1656,10 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         raise GenesisFileMissing(f"{refusal}: {exc}") from exc
     except OSError as exc:
         raise GenesisFileUnreadable(f"{refusal}: {exc}") from exc
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ChainStateRefused(f"{refusal}: {exc}") from exc
+
+    _check_genesis_seeds(genesis_data, genesis_json_path)
 
     # Remember the artifact's pre-funded accounts for rebuild/reorg seeding,
     # regardless of whether the DB is fresh or already provisioned.
@@ -1632,7 +1695,12 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     _genesis_application_rules = genesis_data.get("application_rules", "")
     _genesis_consensus_rules = genesis_data.get("consensus_rules", "")
 
-    db.init_db()
+    try:
+        db.init_db()
+    except DatabaseError as exc:
+        reason = " ".join(str(exc).splitlines())
+        raise GenesisDatabaseRefused(
+            f"FATAL: Failed to initialize database for genesis artifact {genesis_json_path!r}: {reason}") from exc
 
     # 1. Evaluate if empty
     latest = db.get_canonical_head_block()
@@ -1644,6 +1712,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 "refusing to re-provision genesis. Restore the database or resync the node."
             )
         print("[INFO][chain_state] No persistent state found, provisioning Genesis Block 0.")
+        _check_genesis_new_chain(genesis_data, genesis_json_path)
         block_0_payload = genesis_data["block_0"]
         genesis_block = block_module.Block.from_dict(block_0_payload)
         db.add_block(genesis_block)
@@ -1702,6 +1771,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     if not db_genesis_hash:
         raise ChainStateRefused("FATAL: Database initialized but Genesis Block 0 is missing!")
 
+    _check_genesis_existing_chain(genesis_data, genesis_json_path)
     expected_genesis_hash = genesis_data["block_0"]["hash"]
     db_genesis = db.get_block_by_hash(db_genesis_hash)
     if db_genesis_hash != expected_genesis_hash:
@@ -1735,6 +1805,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     loaded = load_state_from_db()
     if loaded:
         if not _lifecycle_manager.active_validators:
+            _check_genesis_meta(genesis_data, genesis_json_path)
             meta = genesis_data["consensus_meta"]
             genesis_validators = normalize_validator_set(meta.get("active_validators", []))
             if authority:

@@ -156,6 +156,144 @@ def test_a_programming_error_in_the_genesis_load_keeps_its_traceback(
     assert isinstance(records[0].exc_info[1], TypeError)
 
 
+MISSING = object()
+MECHANISM = "consensus_meta.mechanism_specific_metadata"
+
+
+def _set_key(data, key_path, value):
+    if not key_path:
+        return value
+    *parents, last = key_path.split(".")
+    target = data
+    for parent in parents:
+        target = target[parent]
+    if value is MISSING:
+        del target[last]
+    else:
+        target[last] = value
+    return data
+
+
+@pytest.mark.parametrize("chain, key_path, value, named_key", [
+    ("new", "", [], "$"),
+    ("new", "", None, "$"),
+    ("new", "accounts_state", [], "accounts_state"),
+    ("new", "accounts_state", None, "accounts_state"),
+    ("new", "accounts_state", MISSING, "accounts_state"),
+    ("new", "application_rules", None, "application_rules"),
+    ("new", "application_rules", [], "application_rules"),
+    ("new", "application_rules", MISSING, "application_rules"),
+    ("new", "consensus_rules", {}, "consensus_rules"),
+    ("new", "consensus_rules", MISSING, "consensus_rules"),
+    ("new", "consensus_meta", [1], "consensus_meta"),
+    ("new", "consensus_meta", None, "consensus_meta"),
+    ("new", "consensus_meta", MISSING, "consensus_meta"),
+    ("new", "consensus_meta.active_validators", 1, "consensus_meta.active_validators"),
+    ("new", "consensus_meta.active_validators", MISSING, "consensus_meta.active_validators"),
+    ("new", MECHANISM, [1], MECHANISM),
+    ("new", MECHANISM, None, MECHANISM),
+    ("new", MECHANISM, [], MECHANISM),
+    ("new", MECHANISM + ".eligibility_mode", [], MECHANISM + ".eligibility_mode"),
+    ("new", MECHANISM + ".fee_beneficiary", {}, MECHANISM + ".fee_beneficiary"),
+    ("new", "block_0", MISSING, "block_0"),
+    ("new", "block_0", [], "block_0"),
+    ("new", "block_0.header", [], "block_0.header"),
+    ("new", "block_0.header.timestamp", [1], "block_0.header.timestamp"),
+    ("new", "block_0.header.block_number", {"number": 0}, "block_0.header.block_number"),
+    ("existing", "block_0", MISSING, "block_0"),
+    ("existing", "block_0", [], "block_0"),
+    ("existing", "block_0.hash", MISSING, "block_0.hash"),
+    ("existing", "block_0.header", MISSING, "block_0.header"),
+    ("existing", "block_0.header", [], "block_0.header"),
+    ("restore", "consensus_meta", MISSING, "consensus_meta"),
+    ("restore", "consensus_meta", None, "consensus_meta"),
+    ("restore", "consensus_meta", [], "consensus_meta"),
+    ("restore", "consensus_meta", False, "consensus_meta"),
+    ("restore", "consensus_meta", "", "consensus_meta"),
+], ids=lambda value: "missing" if value is MISSING else value if isinstance(value, str) else repr(value))
+def test_a_genesis_key_fault_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, chain, key_path, value, named_key):
+    path = Path(_genesis(tmp_path))
+    if chain != "new":
+        chain_state.load_genesis(str(path))
+    if chain == "restore":
+        db.set_chain_state_value("active_validators", "[]")
+    path.write_text(json.dumps(_set_key(json.loads(path.read_text()), key_path, value)))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"genesis artifact {str(path)!r} key {named_key!r} must be ")
+
+
+def test_a_genesis_that_is_nested_too_deep_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    path = tmp_path / "genesis.json"
+    path.write_text("[" * 200000 + "]" * 200000)
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: Cannot read genesis artifact {path}: ")
+
+
+def test_a_database_refusal_in_the_genesis_load_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    from errors import DatabaseError
+
+    path = _genesis(tmp_path)
+    monkeypatch.setattr(db, "init_db", MagicMock(side_effect=DatabaseError("second init")))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, "second init")
+    assert path in records[0].getMessage()
+
+
+def test_a_genesis_database_refusal_is_still_a_database_error(
+        fresh_state, tmp_path, monkeypatch):
+    from errors import ChainStateRefused, DatabaseError
+
+    path = _genesis(tmp_path)
+    monkeypatch.setattr(db, "init_db", MagicMock(side_effect=DatabaseError("second\ninit")))
+    with pytest.raises(DatabaseError) as info:
+        chain_state.load_genesis(path)
+    assert isinstance(info.value, ChainStateRefused)
+    assert "\n" not in str(info.value)
+    data = json.loads(Path(path).read_text())
+    assert chain_state._genesis_accounts_state == {
+        address: int(balance) for address, balance in data["accounts_state"].items()}
+    assert chain_state._genesis_application_rules == data["application_rules"]
+    assert chain_state._genesis_consensus_rules == data["consensus_rules"]
+
+
+def test_a_validator_restore_needs_no_key_of_a_new_chain(fresh_state, tmp_path):
+    path = Path(_genesis(tmp_path))
+    chain_state.load_genesis(str(path))
+    validators = chain_state._lifecycle_manager.active_validators
+    db.set_chain_state_value("active_validators", "[]")
+    data = json.loads(path.read_text())
+    for key in ("accounts_state", "application_rules", "consensus_rules"):
+        del data[key]
+    path.write_text(json.dumps(data))
+
+    chain_state.load_genesis(str(path))
+
+    assert validators
+    assert chain_state._lifecycle_manager.active_validators == validators
+
+
+@pytest.mark.parametrize("error", [TypeError("boom"), RecursionError("boom")], ids=["type", "recursion"])
+def test_a_programming_error_in_the_second_init_db_keeps_its_traceback(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, error):
+    path = Path(_genesis(tmp_path))
+    monkeypatch.setattr(db, "init_db", MagicMock(side_effect=error))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    assert len(records) == 1
+    assert records[0].levelno == logging.ERROR
+    assert records[0].exc_info[1] is error
+
+
 @pytest.fixture
 def start_database(tmp_path, tau_module, monkeypatch):
     """Start the server on a database path. The start never goes past init_db."""
