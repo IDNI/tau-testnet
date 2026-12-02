@@ -14,6 +14,13 @@ class DatabaseError(TauTestnetError):
     """Raised for database related issues (initialization, queries, etc.)."""
 
 
+class ChainStateRefused(TauTestnetError, ValueError):
+    """The node refuses its genesis artifact or its stored chain state at load.
+
+    A ValueError too, so a caller that catches ValueError keeps its behavior.
+    """
+
+
 class TauEngineCrash(TauTestnetError):
     """Raised for catastrophic failures of the Tau environment (e.g. process exits unexpectedly, pipes closed)."""
 
