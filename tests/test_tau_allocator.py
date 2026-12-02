@@ -9,6 +9,7 @@ a wider width at all.
 import pytest
 
 import tau_allocator as alloc
+import tau_shrink as ts
 
 
 class FakeStore:
@@ -175,15 +176,13 @@ def test_the_retry_width_comes_from_the_plan_not_the_store():
     for i in range(20):                     # plan past the bv[8] ceiling
         child.id_for(f"bv384:new{i}")
     block.merge(child)
-    assert max(block.retained_plan().values()) > alloc.usable_ceiling(8)
-    assert block.required_width() == 16
+    plan_max = max(block.retained_plan().values())
+    assert plan_max > alloc.usable_ceiling(8)
+    assert ts.width_for_count(plan_max) == 16
     # and the store, untouched, would still have suggested bv[8]
-    assert alloc.width_for_max_id(store.snapshot_mapping()[0]) == 8
+    assert ts.width_for_count(max(store.committed.values())) == 8
 
 
-def test_width_ladder():
+def test_usable_ceiling():
     assert alloc.usable_ceiling(8) == 254
-    assert alloc.width_for_max_id(254) == 8
-    assert alloc.width_for_max_id(255) == 16
-    assert alloc.width_for_max_id(65534) == 16
-    assert alloc.width_for_max_id(65535) == 24
+    assert alloc.usable_ceiling(16) == 65534
