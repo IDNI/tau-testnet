@@ -1905,16 +1905,6 @@ def _committed_state_held():
                 _committed_accounts = None
 
 
-def increment_sequence_number(address_hex: str):
-    """Increments the sequence number for the given address."""
-    grant = faucet.amount(_lifecycle_manager)
-    with _balance_lock, _sequence_lock:
-        # A record made by the nonce alone still gets the grant.
-        if grant and not faucet.has_account(_balances, _sequence_numbers, address_hex):
-            _balances[address_hex] = grant
-        _sequence_numbers[address_hex] = _sequence_numbers.get(address_hex, 0) + 1
-
-
 def fetch_formula_from_dht(formula_hash: str) -> Optional[str]:
     """
     Retrieves a formula from the DHT using its hash.
