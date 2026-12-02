@@ -63,7 +63,7 @@ Error codes emitted by the node, by origin:
 |---|---|
 | Server dispatch (`server.py`) | `UNKNOWN_COMMAND`, `RATE_LIMITED`, `FORBIDDEN`, `TIMEOUT`, `INTERNAL_ERROR` |
 | Argument / payload parsing (every command) | `INVALID_PARAMS`, `PARSE_ERROR` |
-| `sendtx` / `checktx` structural | `TX_INVALID`, `TX_EXPIRED`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_REJECTED` |
+| `sendtx` / `checktx` structural | `TX_INVALID`, `TX_EXPIRED`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_REJECTED`, `TX_TOO_LARGE`: the canonical JSON of the transaction is over the gossip cap of its type (`TAU_MAX_TX_BYTES_BY_TYPE` in `network/protocols.py`), so peers drop it. This check does not apply to a `user_tx`. |
 | `sendtx` fees & capacity | `FEE_LIMIT_TOO_LOW`, `FEE_RULE_ERROR`, `INSUFFICIENT_FUNDS`, `MEMPOOL_FULL`, `ESTIMATE_BUSY` (`checktx estimate` only) |
 | `sendtx` approval request | `APPROVAL_NOT_NEEDED`: the policy of the sender allows the transfer with no votes, so send it as an ordinary transfer. Only admission gives it, because block apply drops such a request. |
 | Admission (`consensus/admission.py`) | `ADMISSION_TIMEOUT`, `ADMISSION_UNAVAILABLE`, `DUPLICATE_UPDATE`, `ALREADY_VOTED`, `UNSCOPED_USER_RULE`, `WIDTH_MISMATCH`, `RULE_WITH_TRANSFERS`, `MIXED_OUTPUT_RULE`, `CLAUSE_SHAPE`, `DUPLICATE_REQUEST`, `TOO_MANY_REQUESTS`, `NOT_AN_APPROVER`, `UNKNOWN_REQUEST`, `REQUEST_EXPIRED`, `REQUEST_RESOLVED`, `RULE_CHANGE_NEEDS_APPROVAL`, `INVALID_RULE_CHANGE_REQUEST`, `INVALID_RULE_CHANGE_CANCEL`, `NOT_REQUEST_SENDER` |
@@ -162,7 +162,7 @@ The full registry (28 names, `app/container.py`):
 | `getsequence` | `getsequence <address>` |
 | `history` | `history <address>` — mempool only, not chain history |
 | `gettxstatus` | `gettxstatus <tx_hash>` — 64 hex chars |
-| `getblocks` | `getblocks [limit]` — bare form returns the whole chain |
+| `getblocks` | `getblocks [limit] [start]` — bare form returns the whole chain; with `start`, one page of `limit` heights and `next_start` |
 | `getallaccounts` | `getallaccounts` |
 | `gettaustate` | `gettaustate` |
 | `getgovernance` | `getgovernance` |
@@ -352,11 +352,29 @@ tau-testnet blocks --limit 10   # the 10 most recent blocks
 tau-testnet tau-state
 ```
 
-`--limit N` sends `getblocks N` and returns the N highest-numbered blocks,
-still ordered oldest → newest. Prefer it on a long chain: the unlimited form
-can exceed the CLI's 4 MiB read ceiling and fail with exit code `3`. The
-response also carries `total` (the full chain length) and `truncated`, so a
-short window is distinguishable from a short chain.
+`--limit N` returns the N highest-numbered blocks, still ordered oldest →
+newest. The response also carries `total` (the full chain length) and
+`truncated`, so a short window is distinguishable from a short chain.
+
+Each node answer has a 4 MiB read cap, so the CLI reads a long chain in pages.
+`blocks` with no limit sends `getblocks 100 <start>` from height 0 and
+follows `next_start` until it is `null`. A page that exceeds the cap is read
+again with half the heights.
+
+`blocks --limit N` with N of 100 or less sends one `getblocks N`. With N
+above 100, the CLI asks `getblocks 1` for the tip, and reads the pages from
+height `tip - N + 1` to the tip. The tip can be an orphan block above a gap.
+When these pages hold fewer than N rows, the CLI reads the pages below them,
+until it has N rows or reaches height 0. The result is the same N rows as one
+`getblocks N`.
+
+`getblocks <limit> <start>` returns every row with
+`start <= block_number < start + limit`, forks included, so a page never
+splits a height. The answer adds `start` and `next_start`: the first block
+number above the page, or `null` when the page holds the tip. When the node
+does not know this form, the CLI sends one `getblocks` or `getblocks N`
+instead. That gives the full answer, or exit code `3` when the answer exceeds
+the cap.
 
 ### Governance introspection
 
@@ -435,8 +453,9 @@ tau-testnet tx raw-submit --file signed_tx.json
 
 A rule that writes `o5` is registered as the sender's own policy clause, so it
 carries no `i12` guard and cannot share a transaction with transfers
-(`RULE_WITH_TRANSFERS`); send it on its own. Fee rules that write `o8` must
-reference `i12` or `i3` (`UNSCOPED_USER_RULE`).
+(`RULE_WITH_TRANSFERS`); send it on its own. Fee rules that write `o8` must have the form
+`always ( (i12[t]:bv[384] = { #x<your pubkey> }:bv[384]) -> ( ... ) ).`
+with your own key (`UNSCOPED_USER_RULE`).
 
 `tx send` exits `1` when the node returns a `{"status":"error",...}`
 envelope (any `error.code`, e.g. `INVALID_SIGNATURE`, `INVALID_SEQUENCE`,
@@ -523,12 +542,28 @@ tau-testnet policy change request --key alice --kind accept --offer-id <offer_id
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 
-`guard set` and `guard revoke` are rule-change requests of kind 4 and 5; `change
-request --kind` is `set`, `revoke` or `accept`. All request commands take `--body`
+`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1;
+`--level N` (1 to 4) sets or revokes a higher authority rule instead, and `guard
+show` lists every level present. `change request --kind` is `set`, `revoke` or
+`accept`. All request commands take `--body`
 in place of `--file`, `--fee`, `--expire-in N` (default 2000 blocks, so the
 1000-block time escape can apply), `--expire-at-height`, `--preview` (ask the node,
 send nothing) and `--dry-run`, and print the request id. `cancel` is feeless.
 They exit like the other transaction commands.
+
+The slots a change needs belong to the rule that judges it, which is not always the
+rule it replaces. Ask the node before declaring approvers:
+
+```bash
+tau-testnet approval slots <address> --kind K
+tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
+```
+
+Without `--fee`, the commands ask the node for a fee estimate. If the node refuses
+the transaction at admission, they print `error: the node refused this transaction:
+<CODE message>`; the hint to give `--fee` appears only when the node produced no
+estimate. Levels, judges, escapes and a worked example are in
+[approvals.md](approvals.md#authority-chains).
 
 ## Retractable transfers
 

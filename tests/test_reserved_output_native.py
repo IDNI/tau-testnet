@@ -100,7 +100,7 @@ PROPOSER = "dd" * 48
 
 
 def emit(obj):
-    print(SENTINEL + json.dumps(obj))
+    print("\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     os._exit(0)
 

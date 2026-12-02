@@ -58,6 +58,7 @@ FEE_BEARING_TX_TYPES = frozenset(
 )
 from db import add_mempool_tx
 from network import bus as network_bus
+from network.protocols import TAU_MAX_TX_BYTES_BY_TYPE
 import api_response
 from rate_limit import KeyedBuckets
 
@@ -82,6 +83,22 @@ def _qt_ok(tx_hash: str, message: str = "Transaction queued.", **extra) -> dict:
     out = {"ok": True, "tx_hash": tx_hash, "message": message}
     out.update(extra)
     return out
+
+
+_PUBLIC_OK_KEYS = frozenset({"ok", "tx_hash", "message", "update_id"})
+_PUBLIC_ERROR_KEYS = frozenset({"ok", "code", "message", "details"})
+
+
+def public_result(result):
+    """The keys of a queue_transaction result that leave this node.
+
+    An allowlist, never dict(result): an internal key must not reach a client
+    or a peer.
+    """
+    if not isinstance(result, dict):
+        return result
+    keys = _PUBLIC_OK_KEYS if result.get("ok") else _PUBLIC_ERROR_KEYS
+    return {k: v for k, v in result.items() if k in keys}
 
 
 def _qt_err(code: str, message: str, **details) -> dict:
@@ -109,7 +126,7 @@ def _admission_i2(address: str) -> str:
     several blocks later), exactly like the advisory i5 timestamp.
     """
     try:
-        value = int(chain_state.get_balance(address))
+        value = int(chain_state.get_committed_spendable_balance(address))
     except (TypeError, ValueError):
         value = 0
     return str(max(0, min(value, tau_defs.MAX_TRANSFER_VALUE)))
@@ -266,7 +283,7 @@ def _process_transfers_operation(transfers, sender_pubkey):
     for i, transfer_entry in enumerate(transfers):
         logger.debug("Processing transfer #%s: %s", i + 1, transfer_entry)
         if sender_pubkey not in remaining_balances:
-            remaining_balances[sender_pubkey] = chain_state.get_balance(sender_pubkey)
+            remaining_balances[sender_pubkey] = chain_state.get_committed_spendable_balance(sender_pubkey)
         available_balance = remaining_balances[sender_pubkey]
         logger.debug("Available balance for %s: %s", sender_pubkey, available_balance)
         try:
@@ -639,6 +656,17 @@ def _check_tx_envelope(payload: dict) -> dict | None:
             tx_type=tx_type,
         )
 
+    if tx_type != "user_tx":
+        size = len(_canonicalize_transaction(payload).encode("utf-8"))
+        cap = TAU_MAX_TX_BYTES_BY_TYPE[tx_type]
+        if size > cap:
+            return _qt_err(
+                "TX_TOO_LARGE",
+                f"Transaction is {size} bytes; peers drop a {tx_type} over {cap} bytes.",
+                size=size,
+                limit=cap,
+            )
+
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
             return _qt_err("INVALID_PARAMS", "Missing or invalid 'operations' in user_tx.")
@@ -819,7 +847,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     fee_limit_int = fees.parse_fee_limit(payload['fee_limit'])
     tx_type = payload.get("tx_type", "user_tx")
 
-    expected_seq = chain_state.get_sequence_number(sender_pubkey)
+    expected_seq = chain_state.get_committed_sequence_number(sender_pubkey)
 
     # Adjust expected sequence if the sender has pending transactions in the mempool
     pending_seq = db.get_pending_sequence(sender_pubkey)
@@ -994,7 +1022,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # Refused before the one estimate slot is taken, so unfunded keys cannot hold it.
         # The floor assumes a fee of at least 1. On a network with no fee rule, give --fee 0.
         floor = sum(amt for _, _, amt in all_validated_transfers) + 1
-        sender_balance = chain_state.get_balance(sender_pubkey)
+        sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
         if sender_balance < floor:
             return _qt_err(
                 "INSUFFICIENT_FUNDS",
@@ -1436,7 +1464,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     fee_limit=fee_limit_int,
                 )
             sum_amounts = sum(amt for _, _, amt in all_validated_transfers)
-            sender_balance = chain_state.get_balance(sender_pubkey)
+            sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
             if sender_balance < sum_amounts + estimated_fee_total:
                 return _qt_err(
                     "INSUFFICIENT_FUNDS",
@@ -1486,6 +1514,27 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             estimated_fee=estimated_fee_total if tx_type in FEE_BEARING_TX_TYPES else 0,
             lane=classify_lane(payload),
         )
+        chain_seq = chain_state.get_committed_sequence_number(sender_pubkey)
+        if chain_seq > sequence_number:
+            # A block used this sequence during admission. Its mempool
+            # sweep ran before this row existed, so the row goes here.
+            db.remove_mempool_by_hashes([tx_message_id])
+            sealed_in = db.get_canonical_tx_location(tx_message_id)
+            if sealed_in is not None:
+                return _qt_ok(
+                    tx_message_id,
+                    message=f"Transaction confirmed in block {sealed_in['block_number']}.",
+                    status="confirmed",
+                    block_hash=sealed_in["block_hash"],
+                    block_number=sealed_in["block_number"],
+                )
+            return _qt_err(
+                "INVALID_SEQUENCE",
+                f"Invalid sequence number: a block used {sequence_number} during admission "
+                f"(next is {chain_seq}).",
+                expected=chain_seq,
+                received=sequence_number,
+            )
         logger.info("Transaction successfully queued in mempool.")
         if propagate:
             if network_bus is not None:
@@ -1570,14 +1619,13 @@ def execute(raw_command: str, container):
         return api_response.error_response("sendtx", str(exc), "INTERNAL_ERROR")
 
     if result.get("ok"):
-        # Explicit allowlist, never dict(result): an internal key added to the
-        # queue_transaction return must not leak into the wire envelope.
-        data = {
-            "message": result.get("message", "Transaction queued."),
-            "tx_hash": result["tx_hash"],
-        }
-        if result.get("update_id"):
-            data["update_id"] = result["update_id"]
+        data = public_result(result)
+        del data["ok"]
+        data = {"message": data.pop("message", "Transaction queued."), **data}
+        if result.get("status") == "confirmed":
+            data["status"] = "confirmed"
+            data["block_hash"] = result["block_hash"]
+            data["block_number"] = result["block_number"]
         return api_response.success_response("sendtx", data)
     return api_response.error_response(
         "sendtx",

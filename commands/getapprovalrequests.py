@@ -67,13 +67,34 @@ def _row_view(row: dict) -> dict:
     }
 
 
-KIND_NAMES = {
-    tau_defs.RULE_CHANGE_KIND_SET_POLICY: "set_policy",
-    tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY: "revoke_policy",
-    tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER: "accept_offer",
-    tau_defs.RULE_CHANGE_KIND_SET_GUARD: "set_guard",
-    tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD: "revoke_guard",
-}
+def _kind_names() -> dict:
+    names = {
+        tau_defs.RULE_CHANGE_KIND_SET_POLICY: "set_policy",
+        tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY: "revoke_policy",
+        tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER: "accept_offer",
+    }
+    for level in range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1):
+        suffix = "" if level == 1 else f"_r{level}"
+        names[tau_defs.authority_kind("set", level)] = f"set_guard{suffix}"
+        names[tau_defs.authority_kind("revoke", level)] = f"revoke_guard{suffix}"
+    return names
+
+
+KIND_NAMES = _kind_names()
+
+
+def _judge(row: dict, kind: int):
+    """(judge_status, judge_level) at the tip; nulls once the request is resolved."""
+    from consensus import sender_policy
+    from consensus.facade import TipAdmissionView
+
+    if int(row.get("status", 0)) != STATUS_OPEN:
+        return None, None
+    choice = sender_policy.rule_change_judge(
+        TipAdmissionView().clause_for, row["sender_pubkey"], kind
+    )
+    level = choice.level if choice.status == sender_policy.JUDGE_PRESENT else None
+    return choice.status, level
 
 
 def _rule_change_view(row: dict) -> dict:
@@ -85,6 +106,8 @@ def _rule_change_view(row: dict) -> dict:
     declined = {int(d) for d in (row.get("declined") or [])}
     kind = int(row["kind"])
     created = int(row.get("created_height", 0))
+    eligible = tau_defs.escape_eligible(kind)
+    judge_status, judge_level = _judge(row, kind)
     return {
         "request_type": "rule_change",
         "request_id": row["request_id"],
@@ -109,9 +132,15 @@ def _rule_change_view(row: dict) -> dict:
         "declined": sorted(declined),
         "ready": bool(row.get("ready")),
         "created_height": created,
-        "escape_height": created + tau_defs.RULE_CHANGE_DELAY_BLOCKS,
+        "target_level": tau_defs.kind_target(kind)[0],
+        "escape_eligible": eligible,
+        "judge_status": judge_status,
+        "judge_level": judge_level,
+        "escape_height": (created + tau_defs.RULE_CHANGE_DELAY_BLOCKS
+                          if eligible else None),
         "expire_at_height": int(row.get("expire_at_height", 0)),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),
+        "failure_reason": row.get("failure_reason") or None,
     }
 
 

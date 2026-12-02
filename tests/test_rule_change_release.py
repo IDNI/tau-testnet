@@ -512,6 +512,7 @@ def test_a_guard_revoke_with_no_guard_left_fails_the_request():
     chain.lm.rule_offers.accepted_clauses.pop(GUARD_KEY)
     chain.block(_vote(req.request_id))
     assert chain.entry(req).status == STATUS_FAILED
+    assert not chain.entry(req).ready
 
 
 def test_a_failed_release_writes_nothing_and_fails_no_siblings():
