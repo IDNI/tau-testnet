@@ -159,21 +159,21 @@ def cmd_rpc(args: argparse.Namespace) -> int:
 
 
 def _simple_query(args: argparse.Namespace, command: str) -> int:
-    return _simple_query_response(args, _send(args, command))
+    return _simple_query_response(args, _send(args, command), command)
 
 
-def _simple_query_response(args: argparse.Namespace, response: str) -> int:
-    if rpc_mod.is_error_response(response):
-        if args.json:
-            print_result({"error": response}, json_mode=True)
-        else:
-            print(response)
-        return EXIT_APP_ERROR
-    if args.json:
-        print_result(parse_json_response(response), json_mode=True)
-    else:
+def _simple_query_response(args: argparse.Namespace, response: str, command: str) -> int:
+    """Print a query answer. Only an ok envelope gives exit code 0."""
+    status = rpc_mod.answer_status(response)
+    if not args.json:
         print(response)
-    return EXIT_OK
+    elif status == "error":
+        print_result({"error": response}, json_mode=True)
+    else:
+        print_result(parse_json_response(response), json_mode=True)
+    if status is None:
+        print_error(f"the node gave no readable answer to {command.split()[0]}")
+    return EXIT_OK if status == "ok" else EXIT_APP_ERROR
 
 
 def cmd_balance(args: argparse.Namespace) -> int:
@@ -225,7 +225,8 @@ def _fetch_block_page(args: argparse.Namespace, start: int, heights: int) -> dic
             raise _PagingUnsupported()
         raise _BlockPagingError(response)
     data = parsed.get("data") if isinstance(parsed, dict) else None
-    if not isinstance(data, dict) or "next_start" not in data:
+    if (rpc_mod.answer_status(response) != "ok"
+            or not isinstance(data, dict) or "next_start" not in data):
         raise _PagingUnsupported()
     return data
 
@@ -296,14 +297,17 @@ def cmd_blocks(args: argparse.Namespace) -> int:
         if args.limit is None:
             blocks, total = _read_block_pages(args, 0)
         else:
+            newest = _send(args, "getblocks 1")
+            if rpc_mod.answer_status(newest) != "ok":
+                return _simple_query_response(args, newest, "getblocks")
             # The tip can be an orphan above a gap, so the heights from
             # `tip - limit + 1` can hold fewer than `limit` rows.
-            first = max(0, _tip_height(args) - args.limit + 1)
+            first = max(0, _tip_of_blocks(newest) - args.limit + 1)
             blocks, total = _read_block_pages(args, first)
             blocks = _read_block_pages_below(args, first, blocks, args.limit)
             blocks = blocks[-args.limit:]
     except _BlockPagingError as exc:
-        return _simple_query_response(args, str(exc))
+        return _simple_query_response(args, str(exc), "getblocks")
     except _PagingUnsupported:
         # One request: the full list, or exit code 3 over the cap.
         command = "getblocks" if args.limit is None else f"getblocks {args.limit}"
@@ -316,7 +320,7 @@ def cmd_blocks(args: argparse.Namespace) -> int:
         },
         separators=(",", ":"),
     )
-    return _simple_query_response(args, response)
+    return _simple_query_response(args, response, "getblocks")
 
 
 def cmd_accounts(args: argparse.Namespace) -> int:
@@ -1704,6 +1708,11 @@ def _tip_height(args) -> int:
     response = rpc_mod.send_command(
         "getblocks 1", host=args.host, port=args.port, timeout=args.timeout
     )
+    return _tip_of_blocks(response)
+
+
+def _tip_of_blocks(response: str) -> int:
+    """The highest block number in a `getblocks` answer, or 0."""
     parsed = parse_json_response(response)
     blocks = ((parsed or {}).get("data") or {}).get("blocks") or []
     tip = 0
@@ -1946,12 +1955,11 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
 def _approval_query(args: argparse.Namespace, command: str) -> int:
     """_simple_query, but rule-change rows print as readable text."""
     response = _send(args, command)
-    if rpc_mod.is_error_response(response) or args.json:
-        return _simple_query_response(args, response)
-    parsed = parse_json_response(response)
-    data = (parsed or {}).get("data") if isinstance(parsed, dict) else None
+    if args.json or rpc_mod.answer_status(response) != "ok":
+        return _simple_query_response(args, response, command)
+    data = parse_json_response(response).get("data")
     if not isinstance(data, dict):
-        return _simple_query_response(args, response)
+        return _simple_query_response(args, response, command)
 
     if _is_rule_change_row(data):
         extra = {k: data[k] for k in ("awaiting_slots", "all_answered") if k in data}
@@ -1963,7 +1971,7 @@ def _approval_query(args: argparse.Namespace, command: str) -> int:
 
     sections = [k for k in ("incoming", "outgoing") if isinstance(data.get(k), list)]
     if not any(_is_rule_change_row(r) for k in sections for r in data[k]):
-        return _simple_query_response(args, response)
+        return _simple_query_response(args, response, command)
     for key in sections:
         print(f"{key}: {len(data[key])}")
         for row in data[key]:
@@ -1993,6 +2001,8 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
         f"getapprovalslots {address}",
         host=args.host, port=args.port, timeout=args.timeout,
     )
+    if rpc_mod.answer_status(slots_resp) != "ok":
+        return _simple_query_response(args, slots_resp, "getapprovalslots")
     candidates = (((parse_json_response(slots_resp) or {}).get("data") or {})
                   .get("slots") or {})
     draft = json.dumps({
@@ -2220,17 +2230,11 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> 
         "offer_id": offer_id,
         "approvers": {str(k): v for k, v in approvers.items()},
     }
-    raw = _send(args, f"getapprovalpreview {json.dumps(draft)}")
-    if rpc_mod.is_error_response(raw):
-        if args.json:
-            print_result({"error": raw}, json_mode=True)
-        else:
-            print(raw)
-        return EXIT_APP_ERROR
-    if args.json:
-        print_result(parse_json_response(raw), json_mode=True)
-        return EXIT_OK
-    data = (parse_json_response(raw) or {}).get("data") or {}
+    command = f"getapprovalpreview {json.dumps(draft)}"
+    raw = _send(args, command)
+    if args.json or rpc_mod.answer_status(raw) != "ok":
+        return _simple_query_response(args, raw, command)
+    data = parse_json_response(raw).get("data") or {}
     _print_rule_change_preview(data)
     return EXIT_OK
 
@@ -2316,13 +2320,10 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    raw = _send(args, f"getruleoffers {address} all")
-    if rpc_mod.is_error_response(raw):
-        if args.json:
-            print_result({"error": raw}, json_mode=True)
-        else:
-            print(raw)
-        return EXIT_APP_ERROR
+    command = f"getruleoffers {address} all"
+    raw = _send(args, command)
+    if rpc_mod.answer_status(raw) != "ok":
+        return _simple_query_response(args, raw, command)
     data = (parse_json_response(raw) or {}).get("data") or {}
     guard = data.get("rule_change_guard")
     if args.json:
