@@ -20,7 +20,7 @@ from consensus.retractable import (
     RetractableEntry,
 )
 from consensus.state import TauStateSnapshot
-from errors import DatabaseError
+from errors import ChainStateRefused
 
 pytestmark = pytest.mark.usefixtures("isolated_chain_state")
 
@@ -142,7 +142,7 @@ def test_a_tampered_row_refuses_to_load(temp_database, column, value):
         conn.execute(f"UPDATE retractable_transfers_v1 SET {column} = ?", (value,))
 
     chain_state._lifecycle_manager = ConsensusLifecycleManager(active_validators=["d" * 96])
-    with pytest.raises(DatabaseError, match="retractable"):
+    with pytest.raises(ChainStateRefused, match="FATAL: corrupt retractable"):
         chain_state.load_state_from_db()
 
 

@@ -6,6 +6,7 @@ import pytest
 
 import chain_state
 import db
+from errors import ChainStateRefused
 
 GENESIS = "data/genesis.json"
 
@@ -30,9 +31,44 @@ def test_a_missing_head_key_does_not_reprovision_genesis(node_state, keep_accoun
             db._db_conn.execute("DELETE FROM accounts")
         db._db_conn.commit()
     before = _rows()
-    with pytest.raises(ValueError, match="FATAL: Canonical head is missing or unreadable"):
+    with pytest.raises(ChainStateRefused, match="FATAL: Canonical head is missing or unreadable"):
         chain_state.load_genesis(GENESIS)
     assert _rows() == before
+
+
+def test_a_missing_genesis_row_refuses(node_state, monkeypatch):
+    monkeypatch.setattr(db, "get_genesis_hash", lambda: "")
+    with pytest.raises(ChainStateRefused, match="FATAL: .* Genesis Block 0 is missing"):
+        chain_state.load_genesis(GENESIS)
+
+
+def test_a_missing_genesis_body_refuses(node_state, monkeypatch):
+    head = db.get_canonical_head_block()
+    monkeypatch.setattr(db, "get_canonical_head_block", lambda: head)
+    monkeypatch.setattr(db, "get_block_by_hash", lambda _h: None)
+    with pytest.raises(ChainStateRefused, match="FATAL: Database corrupted"):
+        chain_state.load_genesis(GENESIS)
+
+
+def test_another_genesis_hash_refuses(node_state, tmp_path):
+    with open(GENESIS, encoding="utf-8") as f:
+        genesis = json.load(f)
+    genesis["block_0"]["header"]["state_hash"] = "00" * 32
+    genesis["block_0"]["hash"] = "ff" * 32
+    path = tmp_path / "genesis.json"
+    path.write_text(json.dumps(genesis), encoding="utf-8")
+    with pytest.raises(ChainStateRefused, match="FATAL: .* Genesis Block 0 mismatched"):
+        chain_state.load_genesis(str(path))
+
+
+def test_a_changed_genesis_header_field_refuses(node_state, tmp_path):
+    with open(GENESIS, encoding="utf-8") as f:
+        genesis = json.load(f)
+    genesis["block_0"]["header"]["state_hash"] = "00" * 32
+    path = tmp_path / "genesis.json"
+    path.write_text(json.dumps(genesis), encoding="utf-8")
+    with pytest.raises(ChainStateRefused, match="FATAL: Genesis Block 0 header field 'state_hash'"):
+        chain_state.load_genesis(str(path))
 
 
 def test_an_empty_database_still_provisions_genesis(node_state):
@@ -64,7 +100,7 @@ def test_a_mismatch_fails_closed_under_authority(node_state, monkeypatch):
     before = _rows()
     with patch.object(chain_state, "_rebuild_state_from_blockchain_internal") as rebuild, \
          patch.object(chain_state, "commit_state_to_db") as commit:
-        with pytest.raises(ValueError, match="FATAL: Canonical head .* disagrees"):
+        with pytest.raises(ChainStateRefused, match="FATAL: Canonical head .* disagrees"):
             chain_state.initialize_persistent_state(GENESIS, authority=True)
     assert not rebuild.called and not commit.called
     assert _rows() == before
@@ -96,7 +132,7 @@ def test_a_damaged_validator_row_on_a_committed_chain_refuses_under_authority(
     monkeypatch.setattr(db, "latest_block_commit", lambda: {"tip": "ab" * 32})
     before = _rows()
     with patch.object(chain_state, "commit_state_to_db") as commit:
-        with pytest.raises(ValueError, match="FATAL: "):
+        with pytest.raises(ChainStateRefused, match="FATAL: Persisted active validator set"):
             chain_state.load_genesis(GENESIS, authority=True)
     assert not commit.called
     assert _rows() == before

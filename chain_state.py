@@ -18,7 +18,7 @@ from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
-from errors import DatabaseError
+from errors import ChainStateRefused
 from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
@@ -1579,7 +1579,7 @@ def _checked_quorum_policy(policy, name: str):
         return policy
     err = validate_quorum_policy(policy)
     if err:
-        raise ValueError(f"FATAL: {name} {err}: {policy!r}")
+        raise ChainStateRefused(f"FATAL: {name} {err}: {policy!r}")
     return policy
 
 def load_genesis(genesis_json_path: str, authority: bool = False):
@@ -1615,7 +1615,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         "faucet_amount", DEFAULT_FAUCET_AMOUNT)
     _faucet_err = validate_faucet_amount(_faucet)
     if _faucet_err:
-        raise ValueError(f"FATAL: genesis faucet_amount {_faucet_err}: {_faucet!r}")
+        raise ChainStateRefused(f"FATAL: genesis faucet_amount {_faucet_err}: {_faucet!r}")
     _genesis_faucet_amount = _faucet
     _genesis_approval_slots_active = (
         (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("approval_slots_active") is True
@@ -1630,7 +1630,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     
     if not latest:
         if db.get_genesis_hash():
-            raise ValueError(
+            raise ChainStateRefused(
                 "FATAL: Canonical head is missing or unreadable while blocks exist; "
                 "refusing to re-provision genesis. Restore the database or resync the node."
             )
@@ -1691,7 +1691,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     # 2. Existing chain logic: Validate Genesis hash matches
     db_genesis_hash = db.get_genesis_hash()
     if not db_genesis_hash:
-        raise ValueError("FATAL: Database initialized but Genesis Block 0 is missing!")
+        raise ChainStateRefused("FATAL: Database initialized but Genesis Block 0 is missing!")
 
     expected_genesis_hash = genesis_data["block_0"]["hash"]
     db_genesis = db.get_block_by_hash(db_genesis_hash)
@@ -1713,16 +1713,16 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 db_genesis = db.get_block_by_hash(db_genesis_hash)
 
     if db_genesis_hash != expected_genesis_hash:
-        raise ValueError(f"FATAL: Database initialized but Genesis Block 0 mismatched! Expected: {expected_genesis_hash}, Found: {db_genesis_hash}")
+        raise ChainStateRefused(f"FATAL: Database initialized but Genesis Block 0 mismatched! Expected: {expected_genesis_hash}, Found: {db_genesis_hash}")
 
     if not db_genesis:
-        raise ValueError("FATAL: Database corrupted! Genesis hash found but block body missing.")
+        raise ChainStateRefused("FATAL: Database corrupted! Genesis hash found but block body missing.")
 
     # Validate header fields match exactly
     for key, expected_val in genesis_data["block_0"]["header"].items():
         actual_val = db_genesis.get("header", {}).get(key)
         if actual_val != expected_val:
-            raise ValueError(f"FATAL: Genesis Block 0 header field '{key}' mismatched! Expected: {expected_val}, Found: {actual_val}")
+            raise ChainStateRefused(f"FATAL: Genesis Block 0 header field '{key}' mismatched! Expected: {expected_val}, Found: {actual_val}")
     loaded = load_state_from_db()
     if loaded:
         if not _lifecycle_manager.active_validators:
@@ -1732,7 +1732,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 # Only the commit protocol writes canonical state here, and it never
                 # persists an empty set: an empty row on a committed chain is damage.
                 if genesis_validators and db.latest_block_commit() is not None:
-                    raise ValueError(
+                    raise ChainStateRefused(
                         "FATAL: Persisted active validator set is missing or unreadable "
                         "on a committed chain; refusing to start. "
                         "Restore the database or resync the node."
@@ -2358,7 +2358,7 @@ def _restore_retractables(lm) -> None:
     try:
         lm.retractable_transfers = RetractableBook.restore(rows, resolved_count, resolved_acc)
     except ValueError as exc:
-        raise DatabaseError(f"corrupt retractable transfer state: {exc}") from exc
+        raise ChainStateRefused(f"FATAL: corrupt retractable transfer state: {exc}") from exc
 
 
 def save_effective_tau_spec(canonical_rule_text: str):
@@ -2669,7 +2669,7 @@ def initialize_persistent_state(genesis_json_path: str = "data/genesis.json",
     
     if _canonical_head_hash != latest_hash:
         if authority:
-            raise ValueError(
+            raise ChainStateRefused(
                 f"FATAL: Canonical head '{_canonical_head_hash}' disagrees with its stored "
                 f"block row '{latest_hash}'. Restore the database or resync the node."
             )

@@ -25,6 +25,7 @@ from chain_state import compute_accounts_hash
 from consensus.serialization import compute_consensus_meta_hash as cmh_serial
 from consensus.state import compute_consensus_state_hash
 from consensus.governance import ConsensusLifecycleManager, normalize_validator_set
+from errors import ChainStateRefused
 
 # Golden vectors pin the committed *canonical* genesis, not the throwaway
 # data/genesis.json that CI regenerates each run with a random miner key
@@ -337,7 +338,7 @@ class TestGenesisMismatchFatal(unittest.TestCase):
         chain_state._sequence_numbers.clear()
 
         # Attempting to load with mismatched genesis must be fatal
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(ChainStateRefused) as ctx:
             chain_state.load_genesis(tampered_path)
 
         self.assertIn("FATAL", str(ctx.exception))

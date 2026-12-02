@@ -23,6 +23,7 @@ import tau_manager
 from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
+from errors import ChainStateRefused
 
 TRANSFER_PEER = pubkey_hex(SK_CAROL)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -192,7 +193,7 @@ def test_a_head_row_naming_another_block_fails_closed(chain, fresh_process):
     _exec("UPDATE blocks SET block_data = ? WHERE block_hash = ?",
           json.dumps(row), chain["head"])
     before = _committed()
-    with pytest.raises(ValueError, match="FATAL: Canonical head .* disagrees"):
+    with pytest.raises(ChainStateRefused, match="FATAL: Canonical head .* disagrees"):
         _boot_state()
     assert _committed() == before, "a refused boot changed the committed rows"
 
@@ -203,7 +204,7 @@ def test_a_missing_head_key_is_not_a_fresh_chain(chain, fresh_process, keep_acco
     if not keep_accounts:
         _exec("DELETE FROM accounts")
     before = _committed()
-    with pytest.raises(ValueError, match="FATAL: Canonical head is missing or unreadable"):
+    with pytest.raises(ChainStateRefused, match="FATAL: Canonical head is missing or unreadable"):
         _boot_state()
     assert _committed() == before, "a refused boot changed the committed rows"
 
@@ -233,7 +234,7 @@ def test_a_damaged_validator_row_refuses_boot_before_the_authority_starts(
     before = _committed()
     with patch.object(auth.AuthoritativeTauOwner, "initialize",
                       side_effect=AssertionError("authority started after a refused boot")) as init:
-        with pytest.raises(ValueError, match="FATAL: Persisted active validator set"):
+        with pytest.raises(ChainStateRefused, match="FATAL: Persisted active validator set"):
             _boot_state()
             _boot_authority()
     assert not init.called

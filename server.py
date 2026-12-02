@@ -21,7 +21,7 @@ import config
 import json
 import api_response
 from commands import createblock, sendtx  # Import command handlers
-from errors import ConfigurationError, TauEngineCrash, TauTestnetError
+from errors import ChainStateRefused, ConfigurationError, TauEngineCrash, TauTestnetError
 import tau_logging
 from rate_limit import TokenBucket as _TokenBucket
 
@@ -1198,6 +1198,10 @@ def main():
         tau_module.request_shutdown()
     except ConfigurationError as exc:
         logger.critical("Configuration error during startup: %s", exc)
+        tau_module.request_shutdown()
+        sys.exit(1)
+    except ChainStateRefused as exc:
+        logger.critical("Refused genesis or stored chain state: %s", exc)
         tau_module.request_shutdown()
         sys.exit(1)
     except TauEngineCrash as exc:
