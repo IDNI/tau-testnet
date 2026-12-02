@@ -80,6 +80,18 @@ def _send(args: argparse.Namespace, command: str) -> str:
     )
 
 
+def _tx_exit_code(response: str) -> int:
+    outcome = rpc_mod.tx_outcome(response)
+    if outcome == rpc_mod.TX_ACCEPTED:
+        return EXIT_OK
+    if outcome == rpc_mod.TX_UNKNOWN:
+        print_error(
+            "the node gave no readable answer to sendtx, "
+            "so the outcome of the transaction is unknown"
+        )
+    return EXIT_APP_ERROR
+
+
 # --------------------------------------------------------------------------- #
 # Command handles
 # --------------------------------------------------------------------------- #
@@ -634,7 +646,7 @@ def cmd_tx_send(args: argparse.Namespace) -> int:
     else:
         print(response)
 
-    return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
+    return _tx_exit_code(response)
 
 
 def cmd_tx_raw_sign(args: argparse.Namespace) -> int:
@@ -691,7 +703,7 @@ def cmd_tx_raw_submit(args: argparse.Namespace) -> int:
         )
     else:
         print(response)
-    return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
+    return _tx_exit_code(response)
 
 
 # --------------------------------------------------------------------------- #
@@ -770,7 +782,7 @@ def cmd_gov_propose(args: argparse.Namespace) -> int:
         )
     else:
         print(response)
-    return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
+    return _tx_exit_code(response)
 
 
 def cmd_gov_vote(args: argparse.Namespace) -> int:
@@ -812,7 +824,7 @@ def cmd_gov_vote(args: argparse.Namespace) -> int:
         )
     else:
         print(response)
-    return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
+    return _tx_exit_code(response)
 
 
 # --------------------------------------------------------------------------- #
@@ -888,7 +900,7 @@ def _submit_rule_tx(args: argparse.Namespace, build, *, pass_tip: bool = False) 
         )
     else:
         print(response)
-    return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
+    return _tx_exit_code(response)
 
 
 def cmd_rule_offer(args: argparse.Namespace) -> int:
