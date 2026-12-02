@@ -78,6 +78,27 @@ def transaction_json_bytes_in_block(tx: Dict, *, first: bool) -> int:
     return added if first else added + 4
 
 
+def empty_block_json_bytes(*, block_number: int, timestamp: int) -> int:
+    """Byte length of a signed block with no transactions; every other field has a fixed length."""
+    header = BlockHeader(
+        block_number=block_number,
+        previous_hash="0" * 64,
+        timestamp=timestamp,
+        merkle_root="0" * 64,
+        proposer_pubkey="0" * 96,
+    )
+    return block_storage_json_bytes(
+        Block(header=header, transactions=[], block_hash="0" * 64, consensus_proof="0" * 192)
+    )
+
+
+def max_transaction_json_bytes() -> int:
+    """Longest transaction JSON that fits alone into a block with any header integers."""
+    empty = empty_block_json_bytes(block_number=U64_MAX, timestamp=U64_MAX)
+    tx_id_bytes = transaction_json_bytes_in_block({}, first=True) - len("{}")
+    return MAX_BLOCK_BYTES - empty - tx_id_bytes
+
+
 def compute_tx_hash(tx: Dict) -> str:
     """
     Compute the SHA256 hash of a transaction dictionary.

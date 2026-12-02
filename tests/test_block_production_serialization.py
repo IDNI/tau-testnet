@@ -428,6 +428,41 @@ def test_malformed_mempool_row_is_dropped_and_recorded(node_state):
     assert _locate(good_hash) != "LOST"
 
 
+def test_a_row_too_large_for_an_empty_block_does_not_stop_the_row_behind_it(node_state):
+    from types import SimpleNamespace
+    from commands import gettxstatus
+
+    big = {
+        "tx_type": "user_tx",
+        "sender_pubkey": "1" * 96,
+        "sequence_number": 0,
+        "padding": "p" * block_mod.max_transaction_json_bytes(),
+    }
+    big_hash = block_mod.compute_tx_hash(big)
+    db.add_mempool_tx(json.dumps(big), big_hash, 1)
+    (sk, pk), = _seed_senders(1, "too_large")
+    recipient = bls.SkToPk(bls.KeyGen(b"too_large_recipient")).hex()
+    good = json.loads(_sign_tx({
+        "tx_type": "user_tx",
+        "sender_pubkey": pk,
+        "sequence_number": 0,
+        "expiration_time": int(time.time()) + 3600,
+        "expire_at_height": 5000,
+        "operations": {"1": [[pk, recipient, "10"]]},
+        "fee_limit": "100",
+    }, sk))
+    good_hash = block_mod.compute_tx_hash(good)
+    db.add_mempool_tx(json.dumps(good), good_hash, 2)
+
+    with _mining_allowed():
+        result = createblock.create_block_from_mempool()
+
+    assert db.get_canonical_head_block()["tx_ids"] == [good_hash], result
+    assert db.get_mempool_entry(big_hash) is None
+    reply = json.loads(gettxstatus.execute(f"gettxstatus {big_hash}", SimpleNamespace(db=db)))
+    assert reply["data"]["status"] == "rejected", reply
+
+
 # --------------------------------------------------------------------------
 # Empty blocks
 # --------------------------------------------------------------------------

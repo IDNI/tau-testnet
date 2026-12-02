@@ -45,22 +45,10 @@ def _fit_transactions_to_byte_cap(
     filtered_reserved_ids: List[int],
     *,
     block_number: int,
-    previous_hash: str,
-    proposer_pubkey: str,
     timestamp: int,
 ) -> tuple[List[Dict], List[Dict], List[int]]:
     """Longest prefix of transactions that fits ``MAX_BLOCK_BYTES``."""
-    total_bytes = block.block_storage_json_bytes(
-        block.Block.create(
-            block_number=block_number,
-            previous_hash=previous_hash,
-            transactions=[],
-            proposer_pubkey=proposer_pubkey,
-            timestamp=timestamp,
-            state_hash=block.EMPTY_STATE_HASH,
-            consensus_proof="f" * 192,
-        )
-    )
+    total_bytes = block.empty_block_json_bytes(block_number=block_number, timestamp=timestamp)
     kept_tx: List[Dict] = []
     kept_exec: List[Dict] = []
     kept_ids: List[int] = []
@@ -623,7 +611,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
     execution_transactions = []
     filtered_reserved_ids = []
     skipped_count = 0
-    
+    max_tx_bytes = block.max_transaction_json_bytes()
+
     for i, tx_data in enumerate(mempool_txs):
         r_id = reserved_ids[i]
         tx_hash = reserved_hashes[i]
@@ -636,6 +625,9 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             bad_number = number_error(tx)
             if bad_number:
                 raise ValueError(f"transaction {bad_number}")
+            tx_bytes = len(json.dumps(tx).encode("utf-8"))
+            if tx_bytes > max_tx_bytes:
+                raise ValueError(f"transaction is {tx_bytes} bytes, an empty block has room for {max_tx_bytes}")
             # Ensure every tx has a stable identifier so the consensus engine can
             # report acceptance/rejection. Keep this synthetic ID out of the
             # persisted block body so tx_ids remains the canonical ID surface.
@@ -646,7 +638,7 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             execution_transactions.append(execution_tx)
             filtered_reserved_ids.append(r_id)
         except ValueError as e:
-            print(f"[WARN][createblock] Skipping invalid JSON transaction #{i+1}: {e}")
+            print(f"[WARN][createblock] Skipping invalid transaction #{i+1}: {e}")
             skipped_count += 1
             # Not added to the filtered lists, so they stay aligned. Disposal
             # happens right below, not via `reserved_ids`.
@@ -654,12 +646,9 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
     if skipped_count > 0:
         print(f"[WARN][createblock] Skipped {skipped_count} invalid transactions")
 
-    # Drop the unparseable rows now. Unlike the engine's accept/reject verdicts
-    # (which depend on the parent state and so do not survive a lost race), "this
-    # payload is not valid JSON" is final. Left in place they would sit `reserved`,
-    # recycle through the 60s stale sweep forever, and consume a slot in every
-    # reservation batch. Record them first so gettxstatus reports `rejected`
-    # rather than `unknown`.
+    # These verdicts do not depend on the parent state, so they are final. Left
+    # in place, the rows take a slot in each batch. Record them first, so
+    # gettxstatus reports `rejected` and not `unknown`.
     _malformed = set(reserved_ids) - set(filtered_reserved_ids)
     if _malformed:
         malformed_ids = [i for i in reserved_ids if i in _malformed]
@@ -678,8 +667,6 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             execution_transactions,
             filtered_reserved_ids,
             block_number=block_number,
-            previous_hash=previous_hash,
-            proposer_pubkey=config.MINER_PUBKEY,
             timestamp=block_timestamp,
         )
     )

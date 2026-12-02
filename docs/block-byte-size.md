@@ -174,3 +174,13 @@ stand in `block_number` or `timestamp`.
    above.
 4. Count the UTF-8 bytes of the text. A block is valid only if the count is at
    most `18874368`.
+
+## Transaction limit at admission
+
+Mempool admission refuses a transaction that does not fit into an empty block, with the
+code `TX_TOO_LARGE`. The producer drops such a mempool row and records it as `rejected`.
+The limit is
+`18874368` minus the bytes of an empty block minus 66 bytes for the `tx_ids` entry.
+The empty block has `18446744073709551615` as `block_number` and as `timestamp`, so an
+accepted transaction fits into each later block. The transaction is counted with the
+separators and the escapes above. This limit is a rule of the node, not a block rule.

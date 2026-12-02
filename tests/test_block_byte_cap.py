@@ -251,8 +251,6 @@ class TestCreateblockByteCap(unittest.TestCase):
         kept_tx, kept_ex, kept_ids = _fit_transactions_to_byte_cap(
             txs, ex, ids,
             block_number=1,
-            previous_hash=PREV,
-            proposer_pubkey=PROPOSER,
             timestamp=BASE_TS,
         )
         self.assertLess(len(kept_tx), len(txs))
@@ -399,7 +397,13 @@ def test_block_at_cap_is_produced_and_applied(node_state, monkeypatch):
     from commands import createblock
     from test_block_production_serialization import _mining_allowed
 
-    tx = _signed_cap_tx(MAX_BLOCK_BYTES)
+    # The row limit leaves room for the longest header integers.
+    now = int(time.time())
+    unused = block_mod.empty_block_json_bytes(
+        block_number=2**64 - 1, timestamp=2**64 - 1,
+    ) - block_mod.empty_block_json_bytes(block_number=1, timestamp=now)
+    tx = _signed_cap_tx(MAX_BLOCK_BYTES - unused)
+    assert len(json.dumps(tx)) == block_mod.max_transaction_json_bytes()
     tx_hash = block_mod.compute_tx_hash(tx)
     db.add_mempool_tx(json.dumps(tx), tx_hash, 1)
 
@@ -416,7 +420,7 @@ def test_block_at_cap_is_produced_and_applied(node_state, monkeypatch):
 
     head = db.get_canonical_head_block()
     assert head["tx_ids"] == [tx_hash], result
-    assert block_storage_json_bytes(head) == MAX_BLOCK_BYTES
+    assert block_storage_json_bytes(head) == MAX_BLOCK_BYTES - unused
     # process_new_block applies the block again unless it reuses the producer evaluation.
     assert applied and set(applied) == {1}
 

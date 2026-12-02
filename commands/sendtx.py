@@ -13,6 +13,7 @@ import tau_defs
 import tau_manager
 from tau_manager import parse_tau_output
 import utils
+from block import max_transaction_json_bytes
 from errors import TauCommunicationError
 from consensus import fees, sender_policy
 from consensus.fees import FeeRuleError
@@ -666,6 +667,16 @@ def _check_tx_envelope(payload: dict) -> dict | None:
                 size=size,
                 limit=cap,
             )
+
+    block_size = len(json.dumps(payload).encode("utf-8"))
+    block_limit = max_transaction_json_bytes()
+    if block_size > block_limit:
+        return _qt_err(
+            "TX_TOO_LARGE",
+            f"Transaction is {block_size} bytes; an empty block has room for {block_limit} bytes.",
+            size=block_size,
+            limit=block_limit,
+        )
 
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
