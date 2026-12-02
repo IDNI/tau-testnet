@@ -688,7 +688,9 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     ones this node would still admit: block building never checks signatures, so
     whatever lands here can be mined as it stands.
 
-    No Tau steps, no broadcast, no eviction of rows already queued. Returns
+    Envelope and policy checks can call Tau before the admission window.
+    Sequence checks, capacity checks and insertion share the window.
+    No broadcast or eviction of rows already queued. Returns
     {"restored": [tx_hash], "dropped": {tx_hash: code}}; every drop is also
     recorded for gettxstatus. Never raises.
     """
@@ -738,44 +740,45 @@ def readmit_orphaned_transactions(txs: list) -> dict:
         by_sender: dict = {}
         for entry in survivors:
             by_sender.setdefault(entry[1]["sender_pubkey"], []).append(entry)
-        for sender, entries in by_sender.items():
-            chain_seq = chain_state.get_sequence_number(sender)
-            available = db.get_pending_sequences(sender)
-            stalled = False
-            for tx_hash, tx, blob in sorted(entries, key=lambda e: e[1]["sequence_number"]):
-                seq = tx["sequence_number"]
-                reach = chain_seq
-                while reach in available:
-                    reach += 1
-                if seq < chain_seq:
-                    drop(tx_hash, "INVALID_SEQUENCE",
-                         f"Sequence {seq} was used on the winning branch (next is {chain_seq}).")
-                    continue
-                if seq > reach:
-                    drop(tx_hash, "INVALID_SEQUENCE",
-                         f"Sequence gap: {seq} would wait on {reach}, which is not queued.")
-                    continue
-                if db.get_mempool_entry(tx_hash) is not None:
+        with chain_state.admission_window():
+            for sender, entries in by_sender.items():
+                chain_seq = chain_state.get_sequence_number(sender)
+                available = db.get_pending_sequences(sender)
+                stalled = False
+                for tx_hash, tx, blob in sorted(entries, key=lambda e: e[1]["sequence_number"]):
+                    seq = tx["sequence_number"]
+                    reach = chain_seq
+                    while reach in available:
+                        reach += 1
+                    if seq < chain_seq:
+                        drop(tx_hash, "INVALID_SEQUENCE",
+                             f"Sequence {seq} was used on the winning branch (next is {chain_seq}).")
+                        continue
+                    if seq > reach:
+                        drop(tx_hash, "INVALID_SEQUENCE",
+                             f"Sequence gap: {seq} would wait on {reach}, which is not queued.")
+                        continue
+                    if db.get_mempool_entry(tx_hash) is not None:
+                        restored.append(tx_hash)
+                        continue
+                    lane = classify_lane(tx)
+                    if stalled or not db.mempool_has_room(lane):
+                        stalled = True
+                        drop(tx_hash, "MEMPOOL_FULL", "Mempool is full; restore never evicts.")
+                        continue
+                    try:
+                        db.add_mempool_tx(
+                            blob, tx_hash, int(time.time() * 1000),
+                            fee_limit=fees.parse_fee_limit(tx["fee_limit"]),
+                            estimated_fee=0,
+                            lane=lane,
+                        )
+                    except Exception as exc:
+                        logger.exception("Orphaned transaction %s could not be restored: %s", tx_hash, exc)
+                        drop(tx_hash, "INTERNAL_ERROR", "An unexpected server error occurred.")
+                        continue
+                    available.add(seq)
                     restored.append(tx_hash)
-                    continue
-                lane = classify_lane(tx)
-                if stalled or not db.mempool_has_room(lane):
-                    stalled = True
-                    drop(tx_hash, "MEMPOOL_FULL", "Mempool is full; restore never evicts.")
-                    continue
-                try:
-                    db.add_mempool_tx(
-                        blob, tx_hash, int(time.time() * 1000),
-                        fee_limit=fees.parse_fee_limit(tx["fee_limit"]),
-                        estimated_fee=0,
-                        lane=lane,
-                    )
-                except Exception as exc:
-                    logger.exception("Orphaned transaction %s could not be restored: %s", tx_hash, exc)
-                    drop(tx_hash, "INTERNAL_ERROR", "An unexpected server error occurred.")
-                    continue
-                available.add(seq)
-                restored.append(tx_hash)
     except Exception as exc:
         logger.exception("Mempool restore after a reorg failed part-way: %s", exc)
 
@@ -1496,12 +1499,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
         # A block apply and a reorg take the same lock, so no head change runs
         # between the insert and the sequence check below.
-        with chain_state.chain_write_lock(timeout=config.ADMISSION_CHAIN_LOCK_TIMEOUT) as acquired:
-            if not acquired:
-                return _qt_err(
-                    "ADMISSION_UNAVAILABLE",
-                    "The node is busy with a chain update; please resubmit.",
-                )
+        with chain_state.admission_window():
             if db.count_mempool_txs() >= config.MAX_MEMPOOL_TXS:
                 return _qt_err(
                     "MEMPOOL_FULL",

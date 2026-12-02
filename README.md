@@ -711,12 +711,6 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
   and a retry is reasonable.
-- `sendtx` also gives `ADMISSION_UNAVAILABLE` when another chain writer, for example a
-  reorg, holds the chain lock for longer than `TAU_ADMISSION_CHAIN_LOCK_TIMEOUT` seconds
-  (default 5). Send the same transaction again after a short wait.
-  A node that refuses a gossiped transaction for this reason drops it and does not
-  keep it for a later retry. The transaction comes back only when its sender sends
-  it again, or when a peer sends its mempool snapshot on a new connection.
 - The `hello version=N` handshake stays plain text (versions 1 and 2).
 
 **`createblock`** takes one optional argument: `createblock allow-empty`. Block production is
