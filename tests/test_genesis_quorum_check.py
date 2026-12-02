@@ -8,6 +8,7 @@ import pytest
 
 import chain_state
 import db
+from errors import ChainStateRefused
 
 SOURCE = Path(__file__).resolve().parent.parent / "networks" / "tau-testnet-v2" / "genesis.json"
 
@@ -37,7 +38,7 @@ def _genesis(tmp_path, **quorum):
 
 @pytest.mark.parametrize("value", INVALID, ids=repr)
 def test_the_genesis_load_refuses_an_invalid_vote_quorum(fresh_state, tmp_path, value):
-    with pytest.raises(ValueError, match="genesis vote_quorum must be") as info:
+    with pytest.raises(ChainStateRefused, match="genesis vote_quorum must be") as info:
         chain_state.load_genesis(_genesis(tmp_path, vote_quorum=value))
     assert repr(value) in str(info.value)
     assert db.get_canonical_head_block() is None
@@ -69,7 +70,7 @@ def _restart_with_row(tmp_path, stored):
 
 @pytest.mark.parametrize("stored", ["count:0", "foo", "count:3\n"], ids=repr)
 def test_the_restore_refuses_an_invalid_stored_quorum_policy(fresh_state, tmp_path, stored):
-    with pytest.raises(ValueError, match="stored quorum_policy must be") as info:
+    with pytest.raises(ChainStateRefused, match="stored quorum_policy must be") as info:
         _restart_with_row(tmp_path, stored)
     assert repr(stored) in str(info.value)
 
