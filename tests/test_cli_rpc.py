@@ -135,3 +135,20 @@ def test_is_error_response():
     assert not rpc_mod.is_error_response("ok version=1 env=test")
     # Garbage / non-JSON / non-handshake bodies are not classified as errors.
     assert not rpc_mod.is_error_response("nonsense")
+
+
+@pytest.mark.parametrize(
+    "answer, outcome",
+    [
+        ('{"status":"ok","command":"sendtx","data":{"tx_hash":"ab"}}', rpc_mod.TX_ACCEPTED),
+        ('{"status":"error","command":"sendtx","error":{"code":"X","message":"m"}}', rpc_mod.TX_REFUSED),
+        ("", rpc_mod.TX_UNKNOWN),
+        ("Transaction queued.", rpc_mod.TX_UNKNOWN),
+        ("error malformed_handshake", rpc_mod.TX_UNKNOWN),
+        ('["ok"]', rpc_mod.TX_UNKNOWN),
+        ('{"command":"sendtx"}', rpc_mod.TX_UNKNOWN),
+    ],
+    ids=["ok", "error", "empty", "text", "handshake-error", "json-array", "no-status"],
+)
+def test_tx_outcome(answer, outcome):
+    assert rpc_mod.tx_outcome(answer) == outcome
