@@ -466,3 +466,83 @@ def test_an_admission_refusal_is_not_framed_as_a_fee_problem(tmp_path, monkeypat
     assert "the node refused this transaction: RULE_CHANGE_NEEDS_APPROVAL" in err
     assert "--fee" not in err
     assert not any(c.startswith("sendtx") for c in recorded)
+
+
+# --------------------------------------------------------------------------- #
+# The exit code of each CLI command that sends a transaction
+# --------------------------------------------------------------------------- #
+
+
+SENDTX_REFUSED = '{"status":"error","command":"sendtx","error":{"code":"TX_REJECTED","message":"nope"}}'
+
+
+def _sending_command(kind, tmp_path):
+    """The argv of one sending command, and the answers it needs before sendtx."""
+    if kind == "tx send":
+        return ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"], [SEQ, ESTIMATE]
+    if kind == "tx raw-submit":
+        signed = tmp_path / "signed.json"
+        signed.write_text(json.dumps({"tx_type": "user_tx"}), encoding="utf-8")
+        return ["tx", "raw-submit", "--file", str(signed)], []
+    if kind == "gov propose":
+        update = tmp_path / "update.json"
+        update.write_text(
+            json.dumps({"rule_revisions": ["always."], "activate_at_height": 100}),
+            encoding="utf-8",
+        )
+        return ["gov", "propose", "--key", "alice", "--file", str(update)], [SEQ]
+    if kind == "gov vote":
+        return ["gov", "vote", "--key", "alice", "--update-id", "a" * 64], [SEQ]
+    assert kind == "rule offer"
+    return [
+        "rule", "offer", "--key", "alice", "--to", "bb" * 48,
+        "--rule", "always ( o5[t]:bv[24] = { #x000000 }:bv[24] ).",
+        "--expire-at-height", "500",
+    ], [SEQ, ESTIMATE]
+
+
+SENDING_KINDS = ["tx send", "tx raw-submit", "gov propose", "gov vote", "rule offer"]
+KIND_IDS = [kind.replace(" ", "-") for kind in SENDING_KINDS]
+
+
+@pytest.mark.parametrize("kind", SENDING_KINDS, ids=KIND_IDS)
+@pytest.mark.parametrize(
+    "answer", ["", "Transaction queued.", '["ok"]', '{"command":"sendtx"}'],
+    ids=["empty", "text", "json-array", "no-status"],
+)
+def test_send_with_an_unreadable_sendtx_answer_exits_1(kind, answer, tmp_path, monkeypatch):
+    monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
+    keys_mod.save_key("alice", tmp_path)
+    argv, before = _sending_command(kind, tmp_path)
+    recorded = []
+    rc, _, err = _run_cli(argv, send_responses=[*before, answer], recorded=recorded)
+    assert recorded[-1].startswith("sendtx '")
+    assert rc == 1
+    assert len(err.splitlines()) == 1
+    assert "outcome of the transaction is unknown" in err
+
+
+def test_json_send_with_an_empty_sendtx_answer_exits_1(tmp_path, monkeypatch):
+    monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
+    argv, before = _sending_command("tx raw-submit", tmp_path)
+    recorded = []
+    rc, out, err = _run_cli(["--json", *argv], send_responses=[*before, ""], recorded=recorded)
+    assert recorded[-1].startswith("sendtx '")
+    assert rc == 1
+    assert len(err.splitlines()) == 1
+    assert "outcome of the transaction is unknown" in err
+    assert json.loads(out)["response"] == ""
+
+
+@pytest.mark.parametrize("kind", SENDING_KINDS, ids=KIND_IDS)
+@pytest.mark.parametrize(
+    "answer, expected_rc", [(QUEUED, 0), (SENDTX_REFUSED, 1)], ids=["accepted", "refused"],
+)
+def test_send_exit_code_follows_the_sendtx_envelope(kind, answer, expected_rc, tmp_path, monkeypatch):
+    monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
+    keys_mod.save_key("alice", tmp_path)
+    argv, before = _sending_command(kind, tmp_path)
+    rc, out, err = _run_cli(argv, send_responses=[*before, answer])
+    assert rc == expected_rc
+    assert err == ""
+    assert answer in out
