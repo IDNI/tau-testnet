@@ -791,7 +791,7 @@ while `sendtx` admits it, the success `data` also has `status: "confirmed"`,
 
 ## Block structure
 
-A block header carries `block_number` (0-indexed height), `previous_hash`, `timestamp`, `merkle_root`, `proposer_pubkey`, and `state_hash` (the full post-state commitment — see [State hash & canonical encoding](#state-hash--canonical-encoding)). The body carries the ordered `transactions` and their `tx_ids`. Consensus is attested by `consensus_proof` — the proposer's BLS signature over the canonical header, verified by `Block.verify_consensus_proof()` and gated by the `o6 = i10` rule. There is **no proof-of-work**; validity and proposer eligibility are decided by the Tau consensus program at each height. See `block.py` (`Block`, `BlockHeader`, `compute_tx_hash`, `compute_merkle_root`).
+A block header carries `block_number` (0-indexed height), `previous_hash`, `timestamp`, `merkle_root`, `proposer_pubkey`, and `state_hash` (the full post-state commitment — see [State hash & canonical encoding](#state-hash--canonical-encoding)). The body carries the ordered `transactions` and their `tx_ids`. The keys of each object inside `transactions` are in code point order, and a block with another order is invalid (see [docs/block-byte-size.md](docs/block-byte-size.md)). Consensus is attested by `consensus_proof` — the proposer's BLS signature over the canonical header, verified by `Block.verify_consensus_proof()` and gated by the `o6 = i10` rule. There is **no proof-of-work**; validity and proposer eligibility are decided by the Tau consensus program at each height. See `block.py` (`Block`, `BlockHeader`, `compute_tx_hash`, `compute_merkle_root`).
 
 ---
 

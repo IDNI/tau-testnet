@@ -12,7 +12,8 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from itertools import pairwise
+from typing import Any, Dict, List, Optional
 
 import config
 
@@ -116,6 +117,25 @@ def compute_tx_hash(tx: Dict) -> str:
     """
     tx_bytes = json.dumps(tx, sort_keys=True, separators=(",", ":")).encode()
     return sha256_hex(tx_bytes)
+
+
+def has_sorted_keys(value: object) -> bool:
+    """True when each object in ``value``, at each depth, has its keys in code point order."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if any(a > b for a, b in pairwise(item)):
+                return False
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return True
+
+
+def sorted_transaction(tx: Any) -> Any:
+    """The form of ``tx`` that a block holds; ``tx`` itself when its keys are sorted."""
+    return tx if has_sorted_keys(tx) else json.loads(json.dumps(tx, sort_keys=True))
 
 
 def compute_merkle_root(tx_hashes: List[str]) -> str:
@@ -231,6 +251,7 @@ class Block:
         timestamp: Optional[int] = None,
     ) -> "Block":
         timestamp = timestamp or int(time.time())
+        transactions = [sorted_transaction(tx) for tx in transactions]
         tx_hashes = [compute_tx_hash(tx) for tx in transactions]
         merkle_root = compute_merkle_root(tx_hashes)
         header = BlockHeader(
@@ -332,6 +353,9 @@ class Block:
             return False, "tx_ids do not match the transactions"
         if root != self.header.merkle_root:
             return False, "merkle_root does not match the transactions"
+        # The hash sorts the keys, so the received order is not in it.
+        if not has_sorted_keys(self.transactions):
+            return False, "transaction keys are not sorted"
         return True, ""
 
     def to_dict(self) -> Dict:

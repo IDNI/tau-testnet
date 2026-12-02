@@ -14,8 +14,9 @@ len(json.dumps(Block.from_dict(payload).to_dict()).encode("utf-8"))
 `payload` is the received JSON object. `Block.from_dict` refuses each non-canonical
 form (see "Strict parse"). Past block 0, the parse keeps every received key and value.
 So the received bytes are the counted bytes, when the sender writes the JSON text in the
-form of this document. Other spaces between JSON tokens, other string escapes and a
-repeated key do not change the parsed object, so they do not change the count.
+form of this document. Other spaces between JSON tokens, other string escapes, another
+key order of the block object or the header, and a repeated key do not change the parsed
+block, so they do not change the count.
 
 The block is written to SQLite (`db._write_block_rows`) and returned inside
 `{"blocks": […]}` from `get_blocks` in this form.
@@ -36,8 +37,9 @@ order gives the same byte count. When a key appears twice in a JSON object,
 `json.loads` keeps the last value. The node uses only that value, also for the
 number rule.
 
-The block object and the header have a fixed set of keys. Each transaction object
-keeps every received key, with the key order of the received block body.
+The block object and the header have a fixed set of keys. Their received key order
+does not matter. Each transaction object keeps every received key. Past block 0, its
+keys must be in sorted order (see "Transactions").
 
 ## Strict parse
 
@@ -63,6 +65,8 @@ invalid.
 
 5. `block_hash` must be the header hash. `merkle_root` must be the root of the
    transaction hashes, and no transaction can appear twice.
+6. The keys of each object inside `transactions` must be in sorted order (see
+   "Transactions").
 
 Block 0 comes from `genesis.json`, and the node compares its hash with that file. The
 header rules above apply to block 0. The exceptions of block 0 are:
@@ -97,18 +101,23 @@ header rules above apply to block 0. The exceptions of block 0 are:
 
 ## Transactions
 
-`transactions` is a JSON array. Each element is an object copied from the block
-body without re-sorting keys. Key order is therefore:
+`transactions` is a JSON array. Past block 0, each object inside it, at each depth, has
+its keys in the order of their Unicode code points. This is the order of `json.dumps`
+with `sort_keys=True`. A block with another order is invalid. Arrays keep their order.
 
-- For blocks built in Python: insertion order of the transaction `dict`.
-- For blocks loaded from JSON: key order preserved by `json.loads` (peer wire or
-  DB text).
+The comparison uses the decoded keys, not the JSON text. It does not use UTF-16 code
+units: U+E000 comes before U+10000. The order is the order of the text, so `"026"` comes
+before `"26"`, and `"100"` comes before `"26"`. When a key appears twice, its position is
+the position of its first appearance.
 
-Nested objects (e.g. `operations`) keep their own insertion order the same way.
+The transaction hash (`compute_tx_hash`) sorts the keys, so the received order is not in
+the hash. With the rule above, a transaction has one key order under one hash. The order
+is also the order in which a node reads the custom inputs of `operations`.
 
-Transaction hashes (`compute_tx_hash`) use a **different** canonical form
-(`sort_keys=True`, `separators=(",", ":")`). That form is **not** used for the
-byte cap.
+The producer sorts each transaction before it executes it. Mempool admission accepts a
+transaction in any key order and evaluates its sorted form.
+
+The hash uses `separators=(",", ":")`. The byte cap uses the separators above.
 
 ## Numbers and other literals
 

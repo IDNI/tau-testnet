@@ -629,12 +629,13 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             tx_bytes = len(json.dumps(tx).encode("utf-8"))
             if tx_bytes > max_tx_bytes:
                 raise ValueError(f"transaction is {tx_bytes} bytes, an empty block has room for {max_tx_bytes}")
+            tx = block.sorted_transaction(tx)
             # Ensure every tx has a stable identifier so the consensus engine can
             # report acceptance/rejection. Keep this synthetic ID out of the
             # persisted block body so tx_ids remains the canonical ID surface.
             execution_tx = dict(tx) if isinstance(tx, dict) else tx
             if isinstance(execution_tx, dict) and not execution_tx.get("tx_id") and tx_hash:
-                execution_tx["tx_id"] = tx_hash
+                execution_tx = dict(sorted({**tx, "tx_id": tx_hash}.items()))
             transactions.append(tx)
             execution_transactions.append(execution_tx)
             filtered_reserved_ids.append(r_id)

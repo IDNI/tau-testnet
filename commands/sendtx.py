@@ -13,7 +13,7 @@ import tau_defs
 import tau_manager
 from tau_manager import parse_tau_output
 import utils
-from block import max_transaction_json_bytes
+from block import max_transaction_json_bytes, sorted_transaction
 from errors import TauCommunicationError
 from consensus import fees, sender_policy
 from consensus.fees import FeeRuleError
@@ -853,6 +853,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     envelope_error = _check_tx_envelope(payload)
     if envelope_error is not None:
         return envelope_error
+    # A block holds the sorted form, so apply evaluates that form.
+    payload = sorted_transaction(payload)
     sender_pubkey = payload['sender_pubkey']
     sequence_number = payload['sequence_number']
     fee_limit_int = fees.parse_fee_limit(payload['fee_limit'])
