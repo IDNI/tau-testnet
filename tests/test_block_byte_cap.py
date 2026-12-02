@@ -25,7 +25,7 @@ from block import (
     MAX_BLOCK_BYTES,
     transaction_json_bytes_in_block,
     block_storage_json_bytes,
-    block_byte_cap_reason,
+    block_validity_reason,
 )
 from errors import BlockByteCapExceeded
 from consensus.engine import TauConsensusEngine
@@ -189,7 +189,7 @@ class TestBlockByteCapApply(unittest.TestCase):
         pad = _find_padding_for_target(MAX_BLOCK_BYTES)
         blk = _block_with_padding(pad)
         self.assertEqual(block_storage_json_bytes(blk), MAX_BLOCK_BYTES)
-        self.assertIsNone(block_byte_cap_reason(blk))
+        self.assertIsNone(block_validity_reason(blk))
 
     def test_block_one_byte_over_cap_is_rejected(self):
         pad = _find_padding_for_target(MAX_BLOCK_BYTES)
@@ -248,7 +248,7 @@ class TestCreateblockByteCap(unittest.TestCase):
             txs.append(tx)
             ex.append(dict(tx, tx_id=f"h{i}"))
             ids.append(i + 1)
-        kept_tx, kept_ex, kept_ids = _fit_transactions_to_byte_cap(
+        kept_tx, kept_ex, kept_ids, _ = _fit_transactions_to_byte_cap(
             txs, ex, ids,
             block_number=1,
             timestamp=BASE_TS,
@@ -432,6 +432,158 @@ def test_process_new_block_refuses_block_one_byte_over_cap(node_state):
         assert chain_state.process_new_block(blk) is False
     assert db.get_block_by_hash(blk.block_hash) is None
     assert any("consensus cap" in str(call.args) for call in log_error.call_args_list)
+
+
+@pytest.fixture
+def byte_counts(monkeypatch):
+    """The block number of each block that the node serializes for its count."""
+    counted = []
+    real = block_mod.block_storage_json_bytes
+
+    def count(blk):
+        header = blk.header.to_dict() if isinstance(blk, Block) else blk["header"]
+        counted.append(header["block_number"])
+        return real(blk)
+
+    monkeypatch.setattr(block_mod, "block_storage_json_bytes", count)
+    return counted
+
+
+@pytest.fixture
+def applied_bytes(monkeypatch):
+    """The `block_bytes` of each call of apply_block."""
+    given = []
+    real = TauConsensusEngine.apply_block
+
+    def record(self, *args, **kwargs):
+        given.append(kwargs.get("block_bytes"))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(TauConsensusEngine, "apply_block", record)
+    return given
+
+
+def _signed_batch(count: int, target_bytes: int) -> list[dict]:
+    """Signed transfers whose unsigned `padding` makes the next produced block `target_bytes`."""
+    from test_block_production_serialization import _seed_senders, _sign_tx
+    from py_ecc.bls import G2Basic as bls
+
+    recipient = bls.SkToPk(bls.KeyGen(b"cap_batch_recipient")).hex()
+    txs = []
+    for sk, pk in _seed_senders(count, "cap_batch"):
+        tx = json.loads(_sign_tx({
+            "tx_type": "user_tx",
+            "sender_pubkey": pk,
+            "sequence_number": 0,
+            "expiration_time": int(time.time()) + 3600,
+            "expire_at_height": 5000,
+            "operations": {"1": [[pk, recipient, "10"]]},
+            "fee_limit": "100",
+        }, sk))
+        txs.append(dict(tx, padding="p" * (target_bytes // (count + 1))))
+
+    def size() -> int:
+        return block_storage_json_bytes(Block.create(
+            1, db.get_genesis_hash(), txs, config.MINER_PUBKEY,
+            timestamp=int(time.time()), consensus_proof="f" * 192,
+        ))
+
+    txs[-1]["padding"] += "p" * (target_bytes - size())
+    assert size() == target_bytes
+    return txs
+
+
+def test_a_batch_that_fills_the_block_to_the_cap_is_produced(node_state):
+    from commands import createblock
+    from test_block_production_serialization import _mining_allowed
+
+    txs = _signed_batch(4, MAX_BLOCK_BYTES)
+    hashes = [block_mod.compute_tx_hash(tx) for tx in txs]
+    for i, (tx, tx_hash) in enumerate(zip(txs, hashes)):
+        db.add_mempool_tx(json.dumps(tx), tx_hash, i)
+    executed = Block.create(
+        1, db.get_genesis_hash(), [dict(tx, tx_id=h) for tx, h in zip(txs, hashes)],
+        config.MINER_PUBKEY, timestamp=int(time.time()),
+    )
+    assert block_storage_json_bytes(executed) > MAX_BLOCK_BYTES
+
+    with _mining_allowed():
+        result = createblock.create_block_from_mempool()
+
+    head = db.get_canonical_head_block()
+    assert sorted(head["tx_ids"]) == sorted(hashes), result
+    assert block_storage_json_bytes(head) == MAX_BLOCK_BYTES
+
+
+def test_a_producer_round_counts_its_final_block_two_times(node_state, monkeypatch):
+    from commands import createblock
+    from test_block_production_serialization import _mining_allowed
+
+    tx, = _signed_batch(1, 10_000)
+    tx_hash = block_mod.compute_tx_hash(tx)
+    db.add_mempool_tx(json.dumps(tx), tx_hash, 1)
+    counted = []
+    real = block_mod.block_storage_json_bytes
+
+    def count(blk):
+        counted.append(len(blk.transactions))
+        return real(blk)
+
+    monkeypatch.setattr(block_mod, "block_storage_json_bytes", count)
+    with _mining_allowed():
+        result = createblock.create_block_from_mempool()
+
+    assert db.get_canonical_head_block()["tx_ids"] == [tx_hash], result
+    # Two limits, then the final check and process_new_block.
+    assert counted == [0, 0, 1, 1]
+
+
+def test_process_new_block_counts_a_block_one_time(node_state, byte_counts, applied_bytes):
+    from test_block_production_serialization import _mining_allowed
+
+    blk = _block_with_padding(0, previous_hash=db.get_genesis_hash(), proposer_sk=SK_ALICE)
+    size = len(json.dumps(blk.to_dict()))
+    with _mining_allowed():
+        chain_state.process_new_block(blk)
+    assert applied_bytes == [size]
+    assert byte_counts == [1]
+
+
+def test_rebuild_counts_a_block_one_time(node_state, byte_counts, applied_bytes):
+    from test_block_production_serialization import _mining_allowed
+
+    blk = _block_with_padding(0, previous_hash=db.get_genesis_hash(), proposer_sk=SK_ALICE)
+    size = len(json.dumps(blk.to_dict()))
+    with _mining_allowed(), patch(
+        "db.get_canonical_blocks_at_or_after_height", return_value=[blk.to_dict()],
+    ):
+        chain_state.rebuild_state_from_blockchain(start_block=1)
+    assert applied_bytes == [size]
+    assert byte_counts == [1]
+
+
+def test_ingest_block_counts_a_block_one_time(node_state, byte_counts):
+    from test_block_production_serialization import _mining_allowed
+
+    blk = _block_with_padding(0, previous_hash=db.get_genesis_hash(), proposer_sk=SK_ALICE)
+    with _mining_allowed():
+        assert chain_state.ingest_block(blk).status == "added"
+    assert byte_counts == [1]
+
+
+def test_a_direct_apply_counts_the_block_itself(byte_counts):
+    blk = _block_with_padding(MAX_BLOCK_BYTES)
+    with pytest.raises(BlockByteCapExceeded, match="consensus cap"):
+        TauConsensusEngine().apply_block(MagicMock(), blk, _parent_snapshot())
+    assert byte_counts == [1]
+
+
+def test_apply_refuses_a_given_count_over_the_cap(byte_counts):
+    blk = _block_with_padding(0)
+    with pytest.raises(BlockByteCapExceeded, match="consensus cap"):
+        TauConsensusEngine().apply_block(
+            MagicMock(), blk, _parent_snapshot(), block_bytes=MAX_BLOCK_BYTES + 1)
+    assert byte_counts == []
 
 
 def test_apply_refuses_block_one_byte_over_cap():

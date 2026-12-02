@@ -171,9 +171,9 @@ def test_an_admitted_user_tx_at_the_limit_is_kept_by_the_producer():
     from commands.createblock import _fit_transactions_to_byte_cap
 
     tx = _user_tx_of_block_size(block_mod.max_transaction_json_bytes())
-    kept, _, ids = _fit_transactions_to_byte_cap(
+    kept, _, ids, size = _fit_transactions_to_byte_cap(
         [tx], [tx], [1], block_number=2**64 - 1, timestamp=2**64 - 1)
-    assert (kept, ids) == ([tx], [1])
+    assert (kept, ids, size) == ([tx], [1], block_mod.MAX_BLOCK_BYTES)
 
 
 def _cancel_of_size(size):

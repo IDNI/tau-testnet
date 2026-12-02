@@ -424,6 +424,39 @@ def test_a_received_block_with_a_local_error_is_not_accepted_then_applies(
     assert chain_state.get_balance(RECIPIENT) == 5
 
 
+def test_process_and_rebuild_under_the_authority_count_a_block_one_time(
+        node_state, enabled_owner, accept_headers, monkeypatch):
+    import block as block_mod
+    import chain_state
+
+    counted = []
+    real = block_mod.block_storage_json_bytes
+    monkeypatch.setattr(
+        block_mod, "block_storage_json_bytes", lambda blk: counted.append(1) or real(blk))
+    given = []
+    real_apply = TauConsensusEngine.apply_block
+
+    def record(self, *args, **kwargs):
+        given.append(kwargs.get("block_bytes"))
+        return real_apply(self, *args, **kwargs)
+
+    monkeypatch.setattr(TauConsensusEngine, "apply_block", record)
+
+    block = _stored_transfer_block()
+    _serve(enabled_owner, FakeSession())
+    assert chain_state.process_new_block(block) is True
+    assert len(counted) == len(given) == 1
+    assert given[0] == real(block)
+
+    counted.clear()
+    given.clear()
+    enabled_owner.rebuild_genesis = lambda *a, **k: None
+    _serve(enabled_owner, FakeSession())
+    chain_state.rebuild_state_from_blockchain(start_block=0)
+    assert given and None not in given
+    assert len(counted) == len(given)
+
+
 def test_a_rebuild_with_a_local_error_stops(node_state, enabled_owner, accept_headers):
     import chain_state
 

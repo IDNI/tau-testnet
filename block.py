@@ -46,9 +46,8 @@ def block_storage_json_bytes(block: "Block | Dict") -> int:
     return len(json.dumps(payload).encode("utf-8"))
 
 
-def block_byte_cap_reason(block: "Block | Dict") -> Optional[str]:
-    """None when the block is within ``MAX_BLOCK_BYTES``, else a short reason."""
-    n = block_storage_json_bytes(block)
+def byte_cap_reason(n: int) -> Optional[str]:
+    """None when a block of ``n`` bytes is within ``MAX_BLOCK_BYTES``, else a short reason."""
     if n <= MAX_BLOCK_BYTES:
         return None
     return (
@@ -65,9 +64,20 @@ def block_number_reason(block: "Block | Dict") -> Optional[str]:
     return f"block {reason}" if reason else None
 
 
+def count_valid_block(block: "Block | Dict") -> tuple[int, Optional[str]]:
+    """The byte count and None, or 0 or the count with the reason to refuse the block.
+
+    The number rule first: the byte count is defined only for integer numbers.
+    """
+    reason = block_number_reason(block)
+    if reason:
+        return 0, reason
+    n = block_storage_json_bytes(block)
+    return n, byte_cap_reason(n)
+
+
 def block_validity_reason(block: "Block | Dict") -> Optional[str]:
-    """The number rule first: the byte count is defined only for integer numbers."""
-    return block_number_reason(block) or block_byte_cap_reason(block)
+    return count_valid_block(block)[1]
 
 
 def transaction_json_bytes_in_block(tx: Dict, *, first: bool) -> int:

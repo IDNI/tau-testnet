@@ -46,20 +46,21 @@ def _fit_transactions_to_byte_cap(
     *,
     block_number: int,
     timestamp: int,
-) -> tuple[List[Dict], List[Dict], List[int]]:
-    """Longest prefix of transactions that fits ``MAX_BLOCK_BYTES``."""
+) -> tuple[List[Dict], List[Dict], List[int], int]:
+    """Longest prefix of transactions that fits ``MAX_BLOCK_BYTES``, and its block bytes."""
     total_bytes = block.empty_block_json_bytes(block_number=block_number, timestamp=timestamp)
     kept_tx: List[Dict] = []
     kept_exec: List[Dict] = []
     kept_ids: List[int] = []
     for tx, ex, rid in zip(transactions, execution_transactions, filtered_reserved_ids):
-        total_bytes += block.transaction_json_bytes_in_block(tx, first=not kept_tx)
-        if total_bytes > block.MAX_BLOCK_BYTES:
+        with_tx = total_bytes + block.transaction_json_bytes_in_block(tx, first=not kept_tx)
+        if with_tx > block.MAX_BLOCK_BYTES:
             break
+        total_bytes = with_tx
         kept_tx.append(tx)
         kept_exec.append(ex)
         kept_ids.append(rid)
-    return kept_tx, kept_exec, kept_ids
+    return kept_tx, kept_exec, kept_ids, total_bytes
 
 
 def execute_batch(transactions: List[Dict], reserved_ids: List[int], block_timestamp: int):
@@ -661,7 +662,7 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         reserved_ids = [i for i in reserved_ids if i not in _malformed]
 
     ids_before_cap = filtered_reserved_ids
-    transactions, execution_transactions, filtered_reserved_ids = (
+    transactions, execution_transactions, filtered_reserved_ids, max_block_bytes = (
         _fit_transactions_to_byte_cap(
             transactions,
             execution_transactions,
@@ -845,6 +846,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
                     apply_result = engine.apply_block(
                         active_view, candidate_block, parent_snapshot,
                         session=sim_session, proposal=sim_proposal,
+                        # The synthetic tx_id keys are not part of the block.
+                        block_bytes=max_block_bytes,
                     )
                 except (BlockByteCapExceeded, BlockNumberInvalid) as exc:
                     db.unreserve_mempool_txs(reserved_ids)
