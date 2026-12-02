@@ -30,6 +30,7 @@ import tau_authority
 import tau_manager
 from block import Block, compute_tx_hash
 from bls_keys import SK_ALICE, pubkey_hex, sign_payload
+from state_hash_helpers import ChainStates
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = "aabbccddee1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678"
@@ -321,10 +322,11 @@ class TestReorgDurableFirst(DurableFirstTestBase):
             [[self.sender, ADDR2, "5"]], timestamp=BLOCK_TS, proposer="a" * 96)
         b1 = self._extending_block(
             [[self.sender, ADDR3, "7"]], timestamp=BLOCK_TS + 100, proposer="b" * 96)
-        # Rebuild skips a hash of "" or 64 zeros, and these blocks must replay
-        # cleanly so the failure under test is the canonical save, not the replay.
-        a1.header.state_hash = "0" * 64
-        b1.header.state_hash = "0" * 64
+        # These blocks must replay cleanly so the failure under test is the
+        # canonical save, not the replay.
+        states = ChainStates(self.genesis_hash)
+        states.seal(a1)
+        states.seal(b1)
 
         db.add_block(a1)
         db.add_block(b1)

@@ -20,6 +20,7 @@ from chain_state import rebuild_state_from_blockchain, get_balance, get_sequence
 from block import Block
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
 from conftest import stop_tau_manager_thread
+from state_hash_helpers import ChainStates
 from db import init_db, add_block, clear_mempool
 import config
 import chain_state
@@ -103,8 +104,8 @@ class TestStateReconstruction(unittest.TestCase):
         # loaded genesis artifact by default).
         chain_state._genesis_accounts_state = {self.addr1: GENESIS_BALANCE}
         chain_state._balances[self.addr1] = GENESIS_BALANCE
-        
-        
+        self.states = ChainStates(db.get_genesis_hash())
+
         from unittest.mock import patch
         self.verify_patch = patch('consensus.engine.TauConsensusEngine.verify_block_header', return_value=True)
         self.verify_patch.start()
@@ -138,6 +139,8 @@ class TestStateReconstruction(unittest.TestCase):
     def add_block_and_set_head(self, block):
         """Adds a block and sets it as the canonical head in the DB, allowing rebuild state to find it."""
         from db import _db_conn, _db_lock
+        with self.rule_landed_patch():
+            self.states.seal(block)
         add_block(block)
         with _db_lock:
             _db_conn.execute('INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)', ('canonical_head_hash', block.block_hash))
@@ -167,6 +170,15 @@ class TestStateReconstruction(unittest.TestCase):
         chain_state._genesis_accounts_state[address] = amount
         chain_state._balances[address] = amount
 
+    def rule_landed_patch(self):
+        """The mock evaluator runs no rules handler, so no rule lands there.
+
+        The seal of a stored block and the rebuild use the same patch, so they give the same state hash.
+        """
+        if tau_manager.tau_test_mode:
+            return patch("consensus.engine._application_rule_landed", return_value=True)
+        return contextlib.nullcontext()
+
     def rebuild_and_read_receipts(self):
         """Rebuild the state. Give the fee of each sender and the receipt of each rejected transaction."""
         from consensus import engine as consensus_engine
@@ -186,12 +198,7 @@ class TestStateReconstruction(unittest.TestCase):
                     fees[sender] = fees.get(sender, 0) + receipt.get("fee_charged", 0)
             return result
 
-        # The mock evaluator runs no rules handler, so no rule lands there.
-        landed_patch = (
-            patch("consensus.engine._application_rule_landed", return_value=True)
-            if tau_manager.tau_test_mode else contextlib.nullcontext()
-        )
-        with landed_patch, patch.object(
+        with self.rule_landed_patch(), patch.object(
             consensus_engine.TauConsensusEngine, "apply", apply_and_read_receipts
         ):
             result = rebuild_state_from_blockchain()
