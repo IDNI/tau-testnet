@@ -84,6 +84,8 @@ def execute(raw_command: str, container):
             pass
 
 
+        scheduled_prechecks = []
+        precheck_validators = set(chain_state._lifecycle_manager.active_validators)
         for activation_height, uid in chain_state._lifecycle_manager.scheduled_updates:
             uid_hex = _normalize_hexish(uid)
             lifecycle[uid_hex] = "approved-and-scheduled"
@@ -102,17 +104,7 @@ def execute(raw_command: str, container):
                 entry["activate_at_height"] = int(payload_obj.activate_at_height)
                 entry["host_contract_patch"] = payload_obj.host_contract_patch
                 entry["proposer_pubkey"] = payload_obj.proposer_pubkey
-            # Advisory re-validation against the CURRENT validator set: an update
-            # is checked when submitted, but activates later, and the tip moves in
-            # between (issue #24 ask 4). Informational only — consensus never
-            # reads it, so an operator gets a warning window while the terminal
-            # behaviour of a bad activation is unchanged.
-            precheck = precheck_scheduled_update(
-                payload_obj, chain_state._lifecycle_manager.active_validators
-            )
-            entry["precheck"] = precheck["status"]
-            if precheck["error"]:
-                entry["precheck_error"] = precheck["error"]
+            scheduled_prechecks.append((entry, payload_obj))
             scheduled_updates.append(entry)
 
         for uid, voter_set in chain_state._lifecycle_manager.votes.items():
@@ -195,5 +187,14 @@ def execute(raw_command: str, container):
         # A block committed between the two reads: read the spec again at the
         # head the rest of this answer describes, or say which head it is at.
         payload["running_spec"] = tau_running_spec.at_head()
+
+    # Advisory only: consensus never reads the verdict. It runs after the
+    # release because the precheck reads the tip rules through chain_state,
+    # and the state locks are not reentrant.
+    for entry, payload_obj in scheduled_prechecks:
+        precheck = precheck_scheduled_update(payload_obj, precheck_validators)
+        entry["precheck"] = precheck["status"]
+        if precheck["error"]:
+            entry["precheck_error"] = precheck["error"]
 
     return api_response.success_response("getgovernance", payload)

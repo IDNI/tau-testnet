@@ -16,6 +16,7 @@ from consensus.lanes import TAU_EVALUATING_TX_TYPES
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
+from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError
 from block import Block, compute_tx_hash
 import hashlib
@@ -144,10 +145,10 @@ _sequence_lock = threading.Lock()
 # In-memory sequence numbers table: maps address to sequence number
 _sequence_numbers = {}
 
-# The sequences of the last committed head while a rebuild replays the chain.
-# The replay starts `_sequence_numbers` again at genesis.
+# The accounts of the last committed head while a rebuild replays the chain.
+# The replay starts `_balances` and `_sequence_numbers` again at genesis.
 # Guarded by _sequence_lock.
-_committed_sequences: Optional[dict] = None
+_committed_accounts: Optional["_HeldAccounts"] = None
 _rebuild_depth = 0
 
 # Block timestamp of each account's previous transfer, 0/absent = never sent
@@ -855,12 +856,22 @@ def _process_new_block_locked(block: Block) -> bool:
 
             proof_ok = getattr(block, "verify_consensus_proof", lambda: True)()
             try:
-                if active_view is not None:
-                    verify_ok = engine.verify_block_header(active_view, block, {"proof_ok": proof_ok})
-                else:
+                try:
+                    if active_view is not None:
+                        verify_ok = engine.verify_block_header(active_view, block, {"proof_ok": proof_ok})
+                    else:
+                        verify_ok = engine.verify_block_header(block)
+                except TypeError:
                     verify_ok = engine.verify_block_header(block)
-            except TypeError:
-                verify_ok = engine.verify_block_header(block)
+            except Exception as exc:
+                if not is_local_apply_error(exc):
+                    raise
+                logger.error(
+                    "[BLOCKCHAIN] Block #%s: the header check stopped on a node-local "
+                    "error (%s: %s); not accepted now",
+                    block.header.block_number, type(exc).__name__, exc,
+                )
+                return False
 
             if not verify_ok:
                 logger.error(f"[BLOCKCHAIN] Block #{block.header.block_number} failed network verification.")
@@ -984,7 +995,8 @@ def _process_new_block_locked(block: Block) -> bool:
                     )
                     return False
                 try:
-                    with tau_proposal.boundary(_proposal, label="process_new_block"):
+                    with tau_proposal.boundary(_proposal, label="process_new_block"), \
+                            tau_manager.reexec_on_width_overflow():
                         apply_result = engine.apply_block(
                             active_view, block, parent_snapshot,
                             session=_proposal.session, proposal=_proposal,
@@ -1053,6 +1065,15 @@ def _process_new_block_locked(block: Block) -> bool:
                         logger.error(
                             "[BLOCKCHAIN] Governance activation failed for block #%s: %s",
                             block.header.block_number, exc,
+                        )
+                        return False
+                    except Exception as exc:
+                        if not is_local_apply_error(exc):
+                            raise
+                        logger.error(
+                            "[BLOCKCHAIN] could not evaluate block #%s: node-local "
+                            "error (%s: %s); not accepted now",
+                            block.header.block_number, type(exc).__name__, exc,
                         )
                         return False
                     next_snapshot = apply_result.next_snapshot
@@ -1221,7 +1242,7 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
     Rebuilds or updates the chain state by replaying transactions from the database.
     If start_block is 0, it clears existing state.
     """
-    with _sequences_held_for_admission():
+    with _committed_state_held():
         return _replay_chain(start_block, path_hashes)
 
 
@@ -1399,24 +1420,32 @@ def _replay_chain(start_block, path_hashes):
             # proof_ok skips the signature re-check: ingest and process_new_block verified it before the row was stored.
             # o6/o7 still run.
             # Under worker-backed authority they run on the advisory evaluator, so a down interpreter is no reason to skip.
-            if _enabled:
-                if block_number == 0:
-                    # Genesis carries no consensus proof; it is anchored by identity.
-                    if block.block_hash != db.get_genesis_hash():
-                        print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
-                        return RebuildResult(ok=False, stopped_at_block=0,
-                                             reason="block 0 does not match the genesis hash")
-                elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
-                    print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
-                    return RebuildResult(ok=False, stopped_at_block=block_number,
-                                         reason="header verification failed")
-            elif tau_manager.tau_ready.is_set():
-                if not engine.verify_block_header(active_view, block, {"proof_ok": True}):
-                    print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
-                    return RebuildResult(ok=False, stopped_at_block=block_number,
-                                         reason="header verification failed")
-            else:
-                print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+            try:
+                if _enabled:
+                    if block_number == 0:
+                        # Genesis has no proof. Its identity anchors it.
+                        if block.block_hash != db.get_genesis_hash():
+                            print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
+                            return RebuildResult(ok=False, stopped_at_block=0,
+                                                 reason="block 0 does not match the genesis hash")
+                    elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                        print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
+                        return RebuildResult(ok=False, stopped_at_block=block_number,
+                                             reason="header verification failed")
+                elif tau_manager.tau_ready.is_set():
+                    if not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                        print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
+                        return RebuildResult(ok=False, stopped_at_block=block_number,
+                                             reason="header verification failed")
+                else:
+                    print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+            except Exception as exc:
+                if not is_local_apply_error(exc):
+                    raise
+                reason = (f"header check stopped by a node-local error: "
+                          f"{type(exc).__name__}: {exc}")
+                print(f"[ERROR][chain_state] Block #{block_number}: {reason}. Aborting rebuild!")
+                return RebuildResult(ok=False, stopped_at_block=block_number, reason=reason)
             
             # 4. Execute Core Block Application Natively
             _proposal = None
@@ -1432,7 +1461,8 @@ def _replay_chain(start_block, path_hashes):
                     with tau_proposal.boundary(label=_label):
                         _proposal = _owner.build_proposal(
                             candidate_rules=_candidates, label=_label)
-                    with tau_proposal.boundary(_proposal, label="rebuild"):
+                    with tau_proposal.boundary(_proposal, label="rebuild"), \
+                            tau_manager.reexec_on_width_overflow():
                         apply_result = engine.apply_block(
                             active_view, block, parent_snapshot, replay_mode=True,
                             session=_proposal.session, proposal=_proposal,
@@ -1782,15 +1812,6 @@ def get_balance(address_hex: str) -> int:
             _balances, _sequence_numbers, address_hex, faucet.amount(_lifecycle_manager)
         )
 
-def get_balance_view(address_hex: str) -> tuple:
-    """(spendable balance, faucet_pending), read under one lock."""
-    with _balance_lock, _sequence_lock:
-        grant = faucet.amount(_lifecycle_manager)
-        return (
-            faucet.spendable(_balances, _sequence_numbers, address_hex, grant),
-            faucet.faucet_pending(_balances, _sequence_numbers, address_hex, grant),
-        )
-
 def get_committed_balance(address: str) -> int:
     """Raw committed balance lookup (no auto-faucet shim). Used for advisory
     eligibility dry-runs; consensus verification reads parent-snapshot balances
@@ -1847,20 +1868,52 @@ def get_sequence_number(address_hex: str) -> int:
         return _sequence_numbers.get(address_hex, 0)
 
 
+# The faucet grant is not held: the genesis pins it,
+# and the replay sets it under the state locks.
+@dataclass(frozen=True)
+class _HeldAccounts:
+    balances: dict
+    sequences: dict
+
+
+def _committed_view() -> _HeldAccounts:
+    """The accounts of the last committed head. Call under _balance_lock and _sequence_lock."""
+    if _committed_accounts is not None:
+        return _committed_accounts
+    return _HeldAccounts(_balances, _sequence_numbers)
+
+
 def get_committed_sequence_number(address_hex: str) -> int:
     """The sequence number of the last committed head, also while a rebuild runs."""
     with _sequence_lock:
-        sequences = _committed_sequences if _committed_sequences is not None else _sequence_numbers
+        held = _committed_accounts
+        sequences = held.sequences if held is not None else _sequence_numbers
         return sequences.get(address_hex, 0)
 
 
+def get_committed_balance_view(address_hex: str) -> tuple:
+    """(spendable balance, faucet_pending) of the last committed head, also while a rebuild runs."""
+    with _balance_lock, _sequence_lock:
+        view = _committed_view()
+        grant = faucet.amount(_lifecycle_manager)
+        return (
+            faucet.spendable(view.balances, view.sequences, address_hex, grant),
+            faucet.faucet_pending(view.balances, view.sequences, address_hex, grant),
+        )
+
+
+def get_committed_spendable_balance(address_hex: str) -> int:
+    """The spendable balance of the last committed head, a pending faucet grant included."""
+    return get_committed_balance_view(address_hex)[0]
+
+
 @contextmanager
-def _sequences_held_for_admission():
-    """Keep the committed sequences for admission while a rebuild rewrites them."""
-    global _committed_sequences, _rebuild_depth
-    with _sequence_lock:
+def _committed_state_held():
+    """Keep the committed accounts for admission and RPC reads while a rebuild rewrites them."""
+    global _committed_accounts, _rebuild_depth
+    with _balance_lock, _sequence_lock:
         if _rebuild_depth == 0:
-            _committed_sequences = dict(_sequence_numbers)
+            _committed_accounts = _HeldAccounts(dict(_balances), dict(_sequence_numbers))
         _rebuild_depth += 1
     try:
         yield
@@ -1868,7 +1921,7 @@ def _sequences_held_for_admission():
         with _sequence_lock:
             _rebuild_depth -= 1
             if _rebuild_depth == 0:
-                _committed_sequences = None
+                _committed_accounts = None
 
 
 def increment_sequence_number(address_hex: str):
@@ -2820,7 +2873,19 @@ def ingest_block(block: Block) -> IngestResult:
     # the parent-state stake input do NOT run here. This pre-filter only checks
     # the Tau o6 verdict; canonical acceptance re-verifies with full parent
     # state via process_new_block / the rebuild path.
-    if not engine.verify_block_header(block):
+    try:
+        header_ok = engine.verify_block_header(block)
+    except Exception as exc:
+        if not is_local_apply_error(exc):
+            raise
+        # No verdict: process_new_block checks the header again later.
+        logger.error(
+            "[chain_state] Block #%s %s...: the header pre-check stopped on a "
+            "node-local error (%s: %s); the block is kept for a later check.",
+            block.header.block_number, block.block_hash[:16], type(exc).__name__, exc,
+        )
+        header_ok = True
+    if not header_ok:
         return IngestResult('invalid', "Block verification failed")
     
     existing = db.get_block_by_hash(block.block_hash)
@@ -3027,7 +3092,7 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     old_path = shared + old_suffix
 
     # The hold also covers the restore of the prior head after an abort.
-    with _sequences_held_for_admission():
+    with _committed_state_held():
         committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
     if not committed:
         return False
