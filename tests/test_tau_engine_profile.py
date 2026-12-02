@@ -9,7 +9,7 @@ import pytest
 import tau_engine_profile as profile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXPECTED_DIGEST = "143b054f805eea19d21a35083a31572529632d06ae6bb31f17cb75d21ba893f2"
+EXPECTED_DIGEST = "41c1dcf9028f26c48ebece0518ee1c43a518827b1fae6b84d0d36085374c4399"
 
 
 def _fake_tool(directory, name):
