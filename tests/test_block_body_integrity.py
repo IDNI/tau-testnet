@@ -23,6 +23,7 @@ from chain_state import GENESIS_ADDRESS, GENESIS_BALANCE
 from block import Block, BlockHeader, compute_merkle_root, compute_tx_hash, sha256_hex
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_header, sign_payload, sign_tx
 from consensus.engine import TauConsensusEngine
+from state_hash_helpers import ChainStates
 
 SENDER = pubkey_hex(SK_ALICE)
 RECIPIENT = "b" * 96
@@ -375,6 +376,7 @@ class ChainTestCase(unittest.TestCase):
         self.wait_patch = patch.object(tau_manager.tau_ready, 'wait', return_value=False)
         self.wait_patch.start()
         self.genesis_hash = db.get_genesis_hash()
+        self.states = ChainStates(self.genesis_hash)
 
     def tearDown(self):
         self.wait_patch.stop()
@@ -394,6 +396,7 @@ class ChainTestCase(unittest.TestCase):
             block_number=number, previous_hash=previous_hash or self.genesis_hash,
             transactions=txs, proposer_pubkey=proposer, timestamp=BASE_TS + number,
         )
+        self.states.seal(blk)
         if proposer == SENDER:
             blk.consensus_proof = sign_header(blk.header, SK_ALICE)
         return blk

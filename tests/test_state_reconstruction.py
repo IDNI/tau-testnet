@@ -19,6 +19,7 @@ from chain_state import rebuild_state_from_blockchain, get_balance, get_sequence
 from block import Block
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
 from conftest import stop_tau_manager_thread
+from state_hash_helpers import ChainStates
 from db import init_db, add_block, clear_mempool
 import config
 import chain_state
@@ -92,8 +93,8 @@ class TestStateReconstruction(unittest.TestCase):
         # loaded genesis artifact by default).
         chain_state._genesis_accounts_state = {self.addr1: GENESIS_BALANCE}
         chain_state._balances[self.addr1] = GENESIS_BALANCE
-        
-        
+        self.states = ChainStates(db.get_genesis_hash())
+
         from unittest.mock import patch
         self.verify_patch = patch('consensus.engine.TauConsensusEngine.verify_block_header', return_value=True)
         self.verify_patch.start()
@@ -127,6 +128,7 @@ class TestStateReconstruction(unittest.TestCase):
     def add_block_and_set_head(self, block):
         """Adds a block and sets it as the canonical head in the DB, allowing rebuild state to find it."""
         from db import _db_conn, _db_lock
+        self.states.seal(block)
         add_block(block)
         with _db_lock:
             _db_conn.execute('INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)', ('canonical_head_hash', block.block_hash))

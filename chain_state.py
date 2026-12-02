@@ -1459,8 +1459,7 @@ def _replay_chain(start_block, path_hashes):
             # host_contract={} + the pinned vote_quorum), so the parent snapshot
             # built at line ~761 already matches block 0's embedded state_hash;
             # this guard simply skips re-deriving it from the empty block body.
-            if block_number != 0 and getattr(block.header, 'state_hash', "") not in ("", "0"*64) and next_snapshot.state_hash != block.header.state_hash:
-                 # Legacy blocks generated prior to Phase 2 might lack this.
+            if block_number != 0 and next_snapshot.state_hash != block.header.state_hash:
                  print(f"[ERROR][chain_state] Block #{block_number} state_hash invariant mismatch!")
                  print(f"  Computed: {next_snapshot.state_hash}\n  Block: {block.header.state_hash}")
                  _dispose_quietly(_proposal)

@@ -38,6 +38,7 @@ import tau_authority
 from chain_state import GENESIS_BALANCE
 from block import Block, compute_tx_hash
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_payload, signed_block
+from state_hash_helpers import ChainStates
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = pubkey_hex(SK_CAROL)
@@ -103,6 +104,7 @@ class DeepChainTestCase(unittest.TestCase):
         # block that carries a transaction.
         self.enterContext(patch.object(tau_manager.tau_ready, 'wait', return_value=False))
         self.genesis_hash = db.get_genesis_hash()
+        self.states = ChainStates(self.genesis_hash)
 
     def tearDown(self):
         config.set_database_path(self.original_db_path)
@@ -112,15 +114,14 @@ class DeepChainTestCase(unittest.TestCase):
         if os.path.exists(self.temp_db_path):
             os.remove(self.temp_db_path)
 
-    @staticmethod
-    def extend(parent_hash, parent_number, count, proposer=SK_ALICE, txs=None):
+    def extend(self, parent_hash, parent_number, count, proposer=SK_ALICE, txs=None):
         """`count` blocks on top of `parent_hash`, oldest first. `txs` maps a
         block number to its transactions; every other block is empty."""
         txs = txs or {}
         blocks = []
         prev = parent_hash
         for n in range(parent_number + 1, parent_number + count + 1):
-            blk = signed_block(proposer, block_number=n, previous_hash=prev,
+            blk = signed_block(proposer, states=self.states, block_number=n, previous_hash=prev,
                                transactions=txs.get(n, []), timestamp=BASE_TS + n)
             blocks.append(blk)
             prev = blk.block_hash
@@ -420,6 +421,8 @@ class TestExtensionFastPathUnderAuthority(DeepChainTestCase):
         super().setUp()
         self.main = self.extend(self.genesis_hash, 0, 20)
         self.adopt(self.main)
+        # Both outcomes are stubs, so the later blocks need no state hash.
+        self.states = None
         owner = type("Owner", (), {"enabled": True})()
         self.owner_patch = self.enterContext(
             patch.object(tau_authority, "owner", return_value=owner))

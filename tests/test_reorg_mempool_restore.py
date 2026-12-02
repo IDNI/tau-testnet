@@ -31,6 +31,7 @@ from py_ecc.bls import G2Basic
 from block import MAX_BLOCK_BYTES, Block, compute_tx_hash
 from commands import gettxstatus, sendtx
 from bls_keys import signed_block
+from state_hash_helpers import ChainStates
 from consensus.lanes import LANE_FAST, LANE_SLOW
 from consensus.tx_signing import signing_message_bytes
 from bls_keys import ZERO_PUBKEY
@@ -123,6 +124,8 @@ class ReorgRestoreTestCase(unittest.TestCase):
             p.start()
         self.genesis_hash = db.get_genesis_hash()
         self.container = types.SimpleNamespace(db=db)
+        self.states = ChainStates(self.genesis_hash)
+        self.set_genesis_values()
 
         self.prefix = self.block(1, self.genesis_hash, [
             transfer(SK_FUNDER, ALICE, FUNDING, 0),
@@ -141,9 +144,11 @@ class ReorgRestoreTestCase(unittest.TestCase):
         if os.path.exists(self.db_path):
             os.remove(self.db_path)
 
-    @staticmethod
-    def block(number, prev, txs, proposer):
-        return signed_block(proposer, block_number=number, previous_hash=prev,
+    def set_genesis_values(self):
+        """Change the genesis values here: the first block gets its state hash from them."""
+
+    def block(self, number, prev, txs, proposer):
+        return signed_block(proposer, states=self.states, block_number=number, previous_hash=prev,
                             transactions=txs, timestamp=BASE_TS + number)
 
     def ingest(self, blocks):

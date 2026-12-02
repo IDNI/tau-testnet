@@ -392,7 +392,11 @@ def _transfer_block():
 
 
 def _stored_transfer_block():
-    """A transfer block whose stored row parses: the rebuild skips a state hash of 64 zeros."""
+    """A transfer block whose stored row parses.
+
+    The live state here is not the genesis seed, so the rebuild of this row stops at
+    the state hash or earlier. The tests check only what happens before that point.
+    """
     import copy
     import block as block_mod
     import db
