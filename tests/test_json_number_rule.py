@@ -124,6 +124,96 @@ def test_number_error_names_each_bad_number(name, value, literal):
     assert reason and "$.x[0].y" in reason
 
 
+@pytest.mark.parametrize("value,text", [
+    (INT_MAX + 1, f"number at $.a.b[1].c is an integer outside {INT_MIN}..{INT_MAX}"),
+    (1.5, "number at $.a.b[1].c is not an integer: 1.5"),
+], ids=["integer", "fraction"])
+def test_number_error_keeps_the_text_of_a_short_path(value, text):
+    from consensus.json_numbers import number_error
+
+    assert number_error({"a": {"b": [0, {"c": value}]}, "x": True, "y": None, "z": "x"}) == text
+
+
+def test_number_error_names_the_last_bad_number():
+    from consensus.json_numbers import number_error
+
+    assert "$.b[1] " in number_error({"a": 1.5, "b": [2.5, 3.5], "c": {"d": 1}})
+
+
+LONG_KEY = "k" * 2**20
+
+
+@pytest.mark.parametrize("value", [INT_MAX + 1, 1.5], ids=["integer", "fraction"])
+@pytest.mark.parametrize("edit", [
+    lambda p, v: p.__setitem__(LONG_KEY, v),
+    lambda p, v: p["header"].__setitem__(LONG_KEY, v),
+    lambda p, v: p["transactions"].append({"operations": {LONG_KEY: [v]}}),
+], ids=["block", "header", "transaction"])
+def test_reason_for_a_long_key_with_a_bad_number_is_short(edit, value):
+    payload = _block([_tx()]).to_dict()
+    edit(payload, value)
+    with pytest.raises(ValueError, match="number at") as error:
+        Block.from_dict(payload)
+    assert len(str(error.value)) < 400
+
+
+def test_admission_reason_for_a_long_key_is_short():
+    from commands import sendtx
+
+    verdict = sendtx._check_tx_envelope({LONG_KEY: 1.5})
+    assert verdict["code"] == "INVALID_PARAMS"
+    assert len(verdict["message"]) < 400
+
+
+def test_number_error_path_stops_at_a_fixed_length():
+    from consensus.json_numbers import MAX_KEY_CHARS, MAX_PATH_CHARS, number_error
+
+    value = 1.5
+    for _ in range(5000):
+        value = {"k" * MAX_KEY_CHARS: value}
+    path = number_error(value).split()[2]
+    assert path.endswith("...")
+    assert len(path) == MAX_PATH_CHARS + 3
+
+
+def test_deep_levels_share_one_cut_path():
+    from consensus.json_numbers import MAX_PATH_CHARS, _child_path
+
+    cut = _child_path("$", "." + "k" * MAX_PATH_CHARS)
+    assert _child_path(cut, ".x") is cut
+
+
+def test_number_error_cuts_only_a_key_over_the_limit():
+    from consensus.json_numbers import MAX_KEY_CHARS, number_error
+
+    key = "k" * MAX_KEY_CHARS
+    assert f"$.{key} is" in number_error({key: 1.5})
+    assert f"$.{key}... is" in number_error({key + "k": 1.5})
+
+
+@pytest.mark.parametrize("children", [
+    lambda: {str(i): [i] for i in range(1000)},
+    lambda: [[i] for i in range(1000)],
+    lambda: {"a": [0] * 1000},
+], ids=["object", "array", "flat"])
+def test_number_error_memory_under_a_long_key_is_bounded(children):
+    import tracemalloc
+
+    from consensus.json_numbers import number_error
+
+    wide = children()
+    # The walk starts at the last child, so it visits each other child first.
+    value = {LONG_KEY: {"bad": 1.5, "wide": wide}}
+    tracemalloc.start()
+    try:
+        reason = number_error(value)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert reason.endswith(".bad is not an integer: 1.5")
+    assert peak < 2**18
+
+
 @pytest.mark.parametrize("value", [INT_MIN, INT_MAX, 0, -1, True, False, None, "1.5"])
 def test_number_error_accepts_valid_values(value):
     from consensus.json_numbers import number_error
