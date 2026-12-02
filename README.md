@@ -726,6 +726,8 @@ governance activation boundary. Tune the waits with `TAU_BLOCK_PRODUCTION_LOCK_T
 what the account can spend. For an account with no record on the chain yet, it
 includes the faucet grant of the genesis, and `faucet_pending` is `true`. The
 first transaction that touches the account writes the grant into the chain.
+While the node rebuilds its state, `getbalance`, `getaccountstate` and
+`getsequence` give the values of the last committed head.
 For a wallet view that accounts for queued sends, use the additive commands
 (both read-only):
 

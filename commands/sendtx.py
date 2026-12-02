@@ -125,7 +125,7 @@ def _admission_i2(address: str) -> str:
     several blocks later), exactly like the advisory i5 timestamp.
     """
     try:
-        value = int(chain_state.get_balance(address))
+        value = int(chain_state.get_committed_spendable_balance(address))
     except (TypeError, ValueError):
         value = 0
     return str(max(0, min(value, tau_defs.MAX_TRANSFER_VALUE)))
@@ -282,7 +282,7 @@ def _process_transfers_operation(transfers, sender_pubkey):
     for i, transfer_entry in enumerate(transfers):
         logger.debug("Processing transfer #%s: %s", i + 1, transfer_entry)
         if sender_pubkey not in remaining_balances:
-            remaining_balances[sender_pubkey] = chain_state.get_balance(sender_pubkey)
+            remaining_balances[sender_pubkey] = chain_state.get_committed_spendable_balance(sender_pubkey)
         available_balance = remaining_balances[sender_pubkey]
         logger.debug("Available balance for %s: %s", sender_pubkey, available_balance)
         try:
@@ -1018,7 +1018,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # Refused before the one estimate slot is taken, so unfunded keys cannot hold it.
         # The floor assumes a fee of at least 1. On a network with no fee rule, give --fee 0.
         floor = sum(amt for _, _, amt in all_validated_transfers) + 1
-        sender_balance = chain_state.get_balance(sender_pubkey)
+        sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
         if sender_balance < floor:
             return _qt_err(
                 "INSUFFICIENT_FUNDS",
@@ -1460,7 +1460,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     fee_limit=fee_limit_int,
                 )
             sum_amounts = sum(amt for _, _, amt in all_validated_transfers)
-            sender_balance = chain_state.get_balance(sender_pubkey)
+            sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
             if sender_balance < sum_amounts + estimated_fee_total:
                 return _qt_err(
                     "INSUFFICIENT_FUNDS",
