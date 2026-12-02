@@ -527,4 +527,4 @@ def test_the_gossip_handler_exists_and_is_bound_to_the_topic():
     assert hasattr(NetworkService, "_on_approval_gossip")
     src = inspect.getsource(NetworkService)
     # Joined at startup, or the node publishes to a topic nobody listens on.
-    assert "join_topic(TAU_GOSSIP_TOPIC_APPROVALS, self._on_approval_gossip)" in src
+    assert "join_topic(TAU_GOSSIP_TOPIC_APPROVALS, self._on_approval_gossip, validator=decode_tx_payload)" in src

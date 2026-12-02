@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1.7
 
-FROM python:3.14-trixie AS tau-builder
+# Digest-pinned so an upstream tag move cannot silently invalidate the CI layer cache.
+FROM python:3.14-trixie@sha256:40bc16b613d4d54b03d301542b3123b855b167a66436bfdc91004e46d3a64043 AS tau-builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TAU_LANG_REPO=https://github.com/IDNI/tau-lang.git
-ARG TAU_LANG_REF=c3ea334cd1e6612930ea9f404933211858f0009f
+ARG TAU_LANG_REF=6ea436e8d3113a7d90635b9d06113e5bc506176c
 ARG TAU_BUILD_JOBS=4
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -49,7 +50,7 @@ RUN set -eux; \
       -DTAU_BUILD_TESTS=OFF
 
 
-FROM python:3.14-slim-trixie AS runtime
+FROM python:3.14-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
 

@@ -688,3 +688,80 @@ async def test_denylist_is_bounded_and_evicts_oldest(service):
     assert len(service._genesis_rejected_peers) == cap
     assert "p0" not in service._genesis_rejected_peers
     assert f"p{cap + 4}" in service._genesis_rejected_peers
+
+
+# --------------------------------------------------------------------------
+# Malformed sync replies
+# --------------------------------------------------------------------------
+
+
+def _reply_stream(body: bytes) -> ChunkedStream:
+    stream = ChunkedStream(body, eof="raise")
+    stream.write = AsyncMock()
+    stream.close = AsyncMock()
+    return stream
+
+
+@pytest.mark.parametrize("body", [b'{"headers": 5}', b'{"headers": true}'])
+async def test_sync_with_non_list_headers_reply_returns_zero(service, monkeypatch, body):
+    _wire(service, FakeChain(10), monkeypatch)
+    service.host.new_stream = AsyncMock(return_value=_reply_stream(body))
+    assert await service._sync_and_ingest_from_peer("peerA", ["genesis_local"]) == 0
+    assert not service._syncing_peers
+
+
+async def test_sync_with_top_level_non_object_reply_returns_zero(service, monkeypatch):
+    _wire(service, FakeChain(10), monkeypatch)
+    service.host.new_stream = AsyncMock(return_value=_reply_stream(b"true"))
+    assert await service._sync_and_ingest_from_peer("peerA", ["genesis_local"]) == 0
+
+
+async def test_peer_recovers_after_a_malformed_headers_reply(service, monkeypatch):
+    chain = FakeChain(10)
+    _wire(service, chain, monkeypatch)
+    opened = []
+
+    async def new_stream(peer_id, protocols):
+        opened.append(peer_id)
+        if len(opened) == 1:
+            return _reply_stream(b'{"headers": 5}')
+        return await chain.new_stream(peer_id, protocols)
+
+    service.host.new_stream = new_stream
+    assert await service._sync_and_ingest_from_peer("peerA", ["genesis_local"]) == 0
+    assert await service._sync_and_ingest_from_peer("peerA", ["genesis_local"]) == 10
+    assert not service._syncing_peers
+
+
+async def test_failed_handshake_sync_does_not_end_the_nursery(service, monkeypatch, caplog):
+    import logging
+
+    import db
+
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(db, "get_canonical_head", lambda: None)
+    monkeypatch.setattr(db, "upsert_peer_basic", lambda **kwargs: None)
+    monkeypatch.setattr(db, "get_block_by_hash", lambda h: None)
+    _wire_outbound(
+        service,
+        {
+            "network_id": "test-net",
+            "genesis_hash": "genesis_local",
+            "head_hash": "h5",
+            "head_number": 5,
+        },
+    )
+    service._build_block_locator = lambda: ["genesis_local"]
+
+    async def failing_sync(*args, **kwargs):
+        await trio.sleep(0)
+        raise RuntimeError("sync failed")
+
+    service._sync_and_ingest_from_peer = failing_sync
+    async with trio.open_nursery() as nursery:
+        service._nursery = nursery
+        await service._handshake_once("peerA")
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "RuntimeError" in logging.Formatter().format(warnings[0])
