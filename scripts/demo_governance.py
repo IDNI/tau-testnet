@@ -16,6 +16,8 @@ if project_root not in sys.path:
 from py_ecc.bls import G2Basic
 from commands.sendtx import _get_signing_message_bytes
 from consensus.serialization import compute_update_id
+from tau_testnet_cli import rpc as rpc_mod
+from tau_testnet_cli import tx as tx_mod
 
 
 ACTIVATION_BUFFER_BLOCKS = 2
@@ -89,21 +91,14 @@ def _validate_update_id_hex(update_id: str) -> str:
         raise ValueError("update_id must be exactly 64 lowercase hex characters with no 0x prefix")
     return update_id
 
-def get_seq(pk, host, port):
-    return get_seq_and_tip(pk, host, port)[0]
-
-
 def get_seq_and_tip(pk, host, port):
     """Sequence and tip height in one call: a transaction needs both."""
-    seq_resp = rpc_command(f"getsequence {pk}\r\n", host, port).strip()
-    env = _parse_envelope(seq_resp)
-    if isinstance(env, dict) and env.get("status") == "ok":
-        data = env.get("data") or {}
-        seq = data.get("sequence_number")
-        tip = data.get("tip_height")
-        if isinstance(seq, int):
-            return seq, (tip if isinstance(tip, int) else 0)
-    return 0, 0
+    seq, tip = tx_mod.get_sequence_and_tip(pk, host=host, port=port)
+    if not tip:
+        # A node without `tip_height` answers 0.
+        # A deadline counted from 0 can be already past.
+        tip = tx_mod.get_tip_height(host=host, port=port)
+    return seq, tip
 
 
 # Blocks a governance transaction stays includable for.
@@ -298,7 +293,7 @@ def run_e2e_scenario(host, port, privkey):
     print(f"  - activated at/after height {governance_after_activation['head_number']}")
     print(f"  - active rules now include the submitted consensus revision")
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     
@@ -335,23 +330,32 @@ if __name__ == "__main__":
     e2e.add_argument("--host", default="127.0.0.1")
     e2e.add_argument("--port", type=int, default=65432)
 
-    args = parser.parse_args()
-    
-    if args.cmd == "update":
-        patch_dict = json.loads(args.patch_json) if args.patch_json else None
-        submit_rule_update(args.host, args.port, args.privkey, args.activation, [args.rule], patch_dict)
-    elif args.cmd == "vote":
-        submit_vote(args.host, args.port, args.privkey, args.update_id)
-    elif args.cmd == "mine":
-        # allow-empty: `mine` is used to advance height, mempool or not.
-        resp = rpc_command("createblock allow-empty\r\n", args.host, args.port)
-        print(f"[BLOCK] {resp.strip()}")
-        assert_success(resp, "Mine Block")
-    elif args.cmd == "state":
-        governance = get_governance_state(args.host, args.port)
-        print(json.dumps(governance, indent=2, sort_keys=True))
-        if args.include_taustate:
-            print("\nTAUSTATE:")
-            print(get_tau_state(args.host, args.port).strip())
-    elif args.cmd == "e2e":
-        run_e2e_scenario(args.host, args.port, args.privkey)
+    args = parser.parse_args(argv)
+
+    try:
+        if args.cmd == "update":
+            patch_dict = json.loads(args.patch_json) if args.patch_json else None
+            submit_rule_update(args.host, args.port, args.privkey, args.activation, [args.rule], patch_dict)
+        elif args.cmd == "vote":
+            submit_vote(args.host, args.port, args.privkey, args.update_id)
+        elif args.cmd == "mine":
+            # allow-empty: `mine` is used to advance height, mempool or not.
+            resp = rpc_command("createblock allow-empty\r\n", args.host, args.port)
+            print(f"[BLOCK] {resp.strip()}")
+            assert_success(resp, "Mine Block")
+        elif args.cmd == "state":
+            governance = get_governance_state(args.host, args.port)
+            print(json.dumps(governance, indent=2, sort_keys=True))
+            if args.include_taustate:
+                print("\nTAUSTATE:")
+                print(get_tau_state(args.host, args.port).strip())
+        elif args.cmd == "e2e":
+            run_e2e_scenario(args.host, args.port, args.privkey)
+    except (RuntimeError, rpc_mod.RpcError) as exc:
+        print(f"[FATAL] {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
