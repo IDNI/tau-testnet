@@ -6,6 +6,7 @@ import builtins
 import io
 import sys
 import os
+import socket
 
 sys.path.append(os.getcwd())
 import tau_defs
@@ -124,20 +125,54 @@ class TestWalletConsole(unittest.TestCase):
         data = json.loads(sendtx[sendtx.find("'{") + 1:sendtx.rfind("}'") + 1])
         self.assertEqual(data["expire_at_height"], 7 + 1 + 1)
 
-    @patch('wallet.rpc_command')
-    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
-    def test_expire_in_zero_is_refused_not_defaulted(self, _sign, mock_rpc):
-        sent = self._send_with_expire_in(mock_rpc, 0)
-        self.assertFalse(any("sendtx" in c for c in sent))
-
-    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
-    def test_failed_getsequence_stops_the_send(self, mock_sign):
+    def _assert_send_stops(self, mock_sign, answer, expected_text):
+        """The send signs nothing, sends nothing, writes one stderr line and
+        exits with a code that is not 0."""
         self.mock_args.to = None
         self.mock_args.amount = None
         self.mock_args.rule = None
         self.mock_args.transfer = None
         self.mock_args.operation = ["100:x"]
         self.mock_args.operations_json = None
+        mock_sign.reset_mock()
+        calls = []
+
+        def rpc(cmd, host, port):
+            calls.append(cmd)
+            return answer if cmd.startswith("getsequence") else "[]"
+
+        err = io.StringIO()
+        with patch('wallet.rpc_command', side_effect=rpc), \
+             patch('sys.stdout', new=io.StringIO()), \
+             patch('sys.stderr', new=err), \
+             self.assertRaises(SystemExit) as cm:
+            wallet.cmd_send(self.mock_args)
+        self.assertNotEqual(cm.exception.code, 0)
+        self.assertEqual([c.split()[0] for c in calls], ["getsequence"])
+        mock_sign.assert_not_called()
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(expected_text, lines[0])
+
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_expire_in_zero_stops_the_send(self, mock_sign):
+        self.mock_args.expire_in_blocks = 0
+        self._assert_send_stops(
+            mock_sign,
+            '{"status":"ok","command":"getsequence","data":'
+            '{"address":"x","sequence_number":5,"tip_height":7}}',
+            "--expire-in-blocks must be at least 1, got 0")
+
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_missing_tip_height_stops_the_send(self, mock_sign):
+        self._assert_send_stops(
+            mock_sign,
+            '{"status":"ok","command":"getsequence","data":'
+            '{"address":"x","sequence_number":5}}',
+            "node did not report tip_height")
+
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_failed_getsequence_stops_the_send(self, mock_sign):
         answers = {
             "error": ('{"status":"error","command":"getsequence","error":'
                       '{"code":"INTERNAL","message":"no state"}}'),
@@ -146,25 +181,97 @@ class TestWalletConsole(unittest.TestCase):
         }
         for name, answer in answers.items():
             with self.subTest(name):
-                mock_sign.reset_mock()
-                calls = []
+                self._assert_send_stops(mock_sign, answer, answer)
 
-                def rpc(cmd, host, port):
-                    calls.append(cmd)
-                    return answer if cmd.startswith("getsequence") else "[]"
+    SEQ_ANSWER = ('{"status":"ok","command":"getsequence","data":'
+                  '{"address":"x","sequence_number":5,"tip_height":7}}')
 
-                err = io.StringIO()
-                with patch('wallet.rpc_command', side_effect=rpc), \
-                     patch('sys.stdout', new=io.StringIO()), \
-                     patch('sys.stderr', new=err), \
-                     self.assertRaises(SystemExit) as cm:
-                    wallet.cmd_send(self.mock_args)
-                self.assertNotEqual(cm.exception.code, 0)
-                self.assertEqual([c.split()[0] for c in calls], ["getsequence"])
-                mock_sign.assert_not_called()
-                lines = err.getvalue().splitlines()
-                self.assertEqual(len(lines), 1)
-                self.assertIn(answer, lines[0])
+    def _run_send(self, *extra, sendtx_answer=None, port="65432"):
+        """Run `wallet.py send` through main(). Without a sendtx_answer the
+        real RPC client runs. Gives (exit code, stdout, stderr lines, RPC calls)."""
+        argv = ["wallet.py", "send", "--privkey", self.priv_hex,
+                "--port", port, "--operation", "100:x", *extra]
+        calls = []
+
+        def rpc(cmd, host, port):
+            calls.append(cmd.split()[0])
+            return self.SEQ_ANSWER if cmd.startswith("getsequence") else sendtx_answer
+
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with patch('sys.argv', argv), \
+             patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96), \
+             patch('sys.stdout', new=out), patch('sys.stderr', new=err):
+            try:
+                if sendtx_answer is None:
+                    wallet.main()
+                else:
+                    with patch('wallet.rpc_command', side_effect=rpc):
+                        wallet.main()
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue().splitlines(), calls
+
+    def test_refused_sendtx_exits_with_one_error_line(self):
+        answer = ('{"status":"error","command":"sendtx","error":'
+                  '{"code":"TX_REJECTED","message":"Transaction rejected by Tau."}}')
+        code, out, err, calls = self._run_send(sendtx_answer=answer)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, ["getsequence", "sendtx"])
+        self.assertIn(answer, out)
+        self.assertEqual(err, ["Error: node refused the transaction."])
+
+    def test_accepted_sendtx_exits_with_zero(self):
+        answer = '{"status":"ok","command":"sendtx","data":{"tx_hash":"txid"}}'
+        code, out, err, calls = self._run_send(sendtx_answer=answer)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["getsequence", "sendtx"])
+        self.assertEqual(out.splitlines()[-1], answer)
+        self.assertEqual(err, [])
+
+    def test_bad_amount_exits_with_one_error_line(self):
+        code, _, err, calls = self._run_send(
+            "--to", "ab" * 48, "--amount", str(wallet.MAX_TAU_TRANSFER_AMOUNT + 1),
+            sendtx_answer="unused")
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(err), 1)
+        self.assertTrue(err[0].startswith("Error: Amount must be between 0 and"))
+
+    def test_bad_key_exits_with_one_error_line(self):
+        self.priv_hex = "zz"
+        code, _, err, calls = self._run_send(sendtx_answer="unused")
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(err), 1)
+        self.assertTrue(err[0].startswith("Error: "))
+
+    def test_refused_connection_exits_with_one_error_line(self):
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        code, _, err, _ = self._run_send("--host", "127.0.0.1", port=str(port))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err), 1)
+        self.assertTrue(err[0].startswith("Error: "))
+
+    def test_other_commands_keep_their_errors(self):
+        """Only send maps a ValueError to one stderr line. A bad public key
+        gives one stderr line for each command."""
+        err = io.StringIO()
+        with patch('sys.argv', ["wallet.py", "balance", "--privkey", "zz"]), \
+             patch('wallet.rpc_command') as mock_rpc, \
+             self.assertRaises(ValueError):
+            wallet.main()
+        mock_rpc.assert_not_called()
+        with patch('sys.argv', ["wallet.py", "balance", "--address", "nope"]), \
+             patch('wallet.rpc_command') as mock_rpc, \
+             patch('sys.stderr', new=err), \
+             self.assertRaises(SystemExit) as cm:
+            wallet.main()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        mock_rpc.assert_not_called()
 
 
 if __name__ == '__main__':
