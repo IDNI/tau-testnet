@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import time
-import socket
 import argparse
 import hashlib
 import sys
@@ -42,23 +41,8 @@ def _pk_from_sk(sk_bytes: bytes) -> str:
     return G2Basic.SkToPk(int.from_bytes(sk_bytes, 'big')).hex()
 
 def rpc_command(cmd_str, host, port):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.connect((host, port))
-        # The server frames commands by newline; terminate so it dispatches.
-        if not cmd_str.endswith("\n"):
-            cmd_str += "\r\n"
-        sock.sendall(cmd_str.encode('utf-8'))
-
-        chunks = []
-        while True:
-            data = sock.recv(65536)
-            if not data:
-                break
-            chunks.append(data)
-            # Simple heuristic for json/newline completion just in case
-            if b"\n" in data:
-                break
-    return b"".join(chunks).decode('utf-8')
+    # A transport failure raises rpc_mod.RpcError, so main stops with one line.
+    return rpc_mod.send_command(cmd_str, host, port)
 
 def _parse_envelope(resp_text: str):
     body = resp_text.strip()
