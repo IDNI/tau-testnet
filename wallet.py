@@ -193,16 +193,18 @@ def cmd_send(args):
     except (AttributeError, TypeError):
         tip_height = None
     if tip_height is None:
-        print("Error: node did not report tip_height; cannot set expire_at_height.")
-        return
+        print("Error: node did not report tip_height; cannot set expire_at_height.",
+              file=sys.stderr)
+        sys.exit(1)
     # Counted from the next height: admission refuses expire_at_height <=
     # tip + 1, so --expire-in-blocks N is the number of blocks the transaction
     # can land in, and 1 still leaves it the next one.
     expire_in = getattr(args, "expire_in_blocks", None)
     expire_in = tau_defs.DEFAULT_TX_EXPIRY_BLOCKS if expire_in is None else int(expire_in)
     if expire_in < 1:
-        print(f"Error: --expire-in-blocks must be at least 1, got {expire_in}.")
-        return
+        print(f"Error: --expire-in-blocks must be at least 1, got {expire_in}.",
+              file=sys.stderr)
+        sys.exit(1)
     expire_at_height = tip_height + 1 + expire_in
     
     # Build operations dictionary
@@ -270,8 +272,11 @@ def cmd_send(args):
     payload["signature"] = sig.hex()
     blob = json.dumps(payload, separators=(",", ":"))
     cmd = f"sendtx '{blob}'\r\n"
-    resp = rpc_command(cmd, args.host, args.port)
-    print(resp.strip())
+    resp = rpc_command(cmd, args.host, args.port).strip()
+    print(resp)
+    if rpc.is_error_response(resp):
+        print("Error: node refused the transaction.", file=sys.stderr)
+        sys.exit(1)
 
 
 def main():
@@ -325,7 +330,9 @@ def main():
     args = parser.parse_args()
     try:
         args.func(args)
-    except PubkeyError as exc:
+    except (ValueError, rpc.RpcError) as exc:
+        if not isinstance(exc, PubkeyError) and args.func is not cmd_send:
+            raise
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
