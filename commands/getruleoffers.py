@@ -124,25 +124,28 @@ def execute(raw_command: str, container):
         clause for clause in clauses
         if (clause.get("acceptor_pubkey") or "").lower() == address
     ]
-    guard_index = tau_defs.RULE_CHANGE_GUARD_INDEX
     accepted = [
         {
             "target_stream": clause["target_stream"],
             "clause_body": clause["clause_body"],
         }
         for clause in own
-        if int(clause["target_stream"]) != guard_index
+        if not tau_defs.is_authority_index(int(clause["target_stream"]))
     ]
-    guard = next(
-        (c["clause_body"] for c in own if int(c["target_stream"]) == guard_index),
-        None,
+    authority_rules = sorted(
+        (
+            {"level": tau_defs.authority_level(int(c["target_stream"])),
+             "body": c["clause_body"]}
+            for c in own if tau_defs.is_authority_index(int(c["target_stream"]))
+        ),
+        key=lambda rule: rule["level"],
     )
 
     data = {
         "address": address,
         "pending_incoming": sum(1 for e in incoming if e["status"] == STATUS_OFFERED),
         "accepted_clauses": accepted,
-        "rule_change_guard": guard,
+        "authority_rules": authority_rules,
         "supported_target_streams": sorted(ALLOWED_TARGET_STREAMS),
         "mempool": _mempool_offers(address),
     }

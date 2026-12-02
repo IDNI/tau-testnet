@@ -502,7 +502,7 @@ class TestAdmissionFees(unittest.TestCase):
 
     def test_insufficient_funds_rejected(self):
         self.mock_multi.return_value = {9: "50"}
-        with patch("chain_state.get_balance", return_value=10):
+        with patch("chain_state.get_committed_spendable_balance", return_value=10):
             result, _ = self.queue(self.payload(fee_limit="100"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "INSUFFICIENT_FUNDS")

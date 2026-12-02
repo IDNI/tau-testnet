@@ -119,7 +119,7 @@ def sender_step(iface, pk, amount=AMOUNT):
 
 
 def emit(obj):
-    print(SENTINEL + json.dumps(obj))
+    print("\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     # The native engine segfaults on interpreter teardown (known pre-existing
     # flaky crash). The result above is already computed; hard-exit before any

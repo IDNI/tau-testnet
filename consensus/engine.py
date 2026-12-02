@@ -95,6 +95,7 @@ from block import tx_keys
 from consensus.tx_checks import apply_tx_error
 from consensus.tx_form import known_tx_type, tx_field
 from consensus import bls
+from consensus.clause_registry import clause_corpus_label
 from consensus.tx_signing import verify_tx_signature
 import tau_native
 import tau_advisory
@@ -322,7 +323,9 @@ def _release_rule_changes(lm, height, timestamp, timeout) -> List[Tuple[str, str
         processed += 1
         problem = _write_rule_change(lm, rid, entry, int(height), timeout)
         if problem:
-            approvals.resolve_rule_change(rid, STATUS_FAILED)
+            approvals.resolve_rule_change(
+                rid, STATUS_FAILED, f"could not be written at release: {problem}"
+            )
             logger.info("Rule-change request %s failed at release: %s", rid.hex(), problem)
             events.append((rid.hex(), "failed"))
             continue
@@ -340,8 +343,13 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
     approvals = lm.approval_requests
     sender = entry.sender_pubkey
     kind = entry.kind
-    policy_key = (sender, tau_defs.USER_POLICY_STREAM_INDEX)
-    guard_key = (sender, tau_defs.RULE_CHANGE_GUARD_INDEX)
+    try:
+        target, op = tau_defs.kind_target(kind)
+    except ValueError:
+        return f"unknown kind {kind}"
+    stream = (tau_defs.USER_POLICY_STREAM_INDEX if target == 0
+              else tau_defs.authority_index(target))
+    key = (sender, stream)
 
     def _screen_and_build(body, *, guard=False):
         rejection = _clause_domain_rejection(body, guard=guard)
@@ -353,15 +361,10 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         return None if builds else f"does not build: {build_error}"
 
     decision = None
-    if kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-        problem = _screen_and_build(entry.body)
-    elif kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
-        problem = _screen_and_build(entry.body, guard=True)
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-        problem = None if offers.clause_for(*policy_key) else "no policy to revoke"
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-        problem = None if offers.clause_for(*guard_key) else "no guard to revoke"
-    elif kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+    problem = sender_policy.rule_change_state_error(offers.clause_for, sender, kind)
+    if problem is None and op == "set":
+        problem = _screen_and_build(entry.body, guard=target > 0)
+    elif problem is None and op == "accept":
         offer_id = bytes.fromhex(entry.offer_id)
         offer = offers.offered.get(offer_id)
         text = entry.body
@@ -382,28 +385,24 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
                     problem = _screen_and_build(clause_body_v1(text))
                 except RuleOfferShapeError as exc:
                     problem = str(exc)
-    else:
-        problem = f"unknown kind {kind}"
     if problem:
         return problem
 
-    if kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
-        offers.accepted_clauses[policy_key] = entry.body
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-        offers.accepted_clauses.pop(policy_key, None)
-    elif kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
-        offers.accepted_clauses[guard_key] = entry.body
-    elif kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-        offers.accepted_clauses.pop(guard_key, None)
+    if op == "set":
+        offers.accepted_clauses[key] = entry.body
+    elif op == "revoke":
+        offers.accepted_clauses.pop(key, None)
     else:
         try:
             offers.submit_decision(decision)
         except RuleOfferShapeError as exc:
             return str(exc)
 
-    if kind in (tau_defs.RULE_CHANGE_KIND_SET_GUARD, tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD):
+    if tau_defs.is_authority_kind(kind):
         approvals.resolve_open_rule_changes_for_sender(
-            sender, STATUS_FAILED, except_id=rid
+            sender, STATUS_FAILED, except_id=rid,
+            reason=(f"another authority change for this account was written "
+                    f"at height {int(height)} (request {rid.hex()})"),
         )
     else:
         approvals.resolve_all_for_sender(sender, STATUS_FAILED)
@@ -1015,7 +1014,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 ("builtin_rule_%d" % n, text) for n, text in enumerate(builtin)
             )
             texts.extend(
-                ("clause_%s_o%d" % (acceptor[:10], stream), body)
+                (clause_corpus_label(acceptor, stream), body)
                 for (acceptor, stream), body in
                 sorted(getattr(lm.rule_offers, "accepted_clauses", {}).items())
             )
@@ -2320,7 +2319,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             rejection = _clause_domain_rejection(request.body)
                             if rejection:
                                 problem = rejection
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
+                        elif tau_defs.is_authority_set_kind(request.kind):
                             rejection = _clause_domain_rejection(request.body, guard=True)
                             if rejection:
                                 problem = rejection
@@ -2330,16 +2329,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if rejection:
                                 problem = rejection
                     if request is not None and problem is None:
-                        precondition = None
-                        if request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-                            if not offers.clause_for(
-                                    request.sender_pubkey, tau_defs.USER_POLICY_STREAM_INDEX):
-                                precondition = "there is no registered o5 policy to revoke"
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-                            if not offers.clause_for(
-                                    request.sender_pubkey, tau_defs.RULE_CHANGE_GUARD_INDEX):
-                                precondition = "there is no registered rule-change guard to revoke"
-                        elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+                        precondition = sender_policy.rule_change_state_error(
+                            offers.clause_for, request.sender_pubkey, request.kind)
+                        if precondition is None and \
+                                request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
                             if offer_entry is None:
                                 precondition = "the offer is not open"
@@ -2486,6 +2479,21 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if not ok:
                                 tx_receipt["logs"].append(f"Transfer vote ignored ({reason})")
                                 accepted_in_block = False
+                            elif vote.request_id in approvals.rule_change_requests and (
+                                    sender_policy.rule_change_judge(
+                                        offers_book.clause_for,
+                                        approvals.get_rule_change(vote.request_id).sender_pubkey,
+                                        approvals.get_rule_change(vote.request_id).kind,
+                                    ).status == sender_policy.JUDGE_INVALID):
+                                approvals.resolve_rule_change(
+                                    vote.request_id, STATUS_FAILED,
+                                    "the account's authority chain changed; "
+                                    "no rule judges this request any more",
+                                )
+                                tx_receipt["logs"].append(
+                                    "Rule-change request failed, authority chain changed: "
+                                    + vote.request_id_hex
+                                )
                             elif vote.request_id in approvals.rule_change_requests:
                                 rc_entry = approvals.get_rule_change(vote.request_id)
                                 # Evaluated on the prospective slots and committed

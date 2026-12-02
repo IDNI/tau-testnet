@@ -2029,21 +2029,29 @@ always (( ((i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     "Guard: Revoking needs a co-signer (weaker)": `# ---------------------------------------------------------
 # REVOKING NEEDS A CO-SIGNER, SETTING A NEW POLICY DOES NOT
 # ---------------------------------------------------------
-# WEAKER THAN THE OTHER GUARDS. Revoking your policy (kind 2) or your
-# guard (kind 5) is blocked until co-signer X approves, but SETTING a
-# new policy (kind 1), accepting an offer (kind 3) and setting a guard
-# (kind 4) are allowed without anyone. A thief holding your key can
-# therefore replace your policy with a permissive one and then drain
-# the account. Use it only to stop accidental or lone revocations.
+# WEAKER THAN THE OTHER GUARDS. Only setting a policy (kind 1),
+# accepting an offer (kind 3) and replacing the R1 guard (kind 4) are
+# allowed without anyone; every other change is blocked until
+# co-signer X approves. A thief holding your key can therefore replace
+# your policy, or this guard itself, with a permissive one and then
+# drain the account. Installed at R2 or above it protects nothing:
+# replacing R1 needs no one, and R1 judges your policy. Use it only to
+# stop accidental or lone revocations.
 #
-# i1[t]  : kind of change: 1 set, 2 revoke, 3 accept, 4 set guard,
-#          5 revoke guard (bv[24])
+# What it judges depends on the level it is installed at. At R1 it
+# judges changes to your o5 policy, its own replacement or revocation,
+# and the creation of R2. At R2 and above it judges replacement of the
+# level below, its own replacement or revocation, and the creation of
+# the next level.
+#
+# i1[t]  : kind of change: 1 set o5, 2 revoke o5, 3 accept, 4/5 set/
+#          revoke R1, 6/7 R2, 8/9 R3, 10/11 R4 (bv[24])
 # i18[t] : approval slot, bv[384]; holds X's public key once X's
 #          signed approval vote is verified, otherwise 0
 # o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
 # ---------------------------------------------------------
 # Replace the key with X's 96-character public key hex.
-always ((( (i1[t]:bv[24] = { #x000002 }:bv[24]) || (i1[t]:bv[24] = { #x000005 }:bv[24]) )
+always (((!(i1[t]:bv[24] = { #x000001 }:bv[24]) && !(i1[t]:bv[24] = { #x000003 }:bv[24]) && !(i1[t]:bv[24] = { #x000004 }:bv[24]))
  && !(i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384])) ? (o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24])).`
 };
 
@@ -2078,8 +2086,31 @@ const RULE_CHANGE_KINDS = {
     2: 'Revoke policy',
     3: 'Accept offer',
     4: 'Set guard',
-    5: 'Revoke guard'
+    5: 'Revoke guard',
+    6: 'Set guard R2',
+    7: 'Revoke guard R2',
+    8: 'Set guard R3',
+    9: 'Revoke guard R3',
+    10: 'Set guard R4',
+    11: 'Revoke guard R4'
 };
+const MAX_AUTHORITY_LEVELS = 4;
+
+// Kinds 4..11: set R(L) = 2L+2, revoke R(L) = 2L+3.
+function authorityKindFor(op, level) {
+    return 2 + 2 * level + (op === 'revoke' ? 1 : 0);
+}
+
+function authorityKindTarget(kind) {
+    if (kind < 4) return null;
+    return { level: Math.floor((kind - 2) / 2), op: kind % 2 === 0 ? 'set' : 'revoke' };
+}
+
+// Time escape follows the level a change targets, never the judge.
+function ruleChangeEscapeEligible(kind) {
+    const target = authorityKindTarget(kind);
+    return target === null || target.level <= 1;
+}
 const RULE_CHANGE_DELAY_BLOCKS = 1000;
 const MAX_APPROVAL_WINDOW_BLOCKS = 10000;
 const DEFAULT_RULE_CHANGE_EXPIRE_IN = 2 * RULE_CHANGE_DELAY_BLOCKS;
@@ -2105,8 +2136,8 @@ function parseApproverLines(text) {
 // Every consensus-defaulted field is sent explicitly so the signed bytes are the ones the node rebuilds.
 function buildRuleChangeRequestBody(draft) {
     const kind = Number(draft.kind);
-    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 5.");
-    const hasBody = kind === 1 || kind === 3 || kind === 4;
+    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 11.");
+    const hasBody = [1, 3, 4, 6, 8, 10].includes(kind);
     const ruleText = draft.rule_text || '';
     const offerId = (draft.offer_id || '').trim().toLowerCase();
     if (hasBody && !ruleText.trim()) throw new Error("This kind needs a rule text.");
@@ -2150,7 +2181,7 @@ function liveTauLines(text) {
 }
 
 function policyTemplatesForKind(kind) {
-    if (kind === 4) return guardTemplates;
+    if (kind >= 4 && authorityKindTarget(kind).op === 'set') return guardTemplates;
     if (kind !== 1) return {};
     const out = {};
     for (const [name, text] of Object.entries(ruleTemplates)) {
@@ -2186,13 +2217,20 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
             : `Body: ${body.rule_text.length} characters\n`;
     }
     const slots = Object.entries(body.approvers);
+    const eligible = ruleChangeEscapeEligible(body.kind);
     text += slots.length
         ? `Approvers:\n${slots.map(([s, k]) => `  i${s}: ${k}`).join('\n')}\n`
-        : `Approvers: none (the request releases at the time escape)\n`;
+        : eligible
+            ? `Approvers: none (the request releases at the time escape)\n`
+            : `Approvers: none (only the judge's approvals can release this request)\n`;
     text += `Expires at height ${expireAtHeight} (${expireIn} blocks from the next block)\n`;
-    text += `Time escape: ${RULE_CHANGE_DELAY_BLOCKS} blocks after it is mined\n`;
-    if (expireIn <= RULE_CHANGE_DELAY_BLOCKS) {
-        text += `WARNING: this expires before the time escape, so it can only release through approvals.\n`;
+    if (eligible) {
+        text += `Time escape: ${RULE_CHANGE_DELAY_BLOCKS} blocks after it is mined\n`;
+        if (expireIn <= RULE_CHANGE_DELAY_BLOCKS) {
+            text += `WARNING: this expires before the time escape, so it can only release through approvals.\n`;
+        }
+    } else {
+        text += `No time escape: changes to R2 and above release only through the judge's approvals.\n`;
     }
     return text;
 }
@@ -2218,7 +2256,7 @@ async function onSendPolicyRequest() {
         if (!Number.isInteger(fee) || fee < 0) throw new Error("Fee limit must be a non-negative integer.");
 
         if (kind === 3) ruleText = await policyFetchOfferText(offerId.trim().toLowerCase());
-        const body = buildRuleChangeRequestBody({ kind, rule_text: kind === 2 || kind === 5 ? '' : ruleText, offer_id: offerId, approvers });
+        const body = buildRuleChangeRequestBody({ kind, rule_text: [1, 3, 4, 6, 8, 10].includes(kind) ? ruleText : '', offer_id: offerId, approvers });
         const expireAtHeight = tipHeight + 1 + expireIn;
 
         const ok = await customConfirm("Please review the transaction details:\n\n"
@@ -2279,9 +2317,21 @@ function renderPolicyRequests(data) {
         const meta = document.createElement('div');
         meta.className = 'small';
         const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
-        meta.textContent = `escape at ${row.escape_height}, expires at ${row.expire_at_height}`
+        const judge = row.judge_status === 'invalid'
+            ? ', invalid for the account\'s current rules'
+            : row.judge_status === 'none' ? ', no judge'
+            : row.judge_status === 'judge' ? `, judged by R${row.judge_level}` : '';
+        const escape = row.escape_height === null || row.escape_height === undefined
+            ? 'no time escape' : `escape at ${row.escape_height}`;
+        meta.textContent = `targets R${row.target_level}${judge}, ${escape}, expires at ${row.expire_at_height}`
             + (states ? `; ${states}` : '; no approvers');
         item.append(head, id, meta);
+        if (row.failure_reason) {
+            const why = document.createElement('div');
+            why.className = 'small';
+            why.textContent = `Why it failed: ${row.failure_reason}`;
+            item.appendChild(why);
+        }
         if (row.status === 'open') {
             const btn = document.createElement('button');
             btn.className = 'btn-sm danger-btn';
@@ -2303,7 +2353,10 @@ function refreshPolicyRequests() {
 
 function updatePolicyKindFields() {
     const kind = Number(document.getElementById('pc-kind').value);
-    document.getElementById('pc-body-group').style.display = (kind === 1 || kind === 4) ? '' : 'none';
+    document.getElementById('pc-body-group').style.display = [1, 4, 6, 8, 10].includes(kind) ? '' : 'none';
+    const target = authorityKindTarget(kind);
+    document.getElementById('pc-level-group').style.display = target ? '' : 'none';
+    if (target) document.getElementById('pc-level').value = String(target.level);
     document.getElementById('pc-offer-group').style.display = kind === 3 ? '' : 'none';
     const select = document.getElementById('pc-template');
     select.textContent = '';
@@ -2328,6 +2381,19 @@ function initPolicyPanel() {
         opt.textContent = `${label} (${k})`;
         kindSelect.appendChild(opt);
     }
+    const levelSelect = document.getElementById('pc-level');
+    for (let level = 1; level <= MAX_AUTHORITY_LEVELS; level++) {
+        const opt = document.createElement('option');
+        opt.value = String(level);
+        opt.textContent = `R${level}`;
+        levelSelect.appendChild(opt);
+    }
+    levelSelect.addEventListener('change', () => {
+        const target = authorityKindTarget(Number(kindSelect.value));
+        if (!target) return;
+        kindSelect.value = String(authorityKindFor(target.op, Number(levelSelect.value)));
+        updatePolicyKindFields();
+    });
     document.getElementById('pc-expire-in').value = String(DEFAULT_RULE_CHANGE_EXPIRE_IN);
     kindSelect.addEventListener('change', updatePolicyKindFields);
     document.getElementById('pc-template').addEventListener('change', (e) => {

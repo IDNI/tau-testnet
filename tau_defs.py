@@ -4,6 +4,8 @@ Constants for Tau Interaction using Bitvectors
 This module is simplified to reflect the new boolean validation model.
 """
 
+from typing import Optional
+
 # --- Generic Logical Values ----
 # These are the primary values returned by validation logic.
 TAU_VALUE_ZERO = "0"    # Represents logical false, failure, or zero.
@@ -127,6 +129,74 @@ RULE_CHANGE_KIND_REVOKE_POLICY = 2
 RULE_CHANGE_KIND_ACCEPT_OFFER = 3
 RULE_CHANGE_KIND_SET_GUARD = 4
 RULE_CHANGE_KIND_REVOKE_GUARD = 5
+
+# Authority chain: R(L) judges changes to R(L-1). R0 is the o5 policy, R1 the
+# guard above; deeper levels sit at consecutive indices below the guard index.
+MAX_AUTHORITY_LEVELS = 4
+
+# Kinds beyond the level-0 trio: set R(L) = 2L+2, revoke R(L) = 2L+3.
+_AUTHORITY_KIND_BASE = 2
+RULE_CHANGE_KIND_MAX = 2 * MAX_AUTHORITY_LEVELS + 3
+
+
+def authority_index(level: int) -> int:
+    """Registry stream index of R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
+    if isinstance(level, bool) or not isinstance(level, int) \
+            or not 1 <= level <= MAX_AUTHORITY_LEVELS:
+        raise ValueError(f"authority level must be 1..{MAX_AUTHORITY_LEVELS}")
+    return RULE_CHANGE_GUARD_INDEX - (level - 1)
+
+
+def authority_level(index: int) -> Optional[int]:
+    """The level whose rule lives at registry `index`, or None."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None
+    level = RULE_CHANGE_GUARD_INDEX - index + 1
+    return level if 1 <= level <= MAX_AUTHORITY_LEVELS else None
+
+
+def is_authority_index(index: int) -> bool:
+    return authority_level(index) is not None
+
+
+def is_authority_kind(kind: int) -> bool:
+    return (not isinstance(kind, bool) and isinstance(kind, int)
+            and RULE_CHANGE_KIND_SET_GUARD <= kind <= RULE_CHANGE_KIND_MAX)
+
+
+def is_authority_set_kind(kind: int) -> bool:
+    return is_authority_kind(kind) and kind_target(kind)[1] == "set"
+
+
+def kind_target(kind: int) -> tuple[int, str]:
+    """(target level, op) of a change kind; op is "set", "revoke" or "accept"."""
+    if isinstance(kind, bool) or not isinstance(kind, int) \
+            or not RULE_CHANGE_KIND_SET_POLICY <= kind <= RULE_CHANGE_KIND_MAX:
+        raise ValueError(f"invalid rule-change kind: {kind!r}")
+    if kind == RULE_CHANGE_KIND_SET_POLICY:
+        return 0, "set"
+    if kind == RULE_CHANGE_KIND_REVOKE_POLICY:
+        return 0, "revoke"
+    if kind == RULE_CHANGE_KIND_ACCEPT_OFFER:
+        return 0, "accept"
+    offset = kind - _AUTHORITY_KIND_BASE
+    return offset // 2, "set" if offset % 2 == 0 else "revoke"
+
+
+def authority_kind(op: str, level: int) -> int:
+    """Kind for `op` ("set" or "revoke") on R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
+    authority_index(level)
+    if op == "set":
+        return _AUTHORITY_KIND_BASE + 2 * level
+    if op == "revoke":
+        return _AUTHORITY_KIND_BASE + 2 * level + 1
+    raise ValueError(f"invalid authority op: {op!r}")
+
+
+def escape_eligible(kind: int) -> bool:
+    """Escape follows the target level, never the judge."""
+    return kind_target(kind)[0] <= 1
+
 
 # Blocks after which a parked rule-change request may release without approvals.
 RULE_CHANGE_DELAY_BLOCKS = 1000

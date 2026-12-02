@@ -132,7 +132,7 @@ BALANCES = {OUTSIDER: 200000, V1: 0, V2: 0, V3: 0}
 SENTINEL = "REPLAY_DETERMINISM_RESULT "
 
 def emit(obj):
-    print(SENTINEL + json.dumps(obj))
+    print("\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     os._exit(0)  # native teardown segfaults; result is already flushed.
 
