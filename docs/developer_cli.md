@@ -33,7 +33,7 @@ the GHCR release workflow are documented in [packaging.md](packaging.md).
 | Code | Meaning |
 |---|---|
 | `0` | Success — node returned `{"status":"ok",...}` JSON envelope. |
-| `1` | Application error — node returned `{"status":"error",...}` envelope, or `error …` plain-text from the handshake. |
+| `1` | Application error — node returned `{"status":"error",...}` envelope, or `error …` plain-text from the handshake. A command that sends a transaction also exits with `1` when the `sendtx` answer is empty or is not an `ok` or `error` envelope: the outcome of the transaction is unknown. |
 | `2` | argparse misuse |
 | `3` | Connection / timeout / response too large |
 | `4` | Local file, key, or config error |
