@@ -16,7 +16,7 @@ from .host import HostManager, NetworkListenError
 from .dht_manager import DHTManager
 from .discovery import DiscoveryManager
 from .gossip import GossipManager
-from .gossip_payloads import block_announce, decode_tx_payload, peer_advert
+from .gossip_payloads import block_announce, decode_tx_gossip, decode_tx_payload, peer_advert, tx_type_of
 from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 from .tasks import run_contained
 from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_TX_BYTES_BY_TYPE
@@ -588,9 +588,8 @@ class NetworkService:
 
     async def _send_mempool_snapshot(self, peer_id: Any) -> None:
         import db
-        import json
         from .protocols import (
-            TAU_GOSSIP_TOPIC_TRANSACTIONS, 
+            TAU_GOSSIP_TOPIC_TRANSACTIONS,
             TAU_GOSSIP_TOPIC_GOVERNANCE,
             TAU_MEMPOOL_SNAPSHOT_MAX_TOTAL,
             TAU_MEMPOOL_SNAPSHOT_MAX_UPDATES,
@@ -598,7 +597,6 @@ class NetworkService:
             TAU_MEMPOOL_SNAPSHOT_MAX_RULE_TXS,
             TAU_MEMPOOL_SNAPSHOT_MAX_APPROVAL_TXS,
             TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS,
-            TAU_GOSSIP_MAX_RAW_TX_BYTES
         )
         try:
             txs = db.get_mempool_txs()
@@ -615,18 +613,11 @@ class NetworkService:
                 if total_count >= TAU_MEMPOOL_SNAPSHOT_MAX_TOTAL:
                     break
                     
-                if tx.startswith("json:"):
-                    tx = tx[5:]
-                    
-                # 1. Size constraint
-                if len(tx.encode('utf-8')) > TAU_GOSSIP_MAX_RAW_TX_BYTES:
+                decoded = decode_tx_gossip(tx)
+                if decoded is None:
                     continue
-                
-                # 2. Extract tx_type bounds first
-                import re
-                m = re.search(r'"tx_type"\s*:\s*"([^"]+)"', tx)
-                tx_type = m.group(1) if m else "user_tx"
-                
+                tx, _, tx_type = decoded
+
                 # Legacy / Invalid drops
                 if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
                     continue
@@ -659,12 +650,6 @@ class NetworkService:
                         continue
                     retractable_txs_count += 1
                 topic = self.topic_for_tx_type(tx_type)
-                    
-                try:
-                    json.loads(tx)
-                except Exception:
-                    continue
-
                 total_count += 1
 
                 # A peer measures the payload string as it comes. The stored
@@ -919,20 +904,13 @@ class NetworkService:
         )
 
     async def _process_gossip_payload(self, envelope: Dict[str, Any], allowed_types: set, type_limits: dict) -> None:
-        decoded = decode_tx_payload(envelope.get("payload"))
+        decoded = decode_tx_gossip(envelope.get("payload"))
         if decoded is None:
-            logger.debug("Gossip payload rejected: undecodable, oversized or not an object")
+            logger.debug("Gossip payload rejected: undecodable, oversized, not an object or bad tx_type")
             return
-        payload_str, p_dict = decoded
+        payload_str, p_dict, tx_type = decoded
         payload_bytes = payload_str.encode("utf-8")
 
-        # Lightweight tx_type extraction
-        import re
-        tx_type = "user_tx"
-        m = re.search(r'"tx_type"\s*:\s*"([^"]+)"', payload_str)
-        if m:
-            tx_type = m.group(1)
-            
         # Network Edge: explicit drop of legacy/unknown objects globally 
         if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
             logger.debug("Gossip payload rejected: legacy or unknown tx_type '%s'", tx_type)
@@ -1654,8 +1632,7 @@ class NetworkService:
 
         topic = TAU_GOSSIP_TOPIC_TRANSACTIONS
         try:
-            p_dict = json.loads(payload)
-            topic = self.topic_for_tx_type(p_dict.get("tx_type"))
+            topic = self.topic_for_tx_type(tx_type_of(json.loads(payload)))
         except Exception:
             pass
 

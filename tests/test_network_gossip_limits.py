@@ -363,6 +363,54 @@ async def test_user_tx_at_its_cap_passes_and_one_byte_over_is_dropped(network_se
 
 
 @pytest.mark.trio
+async def test_user_tx_dict_payload_is_measured_in_canonical_form(network_service):
+    for size, queued in ((TAU_MAX_USER_TX_BYTES, True), (TAU_MAX_USER_TX_BYTES + 1, False)):
+        network_service._queue_tx.reset_mock()
+        await network_service._on_transaction_gossip({"payload": _user_tx_of_size(size)})
+        assert network_service._queue_tx.called is queued
+
+
+@pytest.mark.trio
+async def test_operation_key_tx_type_does_not_change_the_user_tx_type(network_service):
+    tx = _user_tx(tx_type="rule_offer")
+    assert sendtx._check_tx_envelope(tx) is None
+    blob = sendtx._canonicalize_transaction(tx)
+    assert blob.index('"tx_type":"rule_offer"') < blob.index('"tx_type":"user_tx"')
+
+    assert await _gossiped(network_service, tx)
+    network_service._queue_tx.reset_mock()
+    await network_service._on_rule_gossip({"payload": blob})
+    network_service._queue_tx.assert_not_called()
+
+    oversized = _user_tx_of_size(TAU_MAX_USER_TX_BYTES + 1)
+    oversized["operations"]["tx_type"] = "consensus_rule_update"
+    assert not await _gossiped(network_service, oversized)
+
+
+@pytest.mark.trio
+async def test_nested_tx_type_alone_means_user_tx(network_service):
+    payload = {"operations": {"1": [], "26": {"tx_type": "rule_offer"}}}
+    await network_service._on_transaction_gossip({"payload": json.dumps(payload)})
+    network_service._queue_tx.assert_called_once()
+
+
+@pytest.mark.trio
+async def test_mempool_snapshot_reads_the_top_level_tx_type(network_service, monkeypatch):
+    import db
+
+    blob = sendtx._canonicalize_transaction(_user_tx(tx_type="rule_offer"))
+    monkeypatch.setattr(db, "get_mempool_txs", lambda: ["json:" + blob])
+    published = []
+
+    async def publish(topic, payload, **kwargs):
+        published.append((topic, payload))
+
+    network_service.publish_gossip = publish
+    await network_service._send_mempool_snapshot("peer")
+    assert published == [(TAU_GOSSIP_TOPIC_TRANSACTIONS, blob)]
+
+
+@pytest.mark.trio
 @pytest.mark.parametrize("tx_type", sorted(set(TAU_MAX_TX_BYTES_BY_TYPE) - {"user_tx"}))
 async def test_largest_valid_ascii_transaction_of_each_type_fits_its_cap(network_service, tx_type):
     size, build = _largest()[tx_type]
