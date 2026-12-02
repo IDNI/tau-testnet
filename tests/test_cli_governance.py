@@ -41,7 +41,7 @@ def test_gov_list_calls_getgovernance():
     recorded = []
     rc, out, _ = _run_cli(
         ["gov", "list"],
-        send_responses=['{"head_number": 7}'],
+        send_responses=['{"status":"ok","command":"getgovernance","data":{"head_number":7}}'],
         recorded=recorded,
     )
     assert rc == 0
