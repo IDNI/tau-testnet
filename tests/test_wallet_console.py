@@ -8,6 +8,8 @@ import sys
 import os
 import socket
 
+import pytest
+
 sys.path.append(os.getcwd())
 import tau_defs
 import wallet
@@ -255,23 +257,134 @@ class TestWalletConsole(unittest.TestCase):
         self.assertEqual(len(err), 1)
         self.assertTrue(err[0].startswith("Error: "))
 
-    def test_other_commands_keep_their_errors(self):
-        """Only send maps a ValueError to one stderr line. A bad public key
-        gives one stderr line for each command."""
-        err = io.StringIO()
-        with patch('sys.argv', ["wallet.py", "balance", "--privkey", "zz"]), \
-             patch('wallet.rpc_command') as mock_rpc, \
+    def test_unreadable_sendtx_exits_with_one_error_line(self):
+        for answer in ("", "Transaction queued.", '["ok"]', '{"command":"sendtx"}'):
+            with self.subTest(answer=answer):
+                code, out, err, calls = self._run_send(sendtx_answer=answer)
+                self.assertEqual(code, 1)
+                self.assertEqual(calls, ["getsequence", "sendtx"])
+                self.assertEqual(out.splitlines()[-1], answer)
+                self.assertEqual(len(err), 1)
+                self.assertIn("the outcome of the transaction is unknown", err[0])
+
+    def test_key_zero_exits_with_one_error_line(self):
+        for key in ("0", "0x" + "00" * 32):
+            with self.subTest(key=key):
+                self.priv_hex = key
+                code, _, err, calls = self._run_send(sendtx_answer="unused")
+                self.assertEqual(code, 1)
+                self.assertEqual(calls, [])
+                self.assertEqual(len(err), 1)
+                self.assertIn("Private key must be between 1 and", err[0])
+
+    def test_parse_privkey_range_edges(self):
+        top = wallet.curve_order - 1
+        for text in (str(top), f"0x{top:064x}"):
+            with self.subTest(text=text):
+                self.assertEqual(wallet._parse_privkey(text), top.to_bytes(32, "big"))
+        for text in (str(wallet.curve_order), f"0x{wallet.curve_order:064x}"):
+            with self.subTest(text=text), \
+                 self.assertRaisesRegex(ValueError, "Private key must be between 1 and"):
+                wallet._parse_privkey(text)
+
+    def test_new_keeps_a_library_error(self):
+        with patch('sys.argv', ["wallet.py", "new"]), \
+             patch('wallet._normalize_sk_material', side_effect=ValueError("bad")), \
+             patch('sys.stdout', new=io.StringIO()), \
              self.assertRaises(ValueError):
             wallet.main()
-        mock_rpc.assert_not_called()
-        with patch('sys.argv', ["wallet.py", "balance", "--address", "nope"]), \
-             patch('wallet.rpc_command') as mock_rpc, \
-             patch('sys.stderr', new=err), \
-             self.assertRaises(SystemExit) as cm:
-            wallet.main()
-        self.assertEqual(cm.exception.code, 1)
-        self.assertEqual(len(err.getvalue().splitlines()), 1)
-        mock_rpc.assert_not_called()
+
+
+ADDRESS = "ab" * 48
+QUERIES = {
+    "balance": (["--address", ADDRESS], f"getbalance {ADDRESS}"),
+    "history": (["--address", ADDRESS], f"history {ADDRESS}"),
+    "createblock": ([], "createblock"),
+    "gettaustate": ([], "gettaustate"),
+}
+
+
+def _node_command(name):
+    return QUERIES[name][1].split()[0]
+
+
+def _run_query(name, answer=None, argv=None, port="65432"):
+    """Run one query command through main(). Without an answer the real RPC
+    client runs. Gives (exit code, stdout, stderr lines, RPC calls)."""
+    argv = QUERIES[name][0] if argv is None else argv
+    calls = []
+
+    def rpc(cmd, host, port):
+        calls.append(cmd)
+        return answer + "\r\n"
+
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    with patch('sys.argv', ["wallet.py", name, "--port", port, *argv]), \
+         patch('sys.stdout', new=out), patch('sys.stderr', new=err):
+        try:
+            if answer is None:
+                wallet.main()
+            else:
+                with patch('wallet.rpc_command', side_effect=rpc):
+                    wallet.main()
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue(), err.getvalue().splitlines(), calls
+
+
+@pytest.mark.parametrize("name", QUERIES)
+def test_query_good_answer_exits_with_zero(name):
+    answer = f'{{"status":"ok","command":"{_node_command(name)}","data":{{}}}}'
+    code, out, err, calls = _run_query(name, answer)
+    assert code == 0
+    assert calls == [QUERIES[name][1] + "\r\n"]
+    assert out == answer + "\n"
+    assert err == []
+
+
+@pytest.mark.parametrize("name", QUERIES)
+def test_query_error_answer_exits_with_one_error_line(name):
+    command = _node_command(name)
+    answer = (f'{{"status":"error","command":"{command}","error":'
+              '{"code":"INVALID_PARAMS","message":"bad"}}')
+    code, out, err, _ = _run_query(name, answer)
+    assert code == 1
+    assert out == answer + "\n"
+    assert err == [f"Error: node answered {command} with an error."]
+
+
+@pytest.mark.parametrize("name", QUERIES)
+@pytest.mark.parametrize("answer", ["", "ERROR: no state", '["ok"]', '{"command":"x"}'])
+def test_query_unreadable_answer_exits_with_one_error_line(name, answer):
+    code, out, err, _ = _run_query(name, answer)
+    assert code == 1
+    assert out == answer + "\n"
+    assert err == [f"Error: node gave no readable answer to {_node_command(name)}."]
+
+
+@pytest.mark.parametrize("name", ["balance", "history"])
+@pytest.mark.parametrize("argv", [["--privkey", "zz"], ["--privkey", "0"],
+                                  ["--address", "nope"]])
+def test_query_bad_key_exits_with_one_error_line(name, argv):
+    code, _, err, calls = _run_query(name, "unused", argv=argv)
+    assert code == 1
+    assert calls == []
+    assert len(err) == 1
+    assert err[0].startswith("Error: ")
+
+
+@pytest.mark.parametrize("name", QUERIES)
+def test_query_refused_connection_exits_with_one_error_line(name):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    code, out, err, _ = _run_query(
+        name, argv=QUERIES[name][0] + ["--host", "127.0.0.1"], port=str(port))
+    assert code == 1
+    assert out == ""
+    assert len(err) == 1
+    assert err[0].startswith("Error: failed to connect to 127.0.0.1:")
 
 
 if __name__ == '__main__':

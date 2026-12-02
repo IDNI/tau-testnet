@@ -198,6 +198,14 @@ run() {
   "$@"
 }
 
+# An empty mempool is no failure of the demo. Each other error stops it.
+create_block() {
+  local out rc=0
+  out=$(run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT") || rc=$?
+  printf '%s\n' "$out"
+  [[ $rc -eq 0 || $out == *'"code":"MEMPOOL_EMPTY"'* ]] || return "$rc"
+}
+
 check_server
 
 echo "\n=== Initial Balances ==="
@@ -329,7 +337,7 @@ if [[ -n "$BLOCKS" || -n "$TX_PER_BLOCK" ]]; then
         send_random_tx
       done
       echo "\n[BLOCK] Assembling a new block from current mempool"
-      run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+      create_block
       echo "\n=== Balances After Block $b ==="
       run "$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT"
       run "$PY" "$WALLET" balance --address "$BOB_ADDR" --host "$HOST" --port "$PORT"
@@ -343,7 +351,7 @@ else
   send_transfer_tx "$ALICE_SK" "$CHARLIE_ADDR" "50"
 
   echo "\n[BLOCK] Assembling a new block from current mempool"
-  run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+  create_block
 
   echo "\n=== Balances After Block 1 ==="
   run "$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT"
@@ -354,7 +362,7 @@ else
   send_transfer_tx "$BOB_SK" "$CHARLIE_ADDR" "30"
 
   echo "\n[BLOCK] Assembling a new block from current mempool"
-  run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+  create_block
 
   echo "\n=== Balances After Block 2 ==="
   run "$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT"
@@ -365,7 +373,7 @@ else
   send_transfer_tx "$CHARLIE_SK" "$ALICE_ADDR" "10"
 
   echo "\n[BLOCK] Assembling a new block from current mempool"
-  run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+  create_block
 fi
 
 

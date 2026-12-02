@@ -140,6 +140,22 @@ def is_error_response(response: str) -> bool:
     return isinstance(parsed, dict) and parsed.get("status") == "error"
 
 
+def answer_status(response: str) -> str | None:
+    """The status of a node answer: ``"ok"``, ``"error"`` or None.
+
+    None means that the answer has no readable status: an empty answer, a text
+    that is not a JSON object, or an envelope with another status.
+    """
+    try:
+        parsed = json.loads(response)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    status = parsed.get("status")
+    return status if status in ("ok", "error") else None
+
+
 TX_ACCEPTED = "accepted"
 TX_REFUSED = "refused"
 TX_UNKNOWN = "unknown"
@@ -148,17 +164,11 @@ TX_UNKNOWN = "unknown"
 def tx_outcome(response: str) -> str:
     """The outcome of a ``sendtx`` answer: TX_ACCEPTED, TX_REFUSED or TX_UNKNOWN.
 
-    Only an ``ok`` envelope accepts the transaction. An empty answer, a text
-    that is not a JSON object, or an envelope with another status leaves the
-    outcome unknown, and a sender must not report success for it.
+    Only an ``ok`` envelope accepts the transaction. An answer with no readable
+    status leaves the outcome unknown, and a sender must not report success
+    for it.
     """
-    try:
-        parsed = json.loads(response)
-    except (ValueError, TypeError):
-        return TX_UNKNOWN
-    if not isinstance(parsed, dict):
-        return TX_UNKNOWN
-    status = parsed.get("status")
+    status = answer_status(response)
     if status == "ok":
         return TX_ACCEPTED
     if status == "error":
