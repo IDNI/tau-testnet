@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 
 from commands import getactiverules
+import tau_defs
 
 
 ADDRESS = "a" * 96
@@ -31,7 +32,11 @@ def data(response):
 def test_returns_only_current_rules_for_address_and_tip():
     container = SimpleNamespace(db=Database([
         {"acceptor_pubkey": ADDRESS, "target_stream": 5, "clause_body": POLICY},
-        {"acceptor_pubkey": ADDRESS, "target_stream": 16, "clause_body": GUARD},
+        {
+            "acceptor_pubkey": ADDRESS,
+            "target_stream": tau_defs.authority_index(1),
+            "clause_body": GUARD,
+        },
         {"acceptor_pubkey": OTHER, "target_stream": 5, "clause_body": POLICY},
     ], {"block_number": 12, "block_hash": "f" * 64}))
 
@@ -39,7 +44,10 @@ def test_returns_only_current_rules_for_address_and_tip():
 
     assert result["address"] == ADDRESS
     assert result["head"] == {"number": 12, "hash": "f" * 64}
-    assert [rule["target_stream"] for rule in result["rules"]] == [5, 16]
+    assert [rule["target_stream"] for rule in result["rules"]] == [
+        5,
+        tau_defs.authority_index(1),
+    ]
     assert result["rules"][0]["scope"] == "outgoing_payments"
     assert result["rules"][1]["scope"] == "rule_changes"
     assert result["rules"][1]["authority_level"] == 1
