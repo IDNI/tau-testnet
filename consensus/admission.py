@@ -36,6 +36,7 @@ from consensus.rule_fragment import (
     clause_unit,
     parse_rule_unit,
 )
+from consensus.clause_registry import clause_corpus_label
 from consensus.approvals import (
     MAX_APPROVAL_WINDOW_BLOCKS,
     audit_stream_collisions,
@@ -625,7 +626,7 @@ def _tip_effective_spec_texts():
     try:
         for row in db.load_rule_clauses() or []:
             texts.append(
-                ("clause_%s_o%s" % (str(row["acceptor_pubkey"])[:10], row["target_stream"]),
+                (clause_corpus_label(str(row["acceptor_pubkey"]), row["target_stream"]),
                  row["clause_body"])
             )
     except Exception:  # noqa: BLE001
@@ -1470,14 +1471,14 @@ def _invalid_rule_change(why: str) -> AdmissionResult:
 
 def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Optional[str]:
     """Why the sender's current state cannot take this kind of change, if it cannot."""
+    from consensus import sender_policy
+
     sender = request.sender_pubkey
-    if request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-        if not tip_view.clause_for(sender, tau_defs.USER_POLICY_STREAM_INDEX):
-            return "there is no registered o5 policy to revoke"
-    elif request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-        if not tip_view.clause_for(sender, tau_defs.RULE_CHANGE_GUARD_INDEX):
-            return "there is no registered rule-change guard to revoke"
-    elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+    state_error = sender_policy.rule_change_state_error(
+        tip_view.clause_for, sender, request.kind)
+    if state_error:
+        return state_error
+    if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
         row = tip_view.get_offer(request.offer_id)
         if not isinstance(row, dict) or row.get("status") != STATUS_OFFERED:
             return "the offer is not open"
@@ -1527,7 +1528,7 @@ def validate_rule_change_request_payload(
 
     if request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
         domain_error = _screen_clause_domains(request.body)
-    elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
+    elif tau_defs.is_authority_set_kind(request.kind):
         domain_error = _screen_guard_domains(request.body)
     elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
         domain_error = _screen_clause_domains(clause_body_v1(request.rule_text))

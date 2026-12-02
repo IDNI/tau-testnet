@@ -26,7 +26,8 @@ def main() -> int:
         revisions = payload.get("revisions", []) or []
     except Exception as exc:  # malformed request from parent
         sys.stdout.write(
-            RESULT_SENTINEL
+            "\n"
+            + RESULT_SENTINEL
             + json.dumps({"ok": False, "error": f"worker bad input: {exc}"})
             + "\n"
         )
@@ -49,7 +50,10 @@ def main() -> int:
     except Exception as exc:
         result = {"ok": False, "error": f"worker compile crashed: {exc}"}
 
-    sys.stdout.write(RESULT_SENTINEL + json.dumps(result) + "\n")
+    # The engine writes to the same stdout through its own buffer, which can
+    # stop mid-line; the newline puts the result on a line of its own, where
+    # the parent looks for it.
+    sys.stdout.write("\n" + RESULT_SENTINEL + json.dumps(result) + "\n")
     sys.stdout.flush()
     return 0
 

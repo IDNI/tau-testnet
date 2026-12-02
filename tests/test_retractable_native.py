@@ -61,7 +61,7 @@ def note(msg):
 
 def emit(obj):
     obj["notes"] = notes
-    print(SENTINEL + json.dumps(obj))
+    print("\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     os._exit(0)
 

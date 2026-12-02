@@ -566,6 +566,9 @@ def _sign_with_fee(args: argparse.Namespace, payload: dict, sk_int) -> dict:
 
 
 def _no_fee_estimate(exc: RuntimeError) -> int:
+    if isinstance(exc, tx_mod.EstimateRefused):
+        print_error(f"the node refused this transaction: {exc}")
+        return EXIT_APP_ERROR
     print_error(
         f"the node gave no fee estimate ({exc}); give the fee limit with --fee"
     )
@@ -1900,6 +1903,8 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         f"{indent}  status: {row.get('status', '?')}"
         + (" (ready to release)" if row.get("ready") else ""),
     ]
+    if row.get("failure_reason"):
+        lines.append(f"{indent}  why it failed: {row['failure_reason']}")
     body = row.get("body") or ""
     if row.get("offer_id"):
         lines.append(f"{indent}  offer: {row['offer_id']}")
@@ -1909,10 +1914,24 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         lines.append(
             f"{indent}  body: {len(body)} chars, hash {row.get('body_hash', '?')}"
         )
+    if row.get("target_level") is not None:
+        judge = row.get("judge_level")
+        verdict = row.get("judge_status")
+        if verdict == "invalid":
+            tail = ", invalid for the account's current rules"
+        elif verdict == "none":
+            tail = ", no judge"
+        elif verdict == "judge" and judge is not None:
+            tail = f", judged by R{judge}"
+        else:
+            tail = ""
+        lines.append(f"{indent}  targets R{row['target_level']}{tail}")
+    escape = row.get("escape_height")
     lines.append(
         f"{indent}  created at height {row.get('created_height', '?')}, "
-        f"time escape at height {row.get('escape_height', '?')}, "
-        f"expires at height {row.get('expire_at_height', '?')}"
+        + (f"time escape at height {escape}, " if escape is not None
+           else "no time escape, ")
+        + f"expires at height {row.get('expire_at_height', '?')}"
     )
     approvers = row.get("approvers") or {}
     if approvers:
@@ -1926,7 +1945,11 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
             else:
                 lines.append(f"{indent}    i{slot}: {info}")
     else:
-        lines.append(f"{indent}  approvers: none (releases at the time escape)")
+        lines.append(
+            f"{indent}  approvers: none ("
+            + ("releases at the time escape)" if escape is not None
+               else "only the judge's approvals can release it)")
+        )
     return lines
 
 
@@ -1967,7 +1990,9 @@ def cmd_approval_slots(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    return _simple_query(args, f"getapprovalslots {address}")
+    kind = getattr(args, "kind", None)
+    suffix = f" --kind {int(kind)}" if kind is not None else ""
+    return _simple_query(args, f"getapprovalslots {address}{suffix}")
 
 
 def cmd_approval_preview(args: argparse.Namespace) -> int:
@@ -2069,7 +2094,7 @@ def _add_approval_subparsers(sub) -> None:
 
     # --- approve / decline ---
     p_ok = asub.add_parser("approve", parents=common,
-                           help="Approve a parked transfer")
+                           help="Approve a parked transfer or rule-change request")
     _key_group(p_ok)
     p_ok.add_argument("request_id", help="Request id (64 hex)")
     p_ok.add_argument("--code", help="TOTP code -- goes to the BOT, never on chain")
@@ -2079,7 +2104,7 @@ def _add_approval_subparsers(sub) -> None:
 
     p_no = asub.add_parser(
         "decline", parents=common,
-        help="Decline to sign (does NOT cancel the request)",
+        help="Decline to sign a transfer or rule-change request (does NOT cancel it)",
     )
     _key_group(p_no)
     p_no.add_argument("request_id", help="Request id (64 hex)")
@@ -2104,6 +2129,10 @@ def _add_approval_subparsers(sub) -> None:
         help="Which approver sits in which slot of a policy (advisory)",
     )
     p_slots.add_argument("address", nargs="?", help="Address (default: your key's)")
+    p_slots.add_argument(
+        "--kind", type=int,
+        help="Show the slots of the rule that judges this rule-change kind",
+    )
     _key_group(p_slots, required=False)
     p_slots.set_defaults(func=cmd_approval_slots)
 
@@ -2132,8 +2161,25 @@ def _add_approval_subparsers(sub) -> None:
 
 
 _KIND_BY_NAME = {"set": 1, "revoke": 2, "accept": 3}
-_KIND_GUARD_SET = 4
-_KIND_GUARD_REVOKE = 5
+
+
+def _guard_kind(op: str, args: argparse.Namespace) -> int:
+    import tau_defs
+
+    return tau_defs.authority_kind(op, getattr(args, "level", 1))
+
+
+def _authority_level(text: str) -> int:
+    import tau_defs
+
+    try:
+        level = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid level: {text!r}")
+    if not 1 <= level <= tau_defs.MAX_AUTHORITY_LEVELS:
+        raise argparse.ArgumentTypeError(
+            f"level must be 1 to {tau_defs.MAX_AUTHORITY_LEVELS}")
+    return level
 
 
 def _read_policy_body(args: argparse.Namespace) -> str:
@@ -2167,7 +2213,13 @@ def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
 
 def _print_rule_change_preview(data: dict) -> None:
     print(f"kind: {data.get('kind_name', '?')}")
-    print(f"guard on this account: {'yes' if data.get('has_guard') else 'no'}")
+    judge = data.get("judge_level")
+    if data.get("judge_status") == "invalid":
+        print("judged by: invalid change for this account's rules")
+    elif judge is not None:
+        print(f"judged by: R{judge}")
+    else:
+        print("judged by: no judge, executes immediately")
     screen = data.get("screen") or {}
     if screen and not screen.get("ok", True):
         print(f"screen: REFUSED -- {screen.get('error')}")
@@ -2187,10 +2239,17 @@ def _print_rule_change_preview(data: dict) -> None:
         if extra > 0:
             print(f"  ({extra} other approving combination(s) also work)")
     else:
-        print("result: no declared approvers would let the guard allow this")
+        print("result: no declared approvers would let the judging rule allow this")
     delay = data.get("escape_delay_blocks")
-    if delay is not None:
+    if data.get("escape_eligible") and delay is not None:
         print(f"time escape: releases {delay} blocks after the request is mined")
+    new_slots = data.get("new_body_slots")
+    if new_slots is not None:
+        print("slots the new body reads (what future changes at that level will need):")
+        for slot, key in new_slots.items():
+            print(f"  i{slot}: {key}")
+        if not new_slots:
+            print("  none readable")
 
 
 def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> int:
@@ -2249,7 +2308,7 @@ def _submit_rule_change(
                 f"the expiry is {window} blocks ahead; the most a request may "
                 f"ask for is {MAX_APPROVAL_WINDOW_BLOCKS}"
             )
-        if window <= tau_defs.RULE_CHANGE_DELAY_BLOCKS:
+        if tau_defs.escape_eligible(kind) and window <= tau_defs.RULE_CHANGE_DELAY_BLOCKS:
             print(
                 f"warning: this request expires {window} blocks from the next "
                 f"block, before the {tau_defs.RULE_CHANGE_DELAY_BLOCKS}-block "
@@ -2285,11 +2344,11 @@ def cmd_policy_guard_set(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    return _submit_rule_change(args, _KIND_GUARD_SET, body, "")
+    return _submit_rule_change(args, _guard_kind("set", args), body, "")
 
 
 def cmd_policy_guard_revoke(args: argparse.Namespace) -> int:
-    return _submit_rule_change(args, _KIND_GUARD_REVOKE, "", "")
+    return _submit_rule_change(args, _guard_kind("revoke", args), "", "")
 
 
 def cmd_policy_guard_show(args: argparse.Namespace) -> int:
@@ -2306,13 +2365,14 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
             print(raw)
         return EXIT_APP_ERROR
     data = (parse_json_response(raw) or {}).get("data") or {}
-    guard = data.get("rule_change_guard")
+    rules = data.get("authority_rules") or []
     if args.json:
-        print_result({"address": address, "rule_change_guard": guard}, json_mode=True)
-    elif guard:
-        print(f"guard for {address}:\n{guard}")
+        print_result({"address": address, "authority_rules": rules}, json_mode=True)
+    elif rules:
+        for rule in rules:
+            print(f"R{rule['level']} for {address}:\n{rule['body']}")
     else:
-        print(f"no rule-change guard on {address}")
+        print(f"no authority rules on {address}")
     return EXIT_OK
 
 
@@ -2408,16 +2468,25 @@ def _add_policy_subparsers(sub) -> None:
                               help="Set, revoke or show the rule-change guard")
     gsub = p_guard.add_subparsers(dest="guard_command", required=True)
 
+    def _level_flag(parser):
+        parser.add_argument(
+            "--level", type=_authority_level, default=1,
+            help=f"Authority level 1 to {tau_defs.MAX_AUTHORITY_LEVELS} "
+                 "(default: %(default)s)",
+        )
+
     p_gset = gsub.add_parser("set", parents=common,
-                             help="Install a guard clause (rule-change kind 4)")
+                             help="Install an authority rule (kind 4, 6, 8 or 10)")
     _key_group(p_gset)
+    _level_flag(p_gset)
     _body_flags(p_gset, required=True)
     _request_flags(p_gset)
     p_gset.set_defaults(func=cmd_policy_guard_set)
 
     p_grev = gsub.add_parser("revoke", parents=common,
-                             help="Remove the guard (rule-change kind 5)")
+                             help="Remove the top authority rule (kind 5, 7, 9 or 11)")
     _key_group(p_grev)
+    _level_flag(p_grev)
     _request_flags(p_grev)
     p_grev.set_defaults(func=cmd_policy_guard_revoke)
 

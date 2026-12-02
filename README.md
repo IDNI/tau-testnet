@@ -375,8 +375,9 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `TAU_NETWORK_LISTEN` | `/ip4/0.0.0.0/tcp/0` | libp2p bind multiaddr(s); use a fixed port (e.g. `/ip4/0.0.0.0/tcp/4001`) to be reachable. |
-| `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). |
+| `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). When empty, the node advertises only the bound addrs that `TAU_ALLOW_PRIVATE_PEER_ADDRS` accepts. A node on `0.0.0.0` on a public network then advertises no addr. Only libp2p identify then sends the bound addrs, and peers do not store them. |
 | `TAU_BOOTSTRAP_PEERS` | `[]` | JSON `[{"peer_id":…,"addrs":[…]}]` for discovery. |
+| `TAU_ALLOW_PRIVATE_PEER_ADDRS` | `auto` | `true` = store and dial loopback, private and `0.0.0.0` addrs that peers advertise, and send such addrs to peers. `auto` allows them only when the node listens on a loopback or private IP, or a bootstrap peer has such an IP. `auto` resolves each `/dns`, `/dns4` and `/dns6` bootstrap name at start and uses the resolved IPs. The lookups have 5 seconds in total. The node logs the decision and its reason at start, and logs a warning for a name that does not resolve. A configured bootstrap addr is always dialed. On a LAN or Docker chain, set `true` on the bootnode that listens on `0.0.0.0`, and on each node whose bootstrap name does not resolve at start. |
 | `TAU_IDENTITY_KEY_PATH` | `data/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
 | `TAU_PEERSTORE_PATH` | `data/peerstore` | Persisted known-peer store. |
 
@@ -423,6 +424,7 @@ The node pins the engine configuration at startup (`tau_engine_profile.py`): eng
 - `o9` — consensus base fee (strict); `o8` — optional user fee (lenient).
 - `o5` — user policy on a transfer (`0` = block, `1`/absent = allow). A user's `o5` rule is registered as that account's own policy clause and judges only that account's transfers; **consensus-enforced** at both admission and block apply. A block on any transfer rejects the whole `user_tx`. Lets users express recipient whitelists (`i4`), time-locks (`i5`), and spending limits (`i1`). See [WALLET_USAGE.md](WALLET_USAGE.md).
   Tiered co-signature approvals build on `o5`: a sender requires an approver's signature above an amount threshold, and the transfer parks on-chain until the rule is satisfied. See [docs/approvals.md](docs/approvals.md).
+  Changes to the policy itself can be guarded by co-signers too (the rule-change guard), and guards can be stacked into an authority chain of up to four levels, each protecting the one below. See [Guarding policy changes](docs/approvals.md#guarding-policy-changes) and [Authority chains](docs/approvals.md#authority-chains).
   **An `o5` rule is a per-account clause.** A user rule (`operations["0"]`) that writes `o5` is registered as the sender's clause in a per-account registry, replacing the one already registered, and never joins the shared specification. A clause carries no `i12` guard (a reference to `i12` is refused, `CLAUSE_SHAPE`): it is evaluated on its own, only for transfers sent by its owner. See [Rule sharing](#rule-sharing).
   **Fee rules (`o8`) are scoped to the sender** (`UNSCOPED_USER_RULE`, enforced at admission and at block apply): `o8` rules accumulate in one shared specification, so a rule writing `o8` must have exactly the top-level form `always ( (i12[t]:bv[384] = { #x<your pubkey> }:bv[384]) -> ( ... ) ).`, with the submitting account's own sender pubkey (case and leading zeros are ignored). Without that fence, one unconditional or total-form `o8` rule would levy its fee on every account, or override other accounts' fee rules. A rule whose guard names a different account is refused.
   **Rule syntax** (`RULE_FRAGMENT`, `TEMPORAL_REFERENCE`): every user rule, clause body and consensus revision is exactly one `always ( ... ).` unit, checked at admission and again at block apply, including for rules offered, accepted or routed as clauses.
@@ -728,6 +730,8 @@ governance activation boundary. Tune the waits with `TAU_BLOCK_PRODUCTION_LOCK_T
 what the account can spend. For an account with no record on the chain yet, it
 includes the faucet grant of the genesis, and `faucet_pending` is `true`. The
 first transaction that touches the account writes the grant into the chain.
+While the node rebuilds its state, `getbalance`, `getaccountstate` and
+`getsequence` give the values of the last committed head.
 For a wallet view that accounts for queued sends, use the additive commands
 (both read-only):
 
