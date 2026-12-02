@@ -866,6 +866,30 @@ class ConsensusLifecycleManager:
                 # Keep sorted by activation height ensuring deterministic order
                 self.scheduled_updates.sort(key=lambda x: (x[0], x[1]))
 
+    def _apply_patch_or_skip(
+        self, update: ConsensusRuleUpdate, height: int, effective_spec_texts
+    ) -> bool:
+        """Apply the patch of an activating update. False when it is skipped."""
+        if not update.host_contract_patch:
+            return True
+        # A patch checked at submit can still fail here, because an earlier
+        # activation changed the state. A raise would refuse every block from
+        # this height on, so the update is skipped.
+        fork = self.fork()
+        try:
+            fork.apply_host_contract_patch(
+                update.host_contract_patch,
+                effective_spec_texts=effective_spec_texts,
+            )
+        except ValueError as exc:
+            logger.warning(
+                "Governance update %s skipped at height %d: %s",
+                update.update_id_hex, height, exc,
+            )
+            return False
+        self.adopt(fork)
+        return True
+
     def process_height_transitions(
         self, current_height: int, effective_spec_texts=None
     ) -> List[ConsensusRuleUpdate]:
@@ -904,16 +928,16 @@ class ConsensusLifecycleManager:
                 
         # 2. Activate scheduled updates
         still_scheduled = []
-        for activation_height, uid in self.scheduled_updates:
+        # Sorted here and not only at promotion: the order decides which update
+        # a node skips, and a schedule loaded from the database has no order.
+        for activation_height, uid in sorted(self.scheduled_updates):
             if activation_height <= current_height:
-                # Activate
                 if uid in self.update_payloads:
                     update = self.update_payloads[uid]
-                    self.apply_host_contract_patch(
-                        update.host_contract_patch,
-                        effective_spec_texts=effective_spec_texts,
-                    )
-                    newly_active.append(update)
+                    if self._apply_patch_or_skip(
+                        update, current_height, effective_spec_texts
+                    ):
+                        newly_active.append(update)
                 self.archival_updates.add(uid)
                 if uid in self.votes:
                     del self.votes[uid]
