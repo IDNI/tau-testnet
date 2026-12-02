@@ -1,0 +1,239 @@
+"""The governance demo stops with one stderr line when the node answer fails a check."""
+
+import json
+import os
+import sys
+
+import pytest
+
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+from scripts import demo_governance as demo
+from tau_testnet_cli import rpc as rpc_mod
+
+PRIVKEY = "1"
+UPDATE_ID = "ab" * 32
+E2E_RULE = "always ( o6[t]:bv[16] = { 0 }:bv[16] )."
+ERROR_ANSWER = json.dumps({"status": "error", "error": {"code": "BAD_TX", "message": "rejected"}})
+NOT_JSON = "ERROR: unknown command"
+
+
+def _ok(data):
+    return json.dumps({"status": "ok", "data": data})
+
+
+# next_block_height 1 and 1 validator give the activation height 4.
+E2E_ACTIVATION = 4
+E2E_UID = demo.compute_update_id([E2E_RULE], E2E_ACTIVATION, None).hex()
+
+
+def _e2e_states():
+    entry = [{"update_id": E2E_UID}]
+    return {
+        "before": {"next_block_height": 1, "active_validator_count": 1},
+        "proposal": {"lifecycle": {E2E_UID: "pending"}, "pending_updates": entry},
+        "vote": {
+            "lifecycle": {E2E_UID: "approved-and-scheduled"},
+            "scheduled_updates": entry,
+            "votes": entry,
+            "head_number": E2E_ACTIVATION,
+        },
+        "activation": {
+            "lifecycle": {E2E_UID: "activated"},
+            "consensus_rules": E2E_RULE,
+            "active_consensus_id": E2E_UID[:16],
+            "head_number": E2E_ACTIVATION,
+        },
+    }
+
+
+@pytest.fixture
+def node(monkeypatch):
+    """A fake node. `answers` maps a command word to its answer. `governance` lists the getgovernance answers."""
+    state = {
+        "answers": {
+            "getsequence": _ok({"sequence_number": 3, "tip_height": 10}),
+            "sendtx": _ok({"accepted": True}),
+            "createblock": _ok({"block_number": 1}),
+        },
+        "governance": [],
+    }
+
+    def fake(command, host=None, port=None, **_kwargs):
+        word = command.strip().partition(" ")[0]
+        if word == "getgovernance":
+            return _ok(state["governance"].pop(0))
+        return state["answers"][word]
+
+    monkeypatch.setattr(demo, "rpc_command", fake)
+    monkeypatch.setattr(rpc_mod, "send_command", fake)
+    return state
+
+
+def _run(argv, capsys):
+    rc = demo.main([*argv, "--port", "1"])
+    out, err = capsys.readouterr()
+    assert "[FATAL]" not in out
+    return rc, out, err
+
+
+ARGV = {
+    "update": ["update", "--privkey", PRIVKEY, "--rule", "always o1[t] = 0.", "--activation", "5"],
+    "vote": ["vote", "--privkey", PRIVKEY, "--update-id", UPDATE_ID],
+    "mine": ["mine"],
+    "state": ["state"],
+    "e2e": ["e2e", "--privkey", PRIVKEY],
+}
+
+
+@pytest.mark.parametrize(
+    "cmd, line",
+    [
+        ("update", "[FATAL] Submit Consensus Rule Update failed\n"),
+        ("vote", "[FATAL] Submit Consensus Rule Vote failed\n"),
+    ],
+)
+def test_an_error_answer_of_sendtx_gives_one_fatal_line(node, capsys, cmd, line):
+    node["answers"]["sendtx"] = ERROR_ANSWER
+    node["governance"] = [_e2e_states()["before"]]
+    rc, out, err = _run(ARGV[cmd], capsys)
+    assert rc == 1
+    assert err == line
+    assert f"[REPLY] {ERROR_ANSWER}" in out
+
+
+@pytest.mark.parametrize(
+    "cmd, line",
+    [
+        ("mine", "[FATAL] Mine Block failed\n"),
+        ("e2e", "[FATAL] Mine Proposal Block failed\n"),
+    ],
+)
+def test_an_error_answer_of_createblock_gives_one_fatal_line(node, capsys, cmd, line):
+    node["answers"]["createblock"] = ERROR_ANSWER
+    node["governance"] = [_e2e_states()["before"]]
+    rc, out, err = _run(ARGV[cmd], capsys)
+    assert rc == 1
+    assert err == line
+    assert f"[BLOCK] {ERROR_ANSWER}" in out
+
+
+def test_an_answer_that_is_not_json_gives_one_fatal_line(monkeypatch, capsys):
+    monkeypatch.setattr(demo, "rpc_command", lambda *_args, **_kwargs: NOT_JSON)
+    rc, out, err = _run(ARGV["state"], capsys)
+    assert rc == 1
+    assert err == "[FATAL] failed to parse JSON response for `getgovernance`\n"
+    assert f"Raw response: {NOT_JSON}" in out
+
+
+@pytest.mark.parametrize(
+    "cmd, answer, line",
+    [
+        ("state", ERROR_ANSWER, "[FATAL] node rejected getgovernance: BAD_TX rejected\n"),
+        ("e2e", ERROR_ANSWER, "[FATAL] node rejected getgovernance: BAD_TX rejected\n"),
+        (
+            "state",
+            json.dumps({"status": "error", "error": "disk gone"}),
+            "[FATAL] node rejected getgovernance: ERROR\n",
+        ),
+    ],
+    ids=["state", "e2e", "error-not-an-object"],
+)
+def test_an_error_answer_of_getgovernance_gives_one_fatal_line(monkeypatch, capsys, cmd, answer, line):
+    monkeypatch.setattr(demo, "rpc_command", lambda *_args, **_kwargs: answer)
+    rc, out, err = _run(ARGV[cmd], capsys)
+    assert rc == 1
+    assert err == line
+    assert f"Raw response: {answer}" in out
+
+
+def test_an_error_answer_of_gettaustate_gives_one_fatal_line(monkeypatch, capsys):
+    answers = {"getgovernance": _ok({"head_number": 7}), "gettaustate": ERROR_ANSWER}
+    monkeypatch.setattr(demo, "rpc_command", lambda command, *_args, **_kwargs: answers[command.strip()])
+    rc, out, err = _run([*ARGV["state"], "--include-taustate"], capsys)
+    assert rc == 1
+    assert err == "[FATAL] node rejected gettaustate: BAD_TX rejected\n"
+    assert '"head_number": 7' in out
+    assert f"Raw response: {ERROR_ANSWER}" in out
+
+
+def test_a_good_e2e_run_passes(node, capsys):
+    states = _e2e_states()
+    node["governance"] = [states[k] for k in ("before", "proposal", "vote", "activation")]
+    rc, out, err = _run(ARGV["e2e"], capsys)
+    assert (rc, err) == (0, "")
+    assert "[SUCCESS]" in out
+
+
+def _set(stage, key, value):
+    def change(states):
+        states[stage][key] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "change, reason, shows_state",
+    [
+        (
+            _set("proposal", "lifecycle", {}),
+            f"After proposal block expected lifecycle `pending` for {E2E_UID}, got `None`",
+            True,
+        ),
+        (
+            _set("proposal", "pending_updates", []),
+            f"Update {E2E_UID} missing from pending_updates after proposal block",
+            False,
+        ),
+        (
+            _set("vote", "pending_updates", [{"update_id": E2E_UID}]),
+            f"Update {E2E_UID} still pending after approval",
+            False,
+        ),
+        (
+            _set("vote", "scheduled_updates", []),
+            f"Update {E2E_UID} missing from scheduled_updates after approval",
+            False,
+        ),
+        (
+            _set("vote", "votes", []),
+            f"No recorded vote found for approved update {E2E_UID}",
+            False,
+        ),
+        (
+            _set("activation", "scheduled_updates", [{"update_id": E2E_UID}]),
+            f"Update {E2E_UID} remained scheduled after activation",
+            False,
+        ),
+        (
+            _set("activation", "consensus_rules", ""),
+            "Activated consensus rules do not contain the expected revision",
+            True,
+        ),
+        (
+            _set("activation", "active_consensus_id", "0" * 16),
+            f"active_consensus_id did not move to the activated update {E2E_UID[:16]}",
+            True,
+        ),
+    ],
+    ids=[
+        "lifecycle",
+        "not-pending",
+        "still-pending",
+        "not-scheduled",
+        "no-vote",
+        "still-scheduled",
+        "rule-missing",
+        "consensus-id",
+    ],
+)
+def test_a_failed_e2e_check_gives_one_fatal_line(node, capsys, change, reason, shows_state):
+    states = _e2e_states()
+    change(states)
+    node["governance"] = [states[k] for k in ("before", "proposal", "vote", "activation")]
+    rc, out, err = _run(ARGV["e2e"], capsys)
+    assert rc == 1
+    assert err == f"[FATAL] {reason}\n"
+    assert ("State: {" in out) == shows_state

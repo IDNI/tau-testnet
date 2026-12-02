@@ -52,22 +52,33 @@ def _parse_envelope(resp_text: str):
         return None
 
 
+# A failed check raises RuntimeError, so main stops with one stderr line.
+# The node answer goes to stdout first: each caller prints it.
 def assert_success(resp_text: str, context: str):
     env = _parse_envelope(resp_text)
     if not isinstance(env, dict) or env.get("status") != "ok":
-        print(f"\n[FATAL] {context} failed!\nResponse: {resp_text.strip()}")
-        sys.exit(1)
+        raise RuntimeError(f"{context} failed")
+
+
+def _fail_with_state(reason: str, governance_state):
+    print(f"State: {json.dumps(governance_state, indent=2, sort_keys=True)}")
+    raise RuntimeError(reason)
 
 
 def rpc_json_command(cmd_str, host, port, prefix=None):
     resp = rpc_command(cmd_str, host, port)
     env = _parse_envelope(resp)
+    if isinstance(env, dict) and env.get("status") == "ok":
+        return env.get("data") or {}
+    print(f"Raw response: {resp.strip()}")
     if not isinstance(env, dict):
-        print(f"\n[FATAL] Failed to parse JSON response for `{cmd_str.strip()}`.\nRaw response: {resp.strip()}")
-        raise SystemExit(1)
-    if env.get("status") != "ok":
-        return env
-    return env.get("data") or {}
+        raise RuntimeError(f"failed to parse JSON response for `{cmd_str.strip()}`")
+    err = env.get("error")
+    if not isinstance(err, dict):
+        err = {}
+    raise RuntimeError(
+        f"node rejected {cmd_str.strip()}: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
+    )
 
 
 def _validate_update_id_hex(update_id: str) -> str:
@@ -184,11 +195,10 @@ def _has_update(governance_state, field_name, update_id):
 def assert_lifecycle(governance_state, update_id, expected_status, context):
     actual_status = governance_state.get("lifecycle", {}).get(update_id)
     if actual_status != expected_status:
-        print(
-            f"\n[FATAL] {context} expected lifecycle `{expected_status}` for {update_id}, "
-            f"got `{actual_status}`.\nState: {json.dumps(governance_state, indent=2, sort_keys=True)}"
+        _fail_with_state(
+            f"{context} expected lifecycle `{expected_status}` for {update_id}, got `{actual_status}`",
+            governance_state,
         )
-        sys.exit(1)
 
 def run_e2e_scenario(host, port, privkey):
     print("\n=== E2E Governance Lifecycle Validation ===")
@@ -213,8 +223,7 @@ def run_e2e_scenario(host, port, privkey):
     governance_after_proposal = get_governance_state(host, port)
     assert_lifecycle(governance_after_proposal, uid_hex, "pending", "After proposal block")
     if not _has_update(governance_after_proposal, "pending_updates", uid_hex):
-        print(f"\n[FATAL] Update {uid_hex} missing from pending_updates after proposal block.")
-        sys.exit(1)
+        raise RuntimeError(f"Update {uid_hex} missing from pending_updates after proposal block")
     
     # 2. Vote
     print(f"\n[3] Voting to approve (latches to scheduled)...")
@@ -229,14 +238,11 @@ def run_e2e_scenario(host, port, privkey):
     governance_after_vote = get_governance_state(host, port)
     assert_lifecycle(governance_after_vote, uid_hex, "approved-and-scheduled", "After vote block")
     if _has_update(governance_after_vote, "pending_updates", uid_hex):
-        print(f"\n[FATAL] Update {uid_hex} still pending after approval.")
-        sys.exit(1)
+        raise RuntimeError(f"Update {uid_hex} still pending after approval")
     if not _has_update(governance_after_vote, "scheduled_updates", uid_hex):
-        print(f"\n[FATAL] Update {uid_hex} missing from scheduled_updates after approval.")
-        sys.exit(1)
+        raise RuntimeError(f"Update {uid_hex} missing from scheduled_updates after approval")
     if not any(v.get("update_id") == uid_hex for v in governance_after_vote.get("votes", [])):
-        print(f"\n[FATAL] No recorded vote found for approved update {uid_hex}.")
-        sys.exit(1)
+        raise RuntimeError(f"No recorded vote found for approved update {uid_hex}")
     
     # 3. Mine to activation boundary
     print("\n[5] Advancing chain to Activation Height delay...")
@@ -255,21 +261,17 @@ def run_e2e_scenario(host, port, privkey):
     governance_after_activation = get_governance_state(host, port)
     assert_lifecycle(governance_after_activation, uid_hex, "activated", "After activation height")
     if _has_update(governance_after_activation, "scheduled_updates", uid_hex):
-        print(f"\n[FATAL] Update {uid_hex} remained scheduled after activation.")
-        sys.exit(1)
+        raise RuntimeError(f"Update {uid_hex} remained scheduled after activation")
     if rule.strip() not in governance_after_activation.get("consensus_rules", ""):
-        print(
-            f"\n[FATAL] Activated consensus rules do not contain the expected revision.\n"
-            f"State: {json.dumps(governance_after_activation, indent=2, sort_keys=True)}"
+        _fail_with_state(
+            "Activated consensus rules do not contain the expected revision",
+            governance_after_activation,
         )
-        sys.exit(1)
     if governance_after_activation.get("active_consensus_id") != uid_hex[:16]:
-        print(
-            f"\n[FATAL] active_consensus_id did not move to the activated update.\n"
-            f"Expected prefix: {uid_hex[:16]}\n"
-            f"State: {json.dumps(governance_after_activation, indent=2, sort_keys=True)}"
+        _fail_with_state(
+            f"active_consensus_id did not move to the activated update {uid_hex[:16]}",
+            governance_after_activation,
         )
-        sys.exit(1)
 
     print("[SUCCESS] Governance update lifecycle verified:")
     print(f"  - pending after proposal")
