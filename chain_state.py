@@ -18,7 +18,7 @@ from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
-from errors import ChainStateRefused
+from errors import ChainStateRefused, GenesisFileMissing, GenesisFileUnreadable
 from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
@@ -1584,15 +1584,19 @@ def _checked_quorum_policy(policy, name: str):
 
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
-    import os
     import db
     import block as block_module
-    
-    if not os.path.exists(genesis_json_path):
-        raise FileNotFoundError(f"Missing genesis artifact: {genesis_json_path}")
-        
-    with open(genesis_json_path, "r", encoding="utf-8") as f:
-        genesis_data = json.load(f)
+
+    refusal = f"FATAL: Cannot read genesis artifact {genesis_json_path}"
+    try:
+        with open(genesis_json_path, "r", encoding="utf-8") as f:
+            genesis_data = json.load(f)
+    except FileNotFoundError as exc:
+        raise GenesisFileMissing(f"{refusal}: {exc}") from exc
+    except OSError as exc:
+        raise GenesisFileUnreadable(f"{refusal}: {exc}") from exc
+    except ValueError as exc:
+        raise ChainStateRefused(f"{refusal}: {exc}") from exc
 
     # Remember the artifact's pre-funded accounts for rebuild/reorg seeding,
     # regardless of whether the DB is fresh or already provisioned.
@@ -1600,9 +1604,14 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     global _genesis_eligibility_mode, _genesis_fee_beneficiary, _genesis_faucet_amount
     global _genesis_approval_slots_active
     global _genesis_application_rules, _genesis_consensus_rules
-    _genesis_accounts_state = {
-        k: int(v) for k, v in genesis_data.get("accounts_state", {}).items()
-    }
+    accounts = {}
+    for address, balance in genesis_data.get("accounts_state", {}).items():
+        try:
+            accounts[address] = int(balance)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ChainStateRefused(
+                f"FATAL: genesis balance of {address!r} is not an integer: {balance!r}") from exc
+    _genesis_accounts_state = accounts
     _gmeta = genesis_data.get("consensus_meta", {}) or {}
     _genesis_active_validators = list(_gmeta.get("active_validators", []) or [])
     _genesis_vote_quorum = _checked_quorum_policy(

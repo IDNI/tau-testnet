@@ -347,8 +347,33 @@ class TestGenesisMismatchFatal(unittest.TestCase):
 
     def test_missing_genesis_file_raises(self):
         """If genesis.json does not exist, load_genesis raises FileNotFoundError."""
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(FileNotFoundError) as ctx:
             chain_state.load_genesis("/nonexistent/path/genesis.json")
+        self.assertIsInstance(ctx.exception, ChainStateRefused)
+        self.assertEqual(
+            str(ctx.exception),
+            "FATAL: Cannot read genesis artifact /nonexistent/path/genesis.json: "
+            "[Errno 2] No such file or directory: '/nonexistent/path/genesis.json'")
+
+    def test_folder_as_genesis_file_raises_os_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(OSError) as ctx:
+                chain_state.load_genesis(folder)
+        self.assertIsInstance(ctx.exception, ChainStateRefused)
+        self.assertNotIsInstance(ctx.exception, FileNotFoundError)
+        self.assertEqual(
+            str(ctx.exception),
+            f"FATAL: Cannot read genesis artifact {folder}: "
+            f"[Errno 21] Is a directory: '{folder}'")
+
+    def test_genesis_file_that_is_not_json_raises_no_os_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "genesis.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{")
+            with self.assertRaises(ChainStateRefused) as ctx:
+                chain_state.load_genesis(path)
+        self.assertNotIsInstance(ctx.exception, OSError)
 
 
 if __name__ == "__main__":
