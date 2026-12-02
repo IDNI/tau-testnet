@@ -152,3 +152,20 @@ def test_is_error_response():
 )
 def test_tx_outcome(answer, outcome):
     assert rpc_mod.tx_outcome(answer) == outcome
+
+
+@pytest.mark.parametrize(
+    "answer, status",
+    [
+        ('{"status":"ok","command":"getbalance","data":{"balance":"1"}}', "ok"),
+        ('{"status":"error","command":"history","error":{"code":"X","message":"m"}}', "error"),
+        ("", None),
+        ("ERROR: no state", None),
+        ('["ok"]', None),
+        ('{"status":"pending"}', None),
+        ('{"command":"gettaustate"}', None),
+    ],
+    ids=["ok", "error", "empty", "text", "json-array", "other-status", "no-status"],
+)
+def test_answer_status(answer, status):
+    assert rpc_mod.answer_status(answer) == status
