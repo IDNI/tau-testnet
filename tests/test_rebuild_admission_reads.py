@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,11 +25,27 @@ from commands import (
 )
 from consensus import admission
 from consensus.facade import TipAdmissionView
+from consensus.governance import ConsensusRuleUpdate
 
 from test_reorg_mempool_restore import (
     ALICE, CAROL, FUNDING, MALLORY, PROPOSER_A, PROPOSER_B, SK_ALICE,
     ReorgRestoreTestCase, quiet, transfer,
 )
+
+
+class BoundedLock:
+    """A state lock that raises, so that a deadlock cannot hang the suite."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        if not self._lock.acquire(timeout=10):
+            raise RuntimeError("the state lock is still held after 10 seconds")
+        return self
+
+    def __exit__(self, *exc_info):
+        self._lock.release()
 
 
 class RebuildReadsTestCase(ReorgRestoreTestCase):
@@ -273,6 +290,30 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
         self.assertEqual(governance["application_rules"], self.APP_RULES)
         self.assertEqual(governance["consensus_rules"], self.CONS_RULES)
         self.assertEqual(tau_state["rules_state"], self.APP_RULES)
+
+    def test_the_getgovernance_precheck_reads_the_committed_head(self):
+        for name in ("_balance_lock", "_sequence_lock", "_rules_lock"):
+            self.patch(chain_state, name, BoundedLock())
+        # Each patch fails against the committed head, not against the genesis.
+        self.assertTrue(set(chain_state._genesis_active_validators) - self.VALIDATORS)
+        self.patch(chain_state, "_consensus_rules_state", "always ( o6[t] = i18[t] ).")
+        lm = chain_state._lifecycle_manager
+        removal = ConsensusRuleUpdate(["always (o6[t] = 1)."], 500, host_contract_patch={
+            "validator_removals": sorted(self.VALIDATORS)})
+        slots = ConsensusRuleUpdate(["always (o6[t] = 1)."], 501, host_contract_patch={
+            "approval_slots_active": True})
+        for update in (removal, slots):
+            lm.update_payloads[update.update_id] = update
+            lm.scheduled_updates.append((update.activate_at_height, update.update_id))
+
+        governance = self.during_replay(lambda: self.rpc(getgovernance, "getgovernance"))
+        verdicts = {e["update_id"]: e for e in governance["scheduled_updates"]}
+        self.assertEqual(verdicts[removal.update_id_hex]["precheck"], "fail")
+        self.assertEqual(verdicts[removal.update_id_hex]["precheck_error"],
+                         "Validator delta would leave no active validators.")
+        self.assertEqual(verdicts[slots.update_id_hex]["precheck"], "fail")
+        self.assertIn("consensus_rules already references approval slot(s) i18",
+                      verdicts[slots.update_id_hex]["precheck_error"])
 
     def test_the_held_lifecycle_is_a_copy(self):
         live = chain_state._lifecycle_manager

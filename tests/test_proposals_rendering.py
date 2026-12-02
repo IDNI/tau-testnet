@@ -373,8 +373,9 @@ def test_precheck_does_not_unschedule_anything():
 
 
 def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch):
-    """The approval_slots_active precheck reads the tip rules through chain_state,
-    which takes _rules_lock. The real locks are not reentrant."""
+    """The approval_slots_active precheck reads the committed rules through
+    chain_state, which takes _sequence_lock and _rules_lock. The real locks are
+    not reentrant."""
     import chain_state as real_chain_state
 
     container = MockContainer()
@@ -383,6 +384,10 @@ def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch
         lock = threading.Lock()
         monkeypatch.setattr(real_chain_state, name, lock)
         setattr(container.chain_state, name, lock)
+    # The verdict then shows that the precheck reached the committed read.
+    monkeypatch.setattr(real_chain_state, "_committed_state", None)
+    monkeypatch.setattr(real_chain_state, "_consensus_rules_state",
+                        "always ( o6[t] = i18[t] ).")
     mgr = container.chain_state._lifecycle_manager
     _schedule(mgr, ConsensusRuleUpdate(["always (o6[t] = 1)."], 500,
                                        host_contract_patch={"approval_slots_active": True}))
@@ -397,4 +402,5 @@ def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch
 
     assert not worker.is_alive(), "getgovernance blocked on a state lock it holds"
     entry = json.loads(result["raw"])["data"]["scheduled_updates"][0]
-    assert entry["precheck"] in ("ok", "fail")
+    assert entry["precheck"] == "fail"
+    assert "consensus_rules already references approval slot(s) i18" in entry["precheck_error"]
