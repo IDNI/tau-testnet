@@ -1855,13 +1855,20 @@ def get_sequence_number(address_hex: str) -> int:
 class _HeldAccounts:
     balances: dict
     sequences: dict
+    head_hash: str
 
 
 def _committed_view() -> _HeldAccounts:
     """The accounts of the last committed head. Call under _balance_lock and _sequence_lock."""
     if _committed_accounts is not None:
         return _committed_accounts
-    return _HeldAccounts(_balances, _sequence_numbers)
+    return _HeldAccounts(_balances, _sequence_numbers, _canonical_head_hash)
+
+
+def get_committed_head_hash() -> str:
+    """The hash of the last committed head, also while a rebuild runs."""
+    with _balance_lock, _sequence_lock:
+        return _committed_view().head_hash
 
 
 def get_committed_sequence_number(address_hex: str) -> int:
@@ -1894,7 +1901,8 @@ def _committed_state_held():
     global _committed_accounts, _rebuild_depth
     with _balance_lock, _sequence_lock:
         if _rebuild_depth == 0:
-            _committed_accounts = _HeldAccounts(dict(_balances), dict(_sequence_numbers))
+            _committed_accounts = _HeldAccounts(
+                dict(_balances), dict(_sequence_numbers), _canonical_head_hash)
         _rebuild_depth += 1
     try:
         yield

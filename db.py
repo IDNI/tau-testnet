@@ -1391,10 +1391,11 @@ def count_mempool_txs() -> int:
         row = cur.fetchone()
         return row[0] if row else 0
 
-def get_pending_sequence(sender_pubkey: str) -> Optional[int]:
+def get_pending_sequence(sender_pubkey: str, below: Optional[int] = None) -> Optional[int]:
     """
     Returns the highest sequence_number for a given sender currently in the mempool.
-    Returns None if the sender has no pending transactions.
+    With `below`, only sequence numbers under it count.
+    Returns None if the sender has no such pending transactions.
     """
     if _db_conn is None:
         init_db()
@@ -1427,7 +1428,7 @@ def get_pending_sequence(sender_pubkey: str) -> Optional[int]:
                 data = json.loads(payload)
                 if data.get('sender_pubkey') == sender_pubkey:
                     seq = data.get('sequence_number')
-                    if seq is not None and isinstance(seq, int):
+                    if isinstance(seq, int) and (below is None or seq < below):
                         if max_seq is None or seq > max_seq:
                             max_seq = seq
             except Exception:
