@@ -16,9 +16,10 @@ import secrets
 import hashlib
 import sys
 from py_ecc.bls import G2Basic
+from py_ecc.optimized_bls12_381 import curve_order
 from commands.sendtx import _get_signing_message_bytes
 from tau_testnet_cli import rpc
-from tau_testnet_cli.pubkey import PubkeyError, normalize_typed_pubkey
+from tau_testnet_cli.pubkey import normalize_typed_pubkey
 
 # Matches the genesis consensus fee rule (o9); keep in sync with the
 # network's active fee rule. See README: Transaction Fees.
@@ -79,6 +80,7 @@ def _parse_privkey(sk_str: str) -> bytes:
     Accepts:
       - Hex string of exactly 64 hex digits, with or without '0x' prefix.
       - Decimal integer string.
+    The key must be from 1 to the BLS12-381 curve order minus 1.
     """
     s = sk_str.strip()
     # Hex if '0x' prefix or contains hex letters
@@ -87,11 +89,12 @@ def _parse_privkey(sk_str: str) -> bytes:
         raw = bytes.fromhex(h)
         if len(raw) != 32:
             raise ValueError(f"Invalid private key length: {len(raw)} bytes, expected 32.")
-        return raw
-    # Otherwise decimal integer
-    n = int(s, 10)
-    if n < 0 or n >= 1 << (8 * 32):
-        raise ValueError("Private key integer out of range for 32 bytes.")
+        n = int.from_bytes(raw, 'big')
+    else:
+        n = int(s, 10)
+    # py_ecc refuses any other key with an exception that is not a ValueError.
+    if not 0 < n < curve_order:
+        raise ValueError("Private key must be between 1 and the BLS12-381 curve order minus 1.")
     return n.to_bytes(32, 'big')
 
 
@@ -113,25 +116,36 @@ def get_address(args):
     return normalize_typed_pubkey(args.address, "--address")
 
 
+def _print_answer(resp, command):
+    """Print the node answer. Exit with code 1 when it is not an ok envelope."""
+    resp = resp.strip()
+    print(resp)
+    status = rpc.answer_status(resp)
+    if status == "ok":
+        return
+    if status == "error":
+        print(f"Error: node answered {command} with an error.", file=sys.stderr)
+    else:
+        print(f"Error: node gave no readable answer to {command}.", file=sys.stderr)
+    sys.exit(1)
+
+
 def cmd_balance(args):
     addr = get_address(args)
-    resp = rpc_command(f"getbalance {addr}\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command(f"getbalance {addr}\r\n", args.host, args.port), "getbalance")
 
 
 def cmd_history(args):
     addr = get_address(args)
-    resp = rpc_command(f"history {addr}\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command(f"history {addr}\r\n", args.host, args.port), "history")
 
 
 def cmd_createblock(args):
-    resp = rpc_command("createblock\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command("createblock\r\n", args.host, args.port), "createblock")
+
 
 def cmd_gettaustate(args):
-    resp = rpc_command("gettaustate\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command("gettaustate\r\n", args.host, args.port), "gettaustate")
 
 
 def cmd_send(args):
@@ -274,8 +288,13 @@ def cmd_send(args):
     cmd = f"sendtx '{blob}'\r\n"
     resp = rpc_command(cmd, args.host, args.port).strip()
     print(resp)
-    if rpc.is_error_response(resp):
+    outcome = rpc.tx_outcome(resp)
+    if outcome == rpc.TX_REFUSED:
         print("Error: node refused the transaction.", file=sys.stderr)
+        sys.exit(1)
+    if outcome == rpc.TX_UNKNOWN:
+        print("Error: node gave no readable answer to sendtx, "
+              "so the outcome of the transaction is unknown.", file=sys.stderr)
         sys.exit(1)
 
 
@@ -331,7 +350,8 @@ def main():
     try:
         args.func(args)
     except (ValueError, rpc.RpcError) as exc:
-        if not isinstance(exc, PubkeyError) and args.func is not cmd_send:
+        # A ValueError of `new` comes from the key library, not from the input.
+        if args.func is cmd_new:
             raise
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
