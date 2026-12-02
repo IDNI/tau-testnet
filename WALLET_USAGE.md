@@ -45,6 +45,13 @@ node commands give a wallet the mempool view:
 
 ## Sending Transactions
 
+### Active account rules
+
+`getactiverules <address>` returns the account's currently registered rules at
+the canonical chain tip. Each rule includes its target stream, canonical body,
+and scope (`outgoing_payments` or `rule_changes`); pending offers are not
+reported as active.
+
 The `send` command now supports multiple operation types:
 
 ### Simple Transfer (Backwards Compatible)
@@ -368,4 +375,4 @@ sbf_encoded_transfer
 custom_operation_encoded_or_F
 ```
 
-Where missing operations are filled with "F" up to the maximum operation number present. 
+Where missing operations are filled with "F" up to the maximum operation number present.

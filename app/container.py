@@ -15,7 +15,7 @@ import config
 import db
 import tau_manager
 from commands import checktx, createblock, getmempool, gettimestamp, sendtx, getbalance, getsequence, history, getblocks, getallaccounts, gettaustate, getgovernance, getupdateid, getaccountstate, gettxstatus
-from commands import getofferid, getruleoffers, getruleoffer, getruleconflict
+from commands import getofferid, getruleoffers, getruleoffer, getruleconflict, getactiverules
 from commands import (
     getapprovalpreview,
     getapprovalrequest,
@@ -77,6 +77,7 @@ class ServiceContainer:
             "getruleoffers": getruleoffers,
             "getruleoffer": getruleoffer,
             "getruleconflict": getruleconflict,
+            "getactiverules": getactiverules,
         # Co-signature approvals. `getapprovalrequests` is the approver inbox,
         # and its emptiness is meaningful: a request names only the approvers its
         # amount requires, so an approver who sees nothing is not needed.

@@ -898,6 +898,17 @@ def cmd_rule_list(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleoffers {address} {role}")
 
 
+def cmd_rule_active(args: argparse.Namespace) -> int:
+    address = args.address
+    if not address:
+        try:
+            _sk, address = _resolve_signing_key(args)
+        except _PayloadError as exc:
+            print_error(str(exc))
+            return EXIT_LOCAL
+    return _simple_query(args, f"getactiverules {address}")
+
+
 def cmd_rule_show(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleoffer {args.offer_id}")
 
@@ -2754,6 +2765,17 @@ def _add_rule_subparsers(sub) -> None:
         help="Show incoming, outgoing, or both (default: %(default)s)",
     )
     p_list.set_defaults(func=cmd_rule_list)
+
+    # --- active ---
+    p_active = rsub.add_parser(
+        "active", parents=common, help="Show rules currently active for an address"
+    )
+    p_active.add_argument(
+        "address", nargs="?", help="Address to inspect (defaults to --key/--privkey owner)"
+    )
+    p_active.add_argument("--key", help="Logical name of a saved key")
+    p_active.add_argument("--privkey", help="Private key (hex or decimal)")
+    p_active.set_defaults(func=cmd_rule_active)
 
     # --- show ---
     p_show = rsub.add_parser(

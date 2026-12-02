@@ -171,6 +171,7 @@ The full registry (28 names, `app/container.py`):
 | `getruleoffers` | `getruleoffers <address> [in\|out\|all]` (default `all`) |
 | `getruleoffer` | `getruleoffer <offer_id>` — 64 hex chars |
 | `getruleconflict` | `getruleconflict <offer_id>` — advisory, node-local |
+| `getactiverules` | `getactiverules <address>` — rules currently registered at the canonical tip |
 | `getapprovalrequests` | `getapprovalrequests <address> [in\|out\|all]` (default `all`) |
 | `getapprovalrequest` | `getapprovalrequest <request_id>` |
 | `getrequestid` | `getrequestid <json_payload>` |
