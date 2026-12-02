@@ -384,10 +384,23 @@ def _transfer_block():
     block = block_mod.Block.create(
         block_number=int(head["header"]["block_number"]) + 1,
         previous_hash=head["block_hash"], transactions=[tx],
-        proposer_pubkey="d4" * 48, timestamp=1700000100,
+        proposer_pubkey="d4" * 48, timestamp=1700000100, consensus_proof="c" * 192,
     )
     # Empty skips the state-hash check, so the verdict alone decides acceptance.
     block.header.state_hash = ""
+    return block
+
+
+def _stored_transfer_block():
+    """A transfer block whose stored row parses: the rebuild skips a state hash of 64 zeros."""
+    import copy
+    import block as block_mod
+    import db
+
+    block = _transfer_block()
+    stored = copy.deepcopy(block)
+    stored.header.state_hash = block_mod.EMPTY_STATE_HASH
+    db.add_block(stored)
     return block
 
 
@@ -414,7 +427,7 @@ def test_a_received_block_with_a_local_error_is_not_accepted_then_applies(
 def test_a_rebuild_with_a_local_error_stops(node_state, enabled_owner, accept_headers):
     import chain_state
 
-    block = _transfer_block()
+    block = _stored_transfer_block()
     _serve(enabled_owner, FakeSession())
     assert chain_state.process_new_block(block) is True
 
@@ -602,7 +615,7 @@ def test_a_width_overflow_in_the_rebuild_reaches_the_reexec(
         node_state, enabled_owner, accept_headers, reexec_calls):
     import chain_state
 
-    block = _transfer_block()
+    block = _stored_transfer_block()
     _serve(enabled_owner, FakeSession())
     assert chain_state.process_new_block(block) is True
     assert reexec_calls == []
@@ -1000,7 +1013,7 @@ def test_a_local_error_in_the_header_check_of_the_rebuild_names_it(
         node_state, enabled_owner, accept_headers):
     import chain_state
 
-    block = _transfer_block()
+    block = _stored_transfer_block()
     _serve(enabled_owner, FakeSession())
     assert chain_state.process_new_block(block) is True
 
@@ -1020,7 +1033,7 @@ def test_a_refused_header_in_the_rebuild_keeps_its_reason(
         node_state, enabled_owner, accept_headers):
     import chain_state
 
-    block = _transfer_block()
+    block = _stored_transfer_block()
     _serve(enabled_owner, FakeSession())
     assert chain_state.process_new_block(block) is True
 

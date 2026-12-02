@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -113,6 +114,41 @@ def _hex_bytes(value: str, name: str) -> bytes:
         raise ValueError(f"Invalid hex string for {name}") from exc
 
 
+HEADER_KEYS = frozenset({
+    "block_number", "previous_hash", "timestamp", "merkle_root",
+    "proposer_pubkey", "state_hash",
+})
+BLOCK_KEYS = frozenset({"header", "transactions", "block_hash", "consensus_proof", "tx_ids"})
+# Block 0 comes from genesis.json, which names its hash `hash`.
+BLOCK_ZERO_KEYS = BLOCK_KEYS | {"hash"}
+U64_MAX = 2**64 - 1
+
+
+def _reject_unknown_keys(obj: Dict, allowed: frozenset, where: str) -> None:
+    unknown = set(obj) - allowed
+    if unknown:
+        raise ValueError(f"{where} has unknown keys ({len(unknown)})")
+
+
+def _u64_field(obj: Dict, name: str) -> int:
+    value = obj.get(name)
+    # bool is a subclass of int, so `true` needs the exact type check.
+    if type(value) is not int or not 0 <= value <= U64_MAX:
+        raise ValueError(f"{name} must be a JSON integer in [0, 2^64 - 1]")
+    return value
+
+
+def is_lower_hex(value: object, digits: int) -> bool:
+    return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{digits}}}", value) is not None
+
+
+def _lower_hex_field(obj: Dict, name: str, digits: int) -> str:
+    value = obj.get(name)
+    if not is_lower_hex(value, digits):
+        raise ValueError(f"{name} must be a string of {digits} lower-case hex digits")
+    return value
+
+
 @dataclass
 class BlockHeader:
     block_number: int
@@ -121,7 +157,6 @@ class BlockHeader:
     merkle_root: str
     proposer_pubkey: str
     state_hash: str = EMPTY_STATE_HASH
-    state_locator: str = ""
 
     def canonical_bytes(self) -> bytes:
         return (
@@ -141,7 +176,6 @@ class BlockHeader:
             "merkle_root": self.merkle_root,
             "proposer_pubkey": self.proposer_pubkey,
             "state_hash": self.state_hash,
-            "state_locator": self.state_locator,
         }
 
 
@@ -162,7 +196,6 @@ class Block:
         proposer_pubkey: str,
         *,
         state_hash: Optional[str] = None,
-        state_locator: Optional[str] = None,
         consensus_proof: Optional[str] = None,
         timestamp: Optional[int] = None,
     ) -> "Block":
@@ -176,7 +209,6 @@ class Block:
             merkle_root=merkle_root,
             proposer_pubkey=proposer_pubkey,
             state_hash=(state_hash or EMPTY_STATE_HASH),
-            state_locator=state_locator or "",
         )
         header_bytes = header.canonical_bytes()
         block_hash = sha256_hex(header_bytes)
@@ -191,45 +223,59 @@ class Block:
 
     @classmethod
     def from_dict(cls, payload: Dict) -> "Block":
-        # The header fields go through int() below, so check the raw payload.
-        number_reason = block_number_reason(payload) if isinstance(payload, dict) else None
+        """Parse a block and refuse each non-canonical form.
+
+        Past block 0, one block hash then has one byte count on every node.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("block must be a JSON object")
+        number_reason = block_number_reason(payload)
         if number_reason:
             raise ValueError(number_reason)
-        header_payload = payload.get("header", {}) if isinstance(payload, dict) else {}
+        header_payload = payload.get("header")
+        if not isinstance(header_payload, dict):
+            raise ValueError("block header must be a JSON object")
+        _reject_unknown_keys(header_payload, HEADER_KEYS, "block header")
+        block_number = _u64_field(header_payload, "block_number")
+        _reject_unknown_keys(payload, BLOCK_ZERO_KEYS if block_number == 0 else BLOCK_KEYS, "block")
         header = BlockHeader(
-            block_number=int(header_payload.get("block_number") or 0),
-            previous_hash=str(header_payload.get("previous_hash") or "0" * 64),
-            timestamp=int(header_payload.get("timestamp") or 0),
-            merkle_root=str(header_payload.get("merkle_root") or "0" * 64),
-            proposer_pubkey=str(header_payload.get("proposer_pubkey") or ""),
-            state_hash=str(header_payload.get("state_hash") or EMPTY_STATE_HASH),
-            state_locator=str(header_payload.get("state_locator") or ""),
+            block_number=block_number,
+            previous_hash=_lower_hex_field(header_payload, "previous_hash", 64),
+            timestamp=_u64_field(header_payload, "timestamp"),
+            merkle_root=_lower_hex_field(header_payload, "merkle_root", 64),
+            proposer_pubkey=_lower_hex_field(header_payload, "proposer_pubkey", 96),
+            state_hash=_lower_hex_field(header_payload, "state_hash", 64),
         )
-        transactions = payload.get("transactions") if isinstance(payload, dict) else None
-        if not isinstance(transactions, list):
-            transactions = []
-        # Historical genesis artifacts used `hash` while the runtime uses `block_hash`.
-        # Accept both so genesis.json remains a stable golden vector.
-        block_hash = str(payload.get("block_hash") or payload.get("hash") or "")
-        tx_ids = payload.get("tx_ids")
-        # Past block #0 a supplied tx_ids is kept as-is, however malformed, so verify_body rejects it.
-        if header.block_number == 0:
+        canonical_hash = sha256_hex(header.canonical_bytes())
+        if block_number == 0:
+            # genesis.json pins block 0: the node compares its hash.
+            transactions = payload.get("transactions")
+            if not isinstance(transactions, list):
+                transactions = []
+            block_hash = str(payload.get("block_hash") or payload.get("hash") or canonical_hash)
+            tx_ids = payload.get("tx_ids")
             if not isinstance(tx_ids, list) or not all(isinstance(x, str) for x in tx_ids):
                 tx_ids = [compute_tx_hash(tx) for tx in transactions]
-        elif tx_ids is None:
-            tx_ids = [compute_tx_hash(tx) for tx in transactions]
+            consensus_proof = payload.get("consensus_proof")
+        else:
+            transactions = payload.get("transactions")
+            if not isinstance(transactions, list):
+                raise ValueError("block transactions must be a JSON array")
+            if "tx_ids" not in payload:
+                raise ValueError("block has no tx_ids")
+            # A malformed tx_ids stays as received, so verify_body refuses it.
+            tx_ids = payload["tx_ids"]
+            block_hash = _lower_hex_field(payload, "block_hash", 64)
+            if block_hash != canonical_hash:
+                raise ValueError("Block hash mismatch for block_number %s" % block_number)
+            consensus_proof = _lower_hex_field(payload, "consensus_proof", 192)
         block = cls(
             header=header,
             transactions=transactions,
-            block_hash=block_hash or sha256_hex(header.canonical_bytes()),
-            consensus_proof=payload.get("consensus_proof"),
+            block_hash=block_hash,
+            consensus_proof=consensus_proof,
             tx_ids=tx_ids,
         )
-        canonical_hash = sha256_hex(header.canonical_bytes())
-        if header.block_number != 0 and block.block_hash and block.block_hash != canonical_hash:
-            raise ValueError("Block hash mismatch for block_number %s" % header.block_number)
-        if not block.block_hash:
-            block.block_hash = canonical_hash
         body_ok, body_reason = block.verify_body()
         if not body_ok:
             raise ValueError(
@@ -287,8 +333,6 @@ class Block:
         if self.header.block_number == 0:
             return True
         proof = self.consensus_proof
-        if isinstance(proof, dict):
-            proof = proof.get("signature")
         if not proof or not self.header.proposer_pubkey:
             return False
         try:

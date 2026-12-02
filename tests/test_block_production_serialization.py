@@ -239,6 +239,7 @@ def test_production_serializes_against_network_ingest(node_state, spawn):
         transactions=[],
         proposer_pubkey=bls.SkToPk(bls.KeyGen(b"ingest_peer_proposer")).hex(),
         timestamp=int(time.time()),
+        consensus_proof="c" * 192,
     )
 
     ingested_blocks: list[int] = []
@@ -327,6 +328,29 @@ def _forced_apply_result(execution_ids, outcomes=()):
         )
 
     return _apply
+
+
+def test_an_upper_case_miner_key_ends_the_round_before_the_reservation(node_state, monkeypatch):
+    senders = _seed_senders(2, "upper_key")
+    recipient = bls.SkToPk(bls.KeyGen(b"upper_key_recipient")).hex()
+    hashes = _submit(senders, recipient)
+    head_before = db.get_canonical_head_block()
+    monkeypatch.setattr(config, "MINER_PUBKEY", "A" * 96)
+    reservations = []
+    reserve = db.reserve_mempool_txs
+    monkeypatch.setattr(
+        db, "reserve_mempool_txs", lambda *a, **k: reservations.append(1) or reserve(*a, **k)
+    )
+
+    with _mining_allowed():
+        result = createblock.create_block_from_mempool()
+
+    assert "block_hash" not in result, result
+    assert "96 lower-case hex digits" in result["error"]
+    assert createblock._classify_createblock_error(result)[0] == "MINING_CONFIG_ERROR"
+    assert db.get_canonical_head_block() == head_before
+    assert reservations == []
+    assert [db.get_mempool_entry(h)["status"] for h in hashes] == ["pending", "pending"]
 
 
 def test_failed_persist_returns_every_transaction_to_pending(node_state, monkeypatch):

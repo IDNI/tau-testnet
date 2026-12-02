@@ -85,13 +85,13 @@ class TestReorgAbortHardening(unittest.TestCase):
         genesis_hash = db.get_genesis_hash()
         self.a1 = Block.create(block_number=1, previous_hash=genesis_hash,
                                transactions=[_tx(FUNDED_ACCOUNT, 0, [[FUNDED_ACCOUNT, ADDR2, "5"]])],
-                               proposer_pubkey="a" * 96)
+                               proposer_pubkey="a" * 96, consensus_proof="c" * 192)
         self.b1 = Block.create(block_number=1, previous_hash=genesis_hash,
                                transactions=[_tx(FUNDED_ACCOUNT, 0, [[FUNDED_ACCOUNT, ADDR3, "7"]])],
-                               proposer_pubkey="b" * 96)
+                               proposer_pubkey="b" * 96, consensus_proof="c" * 192)
         self.b2 = Block.create(block_number=2, previous_hash=self.b1.block_hash,
                                transactions=[], proposer_pubkey="b" * 96,
-                               state_hash=BAD_HASH)
+                               state_hash=BAD_HASH, consensus_proof="c" * 192)
 
         db.add_block(self.a1)
         db.add_block(self.b1)

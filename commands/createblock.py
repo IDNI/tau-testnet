@@ -50,7 +50,6 @@ def _fit_transactions_to_byte_cap(
     timestamp: int,
 ) -> tuple[List[Dict], List[Dict], List[int]]:
     """Longest prefix of transactions that fits ``MAX_BLOCK_BYTES``."""
-    state_hash_placeholder = block.EMPTY_STATE_HASH
     total_bytes = block.block_storage_json_bytes(
         block.Block.create(
             block_number=block_number,
@@ -58,8 +57,7 @@ def _fit_transactions_to_byte_cap(
             transactions=[],
             proposer_pubkey=proposer_pubkey,
             timestamp=timestamp,
-            state_hash=state_hash_placeholder,
-            state_locator=f"{config.STATE_LOCATOR_NAMESPACE}:{state_hash_placeholder}",
+            state_hash=block.EMPTY_STATE_HASH,
             consensus_proof="f" * 192,
         )
     )
@@ -512,6 +510,12 @@ def create_block_from_mempool(allow_empty: bool = False, wake_if_due: bool = Fal
         msg = "PoA mining requires a configured miner key."
         return {"error": msg, "message": msg}
 
+    # The config checks the key only with mining on.
+    if not block.is_lower_hex(config.MINER_PUBKEY, 96):
+        msg = "PoA mining requires a miner public key of 96 lower-case hex digits."
+        print(f"[ERROR][createblock] {msg}")
+        return {"error": msg, "message": msg}
+
     if not _BLS_AVAILABLE:
         print("[ERROR][createblock] BLS signing not available; cannot sign PoA block.")
         msg = "BLS signing is required for PoA blocks."
@@ -937,7 +941,6 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         candidate_block.tx_ids = [block.compute_tx_hash(tx) for tx in final_txs]
         candidate_block.header.merkle_root = block.compute_merkle_root(candidate_block.tx_ids)
         candidate_block.header.state_hash = apply_result.next_snapshot.state_hash
-        candidate_block.header.state_locator = f"{config.STATE_LOCATOR_NAMESPACE}:{apply_result.next_snapshot.state_hash}"
         candidate_block.block_hash = block.sha256_hex(candidate_block.header.canonical_bytes())
         
         # Generate Consensus Proof (PoA)

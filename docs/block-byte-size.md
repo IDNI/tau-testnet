@@ -11,14 +11,14 @@ The size of a received block is:
 len(json.dumps(Block.from_dict(payload).to_dict()).encode("utf-8"))
 ```
 
-`payload` is the received JSON object. `Block.from_dict` normalizes it (see
-"Normalization before the count"). The byte count uses the normalized block, not
-the received text. The received text can be longer or shorter than the counted
-text.
+`payload` is the received JSON object. `Block.from_dict` refuses each non-canonical
+form (see "Strict parse"). Past block 0, the parse keeps every received key and value.
+So the received bytes are the counted bytes, when the sender writes the JSON text in the
+form of this document. Other spaces between JSON tokens, other string escapes and a
+repeated key do not change the parsed object, so they do not change the count.
 
-The normalized form is written to SQLite (`db._write_block_rows`) and returned inside
-`{"blocks": […]}` from `get_blocks`. `Block.from_dict` of a normalized block gives
-the same block again.
+The block is written to SQLite (`db._write_block_rows`) and returned inside
+`{"blocks": […]}` from `get_blocks` in this form.
 
 `json.dumps` uses Python’s defaults unless stated otherwise:
 
@@ -36,72 +36,43 @@ order gives the same byte count. When a key appears twice in a JSON object,
 `json.loads` keeps the last value. The node uses only that value, also for the
 number rule.
 
-The normalization keeps only the keys that the next sections name for the block
-object and for the header. Each transaction object keeps every received key, with
-the key order of the received block body.
+The block object and the header have a fixed set of keys. Each transaction object
+keeps every received key, with the key order of the received block body.
 
-## Normalization before the count
+## Strict parse
 
-`Block.from_dict` (`block.py`) does these steps in this order. A step that cannot
-complete makes the block invalid.
+`Block.from_dict` (`block.py`) applies these rules. A block that breaks a rule is
+invalid.
 
 1. The number rule (below) applies to the whole received object. It also applies
-   to the keys that the next steps drop.
-2. The received block must be a JSON object. The value of `header` must be a JSON
-   object. A missing `header` is an empty object. `"header": null` makes the block
-   invalid.
-3. The block object keeps only `header`, `transactions`, `block_hash`,
-   `consensus_proof` and `tx_ids`. It drops every other key. A received `hash` is
-   read as `block_hash` (step 7).
-4. The header keeps only the 7 keys of "Header object key order". It drops every
-   other key.
-5. Each header key gets a value of a fixed type. In this table, an empty value is a
-   missing key, `null`, `false`, `0`, `""`, `[]` or `{}`.
+   to unknown keys.
+2. The block must be a JSON object, and `header` must be a JSON object.
+3. The header has exactly the 6 keys of "Header object key order". The block object
+   has exactly the 5 keys of "Top-level block object key order". A missing key and an
+   unknown key each make the block invalid.
+4. Each value has exactly one form:
 
-   | Header key | Received value | Value after normalization |
-   | --- | --- | --- |
-   | `block_number`, `timestamp` | an empty value | integer `0` |
-   | | `true` | integer `1` |
-   | | an integer | the same integer |
-   | | a string | the Python `int()` of the string, see below |
-   | | a non-empty array or object | the block is invalid |
-   | `previous_hash`, `merkle_root`, `state_hash` | an empty value | 64 times `"0"` |
-   | `proposer_pubkey`, `state_locator` | an empty value | `""` |
-   | all five string keys | a string | the same string |
-   | | `true` | `"True"` |
-   | | a non-zero integer | its decimal text as a string, for example `"5"` or `"-5"` |
-   | | a non-empty array or object | the Python `str()` text, for example `[1, "a"]` gives `"[1, 'a']"` |
+   | Key | Form |
+   | --- | --- |
+   | `block_number`, `timestamp` | a JSON integer in 0 to 2^64 - 1 |
+   | `previous_hash`, `merkle_root`, `state_hash`, `block_hash` | a string of exactly 64 lower-case hex digits |
+   | `proposer_pubkey` | a string of exactly 96 lower-case hex digits |
+   | `consensus_proof` | a string of exactly 192 lower-case hex digits |
+   | `transactions` | an array |
+   | `tx_ids` | the array of the transaction hashes, in the order of `transactions` |
 
-   The Python `int()` of a string removes these characters at the two ends:
-   U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028,
-   U+2029, U+202F, U+205F and U+3000. U+001C to U+001F are not in this set. It then
-   reads an optional `+` or `-` and one or more decimal digits, with no character
-   between the sign and the first digit. A single `_` can stand between two digits.
-   A digit can be any Unicode decimal digit, for example `"\u0663"` gives `3`.
-   Leading zeros are allowed. Any other string makes the block invalid. The list
-   `int_header_strings` of the test vectors gives examples.
+5. `block_hash` must be the header hash. `merkle_root` must be the root of the
+   transaction hashes, and no transaction can appear twice.
 
-   `block_number` and `timestamp` must then be in 0 to 2^64 - 1.
+Block 0 comes from `genesis.json`, and the node compares its hash with that file. The
+header rules above apply to block 0. The exceptions of block 0 are:
 
-   `previous_hash`, `merkle_root`, `state_hash` and a non-empty `proposer_pubkey`
-   must be hex text of this form: zero or more pairs of hex digits. A hex digit is
-   `0` to `9`, `a` to `f` or `A` to `F`. ASCII whitespace (U+0009 to U+000D and
-   U+0020) can stand before each pair and at the end. No character can stand
-   inside a pair. Any other text makes the block invalid. The header hash uses the
-   bytes of the pairs. The byte count uses the text as received, with its
-   whitespace and its case. Past block 0, `merkle_root` must also be equal, as a
-   string, to the computed root: 64 lower-case hex digits. No step reads
-   `state_locator`.
-6. `transactions` stays when it is an array. Any other value, and a missing key,
-   gives `[]`.
-7. `block_hash` is the first non-empty value of `block_hash`, then of `hash`, as a
-   string. When both are empty, it is the header hash. Past block 0, a value that is
-   not the header hash makes the block invalid.
-8. `consensus_proof` keeps the received value of any type. A missing key gives
-   `null`.
-9. A missing or `null` `tx_ids` gives the list of the transaction hashes. Past
-   block 0, every other value stays as received, and it must be equal to that list.
-   In block 0, a value that is not an array of strings gives that list.
+- The block object can use `hash` for `block_hash`, and each block key except `header`
+  can be missing.
+- `consensus_proof` can have any value. The parse does not compare `block_hash` with the
+  header hash, and it does not check the body.
+- A `transactions` value that is not an array gives `[]`. A `tx_ids` value that is not
+  an array of strings gives the list of the transaction hashes.
 
 ## Top-level block object key order
 
@@ -123,7 +94,6 @@ complete makes the block invalid.
 4. `merkle_root`
 5. `proposer_pubkey`
 6. `state_hash`
-7. `state_locator`
 
 ## Transactions
 
@@ -144,8 +114,7 @@ byte cap.
 
 Every number in a block is an integer from `-9223372036854775808` (-2^63) to
 `18446744073709551615` (2^64 - 1). This rule applies to the whole received block
-object: the header, every transaction, every nested value, and the keys that the
-normalization drops.
+object: the header, every transaction and every nested value.
 A block with another number is invalid, and mempool admission refuses such a
 transaction. The node refuses these numbers:
 
@@ -193,16 +162,15 @@ Fixed examples with expected byte counts live in
 `block_json` text; tests assert the UTF-8 length and, for escape cases, that the
 text contains the short escapes above (not `\u000a` for newline, etc.).
 The list `invalid_number_literals` gives number forms that make a block invalid.
-A vector with `received_byte_count` has keys that the normalization drops. Its
-`byte_count` is the count after the normalization.
-The list `int_header_strings` gives strings in `block_number` with the integer that
-Python `int()` reads, or `null` for a string that makes the block invalid.
+The list `rejected_vectors` gives blocks that the strict parse refuses.
+The list `refused_header_integers` gives values that make a block invalid when they
+stand in `block_number` or `timestamp`.
 
 ## Validity rule
 
 1. Every number of the received block object obeys the number rule above.
-2. Normalize the block as "Normalization before the count" says.
-3. Write the normalized block as JSON text, with the separators, the key order and
-   the escapes above.
+2. The block passes the strict parse.
+3. Write the block as JSON text, with the separators, the key order and the escapes
+   above.
 4. Count the UTF-8 bytes of the text. A block is valid only if the count is at
    most `18874368`.

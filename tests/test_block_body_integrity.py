@@ -51,7 +51,7 @@ def _txs(count):
 def _block(txs, number=1, previous_hash="11" * 32):
     return Block.create(
         block_number=number, previous_hash=previous_hash, transactions=txs,
-        proposer_pubkey=PROPOSER, timestamp=BASE_TS + number,
+        proposer_pubkey=PROPOSER, timestamp=BASE_TS + number, consensus_proof="d" * 192,
     )
 
 
@@ -117,16 +117,15 @@ class TestHonestBodiesAreAccepted(unittest.TestCase):
         self.assertEqual(again.tx_ids, block.tx_ids)
         self.assertEqual(again.verify_body(), (True, ""))
 
-    def test_payload_without_tx_ids_gets_them_computed(self):
+    def test_payload_without_tx_ids_is_refused(self):
         block = _block(_txs(3))
-        for label, edit in (("absent", lambda p: p.pop("tx_ids")),
-                            ("null", lambda p: p.update(tx_ids=None))):
+        for label, edit, reason in (("absent", lambda p: p.pop("tx_ids"), "no tx_ids"),
+                                    ("null", lambda p: p.update(tx_ids=None), "tx_ids do not match")):
             with self.subTest(tx_ids=label):
                 payload = _wire(block)
                 edit(payload)
-                again = Block.from_dict(payload)
-                self.assertEqual(again.tx_ids, block.tx_ids)
-                self.assertEqual(again.verify_body(), (True, ""))
+                with self.assertRaisesRegex(ValueError, reason):
+                    Block.from_dict(payload)
 
     def test_genesis_style_block_zero(self):
         payload = {
@@ -258,7 +257,11 @@ class TestTamperedBodiesAreRejected(unittest.TestCase):
         payload["header"]["merkle_root"] = payload["header"]["merkle_root"].upper()
         self.assertEqual(
             sha256_hex(BlockHeader(**payload["header"]).canonical_bytes()), payload["block_hash"])
-        self.assertRejected(payload, "merkle_root")
+        with self.assertRaisesRegex(ValueError, "merkle_root must be"):
+            Block.from_dict(payload)
+        ok, reason = _unchecked(payload).verify_body()
+        self.assertFalse(ok)
+        self.assertIn("merkle_root", reason)
 
     def test_rejection_does_not_poison_the_honest_copy(self):
         payload = _wire(self.honest)

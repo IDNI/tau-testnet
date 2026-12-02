@@ -164,6 +164,14 @@ class DHTSettings:
                 raise ConfigurationError(f"DHT bootstrap peer addrs must be a list: {peer}")
 
 
+def _check_miner_pubkey(name: str, pubkey: object) -> None:
+    if not (isinstance(pubkey, str) and len(pubkey) == 96 and pubkey == pubkey.lower()):
+        raise ConfigurationError(f"Authority {name} must be a 96-character lowercase hex string.")
+    # bytes.fromhex ignores whitespace, so it cannot check the digits.
+    if not set(pubkey) <= set("0123456789abcdef"):
+        raise ConfigurationError(f"Authority {name} must be valid hexadecimal.")
+
+
 @dataclass
 class AuthoritySettings:
     miner_pubkey: str = (
@@ -204,21 +212,9 @@ class AuthoritySettings:
     def validate(self) -> None:
         if self.mining_enabled:
             # Local miner identity is required when mining
-            if not (isinstance(self.miner_pubkey, str) and len(self.miner_pubkey) == 96):
-                raise ConfigurationError("Authority miner_pubkey must be a 96-character hex string.")
-            try:
-                bytes.fromhex(self.miner_pubkey)
-            except ValueError as exc:
-                raise ConfigurationError("Authority miner_pubkey must be valid hexadecimal.") from exc
+            _check_miner_pubkey("miner_pubkey", self.miner_pubkey)
         for index, pubkey in enumerate(self.miner_pubkeys):
-            if not (isinstance(pubkey, str) and len(pubkey) == 96 and pubkey == pubkey.lower()):
-                raise ConfigurationError(
-                    f"Authority miner_pubkeys[{index}] must be a 96-character lowercase hex string."
-                )
-            try:
-                bytes.fromhex(pubkey)
-            except ValueError as exc:
-                raise ConfigurationError(f"Authority miner_pubkeys[{index}] must be valid hexadecimal.") from exc
+            _check_miner_pubkey(f"miner_pubkeys[{index}]", pubkey)
         if self.miner_privkey:
             if not (isinstance(self.miner_privkey, str) and len(self.miner_privkey) == 64):
                 raise ConfigurationError("Authority miner_privkey must be a 64-character hex string.")

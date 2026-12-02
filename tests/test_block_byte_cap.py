@@ -115,8 +115,7 @@ class TestBlockByteSizeSpec(unittest.TestCase):
                 row["byte_count"],
                 msg=row["id"],
             )
-            received = len(row["block_json"].encode("utf-8"))
-            self.assertEqual(received, row.get("received_byte_count", row["byte_count"]), msg=row["id"])
+            self.assertEqual(len(row["block_json"].encode("utf-8")), row["byte_count"], msg=row["id"])
             vid = row["id"]
             if vid in ESCAPE_SUBSTRINGS:
                 for frag in ESCAPE_SUBSTRINGS[vid]:
@@ -125,45 +124,40 @@ class TestBlockByteSizeSpec(unittest.TestCase):
                 for frag in ESCAPE_FORBIDDEN[vid]:
                     self.assertNotIn(frag, row["block_json"], msg=vid)
 
-    def test_dropped_keys_do_not_count(self):
+    def test_rejected_vectors_are_refused(self):
         with open(FIXTURES, encoding="utf-8") as f:
-            rows = [r for r in json.load(f)["vectors"] if "received_byte_count" in r]
+            rows = json.load(f)["rejected_vectors"]
         self.assertTrue(rows)
         for row in rows:
-            payload = json.loads(row["block_json"])
-            self.assertTrue(set(payload) - set(Block.from_dict(payload).to_dict()), msg=row["id"])
-            self.assertGreater(row["received_byte_count"], row["byte_count"], msg=row["id"])
-            self.assertEqual(block_storage_json_bytes(payload), row["received_byte_count"], msg=row["id"])
+            with self.assertRaisesRegex(ValueError, row["reason"], msg=row["id"]):
+                Block.from_dict(json.loads(row["block_json"]))
 
-    def test_hex_whitespace_counts_and_keeps_the_hash(self):
+    def test_hex_whitespace_keeps_the_header_hash(self):
+        # bytes.fromhex reads both forms as the same bytes.
         with open(FIXTURES, encoding="utf-8") as f:
-            rows = [r for r in json.load(f)["vectors"] if "same_hash_as_previous_hash" in r]
+            rows = [r for r in json.load(f)["rejected_vectors"] if "same_hash_as_previous_hash" in r]
         self.assertTrue(rows)
         for row in rows:
             payload = json.loads(row["block_json"])
             plain = json.loads(row["block_json"])
             plain["header"]["previous_hash"] = row["same_hash_as_previous_hash"]
-            blk = Block.from_dict(payload)
-            self.assertNotEqual(blk.header.previous_hash, row["same_hash_as_previous_hash"])
-            self.assertEqual(blk.block_hash, Block.from_dict(plain).block_hash, msg=row["id"])
-            self.assertEqual(block_storage_json_bytes(blk), row["byte_count"], msg=row["id"])
-            self.assertGreater(row["byte_count"], block_storage_json_bytes(Block.from_dict(plain)))
+            padded_header = block_mod.BlockHeader(**payload["header"])
+            self.assertEqual(
+                block_mod.sha256_hex(padded_header.canonical_bytes()),
+                Block.from_dict(plain).block_hash,
+                msg=row["id"],
+            )
 
-    def test_int_header_strings(self):
+    def test_refused_header_integers(self):
         with open(FIXTURES, encoding="utf-8") as f:
-            cases = json.load(f)["int_header_strings"]
+            values = json.load(f)["refused_header_integers"]
         base = Block.create(3, PREV, [], PROPOSER, timestamp=BASE_TS, consensus_proof=PROOF).to_dict()
-        self.assertTrue(any(v is None for _, v in cases) and any(v is not None for _, v in cases))
-        for text, value in cases:
-            payload = json.loads(json.dumps(base))
-            payload["header"]["block_number"] = text
-            if value is None:
-                with self.assertRaises(ValueError, msg=repr(text)):
+        for field in ("block_number", "timestamp"):
+            for value in values:
+                payload = json.loads(json.dumps(base))
+                payload["header"][field] = value
+                with self.assertRaisesRegex(ValueError, f"{field} must be", msg=repr(value)):
                     Block.from_dict(payload)
-            else:
-                blk = Block.from_dict(payload)
-                self.assertEqual(blk.header.block_number, value, msg=repr(text))
-                self.assertEqual(blk.to_dict()["header"]["block_number"], value)
 
     def test_peer_and_db_paths_preserve_byte_count(self):
         blk = Block.create(1, PREV, [], PROPOSER, timestamp=BASE_TS, consensus_proof=PROOF)
@@ -264,7 +258,6 @@ class TestCreateblockByteCap(unittest.TestCase):
         self.assertLess(len(kept_tx), len(txs))
         kept_block = Block.create(
             1, PREV, kept_tx, PROPOSER, timestamp=BASE_TS, consensus_proof=PROOF,
-            state_locator=f"{config.STATE_LOCATOR_NAMESPACE}:{block_mod.EMPTY_STATE_HASH}",
         )
         self.assertLessEqual(block_storage_json_bytes(kept_block), MAX_BLOCK_BYTES)
 
@@ -394,7 +387,6 @@ def _signed_cap_tx(target_bytes: int) -> dict:
         return block_storage_json_bytes(Block.create(
             1, db.get_genesis_hash(), [dict(tx, padding="p" * pad_len)], config.MINER_PUBKEY,
             timestamp=int(time.time()), state_hash=state,
-            state_locator=f"{config.STATE_LOCATOR_NAMESPACE}:{state}",
             consensus_proof="f" * 192,
         ))
 

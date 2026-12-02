@@ -780,8 +780,6 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 try:
                     import hashlib
                     block_sig = block.consensus_proof
-                    if isinstance(block_sig, dict):
-                        block_sig = block_sig.get("signature")
                     if not block_sig:
                         logger.warning("Consensus: Block #%s missing cryptographic proof", block.header.block_number)
                         return False
