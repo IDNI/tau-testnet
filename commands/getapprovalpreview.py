@@ -88,13 +88,13 @@ def _enumerate(slots, base, candidates, step):
     return results
 
 
-def _guard_blocks(guard, kind, timestamp, voted):
-    """True when the guard blocks; worker failures map to the admission errors."""
+def _change_blocked(clause_for, sender, kind, timestamp, voted):
+    """True when the judging rule blocks; worker failures map to the admission errors."""
     from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
 
     try:
         blocked, _detail = sender_policy.rule_change_blocked(
-            lambda _sender, _stream: guard, "", kind, timestamp,
+            clause_for, sender, kind, timestamp,
             pool="admission", timeout=tau_admission.default_budget(), voted=voted,
         )
     except WorkerTimeout as exc:
@@ -104,15 +104,14 @@ def _guard_blocks(guard, kind, timestamp, voted):
     return blocked
 
 
-def _rule_change_screen(request, tip):
+def _rule_change_screen(request, tip, error=None):
     from consensus import admission
     from consensus.rule_offers import clause_body_v1
 
-    error = admission._rule_change_precondition_error(request, tip)
     if not error:
         if request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
             error = admission._screen_clause_domains(request.body)
-        elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
+        elif tau_defs.is_authority_set_kind(request.kind):
             error = admission._screen_guard_domains(request.body)
         elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
             error = admission._screen_clause_domains(clause_body_v1(request.rule_text))
@@ -166,18 +165,50 @@ def _execute_rule_change(draft):
             _CMD, f"i{bad_slot} is not an approval slot.", "INVALID_PARAMS"
         )
 
-    guard = tip.clause_for(request.sender_pubkey, tau_defs.RULE_CHANGE_GUARD_INDEX)
+    from commands.getapprovalslots import extract_slot_approvers
+    from consensus import admission
+
+    choice = sender_policy.rule_change_judge(
+        tip.clause_for, request.sender_pubkey, request.kind)
+    target_level = tau_defs.kind_target(request.kind)[0]
+    eligible = tau_defs.escape_eligible(request.kind)
+    precondition = admission._rule_change_precondition_error(request, tip)
     data = {
         "request_type": "rule_change",
         "advisory": True,
         "available": True,
         "kind": request.kind,
         "kind_name": KIND_NAMES.get(request.kind, "unknown"),
-        "has_guard": bool(guard),
-        "screen": _rule_change_screen(request, tip),
-        "escape_delay_blocks": tau_defs.RULE_CHANGE_DELAY_BLOCKS,
+        "target_level": target_level,
+        "judge_status": choice.status,
+        "judge_level": (choice.level
+                        if choice.status == sender_policy.JUDGE_PRESENT else None),
+        "escape_eligible": eligible,
+        "escape_delay_blocks": (tau_defs.RULE_CHANGE_DELAY_BLOCKS
+                                if eligible else None),
+        "escape_height": (tip.next_block_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
+                          if eligible else None),
+        "screen": _rule_change_screen(request, tip, precondition),
     }
-    if not guard:
+    if tau_defs.is_authority_set_kind(request.kind):
+        # Requirements for FUTURE changes at that level, not this request's approvers.
+        data["new_body_slots"] = {
+            str(k): v for k, v in extract_slot_approvers(request.body).items()}
+        data["new_body_slots_note"] = (
+            f"Slots the new R{target_level} body reads: the approvals future "
+            f"changes at that level will need."
+        )
+    if precondition:
+        data.update({
+            "executes_immediately": False,
+            "required_slots": None,
+            "required_approvers": None,
+            "allowing_subsets": [],
+            "satisfiable": False,
+            "probes": 0,
+        })
+        return api_response.success_response(_CMD, data)
+    if choice.status == sender_policy.JUDGE_NONE:
         data.update({
             "executes_immediately": True,
             "required_slots": [],
@@ -197,7 +228,8 @@ def _execute_rule_change(draft):
             for subset in itertools.combinations(slots, size):
                 probes += 1
                 voted = {idx: candidates[idx] for idx in subset}
-                if not _guard_blocks(guard, request.kind, timestamp, voted):
+                if not _change_blocked(tip.clause_for, request.sender_pubkey,
+                                       request.kind, timestamp, voted):
                     allowing.append(list(subset))
             if allowing:
                 break

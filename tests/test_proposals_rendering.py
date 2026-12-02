@@ -1,5 +1,6 @@
 import pytest
 import json
+import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -369,3 +370,31 @@ def test_precheck_does_not_unschedule_anything():
 
     assert (500, bad.update_id) in mgr.scheduled_updates
     assert bad.update_id in mgr.update_payloads
+
+
+def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch):
+    """The approval_slots_active precheck reads the tip rules through chain_state,
+    which takes _rules_lock. The real locks are not reentrant."""
+    import chain_state as real_chain_state
+
+    container = MockContainer()
+    # Own locks, so that a stuck thread does not block the later tests.
+    for name in ("_balance_lock", "_sequence_lock", "_rules_lock"):
+        lock = threading.Lock()
+        monkeypatch.setattr(real_chain_state, name, lock)
+        setattr(container.chain_state, name, lock)
+    mgr = container.chain_state._lifecycle_manager
+    _schedule(mgr, ConsensusRuleUpdate(["always (o6[t] = 1)."], 500,
+                                       host_contract_patch={"approval_slots_active": True}))
+
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(raw=getgov_execute("getgovernance", container)),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive(), "getgovernance blocked on a state lock it holds"
+    entry = json.loads(result["raw"])["data"]["scheduled_updates"][0]
+    assert entry["precheck"] in ("ok", "fail")

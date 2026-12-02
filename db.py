@@ -433,13 +433,23 @@ def init_db():
                     ready            INTEGER NOT NULL DEFAULT 0,
                     created_height   INTEGER NOT NULL DEFAULT 0,
                     expire_at_height INTEGER NOT NULL,
-                    status           INTEGER NOT NULL DEFAULT 0
+                    status           INTEGER NOT NULL DEFAULT 0,
+                    failure_reason   TEXT NOT NULL DEFAULT ''
                 );
             ''')
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rule_change_requests_sender_status "
                 "ON rule_change_requests_v1(sender_pubkey, status);"
             )
+            rule_change_cols = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(rule_change_requests_v1);").fetchall()
+            }
+            if "failure_reason" not in rule_change_cols:
+                conn.execute(
+                    "ALTER TABLE rule_change_requests_v1 "
+                    "ADD COLUMN failure_reason TEXT NOT NULL DEFAULT '';"
+                )
             # Retractable transfers: the open escrow book. Bound into
             # consensus_meta_hash, so written in the same transaction as accounts.
             conn.execute('''
@@ -2611,8 +2621,8 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO rule_change_requests_v1 '
                 '(request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
                 'voted_json, declined_json, ready, created_height, '
-                'expire_at_height, status) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'expire_at_height, status, failure_reason) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     req['request_id'],
                     req.get('sender_pubkey', ''),
@@ -2626,6 +2636,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                     int(req.get('created_height', 0)),
                     int(req.get('expire_at_height', 0)),
                     int(req.get('status', 0)),
+                    req.get('failure_reason', '') or '',
                 )
             )
 
@@ -2849,7 +2860,7 @@ def load_rule_change_requests() -> List[Dict]:
         cur = _db_conn.execute(
             'SELECT request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
             'voted_json, declined_json, ready, created_height, '
-            'expire_at_height, status '
+            'expire_at_height, status, failure_reason '
             'FROM rule_change_requests_v1 ORDER BY request_id'
         )
         return [
@@ -2866,6 +2877,7 @@ def load_rule_change_requests() -> List[Dict]:
                 "created_height": int(r[9]),
                 "expire_at_height": int(r[10]),
                 "status": int(r[11]),
+                "failure_reason": r[12] or "",
             }
             for r in cur.fetchall()
         ]
