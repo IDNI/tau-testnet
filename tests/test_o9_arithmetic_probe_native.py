@@ -90,7 +90,7 @@ def fee_for(amount):
     return outs.get(9)
 
 def emit(obj):
-    print(SENTINEL + json.dumps(obj))
+    print("\\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     # The engine segfaults during interpreter teardown (pre-existing, unrelated
     # to the probe). The result is already computed, so hard-exit before any
