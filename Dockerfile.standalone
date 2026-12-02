@@ -43,6 +43,8 @@ RUN set -eux; \
     if [ "${TAU_JOBS}" -le 0 ]; then TAU_JOBS=4; fi; \
     TAU_PYTHON=/opt/tau-build-venv/bin/python ./dev build Release \
       -DTAU_BUILD_JOBS="${TAU_JOBS}" \
+      -DCMAKE_C_COMPILER=gcc \
+      -DCMAKE_CXX_COMPILER=g++ \
       -DTAU_BUILD_EXECUTABLE=ON \
       -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON \
       -DTAU_PYTHON_VERSION=3.14 \
