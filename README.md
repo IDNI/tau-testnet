@@ -99,7 +99,7 @@ python3 -m venv venv && source venv/bin/activate
 pip install -e .                       # installs deps + the `tau-testnet` CLI
 ```
 
-**Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. Great for trying the CLI/API without compiling tau-lang.
+**Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API without compiling tau-lang.
 
 ```bash
 tau-testnet node run --test

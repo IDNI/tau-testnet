@@ -136,6 +136,43 @@ def test_shell_env_wins_for_implicit_isolation():
     assert env["TAU_NETWORK_ISOLATED"] == "false"
 
 
+PEER_LIST = '[{"peer_id": "peer", "addrs": ["/ip4/127.0.0.1/tcp/4001"]}]'
+
+
+@pytest.mark.parametrize("extra", [[], ["--no-miner"], ["--no-open-governance"]])
+def test_shell_bootstrap_list_turns_off_implied_isolation(extra):
+    env = _apply(["--test", *extra], shell_env={"TAU_BOOTSTRAP_PEERS": PEER_LIST})
+    assert env["TAU_BOOTSTRAP_PEERS"] == PEER_LIST
+    assert "TAU_NETWORK_ISOLATED" not in env
+
+
+@pytest.mark.parametrize("value", ["[]", " [ ] ", "", "null", "[", "{}", '{"a": 1}'])
+def test_shell_value_without_list_keeps_implied_isolation(value):
+    env = _apply(["--test"], shell_env={"TAU_BOOTSTRAP_PEERS": value})
+    assert env["TAU_BOOTSTRAP_PEERS"] == value
+    assert env["TAU_NETWORK_ISOLATED"] == "true"
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_shell_isolated_value_wins_with_shell_bootstrap_list(value):
+    shell = {"TAU_BOOTSTRAP_PEERS": PEER_LIST, "TAU_NETWORK_ISOLATED": value}
+    env = _apply(["--test"], shell_env=shell)
+    assert env["TAU_BOOTSTRAP_PEERS"] == PEER_LIST
+    assert env["TAU_NETWORK_ISOLATED"] == value
+
+
+def test_test_with_explicit_isolated_overrides_shell_bootstrap_list():
+    env = _apply(["--test", "--isolated"], shell_env={"TAU_BOOTSTRAP_PEERS": PEER_LIST})
+    assert env["TAU_BOOTSTRAP_PEERS"] == "[]"
+    assert env["TAU_NETWORK_ISOLATED"] == "true"
+
+
+def test_test_with_no_isolated_keeps_shell_bootstrap_list():
+    env = _apply(["--test", "--no-isolated"], shell_env={"TAU_BOOTSTRAP_PEERS": PEER_LIST})
+    assert env["TAU_BOOTSTRAP_PEERS"] == PEER_LIST
+    assert "TAU_NETWORK_ISOLATED" not in env
+
+
 # --------------------------------------------------------------------------- #
 # --listen normalization
 # --------------------------------------------------------------------------- #
@@ -206,6 +243,38 @@ def test_open_governance_without_isolated_raises():
 def test_open_governance_with_test_no_isolated_raises():
     with pytest.raises(ValueError, match="--open-governance requires"):
         _apply(["--test", "--no-isolated", "--open-governance"])
+
+
+def test_open_governance_keeps_implied_isolation_with_shell_bootstrap_list():
+    env = _apply(
+        ["--test", "--open-governance"], shell_env={"TAU_BOOTSTRAP_PEERS": PEER_LIST}
+    )
+    assert env == {
+        "TAU_ENV": "test",
+        "TAU_FORCE_TEST": "1",
+        "TAU_MINING_ENABLED": "true",
+        "TAU_BOOTSTRAP_PEERS": PEER_LIST,
+        "TAU_NETWORK_ISOLATED": "true",
+        "TAU_GOVERNANCE_OPEN_ADMISSION": "true",
+    }
+
+
+def test_open_governance_with_test_isolated_overrides_shell_bootstrap_list():
+    env = _apply(
+        ["--test", "--isolated", "--open-governance"],
+        shell_env={"TAU_BOOTSTRAP_PEERS": PEER_LIST},
+    )
+    assert env["TAU_BOOTSTRAP_PEERS"] == "[]"
+    assert env["TAU_NETWORK_ISOLATED"] == "true"
+    assert env["TAU_GOVERNANCE_OPEN_ADMISSION"] == "true"
+
+
+def test_open_governance_with_test_no_isolated_and_shell_bootstrap_list_raises():
+    with pytest.raises(ValueError, match="--open-governance requires"):
+        _apply(
+            ["--test", "--no-isolated", "--open-governance"],
+            shell_env={"TAU_BOOTSTRAP_PEERS": PEER_LIST},
+        )
 
 
 def test_no_open_governance_explicit_sets_false():
