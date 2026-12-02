@@ -1,4 +1,3 @@
-import contextlib
 import threading
 import json
 import logging
@@ -108,25 +107,6 @@ class _ChainWriteLock:
         if self._acquired:
             _chain_lock.release()
         return False
-
-# Odd while reorg_to replays. Written only under `_chain_lock`.
-_reorg_counter = 0
-
-
-def reorg_counter() -> int:
-    """An odd value means that the state is at a lower height than the head."""
-    return _reorg_counter
-
-
-@contextlib.contextmanager
-def _reorg_replay():
-    global _reorg_counter
-    _reorg_counter += 1
-    try:
-        yield
-    finally:
-        _reorg_counter += 1
-
 
 # Lock for thread-safe access to balances
 _balance_lock = threading.Lock()

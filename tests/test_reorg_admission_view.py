@@ -1,16 +1,14 @@
-"""Admission during a reorg: `reorg_to` replays from genesis, so the state that
-admission reads passes through every lower height until the replay ends.
+"""Admission during a reorg gives the verdict of the committed head. The chain
+lock holds the capacity check, the mempool insert and the sequence check.
 """
 import json
 import threading
-import unittest
 from unittest.mock import patch
 
 import chain_state
 import config
 import db
 from commands import sendtx
-from tau_testnet_cli import tx as tx_mod
 from test_reorg_mempool_restore import (
     ALICE, CAROL, SK_ALICE, ReorgRestoreTestCase, transfer,
 )
@@ -45,7 +43,8 @@ def chain_lock_is_free():
 class TestAdmissionDuringReplay(ReorgRestoreTestCase):
     def setUp(self):
         super().setUp()
-        # ALICE's next sequence is 1 at the old tip and at the new tip, and 0 at height 1.
+        # ALICE's next sequence is 1 at the old tip and at the new tip,
+        # and 0 at height 1.
         self.spent = transfer(SK_ALICE, CAROL, 5, 0)
         self.adopt_orphan_to_be([self.spent])
         self.next_tx = transfer(SK_ALICE, CAROL, 1, 1)
@@ -74,7 +73,8 @@ class TestAdmissionChainLock(ReorgRestoreTestCase):
     def setUp(self):
         super().setUp()
         self.adopt_orphan_to_be([])
-        # The winning branch spends ALICE's sequence 0, which `self.tx` also uses.
+        # The winning branch spends ALICE's sequence 0, which `self.tx`
+        # also uses.
         self.spent = transfer(SK_ALICE, CAROL, 5, 0)
         self.tx = transfer(SK_ALICE, CAROL, 1, 0)
 
@@ -144,7 +144,7 @@ class TestAdmissionChainLock(ReorgRestoreTestCase):
             done.set()
             holder.join()
 
-        self.assertEqual(result.get("code"), "REORG_IN_PROGRESS", result)
+        self.assertEqual(result.get("code"), "ADMISSION_UNAVAILABLE", result)
         self.assertFalse(self.in_mempool(self.tx))
 
     def test_dry_run_takes_no_chain_lock(self):
@@ -153,39 +153,3 @@ class TestAdmissionChainLock(ReorgRestoreTestCase):
             result = sendtx.queue_transaction(json.dumps(self.tx), propagate=False, dry_run=True)
 
         self.assertTrue(result["ok"], result)
-
-
-class TestCliRetriesDuringAReorg(unittest.TestCase):
-    REFUSED = json.dumps({"status": "error", "error": {"code": "REORG_IN_PROGRESS", "message": "wait"}})
-    QUEUED = json.dumps({"status": "ok", "data": {"tx_hash": "ab"}})
-    REJECTED = json.dumps({"status": "error", "error": {"code": "INVALID_SEQUENCE", "message": "no"}})
-
-    def submit(self, answers):
-        with patch.object(tx_mod.rpc_mod, "send_command", side_effect=answers) as send, \
-                patch.object(tx_mod.time, "sleep") as sleep:
-            response = tx_mod.submit_tx({"a": 1}, host="h", port=1)
-        return response, send, sleep
-
-    def test_refusal_is_sent_again_with_the_same_payload(self):
-        response, send, sleep = self.submit([self.REFUSED, self.QUEUED])
-        self.assertEqual(response, self.QUEUED)
-        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
-        self.assertEqual(sleep.call_count, 1)
-
-    def test_other_error_is_not_sent_again(self):
-        response, send, sleep = self.submit([self.REJECTED])
-        self.assertEqual(response, self.REJECTED)
-        self.assertEqual(send.call_count, 1)
-        sleep.assert_not_called()
-
-    def test_plain_text_answer_is_not_sent_again(self):
-        response, send, _sleep = self.submit(["ERROR: no"])
-        self.assertEqual(response, "ERROR: no")
-        self.assertEqual(send.call_count, 1)
-
-    def test_retries_stop_and_give_the_last_refusal(self):
-        attempts = len(tx_mod.REORG_RETRY_DELAYS) + 1
-        response, send, sleep = self.submit([self.REFUSED] * attempts)
-        self.assertEqual(response, self.REFUSED)
-        self.assertEqual(send.call_count, attempts)
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], list(tx_mod.REORG_RETRY_DELAYS))

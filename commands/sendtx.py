@@ -820,13 +820,6 @@ def queue_transaction(json_blob: str, propagate: bool = True, *,
     return verdict
 
 
-def _chain_lock_refusal() -> dict:
-    return _qt_err(
-        "REORG_IN_PROGRESS",
-        "Another chain writer holds the chain lock. Send the transaction again.",
-    )
-
-
 def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                        skip_tau_eval: bool, estimate: bool, facts: _TauFacts) -> dict:
     if estimate and (not dry_run or skip_tau_eval):
@@ -1505,7 +1498,10 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # between the insert and the sequence check below.
         with chain_state.chain_write_lock(timeout=config.ADMISSION_CHAIN_LOCK_TIMEOUT) as acquired:
             if not acquired:
-                return _chain_lock_refusal()
+                return _qt_err(
+                    "ADMISSION_UNAVAILABLE",
+                    "The node is busy with a chain update; please resubmit.",
+                )
             if db.count_mempool_txs() >= config.MAX_MEMPOOL_TXS:
                 return _qt_err(
                     "MEMPOOL_FULL",
