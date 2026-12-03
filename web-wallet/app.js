@@ -739,6 +739,11 @@ async function onSendTransaction() {
         log("Not connected to node.", "error");
         return;
     }
+    // No genesis hash means no signature, so do not ask the user to confirm.
+    if (!networkGenesisHash) {
+        log("Cannot send: the node gave no genesis hash (getnetwork). Reconnect to the node.", "error");
+        return;
+    }
 
     const recipient = txRecipient.value.trim();
     // Strict recipient check moved below to allow rule-only txs without recipient if needed (or just rule + empty amount)
@@ -907,11 +912,6 @@ async function onSendTransaction() {
         "operations": ops,
         "fee_limit": String(feeLimitNum)
     };
-
-    if (!networkGenesisHash) {
-        log("Cannot send: the node gave no genesis hash (getnetwork). Reconnect to the node.", "error");
-        return;
-    }
 
     try {
         // The signed fields of a user_tx, as consensus/tx_signing.py
