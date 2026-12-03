@@ -1,11 +1,13 @@
 """Boot-time guards in chain_state that need no native engine."""
 import json
+import threading
 from unittest.mock import patch
 
 import pytest
 
 import chain_state
 import db
+from block import Block
 
 GENESIS = "data/genesis.json"
 
@@ -89,7 +91,46 @@ def test_a_block_zero_that_is_not_the_genesis_stops_the_rebuild_without_authorit
         results = _rebuild_results(lambda: chain_state.rebuild_state_from_blockchain(0))
     assert len(results) == 1 and not results[0].ok
     assert (results[0].stopped_at_block, results[0].reason) == \
+        (0, "row with number 0 is not the genesis block")
+
+
+@pytest.fixture
+def replay_owner():
+    import tau_authority as auth
+
+    owner = auth.AuthoritativeTauOwner(ready=threading.Event())
+    owner.enabled = True
+    owner.genesis_hashes = []
+    owner.rebuild_genesis = lambda genesis_hash, **k: owner.genesis_hashes.append(genesis_hash)
+    owner.for_replay = lambda store: owner
+    auth.reset(owner)
+    yield owner
+    auth.reset(None)
+
+
+@pytest.mark.parametrize("authority", [True, False])
+def test_a_genesis_row_whose_json_hash_differs_from_its_column_stops_the_rebuild(
+        node_state, request, authority):
+    # _is_genesis_row reads the row through its column.
+    # Only the genesis hash check sees the JSON hash.
+    owner = request.getfixturevalue("replay_owner") if authority else None
+    genesis_hash = db.get_genesis_hash()
+    # The canonical walk starts at the JSON hash of the head row.
+    # So the head is a later block.
+    child = Block.create(1, genesis_hash, [], "0" * 96)
+    db.add_block(child)
+    db.set_chain_state_value("canonical_head_hash", child.block_hash)
+    changed = dict(db.get_block_by_hash(genesis_hash), block_hash="ef" * 32)
+    _exec("UPDATE blocks SET block_data = ? WHERE block_number = 0", json.dumps(changed))
+    assert db.get_genesis_hash() == genesis_hash
+    results = _rebuild_results(lambda: chain_state.rebuild_state_from_blockchain(0))
+    assert len(results) == 1 and not results[0].ok
+    assert (results[0].stopped_at_block, results[0].reason) == \
         (0, "block 0 does not match the genesis hash")
+    assert results[0].state.canonical_head_hash != changed["block_hash"]
+    assert chain_state._canonical_head_hash != changed["block_hash"]
+    if authority:
+        assert owner.genesis_hashes == [genesis_hash]
 
 
 def test_a_mismatch_fails_closed_under_authority(node_state, monkeypatch):
