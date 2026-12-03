@@ -235,6 +235,129 @@ def test_a_genesis_that_is_nested_too_deep_gives_one_critical_line(
     _assert_one_critical_line(records, f"FATAL: Cannot read genesis artifact {path}: ")
 
 
+@pytest.mark.parametrize("chain, key_path, value, reason", [
+    ("new", "consensus_meta.active_validators", ["bad"], "exactly 96 hex chars"),
+    ("new", "consensus_meta.active_validators", ["gg" * 48], "must be valid hex"),
+    ("restore", "consensus_meta.active_validators", ["bad"], "exactly 96 hex chars"),
+    ("new", "block_0.header.previous_hash", "bad", "Invalid hex string for previous_hash"),
+    ("new", "block_0.header.merkle_root", "bad", "Invalid hex string for merkle_root"),
+    ("new", "block_0.header.proposer_pubkey", "bad", "Invalid hex string for proposer_pubkey"),
+    ("new", "block_0.header.state_hash", "bad", "Invalid hex string for state_hash"),
+    ("new", "block_0.header.block_number", 1, "Block hash mismatch"),
+    ("new", "block_0.header.timestamp", float("nan"), "cannot convert float NaN to integer"),
+    ("new", "block_0.header.timestamp", float("inf"), "cannot convert float infinity to integer"),
+    ("new", "block_0.header.timestamp", 10 ** 30, "int too big to convert"),
+    ("new", "block_0.header.timestamp", -1, "can't convert negative int to unsigned"),
+    ("new", "block_0.header.timestamp", 2 ** 63, "within the SQLite integer range"),
+    ("new", "block_0.tx_ids", ["\ud800"], "text without lone surrogates"),
+    ("new", "block_0.hash", "\ud800", "text without lone surrogates"),
+    ("new", "accounts_state", {"a": 10 ** 30}, "within the SQLite integer range"),
+    ("new", "accounts_state", {"a": str(10 ** 30)}, "within the SQLite integer range"),
+    ("new", "accounts_state", {"a": -(2 ** 63) - 1}, "within the SQLite integer range"),
+    ("new", "accounts_state", {"\ud800": 1}, "text without lone surrogates"),
+    ("new", "accounts_state", {"\udfff": 1}, "text without lone surrogates"),
+    *[("new", field, value, reason)
+      for field in ("application_rules", "consensus_rules", MECHANISM + ".eligibility_mode",
+                    MECHANISM + ".fee_beneficiary")
+      for value, reason in [(10 ** 30, "within the SQLite integer range"),
+                            ("\ud800", "text without lone surrogates"),
+                            (float("nan"), "a value other than NaN")]],
+], ids=["validator_length", "validator_hex", "validator_restore", "previous_hash", "merkle_root",
+        "proposer_pubkey", "state_hash", "hash_mismatch", "nan", "infinity", "large", "negative",
+        "timestamp_storage", "tx_id_surrogate", "hash_surrogate", "balance_large",
+        "balance_large_string", "balance_low", "address_surrogate", "address_last_surrogate",
+        *[f"{field}_{fault}" for field in ("application", "consensus", "eligibility", "fee")
+          for fault in ("large", "surrogate", "nan")]])
+def test_a_genesis_value_fault_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, chain, key_path, value, reason):
+    path = Path(_genesis(tmp_path))
+    if chain == "restore":
+        chain_state.load_genesis(str(path))
+        db.set_chain_state_value("active_validators", "[]")
+    path.write_text(json.dumps(_set_key(json.loads(path.read_text()), key_path, value)))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: genesis artifact {str(path)!r} ")
+    assert reason in records[0].getMessage()
+    if chain == "new":
+        assert db.get_genesis_hash() == ""
+
+
+def test_a_block_number_over_the_storage_range_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    from block import BlockHeader, compute_merkle_root, sha256_hex
+
+    path = Path(_genesis(tmp_path))
+    data = json.loads(path.read_text())
+    block = data["block_0"]
+    block["header"].update(block_number=2 ** 63, merkle_root=compute_merkle_root([]))
+    block["hash"] = sha256_hex(BlockHeader(**block["header"]).canonical_bytes())
+    path.write_text(json.dumps(data))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(
+        records, "key 'block_0.header.block_number' must be within the SQLite integer range")
+
+
+def test_a_correct_genesis_starts_after_a_refused_validator(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    path = Path(_genesis(tmp_path))
+    correct = path.read_text()
+    path.write_text(json.dumps(_set_key(json.loads(correct), "consensus_meta.active_validators", ["bad"])))
+    _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    path.write_text(correct)
+    chain_state.load_genesis(str(path))
+
+    assert db.get_genesis_hash() == json.loads(correct)["block_0"]["hash"]
+
+
+@pytest.mark.parametrize("chain", ["new", "restore"])
+def test_a_validator_fault_with_line_ends_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, chain):
+    path = Path(_genesis(tmp_path))
+    if chain == "restore":
+        chain_state.load_genesis(str(path))
+        db.set_chain_state_value("active_validators", "[]")
+    monkeypatch.setattr(chain_state, "normalize_validator_set",
+                        MagicMock(side_effect=OverflowError("bad\r\nvalidator")))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: genesis artifact {str(path)!r} active_validators: bad validator")
+    assert "\r" not in records[0].getMessage()
+
+
+def test_a_block_fault_with_line_ends_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    from block import Block
+
+    original = Path(_genesis(tmp_path))
+    path = tmp_path / "genesis\nartifact.json"
+    path.write_text(original.read_text())
+    monkeypatch.setattr(Block, "from_dict", MagicMock(side_effect=ValueError("bad\r\nblock")))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: genesis artifact {str(path)!r} block_0: bad block")
+    assert "\r" not in records[0].getMessage()
+
+
+def test_a_type_error_in_block_from_dict_keeps_its_traceback(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    from block import Block
+
+    path = Path(_genesis(tmp_path))
+    error = TypeError("boom")
+    monkeypatch.setattr(Block, "from_dict", MagicMock(side_effect=error))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    assert [(r.levelno, r.exc_info[1]) for r in records] == [(logging.ERROR, error)]
+
+
 def test_a_database_refusal_in_the_genesis_load_gives_one_critical_line(
         fresh_state, tmp_path, tau_module, monkeypatch, caplog):
     from errors import DatabaseError
