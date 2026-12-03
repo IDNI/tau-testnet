@@ -710,7 +710,9 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   wallet retrying a `consensus_rule_update` can tell "already landed" from a real
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
-  and a retry is reasonable.
+  and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
+  head changes during admission, and the sequence number or the balance of the sender
+  does not fit the new head. This admission adds no row in that case.
 - The `hello version=N` handshake stays plain text (versions 1 and 2).
 
 **`createblock`** takes one optional argument: `createblock allow-empty`. Block production is

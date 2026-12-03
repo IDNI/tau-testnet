@@ -190,6 +190,9 @@ from dataclasses import asdict
 _lifecycle_manager = ConsensusLifecycleManager()
 
 _canonical_head_hash = ""
+# The mempool can hold settled rows: a sweep failed, or the node just started.
+# Guarded by _admission_lock.
+_sweep_owed = False
 _tau_engine_state_hash = ""  # last known Tau engine snapshot hash (best-effort)
 
 # DHT Client for storing formulas
@@ -1855,13 +1858,20 @@ def get_sequence_number(address_hex: str) -> int:
 class _HeldAccounts:
     balances: dict
     sequences: dict
+    head_hash: str
 
 
 def _committed_view() -> _HeldAccounts:
     """The accounts of the last committed head. Call under _balance_lock and _sequence_lock."""
     if _committed_accounts is not None:
         return _committed_accounts
-    return _HeldAccounts(_balances, _sequence_numbers)
+    return _HeldAccounts(_balances, _sequence_numbers, _canonical_head_hash)
+
+
+def get_committed_head_hash() -> str:
+    """The hash of the last committed head, also while a rebuild runs."""
+    with _balance_lock, _sequence_lock:
+        return _committed_view().head_hash
 
 
 def get_committed_sequence_number(address_hex: str) -> int:
@@ -1892,9 +1902,11 @@ def get_committed_spendable_balance(address_hex: str) -> int:
 def _committed_state_held():
     """Keep the committed accounts for admission and RPC reads while a rebuild rewrites them."""
     global _committed_accounts, _rebuild_depth
-    with _balance_lock, _sequence_lock:
+    # The window keeps the start of a rebuild out of a sweep that runs.
+    with admission_window(), _balance_lock, _sequence_lock:
         if _rebuild_depth == 0:
-            _committed_accounts = _HeldAccounts(dict(_balances), dict(_sequence_numbers))
+            _committed_accounts = _HeldAccounts(
+                dict(_balances), dict(_sequence_numbers), _canonical_head_hash)
         _rebuild_depth += 1
     try:
         yield
@@ -1903,16 +1915,6 @@ def _committed_state_held():
             _rebuild_depth -= 1
             if _rebuild_depth == 0:
                 _committed_accounts = None
-
-
-def increment_sequence_number(address_hex: str):
-    """Increments the sequence number for the given address."""
-    grant = faucet.amount(_lifecycle_manager)
-    with _balance_lock, _sequence_lock:
-        # A record made by the nonce alone still gets the grant.
-        if grant and not faucet.has_account(_balances, _sequence_numbers, address_hex):
-            _balances[address_hex] = grant
-        _sequence_numbers[address_hex] = _sequence_numbers.get(address_hex, 0) + 1
 
 
 def fetch_formula_from_dht(formula_hash: str) -> Optional[str]:
@@ -2455,10 +2457,14 @@ def load_state_from_db() -> bool:
     for v in votes:
         votes_map.setdefault(_update_id_bytes(v['update_id']), []).append(v['voter_pubkey'])
     
+    global _sweep_owed
     if not balances and not last_processed_block_hash:
+        with admission_window():
+            _sweep_owed = True
         return False
-        
+
     with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
+        _sweep_owed = True
         _balances.clear()
         _sequence_numbers.clear()
         _balances.update(balances)
@@ -2964,11 +2970,34 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
 def _evict_settled_from_mempool(tx_hashes) -> None:
     """Remove the mempool rows that the applied chain settles: the transactions
     it holds, and each row whose sequence number its sender already used."""
+    global _sweep_owed
     import db
-    db.remove_mempool_by_hashes(list(tx_hashes))
+    hashes = set(tx_hashes)
+    owed, _sweep_owed = _sweep_owed, True
+    if owed:
+        hashes.update(db.get_settled_mempool_hashes())
+    db.remove_mempool_by_hashes(list(hashes))
     with _sequence_lock:
         sequences = dict(_sequence_numbers)
     db.remove_mempool_stale_sequences(sequences)
+    _sweep_owed = False
+
+
+def settle_owed_sweep() -> bool:
+    """Repeat an owed sweep. Returns False while the sweep stays owed. Call
+    inside `admission_window`."""
+    if not _sweep_owed:
+        return True
+    with _sequence_lock:
+        # The sequences and the stored chain can name different heads.
+        if _committed_accounts is not None:
+            return False
+    try:
+        _evict_settled_from_mempool(())
+    except Exception:
+        logger.warning("Sweep of the settled mempool rows failed again", exc_info=True)
+        return False
+    return True
 
 
 def _restore_prior_head(old_path, old_head_hash) -> None:

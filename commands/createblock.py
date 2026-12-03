@@ -536,6 +536,15 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         has_due = getattr(book, "has_due", None)
         empty_ok = bool(has_due is not None and has_due(block_number, block_timestamp) is True)
 
+    # A settled row in the batch is rejected at apply and can seal an empty
+    # block.
+    with chain_state.admission_window():
+        settled = chain_state.settle_owed_sweep()
+    if not settled:
+        msg = "The mempool sweep is still owed; no block produced."
+        print(f"[ERROR][createblock] {msg}")
+        return {"error": msg, "message": msg}
+
     # Get batch of reserved transactions from mempool. The chain-write lock is
     # already held for the whole round, so no second producer can sweep or
     # re-reserve this batch while we build on it.
