@@ -90,7 +90,7 @@ db._db_conn = None
 db.init_db()
 import tau_native, tau_manager, chain_state
 from commands import sendtx, createblock
-from consensus.tx_signing import signing_message_bytes
+from consensus.tx_signing import signing_digest
 from tau_testnet_cli import tx as cli_tx
 
 chain_state.load_genesis(genesis_path)
@@ -109,7 +109,7 @@ def book():
     return chain_state._lifecycle_manager.retractable_transfers
 
 def sign(name, payload):
-    digest = hashlib.sha256(signing_message_bytes(payload)).digest()
+    digest = signing_digest(payload, chain_state.get_genesis_hash_bytes())
     payload["signature"] = bls.Sign(KEYS[name]["sk"], digest).hex()
     return payload
 

@@ -147,7 +147,7 @@ arguments keep their case except where a handler lowercases a hex id. Payload
 commands take the rest of the line verbatim as one JSON argument, and tolerate
 it being wrapped in matching single or double quotes.
 
-The full registry (28 names, `app/container.py`):
+The full registry (29 names, `app/container.py`):
 
 | Command | Grammar |
 |---|---|
@@ -166,6 +166,7 @@ The full registry (28 names, `app/container.py`):
 | `getallaccounts` | `getallaccounts` |
 | `gettaustate` | `gettaustate` |
 | `getgovernance` | `getgovernance` |
+| `getnetwork` | `getnetwork` — `network_id`, `genesis_hash` (hex) and `signature_version` (`TAU_TX_V1`). A wallet signs a transaction against this `genesis_hash` |
 | `getupdateid` | `getupdateid <json_payload>` |
 | `getofferid` | `getofferid <json_payload>` |
 | `getruleoffers` | `getruleoffers <address> [in\|out\|all]` (default `all`) |
@@ -380,7 +381,7 @@ the cap.
 
 ```bash
 tau-testnet governance
-tau-testnet --json governance | jq '.pending_updates'
+tau-testnet --json governance | jq '.data.pending_updates'
 ```
 
 ### Compute an update-id
@@ -446,6 +447,9 @@ tau-testnet tx send --key alice --operations-json ops.json
 
 # Sign without submitting (useful for offline workflows)
 tau-testnet tx raw-sign --privkey 0xabc... --payload tx.json > signed_tx.json
+
+# Sign offline: give the genesis hash of the target network (from `getnetwork`)
+tau-testnet tx raw-sign --privkey 0xabc... --payload tx.json --genesis-hash <64-hex> > signed_tx.json
 
 # Submit a pre-signed payload
 tau-testnet tx raw-submit --file signed_tx.json
@@ -613,7 +617,7 @@ RPC replies:
 ```bash
 # Inspect governance state (alias for `tau-testnet governance`)
 tau-testnet gov list
-tau-testnet --json gov list | jq '.pending_updates'
+tau-testnet --json gov list | jq '.data.pending_updates'
 
 # Compute the update-id for a candidate update
 tau-testnet gov update-id --file consensus_update.json
@@ -687,12 +691,12 @@ TAU_FORCE_FRESH_START=1 \
     python server.py
 
 # 4. Sanity-check the validator set.
-tau-testnet --json governance | jq '.active_validators'
+tau-testnet --json governance | jq -c '.data.active_validators'
 # → ["<ALICE_PK>"]
 
 # 5. Propose, vote, observe.
 tau-testnet gov propose --key alice --file consensus_update.json
-tau-testnet --json gov list | jq '.lifecycle, .pending_updates'
+tau-testnet --json gov list | jq '.data.lifecycle, .data.pending_updates'
 # … wait for one block, then …
 tau-testnet gov vote --key alice --update-id <update_id>
 ```

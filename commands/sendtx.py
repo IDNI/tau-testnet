@@ -18,7 +18,7 @@ from consensus import fees, sender_policy
 from consensus.fees import FeeRuleError
 from consensus.lanes import classify_lane
 from consensus.tx_checks import check_transfer, validate_bls_pubkey
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
+from consensus.tx_signing import verify_tx_signature
 from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER,
     TX_TYPE_RULE_OFFER_ACCEPT,
@@ -240,15 +240,6 @@ def _parked_transfer_inputs(sender_pubkey: str, request: dict, tip_view,
         values[slot] = "0"
     values[5] = str(admission_ts)
     return values
-
-
-def _get_signing_message_bytes(payload: dict) -> bytes:
-    """Canonical signing preimage. Kept as a module-level name because wallets,
-    the CLI and a dozen tests import it from here; the implementation is
-    `consensus.tx_signing.signing_message_bytes`, shared with block apply so the
-    two paths cannot drift.
-    """
-    return signing_message_bytes(payload)
 
 
 def _process_transfers_operation(transfers, sender_pubkey):
@@ -664,7 +655,7 @@ def _check_tx_envelope(payload: dict) -> dict | None:
     signature = payload['signature']
 
     # One verifier, shared with block apply (consensus/tx_signing.py).
-    sig_ok, sig_reason = verify_tx_signature(payload)
+    sig_ok, sig_reason = verify_tx_signature(payload, chain_state.get_genesis_hash_bytes())
     if not sig_ok:
         return _qt_err("INVALID_SIGNATURE", f"Invalid signature: {sig_reason}")
     return None

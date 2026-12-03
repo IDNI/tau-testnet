@@ -35,7 +35,6 @@ NATIVE ENGINE NOTE
     libTAU.a can be reused.
 """
 import argparse
-import hashlib
 import json
 import os
 import socket
@@ -115,9 +114,9 @@ class Node:
         self.port = port
         self.keys = json.load(open(os.path.join(target, "keys.json")))
         sys.path.insert(0, target)
-        from commands.sendtx import _get_signing_message_bytes
+        from consensus.tx_signing import signing_digest
         from py_ecc.bls import G2Basic as bls
-        self._sign_bytes = _get_signing_message_bytes
+        self._digest = signing_digest
         self._bls = bls
 
     def rpc(self, cmd, timeout=180.0):
@@ -138,6 +137,12 @@ class Node:
     def pk(self, name):
         return self.keys[name]["pk"]
 
+    def genesis_hash(self):
+        if getattr(self, "_genesis_hash", None) is None:
+            from consensus.tx_signing import genesis_hash_from_network
+            self._genesis_hash = genesis_hash_from_network(self.rpc("getnetwork").get("data"))
+        return self._genesis_hash
+
     def submit(self, name, payload, expect_ok=True):
         payload["sender_pubkey"] = self.pk(name)
         seq_data = self.rpc(f"getsequence {self.pk(name)}")["data"]
@@ -148,7 +153,7 @@ class Node:
         payload.setdefault("expire_at_height",
                            int(seq_data.get("tip_height") or 0) + 1000)
         payload.setdefault("fee_limit", "1000")
-        digest = hashlib.sha256(self._sign_bytes(payload)).digest()
+        digest = self._digest(payload, self.genesis_hash())
         payload["signature"] = self._bls.Sign(int(self.keys[name]["sk"], 16), digest).hex()
         res = self.rpc("sendtx '" + json.dumps(payload, separators=(",", ":")) + "'")
         if expect_ok and res.get("status") != "ok":

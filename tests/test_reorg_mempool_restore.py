@@ -32,8 +32,7 @@ from block import Block, compute_tx_hash
 from commands import gettxstatus, sendtx
 from bls_keys import signed_block
 from consensus.lanes import LANE_FAST, LANE_SLOW
-from consensus.tx_signing import signing_message_bytes
-from bls_keys import ZERO_PUBKEY
+from bls_keys import ZERO_PUBKEY, chain_digest
 
 BASE_TS = 1_700_000_000
 
@@ -48,7 +47,7 @@ FUNDING = 3000
 
 
 def sign(tx, sk):
-    tx["signature"] = G2Basic.Sign(sk, hashlib.sha256(signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = G2Basic.Sign(sk, chain_digest(tx)).hex()
     return tx
 
 

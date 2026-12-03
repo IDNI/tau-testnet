@@ -28,7 +28,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 from block import Block
-from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_payload
+from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, chain_genesis_hash, pubkey_hex, sign_payload
 from consensus.approvals import STATUS_FAILED, ApprovalRequest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus import sender_policy
@@ -877,3 +877,64 @@ def test_admission_refuses_the_same_forgeries():
     for forged in forgeries:
         response = sendtx.queue_transaction(json.dumps(forged))
         assert response["code"] == "INVALID_SIGNATURE", response
+
+
+# --- the signature binds the network -----------------------------------------
+
+OTHER_GENESIS = b"\x5a" * 32
+
+
+def _transfer_for(genesis_hash, *, amount=99000):
+    tx = _envelope("user_tx", ALICE, 0, operations={"1": [[ALICE, MALLORY, str(amount)]]})
+    return sign_payload(tx, SK_ALICE, genesis_hash)
+
+
+@pytest.mark.parametrize("replay_mode", [False, True], ids=["live", "replay"])
+def test_a_signature_for_another_network_is_rejected_at_apply(replay_mode):
+    assert chain_genesis_hash() != OTHER_GENESIS
+    foreign = _transfer_for(OTHER_GENESIS)
+    result = _apply([foreign], _lifecycle(), replay_mode=replay_mode).result
+    assert result.invalid_tx_ids == [foreign["tx_id"]]
+    assert _outcome(result, foreign["tx_id"]).reason == "invalid_signature"
+    assert result.next_snapshot.metadata["balances"][ALICE] == 100000
+
+
+@pytest.mark.parametrize("replay_mode", [False, True], ids=["live", "replay"])
+def test_a_signature_for_this_network_applies(replay_mode):
+    own = _transfer_for(chain_genesis_hash())
+    result = _apply([own], _lifecycle(), replay_mode=replay_mode).result
+    assert result.invalid_tx_ids == []
+    assert result.next_snapshot.metadata["balances"][ALICE] == 100000 - 99000 - FEE
+
+
+def test_apply_refuses_every_signature_when_the_node_has_no_genesis_hash():
+    own = _transfer_for(chain_genesis_hash())
+    with patch("chain_state.get_genesis_hash_bytes", return_value=None):
+        result = _apply([own], _lifecycle()).result
+    assert result.invalid_tx_ids == [own["tx_id"]]
+    assert "no genesis hash" in _logs(result, own["tx_id"])
+
+
+def test_admission_refuses_a_signature_for_another_network():
+    from commands import sendtx
+
+    response = sendtx.queue_transaction(json.dumps(_transfer_for(OTHER_GENESIS)))
+    assert response["code"] == "INVALID_SIGNATURE", response
+
+
+def test_admission_passes_the_signature_for_this_network():
+    from commands import sendtx
+
+    response = sendtx.queue_transaction(
+        json.dumps(_transfer_for(chain_genesis_hash())), propagate=False, dry_run=True)
+    assert response.get("code") != "INVALID_SIGNATURE", response
+
+
+def test_admission_refuses_every_signature_when_the_node_has_no_genesis_hash():
+    from commands import sendtx
+
+    tx = _transfer_for(chain_genesis_hash())
+    with patch("chain_state.get_genesis_hash_bytes", return_value=None):
+        response = sendtx.queue_transaction(json.dumps(tx))
+    assert response["code"] == "INVALID_SIGNATURE", response
+    assert "no genesis hash" in response["message"], response

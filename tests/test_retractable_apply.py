@@ -26,8 +26,8 @@ from consensus.retractable import (
     parse_retractable_transfer,
 )
 from consensus.state import TauStateSnapshot
-from consensus.tx_signing import signing_message_bytes
 from errors import BlockchainBug
+from bls_keys import chain_digest
 
 HEIGHT = 20
 TS = 1_700_000_000
@@ -48,7 +48,7 @@ _TX_SEQ = itertools.count()
 
 
 def _sign(tx: dict, sk: int) -> dict:
-    digest = hashlib.sha256(signing_message_bytes(tx)).digest()
+    digest = chain_digest(tx)
     tx["signature"] = G2Basic.Sign(sk, digest).hex()
     return tx
 

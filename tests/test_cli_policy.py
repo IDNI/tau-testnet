@@ -10,8 +10,8 @@ import pytest
 
 import tau_defs
 from consensus.approvals import parse_rule_change_request
-from consensus.tx_signing import verify_tx_signature
 from tau_testnet_cli import cli, keys as keys_mod
+from bls_keys import chain_verify, getnetwork_response
 
 POLICY = "always ( o5[t]:bv[24] = { #x000003 }:bv[24] )."
 GUARD = (
@@ -32,6 +32,8 @@ def _run(argv, responses=None, recorded=None):
     responses = list(responses or [])
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
+        if command == "getnetwork":
+            return getnetwork_response()
         if recorded is not None:
             recorded.append(command)
         if command.startswith("checktx estimate "):
@@ -80,7 +82,7 @@ def test_guard_set_builds_a_kind_4_request_and_prints_its_id(alice):
     assert tx["rule_text"] == GUARD
     assert tx["approvers"] == {"18": APPROVER}
     assert tx["expire_at_height"] == TIP + 1 + 2 * tau_defs.RULE_CHANGE_DELAY_BLOCKS
-    assert verify_tx_signature(tx)[0]
+    assert chain_verify(tx)[0]
     assert f"request id: {parse_rule_change_request(tx).request_id.hex()}" in out
 
 
@@ -254,7 +256,7 @@ def test_cancel_builds_a_feeless_cancel(alice):
     assert tx["tx_type"] == "rule_change_cancel"
     assert tx["request_id"] == REQ_ID
     assert tx["fee_limit"] == "0"
-    assert verify_tx_signature(tx)[0]
+    assert chain_verify(tx)[0]
 
 
 def test_cancel_has_no_fee_flag():

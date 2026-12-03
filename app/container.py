@@ -16,6 +16,7 @@ import db
 import tau_manager
 from commands import checktx, createblock, getmempool, gettimestamp, sendtx, getbalance, getsequence, history, getblocks, getallaccounts, gettaustate, getgovernance, getupdateid, getaccountstate, gettxstatus
 from commands import getofferid, getruleoffers, getruleoffer, getruleconflict
+from commands import getnetwork
 from commands import (
     getapprovalpreview,
     getapprovalrequest,
@@ -72,6 +73,7 @@ class ServiceContainer:
             "getallaccounts": getallaccounts,
             "gettaustate": gettaustate,
             "getgovernance": getgovernance,
+            "getnetwork": getnetwork,
             "getupdateid": getupdateid,
             "getofferid": getofferid,
             "getruleoffers": getruleoffers,

@@ -22,7 +22,7 @@ import tau_reconstruction as tr
 import tau_shrink
 import tau_speculation as spec
 from block import tx_keys
-from bls_keys import SK_ALICE, SK_CAROL, pubkey_hex, sign_tx
+from bls_keys import SK_ALICE, SK_CAROL, chain_digest, pubkey_hex, sign_tx
 from tx_labels import by_label
 from consensus import engine as engine_mod
 from consensus import local_errors, sender_policy
@@ -461,7 +461,6 @@ def clean_deferrals():
 
 def _queued_transfers(tags):
     """One funded sender per tag, each with one queued transfer."""
-    import hashlib
     import json
     import time
 
@@ -478,8 +477,7 @@ def _queued_transfers(tags):
         tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": 0,
               "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
               "operations": {"1": [[pk, RECIPIENT, "10"]]}, "fee_limit": "0"}
-        tx["signature"] = bls.Sign(sk, hashlib.sha256(
-            sendtx._get_signing_message_bytes(tx)).digest()).hex()
+        tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
         out = sendtx.queue_transaction(json.dumps(tx), propagate=False)
         assert out.get("ok"), out
         queued.append((pk, out["tx_hash"]))

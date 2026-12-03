@@ -1,7 +1,8 @@
 """The Android wallet must sign the same preimage that the node verifies.
 
-The test reads the keys of `payloadNoSig` from MainActivity.kt and builds the
-preimage with a Python copy of the canonicalJson function of the app.
+The test reads the keys of `payloadNoSig` and the signature version from
+MainActivity.kt. It builds the preimage with a Python copy of the canonicalJson
+and txSigningPreimage functions of the app.
 """
 import hashlib
 import json
@@ -10,13 +11,23 @@ from pathlib import Path
 
 import pytest
 
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
-from bls_keys import SK_ALICE, pubkey_hex, sign_message
+from consensus.tx_signing import signed_fields_json, signing_message_bytes
+from bls_keys import SK_ALICE, chain_genesis_hash, chain_verify, pubkey_hex, sign_message
 
 MAIN_ACTIVITY = (
     Path(__file__).resolve().parent.parent
     / "android/app/src/main/java/org/tau/wallet/MainActivity.kt"
 )
+
+
+def _app_source() -> str:
+    return MAIN_ACTIVITY.read_text(encoding="utf-8")
+
+
+def _signature_version_of_app() -> str:
+    m = re.search(r'^private const val TX_SIGNATURE_VERSION = "([^"]*)"$', _app_source(), re.M)
+    assert m, "TX_SIGNATURE_VERSION not found in MainActivity.kt"
+    return m.group(1)
 
 
 def _payload_keys_of_app() -> dict:
@@ -102,10 +113,16 @@ def _app_payload(operations: dict) -> dict:
     return payload
 
 
-def _sign_like_app(payload: dict) -> dict:
-    msg = _kotlin_to_json(payload).encode("utf-8")
+def _preimage_like_app(payload: dict, genesis_hash: bytes) -> bytes:
+    """Copy of MainActivity.txSigningPreimage(canonicalJson(payloadNoSig), genesisHash)."""
+    return (_signature_version_of_app().encode("ascii") + b"\x00" + genesis_hash
+            + _kotlin_to_json(payload).encode("utf-8"))
+
+
+def _sign_like_app(payload: dict, genesis_hash: bytes) -> dict:
     signed = dict(payload)
-    signed["signature"] = sign_message(SK_ALICE, hashlib.sha256(msg).digest()).hex()
+    digest = hashlib.sha256(_preimage_like_app(payload, genesis_hash)).digest()
+    signed["signature"] = sign_message(SK_ALICE, digest).hex()
     return signed
 
 
@@ -121,10 +138,30 @@ OPERATIONS = [
 @pytest.mark.parametrize("operations", OPERATIONS)
 def test_app_preimage_is_the_node_preimage(operations):
     payload = _app_payload(operations)
-    assert _kotlin_to_json(payload).encode("utf-8") == signing_message_bytes(payload)
+    assert _kotlin_to_json(payload).encode("utf-8") == signed_fields_json(payload)
+
+
+@pytest.mark.parametrize("operations", OPERATIONS)
+def test_app_full_preimage_is_the_node_preimage(operations):
+    payload = _app_payload(operations)
+    genesis_hash = bytes(range(32))
+    assert _preimage_like_app(payload, genesis_hash) == signing_message_bytes(payload, genesis_hash)
 
 
 @pytest.mark.parametrize("operations", OPERATIONS)
 def test_app_signature_passes_the_node_check(operations):
-    ok, reason = verify_tx_signature(_sign_like_app(_app_payload(operations)))
+    ok, reason = chain_verify(_sign_like_app(_app_payload(operations), chain_genesis_hash()))
     assert ok, reason
+
+
+def test_app_signs_the_preimage_with_the_genesis_hash_of_getnetwork():
+    """The Python copy above is only right while the app code has this shape."""
+    src = _app_source()
+    assert "val msgHash = sha256(txSigningPreimage(signingJson, genesisHash))" in src
+    assert "val genesisHash = networkGenesisHash(host, port)" in src
+    assert 'rpc("getnetwork\\r\\n", host, port)' in src
+    body = re.search(r"private fun txSigningPreimage\(.*?\n    \}\n", src, re.S)
+    assert body, "txSigningPreimage not found in MainActivity.kt"
+    assert "TX_SIGNATURE_VERSION.toByteArray(Charsets.US_ASCII) + byteArrayOf(0) +" in body.group(0)
+    assert "genesisHash + signingJson.toByteArray(Charsets.UTF_8)" in body.group(0)
+    assert "genesisHash.size == 32" in body.group(0)

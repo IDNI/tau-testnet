@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
+from bls_keys import getnetwork_response
 
 
 # A canned getsequence answer carries tip_height, as a node's does: without it
@@ -24,6 +25,8 @@ def _run_cli(argv, *, send_responses=None, recorded=None):
     responses = list(send_responses or [])
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
+        if command == "getnetwork":
+            return getnetwork_response()
         if recorded is not None:
             recorded.append(command)
         if not responses:
@@ -172,7 +175,7 @@ def test_gov_propose_omits_host_contract_patch_when_null(tmp_path, monkeypatch):
     blob = recorded[1][len("sendtx '") : -1]
     payload = json.loads(blob)
     # When the source `host_contract_patch` is null/absent, it must not appear
-    # in the signed payload — `_get_signing_message_bytes` only includes it
+    # in the signed payload — the signed fields include it only
     # when present.
     assert "host_contract_patch" not in payload
 
@@ -208,12 +211,10 @@ def test_gov_vote_builds_consensus_rule_vote_payload(tmp_path, monkeypatch):
 
 
 def test_gov_vote_signature_uses_canonical_signer():
-    """gov vote signature must equal _get_signing_message_bytes -> sha256 -> Sign."""
-    import hashlib
-
+    """gov vote signature must equal signing_digest -> Sign, for the given genesis hash."""
     from py_ecc.bls import G2Basic
 
-    from commands.sendtx import _get_signing_message_bytes
+    from consensus.tx_signing import signing_digest
 
     # Use a hex string that contains a letter so wallet._parse_privkey
     # routes to its hex branch (otherwise it treats all-digits as decimal).
@@ -230,9 +231,9 @@ def test_gov_vote_signature_uses_canonical_signer():
         approve=True,
         fee_limit="0",
     )
-    msg = _get_signing_message_bytes(payload)
-    expected = G2Basic.Sign(sk_int, hashlib.sha256(msg).digest()).hex()
-    tx_mod.sign_tx(payload, sk_hex)
+    genesis_hash = b"\x07" * 32
+    expected = G2Basic.Sign(sk_int, signing_digest(payload, genesis_hash)).hex()
+    tx_mod.sign_tx(payload, sk_hex, genesis_hash)
     assert payload["signature"] == expected
 
 

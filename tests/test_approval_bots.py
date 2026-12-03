@@ -111,11 +111,18 @@ class _FakeClient:
         self.submitted.append(command)
         return {"status": "ok", "data": {}}
 
+    def genesis_hash(self):
+        return b"\x11" * 32
+
+    def forget_genesis_hash(self):
+        pass
+
 
 class _FakeSigner:
     pubkey = AUTH
 
-    def sign(self, payload):
+    def sign(self, payload, genesis_hash):
+        assert genesis_hash == b"\x11" * 32
         payload["signature"] = "00" * 96
         return payload
 
@@ -521,3 +528,55 @@ def test_the_partner_flag_is_off_unless_given(monkeypatch):
     partner_mod.main(["--once"])
     partner_mod.main(["--once", "--allow-rule-changes"])
     assert seen["v"] == [False, True]
+
+
+# --- the genesis hash of the node client --------------------------------------
+
+class _ScriptedNode(common.NodeClient):
+    """A NodeClient whose RPC answers come from a script, in order for each command."""
+
+    def __init__(self, getnetwork_answers, sendtx_answers):
+        super().__init__()
+        self.answers = {"getnetwork": list(getnetwork_answers), "sendtx": list(sendtx_answers)}
+        self.asked = []
+
+    def rpc(self, command):
+        name = command.split()[0]
+        self.asked.append(name)
+        if name == "getsequence":
+            return {"status": "ok", "data": {"sequence_number": 0, "tip_height": 7}}
+        return self.answers[name].pop(0)
+
+
+def _network(genesis_hex, version="TAU_TX_V1"):
+    return {"status": "ok", "data": {"network_id": "n", "genesis_hash": genesis_hex,
+                                     "signature_version": version}}
+
+
+_INVALID_SIGNATURE = {"status": "error", "error": {"code": "INVALID_SIGNATURE", "message": "x"}}
+_QUEUED = {"status": "ok", "data": {"tx_hash": "t"}}
+
+
+def test_the_client_refuses_a_node_of_another_signature_version():
+    node = _ScriptedNode([_network("11" * 32, version="TAU_TX_V2")], [])
+    with pytest.raises(common.RpcError, match="TAU_TX_V2"):
+        node.genesis_hash()
+
+
+def test_the_client_keeps_the_genesis_hash_while_votes_pass():
+    node = _ScriptedNode([_network("11" * 32)], [_QUEUED, _QUEUED])
+    bot = scan_mod.ScanBot(node, common.Signer("01" * 32), index=_Index())
+    bot.vote("ab" * 32, True)
+    bot.vote("cd" * 32, True)
+    assert node.asked.count("getnetwork") == 1
+
+
+def test_an_invalid_signature_answer_makes_the_next_vote_ask_getnetwork_again():
+    node = _ScriptedNode([_network("11" * 32), _network("22" * 32)],
+                         [_INVALID_SIGNATURE, _QUEUED])
+    bot = scan_mod.ScanBot(node, common.Signer("01" * 32), index=_Index())
+    bot.vote("ab" * 32, True)
+    assert node._genesis_hash is None
+    bot.vote("cd" * 32, True)
+    assert node.asked.count("getnetwork") == 2
+    assert node.genesis_hash() == b"\x22" * 32
