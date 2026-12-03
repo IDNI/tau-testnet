@@ -1509,6 +1509,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # A block apply and a reorg take the same lock, so no head change runs
         # between the insert and the sequence check below.
         with chain_state.admission_window():
+            chain_state.settle_owed_sweep()
             if db.count_mempool_txs() >= config.MAX_MEMPOOL_TXS:
                 return _qt_err(
                     "MEMPOOL_FULL",

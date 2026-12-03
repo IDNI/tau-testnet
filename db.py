@@ -1074,14 +1074,9 @@ def publish_shrink_ids(delta: dict, expected_epoch: str) -> None:
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
-        cur = _db_conn.cursor()
-        try:
-            _publish_shrink_rows(cur, delta, expected_epoch)
-            _db_conn.commit()
-        except Exception:
-            _db_conn.rollback()
-            raise
+    with _locked_write():
+        _publish_shrink_rows(_db_conn.cursor(), delta, expected_epoch)
+        _db_conn.commit()
 
 
 def lookup_shrink_id(key: str):
@@ -2003,6 +1998,49 @@ def remove_mempool_by_hashes(tx_hashes: List[str]) -> int:
         removed = cur.rowcount or 0
         logger.debug("Removed %s transactions from mempool by hash", removed)
         return removed
+
+def get_settled_mempool_hashes() -> List[str]:
+    """The hashes of the mempool rows that a canonical block holds."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        indexed = cur.execute(
+            "SELECT m.tx_hash, t.block_hash, t.block_number FROM mempool m "
+            "JOIN tx_index t ON t.tx_hash = m.tx_hash"
+        ).fetchall()
+        if not indexed:
+            return []
+        lowest = min(number for _, _, number in indexed)
+        canonical = _canonical_path_locked(cur, lowest)
+        return list({tx_hash for tx_hash, block_hash, number in indexed
+                     if canonical.get(number) == block_hash})
+
+def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
+    """{height: block hash} of the canonical chain, from its head to `lowest`."""
+    state = dict(cur.execute(
+        "SELECT key, value FROM chain_state "
+        "WHERE key IN ('canonical_head_hash', 'canonical_head_number')").fetchall())
+    current = state.get("canonical_head_hash")
+    path: Dict[int, str] = {}
+    try:
+        head_number = int(state["canonical_head_number"])
+    except (KeyError, ValueError, TypeError):
+        return path
+    if not current:
+        return path
+    visited = set()
+    for height in range(head_number, lowest - 1, -1):
+        path[height] = current
+        if not current or current in visited:
+            break
+        visited.add(current)
+        row = cur.execute(
+            "SELECT previous_hash FROM blocks WHERE block_hash = ?", (current,)).fetchone()
+        if row is None:
+            break
+        current = row[0]
+    return path
 
 def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
     """Remove each mempool row whose sequence number is below the chain sequence
