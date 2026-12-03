@@ -378,6 +378,8 @@ def estimate_fee(
             raise RuntimeError(f"unexpected checktx response: {response!r}")
         if not isinstance(parsed, dict):
             raise RuntimeError(f"unexpected checktx response: {response!r}")
+        if parsed.get("status") != "error" and not isinstance(parsed.get("data") or {}, dict):
+            raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         if parsed.get("status") == "error":
             err = parsed.get("error", {}) or {}
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
