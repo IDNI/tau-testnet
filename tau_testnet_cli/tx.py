@@ -232,12 +232,16 @@ def get_sequence_and_tip(
         raise RuntimeError(f"unexpected getsequence response: {response!r}")
     if parsed.get("status") == "error":
         err = parsed.get("error", {}) or {}
+        if not isinstance(err, dict):
+            raise RuntimeError(f"unexpected getsequence response: {response!r}")
         raise RuntimeError(
             f"node rejected getsequence: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
         )
     data = parsed.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected getsequence response: {response!r}")
     seq = data.get("sequence_number")
-    if not isinstance(seq, int):
+    if not isinstance(seq, int) or isinstance(seq, bool):
         raise RuntimeError(f"unexpected getsequence response: {response!r}")
     tip = data.get("tip_height")
     if not isinstance(tip, int) or isinstance(tip, bool):
@@ -288,8 +292,12 @@ def estimate_fee(
             raise RuntimeError(f"unexpected checktx response: {response!r}")
         if not isinstance(parsed, dict):
             raise RuntimeError(f"unexpected checktx response: {response!r}")
+        if parsed.get("status") != "error" and not isinstance(parsed.get("data") or {}, dict):
+            raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         if parsed.get("status") == "error":
             err = parsed.get("error", {}) or {}
+            if not isinstance(err, dict):
+                raise RuntimeError(f"unexpected checktx response: {response!r}")
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
                 time.sleep(delay)
                 continue
@@ -297,7 +305,7 @@ def estimate_fee(
                 f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
             )
         fee = (parsed.get("data") or {}).get("estimated_fee")
-        if not isinstance(fee, str) or not fee.isdigit():
+        if not isinstance(fee, str) or not (fee.isascii() and fee.isdigit()):
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         return fee
 

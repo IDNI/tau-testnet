@@ -198,6 +198,14 @@ run() {
   "$@"
 }
 
+# An empty mempool is no failure of the demo. Each other error stops it.
+create_block() {
+  local out rc=0
+  out=$(run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT") || rc=$?
+  printf '%s\n' "$out"
+  [[ $rc -eq 0 || $out == *'"code":"MEMPOOL_EMPTY"'* ]] || return "$rc"
+}
+
 check_server
 
 echo "\n=== Initial Balances ==="
@@ -275,6 +283,51 @@ send_transfer_tx() {
   run "${cmd[@]}"
 }
 
+send_random_transfer() {
+  local out rc=0
+  out=$(send_transfer_tx "$@") || rc=$?
+  printf '%s\n' "$out"
+  if [[ $rc -eq 0 ]]; then
+    return
+  fi
+  # The wallet prints its indented payload before the complete node answer.
+  if "$PY" -c '
+import json
+import sys
+
+try:
+    answer = json.loads(sys.stdin.read().split("\n}\n", 1)[1])
+except (ValueError, IndexError):
+    sys.exit(1)
+sys.exit(0 if isinstance(answer, dict)
+         and answer.get("command") == "sendtx"
+         and answer.get("status") == "error" else 1)
+' <<<"$out"; then
+    return
+  fi
+  return "$rc"
+}
+
+balance_has_funds() {
+  local answer
+  answer=$("$PY" "$WALLET" balance --address "$1" --host "$HOST" --port "$PORT") || return $?
+  # Python integers keep the funds check valid above the shell integer limit.
+  "$PY" -c '
+import json
+import sys
+
+try:
+    answer = json.load(sys.stdin)
+    balance = answer["data"]["balance"]
+    if answer.get("status") != "ok" or not isinstance(balance, str) or not balance.isdecimal():
+        raise ValueError("expected an ok envelope with a decimal balance")
+    print(1 if int(balance) > 0 else 0)
+except (ValueError, TypeError, KeyError) as exc:
+    print(f"Error: cannot read balance: {exc}", file=sys.stderr)
+    sys.exit(1)
+' <<<"$answer"
+}
+
 # Helper to send a single random transaction among Alice/Bob/Charlie
 send_random_tx() {
   # Arrays of senders' private keys and corresponding addresses
@@ -282,15 +335,15 @@ send_random_tx() {
   local addrs=("$ALICE_ADDR" "$BOB_ADDR" "$CHARLIE_ADDR")
 
   # Fetch current balances to bias towards funded senders
-  local balA balB balC
-  balA=$("$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT" 2>/dev/null | awk -F': ' '/BALANCE:/ {print $2}' | tr -d '\r')
-  balB=$("$PY" "$WALLET" balance --address "$BOB_ADDR" --host "$HOST" --port "$PORT" 2>/dev/null | awk -F': ' '/BALANCE:/ {print $2}' | tr -d '\r')
-  balC=$("$PY" "$WALLET" balance --address "$CHARLIE_ADDR" --host "$HOST" --port "$PORT" 2>/dev/null | awk -F': ' '/BALANCE:/ {print $2}' | tr -d '\r')
+  local alice_funded bob_funded charlie_funded
+  alice_funded=$(balance_has_funds "$ALICE_ADDR")
+  bob_funded=$(balance_has_funds "$BOB_ADDR")
+  charlie_funded=$(balance_has_funds "$CHARLIE_ADDR")
 
   local candidates=()
-  if [[ ${balA:-0} -gt 0 ]]; then candidates+=(0); fi
-  if [[ ${balB:-0} -gt 0 ]]; then candidates+=(1); fi
-  if [[ ${balC:-0} -gt 0 ]]; then candidates+=(2); fi
+  if [[ $alice_funded == 1 ]]; then candidates+=(0); fi
+  if [[ $bob_funded == 1 ]]; then candidates+=(1); fi
+  if [[ $charlie_funded == 1 ]]; then candidates+=(2); fi
 
   local sidx
   if [[ ${#candidates[@]} -gt 0 ]]; then
@@ -308,7 +361,7 @@ send_random_tx() {
   local sender_sk="${sks[$sidx]}"
   local to_addr="${addrs[$tidx]}"
 
-  send_transfer_tx "$sender_sk" "$to_addr" "$amount"
+  send_random_transfer "$sender_sk" "$to_addr" "$amount"
 }
 
 # If either --blocks or --tx-per-block is provided, run configurable randomized mode.
@@ -329,7 +382,7 @@ if [[ -n "$BLOCKS" || -n "$TX_PER_BLOCK" ]]; then
         send_random_tx
       done
       echo "\n[BLOCK] Assembling a new block from current mempool"
-      run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+      create_block
       echo "\n=== Balances After Block $b ==="
       run "$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT"
       run "$PY" "$WALLET" balance --address "$BOB_ADDR" --host "$HOST" --port "$PORT"
@@ -343,7 +396,7 @@ else
   send_transfer_tx "$ALICE_SK" "$CHARLIE_ADDR" "50"
 
   echo "\n[BLOCK] Assembling a new block from current mempool"
-  run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+  create_block
 
   echo "\n=== Balances After Block 1 ==="
   run "$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT"
@@ -354,7 +407,7 @@ else
   send_transfer_tx "$BOB_SK" "$CHARLIE_ADDR" "30"
 
   echo "\n[BLOCK] Assembling a new block from current mempool"
-  run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+  create_block
 
   echo "\n=== Balances After Block 2 ==="
   run "$PY" "$WALLET" balance --address "$ALICE_ADDR" --host "$HOST" --port "$PORT"
@@ -365,7 +418,7 @@ else
   send_transfer_tx "$CHARLIE_SK" "$ALICE_ADDR" "10"
 
   echo "\n[BLOCK] Assembling a new block from current mempool"
-  run "$PY" "$WALLET" createblock --host "$HOST" --port "$PORT"
+  create_block
 fi
 
 
