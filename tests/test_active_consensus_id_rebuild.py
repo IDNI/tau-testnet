@@ -148,19 +148,24 @@ def candidate(height, prev, ts):
     cand.consensus_proof = "00" * 96
     return cand
 
+def keep_tau_spec(run):
+    """Run `run` and give the live engine its spec back, as after a dry run."""
+    iface = tau_manager.tau_direct_interface
+    saved = iface.get_current_spec() if hasattr(iface, "get_current_spec") else None
+    shrunk = tau_manager.get_runtime_shrunk_streams()
+    try:
+        return run()
+    finally:
+        if saved is not None:
+            tau_manager.restore_full_tau_spec(saved, runtime_shrunk_streams=shrunk)
+
 def mine(height, prev, ts):
     """Mine like the producer: a dry run gives the state hash, then the block commits."""
     cand = candidate(height, prev, ts)
     engine = TauConsensusEngine()
     parent = parent_snapshot()
-    iface = tau_manager.tau_direct_interface
-    saved = iface.get_current_spec() if hasattr(iface, "get_current_spec") else None
-    shrunk = tau_manager.get_runtime_shrunk_streams()
-    try:
-        dry = engine.apply_block(engine.derive_active_consensus(parent, height), cand, parent)
-    finally:
-        if saved is not None:
-            tau_manager.restore_full_tau_spec(saved, runtime_shrunk_streams=shrunk)
+    dry = keep_tau_spec(
+        lambda: engine.apply_block(engine.derive_active_consensus(parent, height), cand, parent))
     cand.header.state_hash = dry.next_snapshot.state_hash
     cand.block_hash = sha256_hex(cand.header.canonical_bytes())
     if not chain_state.process_new_block(cand):
@@ -204,15 +209,21 @@ emit({"prefix": PREFIX, "at_three": to_three.ok, "rebuilt": chain_state._active_
 # The node mines a short branch with no activation, then reorgs onto a longer
 # branch that activates the update at height H.
 _REORG_CASE = _CHAIN + r'''
+from state_hash_helpers import head_snapshot, seal
+
 for height in range(1, 4):
     hashes.append(mine(height, hashes[-1], 1700000000 + 10 * height).block_hash)
-short_tip = mine(4, hashes[-1], 1700000045)
-before = chain_state._active_consensus_id
-prev = hashes[-1]
+# Seal the long branch on the state after block 3, before the short tip.
+long_branch, state, prev = [], head_snapshot(), hashes[-1]
 for height in range(4, H + 2):
     block = candidate(height, prev, 1700000000 + 10 * height)
-    db.add_block(block)
+    state = keep_tau_spec(lambda: seal(block, state))
+    long_branch.append(block)
     prev = block.block_hash
+short_tip = mine(4, hashes[-1], 1700000045)
+before = chain_state._active_consensus_id
+for block in long_branch:
+    db.add_block(block)
 verdict = chain_state.maybe_update_canonical_head()
 emit({"prefix": PREFIX, "before": before, "verdict": verdict,
       "on_long_branch": chain_state._canonical_head_hash == prev,

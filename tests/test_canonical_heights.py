@@ -65,7 +65,8 @@ class CanonicalHeightsTestCase(unittest.TestCase):
             if os.path.exists(self.db_path + suffix):
                 os.remove(self.db_path + suffix)
 
-    def extend(self, parent_hash, parent_number, count, proposer="a", state_hash=None):
+    def extend(self, parent_hash, parent_number, count, proposer="a", state_hash=None,
+               allow_unknown_parent=False):
         """`count` blocks on `parent_hash`, with the state hash of their replay.
 
         A `state_hash` goes to the last block instead.
@@ -79,7 +80,7 @@ class CanonicalHeightsTestCase(unittest.TestCase):
                                proposer_pubkey=proposer * 96,
                                consensus_proof="c" * 192, **extra)
             if not extra:
-                self.states.seal(blk)
+                self.states.seal(blk, allow_unknown_parent=allow_unknown_parent)
             blocks.append(blk)
             prev = blk.block_hash
         return blocks
@@ -416,7 +417,7 @@ class TestReaders(CanonicalHeightsTestCase):
             self.assertTrue(self.assert_like_the_walk(blk.block_hash, blk.header.block_number))
 
     def test_head_with_a_missing_ancestor(self):
-        top = self.extend(MISSING, 5, 1)
+        top = self.extend(MISSING, 5, 1, allow_unknown_parent=True)
         self.store(top)
         db.save_canonical_state_atomically(**canonical(top[0].block_hash, 6))
         self.assertTrue(self.assert_like_the_walk(top[0].block_hash, 6))

@@ -3,12 +3,14 @@
 A state hash of 64 zeros is a claim like each other value. process_new_block
 refuses such a block, so a reorg must not adopt it through the rebuild.
 """
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
@@ -20,10 +22,11 @@ if tests_dir not in sys.path:
 import config
 import db
 import chain_state
+import tau_commit
 from block import Block, EMPTY_STATE_HASH
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_header, sign_payload
 from chain_state import GENESIS_BALANCE
-from state_hash_helpers import genesis_snapshot, next_snapshot, seal
+from state_hash_helpers import ChainStates, genesis_snapshot, next_snapshot, seal
 
 VALIDATOR_SK = SK_ALICE
 VALIDATOR = pubkey_hex(VALIDATOR_SK)
@@ -162,6 +165,128 @@ class RebuildStateHashRuleTest(unittest.TestCase):
         self.assertEqual(result.stopped_at_block, 1)
         self.assertEqual(result.stored_hash, EMPTY_STATE_HASH)
         self.assertEqual(result.reason, "state_hash invariant mismatch")
+
+    def _empty_hash_block(self):
+        b1 = self._sign(self._block(1, self.genesis_hash, []))
+        b1.header.state_hash = ""
+        return b1
+
+    def _assert_not_adopted(self, blk):
+        self.assertFalse(chain_state.process_new_block(blk))
+        self.assertEqual(db.get_canonical_head()['block_hash'], self.genesis_hash)
+        self.assertEqual(chain_state._canonical_head_hash, self.genesis_hash)
+
+    def test_a_block_with_an_empty_state_hash_is_not_adopted(self):
+        self._assert_not_adopted(self._empty_hash_block())
+
+    def test_an_artifact_is_not_reused_for_an_empty_state_hash(self):
+        blk = self._empty_hash_block()
+        prepared, proposal = MagicMock(), MagicMock()
+        prepared.next_snapshot = next_snapshot(blk, self.genesis_state)
+        with patch.object(tau_commit.registry(), "claim", return_value=(prepared, proposal)), \
+                self.assertLogs('chain_state', level='WARNING') as logs:
+            self._assert_not_adopted(blk)
+        self.assertIn("commit artifact for block #1 rejected", logs.output[0])
+        proposal.dispose.assert_called_once()
+
+    def test_an_engine_without_apply_block_gives_the_computed_state_hash(self):
+        class ApplyOnlyEngine:
+            def verify_block_header(self, *args):
+                return True
+
+            def apply(self, snapshot, transactions, timestamp, target_balances, target_sequences):
+                return SimpleNamespace(snapshot=snapshot)
+
+        good = self._block(1, self.genesis_hash, [])
+        good.header.state_hash = self.genesis_state.state_hash
+        wrong = self._empty_hash_block()
+        wrong.header.state_hash = "ab" * 32
+        with patch("chain_state.TauConsensusEngine", ApplyOnlyEngine):
+            self._assert_not_adopted(wrong)
+            self._assert_not_adopted(self._empty_hash_block())
+            self.assertTrue(chain_state.process_new_block(good))
+        self.assertEqual(chain_state._tau_engine_state_hash, self.genesis_state.state_hash)
+
+    def _canonical_chain(self):
+        """genesis -> B1 -> B2, adopted."""
+        b1 = self._block(1, self.genesis_hash, [_transfer(0, ADDR2, 5)])
+        b1_state = seal(b1, self.genesis_state)
+        b2 = self._block(2, b1.block_hash, [])
+        seal(b2, b1_state)
+        for blk in (b1, b2):
+            self.assertEqual(chain_state.ingest_block(self._sign(blk)).status, 'added')
+        self.assertTrue(chain_state.reorg_to(b2.block_hash))
+        return b1, b2
+
+    @staticmethod
+    def _edit_stored(block_hash, data):
+        with db._db_lock, db._db_conn:
+            db._db_conn.execute(
+                "UPDATE blocks SET block_data = ? WHERE block_hash = ?",
+                (json.dumps(data), block_hash))
+
+    def test_the_rebuild_refuses_a_later_row_with_number_0(self):
+        b1, b2 = self._canonical_chain()
+        zero = b1.to_dict()
+        zero["header"]["block_number"] = 0
+        rows = {
+            "the hash of the row": zero,
+            "the genesis hash": {**zero, "block_hash": self.genesis_hash},
+            "a copy of genesis": db.get_block_by_hash(self.genesis_hash),
+        }
+        for name, data in rows.items():
+            self._edit_stored(b1.block_hash, data)
+            for start, path in ((0, None), (1, None), (0, [b1.block_hash, b2.block_hash]),
+                                (0, [self.genesis_hash, b1.block_hash, b2.block_hash])):
+                with self.subTest(data=name, start=start, path=path):
+                    result = chain_state._rebuild_state_from_blockchain_internal(
+                        start, path_hashes=path)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.stopped_at_block, 0)
+                    self.assertEqual(result.reason, "row with number 0 is not the genesis block")
+
+    def test_the_rebuild_refuses_a_first_row_that_takes_the_place_of_an_unreadable_genesis(self):
+        b1, _b2 = self._canonical_chain()
+        zero = {**b1.to_dict(), "block_hash": self.genesis_hash}
+        zero["header"]["block_number"] = 0
+        self._edit_stored(b1.block_hash, zero)
+        with db._db_lock, db._db_conn:
+            db._db_conn.execute("UPDATE blocks SET block_data = '{' WHERE block_hash = ?",
+                                (self.genesis_hash,))
+        result = chain_state.rebuild_state_from_blockchain()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.reason, "row with number 0 is not the genesis block")
+
+    def test_the_rebuild_accepts_the_genesis_row(self):
+        b1, b2 = self._canonical_chain()
+        hashes = [self.genesis_hash, b1.block_hash, b2.block_hash]
+        for path in (None, hashes, hashes[1:]):
+            with self.subTest(path=path):
+                result = chain_state._rebuild_state_from_blockchain_internal(0, path_hashes=path)
+                self.assertTrue(result.ok, result.reason)
+                self.assertEqual(chain_state._tau_engine_state_hash, b2.header.state_hash)
+
+    def test_the_rebuild_accepts_a_genesis_row_with_the_old_hash_form(self):
+        genesis = db.get_block_by_hash(self.genesis_hash)
+        with db._db_lock, db._db_conn:
+            db._db_conn.execute(
+                "UPDATE blocks SET block_hash = 'GENESIS', block_data = ? WHERE block_hash = ?",
+                (json.dumps({**genesis, "block_hash": "GENESIS"}), self.genesis_hash))
+        result = chain_state._rebuild_state_from_blockchain_internal(0, path_hashes=["GENESIS"])
+        self.assertTrue(result.ok, result.reason)
+        self.assertTrue(db.normalize_genesis_hash(
+            "GENESIS", self.genesis_hash, db.get_block_by_hash("GENESIS")))
+        result = chain_state.rebuild_state_from_blockchain()
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(chain_state._canonical_head_hash, self.genesis_hash)
+
+    def test_chain_states_refuse_an_unknown_parent(self):
+        states = ChainStates(self.genesis_hash)
+        blk = self._block(1, "e" * 64, [])
+        with self.assertRaisesRegex(ValueError, "no state for the parent"):
+            states.seal(blk)
+        self.assertIs(states.seal(blk, allow_unknown_parent=True), blk)
+        self.assertEqual(blk.header.state_hash, EMPTY_STATE_HASH)
 
 
 if __name__ == '__main__':
