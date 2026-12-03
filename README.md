@@ -127,7 +127,9 @@ tau-testnet node run --miner --isolated        # real-Tau isolated dev chain
 
 ## Join the Tau Testnet
 
-The public network is **`tau-testnet-v2`**. Everything needed to join is **already committed to this repo** under [`networks/tau-testnet-v2/`](networks/tau-testnet-v2/) (`genesis.json`, the bootnode address, and the network id); `genesis.tau` and `genesis_consensus.tau` sit at the repo root. You do **not** need to obtain anything from the operator.
+The public network is **`tau-testnet-v2`**. Except in the case of the note below, everything needed to join is **already committed to this repo** under [`networks/tau-testnet-v2/`](networks/tau-testnet-v2/) (`genesis.json`, the bootnode address, and the network id); `genesis.tau` and `genesis_consensus.tau` sit at the repo root. In all other cases, you do **not** need to obtain anything from the operator.
+
+> **Signature version:** the committed `tau-testnet-v2` profile names no signature version. If that network has accepted transactions without a `TAU_TX_V1` signature, this code cannot replay its chain, and a join needs a network with the present signature version and its genesis.
 
 > Every node must advertise the **same `genesis_hash` and `TAU_NETWORK_ID`** or it is rejected at the P2P handshake (fork protection). Using the committed profile guarantees a match.
 
@@ -199,7 +201,7 @@ tau-testnet --host localhost status      # node started via Docker (CLI installe
 
 > The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no `tau-lang` build needed — the CLI is a thin RPC client), or just read the container's foreground logs.
 
-A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `204421c4…4f9f`). The node logs the exact reason for any mismatch.
+A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected or the first block did not verify — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `204421c4…4f9f`). The node logs the exact reason for any mismatch.
 
 ### Run as a validator
 
@@ -508,7 +510,7 @@ state_hash = BLAKE3(
 
 > **Domain separation of transactions.** The signed preimage of a transaction starts with the version tag `TAU_TX_V1` and a zero byte. Then it has the 32-byte genesis hash of the network. The node takes the genesis hash from its own block 0, never from the payload. So a transaction signed for one network does not verify on a network with another genesis. The `network_id` of `getnetwork` is the config value of the node, for information only. It is not in the signature. A wallet gets the genesis hash and the version with the `getnetwork` RPC. Two networks with the same block 0 have the same genesis hash, so a transaction signed for one of them also verifies on the other. A new `--network-id` does not change block 0. A new network needs another block 0: other accounts, other validators or other rules.
 >
-> This is a breaking change of the signature format. A signature made with the old preimage (the JSON only) does not verify. Old transactions and old blocks do not verify on a node with this change, so the change needs a new genesis.
+> This is a breaking change of the signature format. A signature made with the old preimage (the JSON only) does not verify. An accepted transaction with an older signature does not verify on a node with this change. So the replay of its block gives another state hash, and the change needs a new genesis.
 >
 > A block header keeps its preimage. A block links to block 0 through `previous_hash`, so a block of one network is not valid on a network with another genesis.
 
