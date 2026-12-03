@@ -1643,6 +1643,23 @@ def _check_genesis_existing_chain(data, path):
         _require_genesis(key in block, path, f"block_0.{key}", "present")
 
 
+def _check_genesis_storage_value(value, path, key):
+    _require_genesis(not isinstance(value, int) or -(2 ** 63) <= value < 2 ** 63,
+                     path, key, "within the SQLite integer range")
+    _require_genesis(not isinstance(value, str) or all(
+        not 0xD800 <= ord(char) <= 0xDFFF for char in value), path, key, "text without lone surrogates")
+    _require_genesis(not isinstance(value, float) or value == value,
+                     path, key, "a value other than NaN")
+
+
+def _checked_genesis_validators(payload, path):
+    try:
+        return normalize_validator_set(payload)
+    except (ValueError, OverflowError) as exc:
+        reason = " ".join(str(exc).splitlines())
+        raise ChainStateRefused(f"FATAL: genesis artifact {path!r} active_validators: {reason}") from exc
+
+
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
     import db
@@ -1714,7 +1731,30 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         print("[INFO][chain_state] No persistent state found, provisioning Genesis Block 0.")
         _check_genesis_new_chain(genesis_data, genesis_json_path)
         block_0_payload = genesis_data["block_0"]
-        genesis_block = block_module.Block.from_dict(block_0_payload)
+        try:
+            genesis_block = block_module.Block.from_dict(block_0_payload)
+        except (ValueError, OverflowError) as exc:
+            reason = " ".join(str(exc).splitlines())
+            raise ChainStateRefused(
+                f"FATAL: genesis artifact {genesis_json_path!r} block_0: {reason}") from exc
+        _check_genesis_storage_value(genesis_block.block_hash, genesis_json_path, "block_0.hash")
+        for key in ("block_number", "timestamp"):
+            _check_genesis_storage_value(
+                getattr(genesis_block.header, key), genesis_json_path, f"block_0.header.{key}")
+        for tx_id in genesis_block.tx_ids:
+            _check_genesis_storage_value(tx_id, genesis_json_path, "block_0.tx_ids")
+        for address, balance in accounts.items():
+            _check_genesis_storage_value(address, genesis_json_path, "accounts_state address")
+            _check_genesis_storage_value(balance, genesis_json_path, f"accounts_state.{address}")
+        for key in ("application_rules", "consensus_rules"):
+            _check_genesis_storage_value(genesis_data[key], genesis_json_path, key)
+        for key in ("eligibility_mode", "fee_beneficiary"):
+            _check_genesis_storage_value(
+                _gmeta.get("mechanism_specific_metadata", {}).get(key), genesis_json_path,
+                f"consensus_meta.mechanism_specific_metadata.{key}")
+        # No later start accepts a database that holds only the block row.
+        genesis_validators = _checked_genesis_validators(
+            genesis_data["consensus_meta"]["active_validators"], genesis_json_path)
         db.add_block(genesis_block)
         
         # Load memory state
@@ -1741,7 +1781,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 archival_updates=[],
                 votes={}
             )
-            _lifecycle_manager.active_validators = normalize_validator_set(meta["active_validators"])
+            _lifecycle_manager.active_validators = genesis_validators
             # Genesis may pin the quorum policy network-wide; overrides the local config knob.
             _lifecycle_manager.quorum_policy = _genesis_vote_quorum
             _lifecycle_manager.eligibility_mode = meta.get("mechanism_specific_metadata", {}).get("eligibility_mode", "")
@@ -1807,7 +1847,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         if not _lifecycle_manager.active_validators:
             _check_genesis_meta(genesis_data, genesis_json_path)
             meta = genesis_data["consensus_meta"]
-            genesis_validators = normalize_validator_set(meta.get("active_validators", []))
+            genesis_validators = _checked_genesis_validators(meta.get("active_validators", []), genesis_json_path)
             if authority:
                 # Only the commit protocol writes canonical state here, and it never
                 # persists an empty set: an empty row on a committed chain is damage.
