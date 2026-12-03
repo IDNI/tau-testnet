@@ -27,6 +27,7 @@ import chain_state
 from chain_state import GENESIS_BALANCE
 from block import Block
 from bls_keys import SK_ALICE, pubkey_hex, sign_payload
+from state_hash_helpers import ChainStates
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = "aabbccddee1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678"
@@ -74,21 +75,19 @@ class TestReorgAbortHardening(unittest.TestCase):
             'consensus.engine.TauConsensusEngine.verify_block_header', return_value=True)
         self.verify_patch.start()
 
-        # Build the fork:
-        #   genesis --> A1 (canonical, addr1->addr2 5)
-        #           \-> B1 (addr1->addr3 7) --> B2 (empty, BAD state_hash)
-        # A1/B1 use the default EMPTY_STATE_HASH ("0"*64), which the invariant
-        # check treats as "skip" (a valid, verifiable block). B2 bakes a wrong
-        # non-empty state_hash into its block hash so replay validates the block
-        # integrity but then fails the state-hash invariant — the exact Bug A
-        # shape (miner's stored hash != replay-computed hash), forcing the abort.
+        # genesis --> A1 (canonical) and genesis --> B1 --> B2. A1 and B1 carry
+        # the state hash of their replay. B2 has a wrong state hash, so the
+        # replay passes its integrity checks and stops at the state hash.
         genesis_hash = db.get_genesis_hash()
-        self.a1 = Block.create(block_number=1, previous_hash=genesis_hash,
-                               transactions=[_tx(FUNDED_ACCOUNT, 0, [[FUNDED_ACCOUNT, ADDR2, "5"]])],
-                               proposer_pubkey="a" * 96, consensus_proof="c" * 192)
-        self.b1 = Block.create(block_number=1, previous_hash=genesis_hash,
-                               transactions=[_tx(FUNDED_ACCOUNT, 0, [[FUNDED_ACCOUNT, ADDR3, "7"]])],
-                               proposer_pubkey="b" * 96, consensus_proof="c" * 192)
+        states = ChainStates(genesis_hash)
+        self.a1 = states.seal(Block.create(
+            block_number=1, previous_hash=genesis_hash,
+            transactions=[_tx(FUNDED_ACCOUNT, 0, [[FUNDED_ACCOUNT, ADDR2, "5"]])],
+            proposer_pubkey="a" * 96, consensus_proof="c" * 192))
+        self.b1 = states.seal(Block.create(
+            block_number=1, previous_hash=genesis_hash,
+            transactions=[_tx(FUNDED_ACCOUNT, 0, [[FUNDED_ACCOUNT, ADDR3, "7"]])],
+            proposer_pubkey="b" * 96, consensus_proof="c" * 192))
         self.b2 = Block.create(block_number=2, previous_hash=self.b1.block_hash,
                                transactions=[], proposer_pubkey="b" * 96,
                                state_hash=BAD_HASH, consensus_proof="c" * 192)

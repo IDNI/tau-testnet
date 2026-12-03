@@ -25,6 +25,7 @@ import chain_state
 import tau_manager
 from block import Block
 from bls_keys import SK_ALICE, SK_BOB, SK_MALLORY, pubkey_hex, sign_header
+from state_hash_helpers import ChainStates
 
 VALIDATOR_SK = SK_ALICE
 VALIDATOR = pubkey_hex(VALIDATOR_SK)
@@ -77,6 +78,7 @@ class ForkBlockProofTest(unittest.TestCase):
         for p in self.patches:
             p.start()
         self.genesis_hash = db.get_genesis_hash()
+        self.states = ChainStates(self.genesis_hash)
 
     def tearDown(self):
         for p in self.patches:
@@ -97,6 +99,7 @@ class ForkBlockProofTest(unittest.TestCase):
             block_number=number, previous_hash=previous_hash, transactions=[],
             proposer_pubkey=VALIDATOR, timestamp=BASE_TS + number + offset,
         )
+        self.states.seal(blk)
         blk.consensus_proof = sign_header(blk.header, proof_key) if proof_key else JUNK_PROOF
         return blk
 

@@ -50,11 +50,17 @@ def sign_header(header, sk: int) -> str:
     return sign_message(sk, digest).hex()
 
 
-def signed_block(sk: int, **create_kwargs):
-    """Block.create with `sk`'s key as proposer and a real proof over the header."""
+def signed_block(sk: int, states=None, allow_unknown_parent=False, **create_kwargs):
+    """Block.create with `sk`'s key as proposer and a real proof over the header.
+
+    With `states` (a state_hash_helpers.ChainStates), the block gets the state hash of its replay.
+    `allow_unknown_parent` goes to its seal.
+    """
     from block import Block
 
     blk = Block.create(proposer_pubkey=pubkey_hex(sk), **create_kwargs)
+    if states is not None:
+        states.seal(blk, allow_unknown_parent=allow_unknown_parent)
     blk.consensus_proof = sign_header(blk.header, sk)
     return blk
 
