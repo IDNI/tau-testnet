@@ -172,6 +172,7 @@ def init_db():
     """Initializes the SQLite database, creating necessary tables."""
     global _db_conn
     data_dir = os.path.dirname(config.STRING_DB_PATH)
+    conn = None
     try:
         if data_dir and not os.path.exists(data_dir):
             os.makedirs(str(data_dir), exist_ok=True)
@@ -630,9 +631,18 @@ def init_db():
             _normalize_legacy_genesis_row(conn)
 
     except (sqlite3.Error, OSError) as exc:
+        if conn is not None:
+            conn.close()
         raise DatabaseError(f"Failed to initialize database at {config.STRING_DB_PATH}: {exc}") from exc
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
 
-    _db_conn = conn
+    with _db_lock:
+        old_conn, _db_conn = _db_conn, conn
+    if old_conn is not None:
+        old_conn.close()
     logger.info("Database initialized at %s", config.STRING_DB_PATH)
 
 @contextmanager
