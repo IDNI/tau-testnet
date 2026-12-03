@@ -28,7 +28,7 @@ def parse_json_response(response: str) -> Any:
     """Try to decode a server response as JSON; return the original string on failure."""
     try:
         return json.loads(response)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return response
 
 
