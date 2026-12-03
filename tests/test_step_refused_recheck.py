@@ -419,17 +419,21 @@ def test_the_receive_path_waits_for_a_slow_recheck_and_gives_its_verdict(
 
     proposals = []
 
+    def refusing_proposal(rebuild):
+        return _proposal(le.FakeSession(step_exc=_refused()), rebuild,
+                         plan=tr.plan_representation(candidate_rules=[]))
+
     def build_proposal(**kw):
         rebuilds.append(SlowRebuild(0.3, step_exc=_refused()))
-        proposals.append(_proposal(le.FakeSession(step_exc=_refused()), rebuilds[-1],
-                                   plan=tr.plan_representation(candidate_rules=[])))
+        proposals.append(refusing_proposal(rebuilds[-1]))
         return proposals[-1]
 
     owner.build_proposal = build_proposal
     try:
         with patch.object(TauConsensusEngine, "verify_block_header",
                           lambda *a, **k: True):
-            block = le._transfer_block()
+            # The state hash of a block whose transfer the engine refuses.
+            block = le._transfer_block(refusing_proposal(Rebuild(step_exc=_refused())))
             head = db.get_canonical_head()["block_hash"]
             accepted = chain_state.process_new_block(block)
     finally:
