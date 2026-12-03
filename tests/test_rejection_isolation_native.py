@@ -26,7 +26,10 @@ def _native_available():
         return False
 
 
-pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau module not built")
+pytestmark = [
+    pytest.mark.skipif(not _native_available(), reason="native tau module not built"),
+    pytest.mark.usefixtures("temp_database"),
+]
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # A: everyone is allowed. B (later rejected): everyone is blocked.

@@ -59,6 +59,20 @@ def test_two_init_db_calls_leave_no_unclosed_database(fresh_db):
     assert _unclosed_database_warnings(twice) == []
 
 
+def test_a_refused_second_init_db_keeps_the_first_connection(fresh_db):
+    db.init_db()
+    first = db._db_conn
+    invalid = fresh_db.with_name("invalid.sqlite")
+    invalid.write_bytes(b"this is no sqlite database file " * 64)
+    config.set_database_path(str(invalid))
+
+    with pytest.raises(DatabaseError):
+        db.init_db()
+
+    assert db._db_conn is first
+    assert first.execute("SELECT 1").fetchone()[0] == 1
+
+
 def test_a_refused_schema_version_closes_its_connection(fresh_db):
     db.init_db()
     db._db_conn.execute("UPDATE schema_version SET version = ?", (db.SCHEMA_VERSION + 1,))
