@@ -128,7 +128,7 @@ def test_a_worker_session_answers_the_session_contract():
 # --- the miner's own path -----------------------------------------------------
 
 _CHILD_MINER = r'''
-import os, sys, tempfile
+import os, pathlib, sys, tempfile
 os.environ["TAU_ENV"] = "test"; os.environ["TAU_FORCE_TEST"] = "0"
 import config
 config.set_database_path(os.environ["PROBE_DB"])
@@ -137,7 +137,7 @@ import tau_native, tau_manager
 from commands.createblock import _speculative_proposal
 
 boot = tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
-boot.write(open(os.path.join(os.environ["REPO_ROOT"], "genesis.tau")).read()); boot.close()
+boot.write(pathlib.Path(os.environ["REPO_ROOT"], "genesis.tau").read_text()); boot.close()
 iface = tau_native.TauInterface(boot.name)
 tau_manager.tau_direct_interface = iface
 tau_manager.tau_test_mode = False
