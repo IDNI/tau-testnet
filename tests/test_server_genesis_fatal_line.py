@@ -284,21 +284,93 @@ def test_a_genesis_value_fault_gives_one_critical_line(
         assert db.get_genesis_hash() == ""
 
 
-def test_a_block_number_over_the_storage_range_gives_one_critical_line(
-        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+@pytest.mark.parametrize("number", [1, 2 ** 63 - 1, 2 ** 63])
+def test_a_genesis_block_number_other_than_0_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, number):
     from block import BlockHeader, compute_merkle_root, sha256_hex
 
     path = Path(_genesis(tmp_path))
-    data = json.loads(path.read_text())
+    correct = path.read_text()
+    data = json.loads(correct)
     block = data["block_0"]
-    block["header"].update(block_number=2 ** 63, merkle_root=compute_merkle_root([]))
+    block["header"].update(block_number=number, merkle_root=compute_merkle_root([]))
     block["hash"] = sha256_hex(BlockHeader(**block["header"]).canonical_bytes())
     path.write_text(json.dumps(data))
 
     records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
 
     _assert_one_critical_line(
-        records, "key 'block_0.header.block_number' must be within the SQLite integer range")
+        records, f"genesis artifact {str(path)!r} key 'block_0.header.block_number' must be 0")
+    assert records[0].getMessage().endswith("must be 0")
+    with db._db_lock:
+        assert db._db_conn.execute("SELECT count(*) FROM blocks").fetchone() == (0,)
+
+    path.write_text(correct)
+    chain_state.load_genesis(str(path))
+
+    assert db.get_genesis_hash() == json.loads(correct)["block_0"]["hash"]
+
+
+@pytest.mark.parametrize("value, shown", [
+    ("\ud800", r"'\ud800'"),
+    ("bad\r\nhash", r"'bad\r\nhash'"),
+    ("ab" * 32, f"'{'ab' * 32}'"),
+], ids=["surrogate", "line_end", "normal"])
+def test_a_genesis_hash_mismatch_shows_an_escaped_hash(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, value, shown):
+    path = Path(_genesis(tmp_path))
+    chain_state.load_genesis(str(path))
+    found = db.get_genesis_hash()
+    data = _set_key(json.loads(path.read_text()), "block_0.hash", value)
+    data["block_0"]["header"]["state_hash"] = "00" * 32
+    path.write_text(json.dumps(data))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"mismatched! Expected: {shown}, Found: {found!r}")
+    records[0].getMessage().encode("utf-8")
+
+
+def test_a_genesis_hash_mismatch_shows_an_escaped_stored_hash(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog):
+    path = Path(_genesis(tmp_path))
+    correct = json.loads(path.read_text())
+    path.write_text(json.dumps(_set_key(copy.deepcopy(correct), "block_0.hash", "bad\r\nhash")))
+    chain_state.load_genesis(str(path))
+    path.write_text(json.dumps(correct))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(
+        records, rf"mismatched! Expected: '{correct['block_0']['hash']}', Found: 'bad\r\nhash'")
+
+
+@pytest.mark.parametrize("stored, key, value, shown", [
+    (MISSING, "state_hash", "\ud800", r"'state_hash' mismatched! Expected: '\ud800', Found: '5780"),
+    (MISSING, "state_hash", "a\r\nb", r"'state_hash' mismatched! Expected: 'a\r\nb', Found: '5780"),
+    (MISSING, "state_hash", "00" * 32,
+     f"'state_hash' mismatched! Expected: '{'00' * 32}', Found: '5780"),
+    (MISSING, "\ud800", 1, r"'\ud800' mismatched! Expected: 1, Found: None"),
+    (MISSING, "a\r\nb", 1, r"'a\r\nb' mismatched! Expected: 1, Found: None"),
+    ("\ud800", "state_locator", 1, r"'state_locator' mismatched! Expected: 1, Found: '\ud800'"),
+    ("a\r\nb", "state_locator", 1, r"'state_locator' mismatched! Expected: 1, Found: 'a\r\nb'"),
+], ids=["value_surrogate", "value_line_end", "value_normal", "key_surrogate", "key_line_end",
+        "stored_surrogate", "stored_line_end"])
+def test_a_genesis_header_mismatch_shows_escaped_text(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, stored, key, value, shown):
+    path = Path(_genesis(tmp_path))
+    data = json.loads(path.read_text())
+    if stored is not MISSING:
+        data["block_0"]["header"][key] = stored
+        path.write_text(json.dumps(data))
+    chain_state.load_genesis(str(path))
+    data["block_0"]["header"][key] = value
+    path.write_text(json.dumps(data))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: Genesis Block 0 header field {shown}")
+    records[0].getMessage().encode("utf-8")
 
 
 def test_a_correct_genesis_starts_after_a_refused_validator(

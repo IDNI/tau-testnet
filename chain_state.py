@@ -1738,9 +1738,10 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
             raise ChainStateRefused(
                 f"FATAL: genesis artifact {genesis_json_path!r} block_0: {reason}") from exc
         _check_genesis_storage_value(genesis_block.block_hash, genesis_json_path, "block_0.hash")
-        for key in ("block_number", "timestamp"):
-            _check_genesis_storage_value(
-                getattr(genesis_block.header, key), genesis_json_path, f"block_0.header.{key}")
+        _require_genesis(genesis_block.header.block_number == 0, genesis_json_path,
+                         "block_0.header.block_number", "0")
+        _check_genesis_storage_value(
+            genesis_block.header.timestamp, genesis_json_path, "block_0.header.timestamp")
         for tx_id in genesis_block.tx_ids:
             _check_genesis_storage_value(tx_id, genesis_json_path, "block_0.tx_ids")
         for address, balance in accounts.items():
@@ -1832,7 +1833,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 db_genesis = db.get_block_by_hash(db_genesis_hash)
 
     if db_genesis_hash != expected_genesis_hash:
-        raise ChainStateRefused(f"FATAL: Database initialized but Genesis Block 0 mismatched! Expected: {expected_genesis_hash}, Found: {db_genesis_hash}")
+        raise ChainStateRefused(f"FATAL: Database initialized but Genesis Block 0 mismatched! Expected: {expected_genesis_hash!r}, Found: {db_genesis_hash!r}")
 
     if not db_genesis:
         raise ChainStateRefused("FATAL: Database corrupted! Genesis hash found but block body missing.")
@@ -1841,7 +1842,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     for key, expected_val in genesis_data["block_0"]["header"].items():
         actual_val = db_genesis.get("header", {}).get(key)
         if actual_val != expected_val:
-            raise ChainStateRefused(f"FATAL: Genesis Block 0 header field '{key}' mismatched! Expected: {expected_val}, Found: {actual_val}")
+            raise ChainStateRefused(f"FATAL: Genesis Block 0 header field {key!r} mismatched! Expected: {expected_val!r}, Found: {actual_val!r}")
     loaded = load_state_from_db()
     if loaded:
         if not _lifecycle_manager.active_validators:
