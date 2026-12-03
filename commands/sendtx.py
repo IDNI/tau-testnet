@@ -1565,7 +1565,13 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             if network_bus is not None:
                 svc = network_bus.get()
                 if svc:
-                    svc.broadcast_transaction(tx_canonical_blob, tx_message_id)
+                    # The row is in the mempool, so the sender must not count
+                    # the transaction as refused.
+                    try:
+                        svc.broadcast_transaction(tx_canonical_blob, tx_message_id)
+                    except Exception as e:
+                        logger.warning("Transaction %s is queued, but its broadcast failed: %s",
+                                       tx_message_id, e, exc_info=True)
         msg = (
             "Transaction queued (empty transfer list)."
             if empty_transfer_list
