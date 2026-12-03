@@ -291,7 +291,7 @@ def test_admission_reports_a_loss_after_the_deadline_as_a_timeout(call):
 
 def _store(rows=()):
     anchor = {"rows": list(rows), "journal_head": None, "journal_sequence": 0,
-              "epoch": "e0", "high_water": 0}
+              "epoch": "e0", "high_water": 0, "plan_id": None}
     return SimpleNamespace(committed_anchor=lambda *a, **k: anchor)
 
 

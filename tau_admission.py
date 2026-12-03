@@ -318,8 +318,9 @@ class AdmissionContext:
 # --- construction -----------------------------------------------------------------
 
 def _anchor_key(anchor) -> tuple:
+    # A block with no journal entry can store a new plan.
     return (anchor.get("journal_head"), anchor.get("journal_sequence"),
-            anchor.get("epoch"))
+            anchor.get("epoch"), anchor.get("plan_id"))
 
 
 def _conflicts(plan, candidate_rules) -> bool:
@@ -421,7 +422,7 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store, plan=None,
             f"the committed journal could not be replayed: {exc}") from exc
     _count("replayed", len(entries))
     return session, {k: anchor[k] for k in ("journal_head", "journal_sequence",
-                                            "epoch", "high_water")}, plan
+                                            "epoch", "high_water", "plan_id")}, plan
 
 
 def open_context(*, candidate_rules=(), budget=None, label="admission",

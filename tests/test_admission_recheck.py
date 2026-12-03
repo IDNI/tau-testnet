@@ -13,7 +13,8 @@ from bls_keys import sign_payload
 from commands import checktx, sendtx
 from consensus.admission import TipAdmissionView
 
-ANCHOR = {"journal_head": "h", "journal_sequence": 0, "epoch": 0, "high_water": 0}
+ANCHOR = {"journal_head": "h", "journal_sequence": 0, "epoch": 0, "high_water": 0,
+          "plan_id": None}
 PLAN = tr.RepresentationPlan(width=8, interned=frozenset({13}), widths=((13, 384),))
 
 
@@ -420,6 +421,125 @@ def test_a_recheck_context_is_built_under_the_plan_it_is_given(monkeypatch):
         env=None, store=store, plan=plan)
     assert used is plan and spawned == [plan]
     assert anchor["journal_sequence"] == 0
+
+
+# --- the committed plan ---
+
+NEW_PLAN = tr.RepresentationPlan(width=8, plain=frozenset({13}), widths=())
+
+
+def _commit_plan(plan):
+    """A block with no journal entry, under `plan`."""
+    import uuid
+
+    import db
+
+    tag = uuid.uuid4().hex
+    db.commit_prepared_block(
+        execution_id=tag, tip=tag, parent=None, journal_entries=[],
+        expected_journal_seq=db.committed_journal_head()[1], allocation_delta={},
+        expected_epoch=db.shrink_mapping_epoch(), journal_head=None,
+        allocator_digest="d", plan_id=plan and plan.plan_id,
+        plan_json=plan and plan.to_json())
+
+
+class _Workers:
+    """Records each worker that a real `_build` starts. `hold` stops the next start."""
+
+    def __init__(self):
+        import threading
+
+        self.started = []           # (plan, session)
+        self.refuses = set()
+        self.held = threading.Event()
+        self.release = threading.Event()
+        self.hold = False
+
+    def spawn(self, baseline, *, plan, **_):
+        session = Session(refuses=self.refuses)
+        self.started.append((plan, session))
+        if self.hold:
+            self.hold = False
+            self.held.set()
+            assert self.release.wait(10)
+        return session
+
+
+@pytest.fixture
+def workers(temp_database, standby, monkeypatch):
+    import tau_authority
+    import tau_session
+
+    workers = _Workers()
+    monkeypatch.setattr(tau_session.WorkerSession, "spawn", workers.spawn)
+    tau_authority.reset(tau_authority.AuthoritativeTauOwner(program_baseline="always T."))
+    yield workers
+    workers.release.set()
+    # A refill thread must not outlive the replaced spawn.
+    assert _until(lambda: not standby._building)
+    tau_admission.reset()
+    tau_authority.reset(None)
+
+
+def _standby_ready(standby):
+    assert _until(lambda: standby._ready is not None)
+    return standby._ready[1]
+
+
+def test_a_request_before_the_notice_gets_no_standby_of_an_older_plan(workers, standby):
+    _commit_plan(PLAN)
+    tau_admission.enable_standby(True)
+    old = _standby_ready(standby)
+    _commit_plan(NEW_PLAN)
+    with tau_admission.open_context() as ctx:
+        assert ctx.plan == NEW_PLAN
+        assert ctx._session is not old
+    assert old.disposed
+
+
+def test_a_standby_built_across_a_commit_of_a_new_plan_is_not_used(workers, standby):
+    _commit_plan(PLAN)
+    workers.hold = True
+    tau_admission.enable_standby(True)
+    assert workers.held.wait(10)
+    _commit_plan(NEW_PLAN)
+    tau_admission.committed()
+    workers.release.set()
+    old = _standby_ready(standby)
+    assert workers.started == [(PLAN, old)]
+    with tau_admission.open_context() as ctx:
+        assert ctx.plan == NEW_PLAN
+        assert ctx._session is not old
+    assert old.disposed
+
+
+@pytest.mark.parametrize("plan", [PLAN, None])
+def test_a_commit_of_the_same_plan_keeps_the_standby(workers, standby, plan):
+    """None: no commit record, then a record with no plan."""
+    if plan is not None:
+        _commit_plan(plan)
+    tau_admission.enable_standby(True)
+    waiting = _standby_ready(standby)
+    _commit_plan(plan)
+    with tau_admission.open_context() as ctx:
+        assert ctx._session is waiting
+
+
+@pytest.mark.parametrize("plan", [NEW_PLAN, PLAN])
+def test_a_block_with_no_entry_during_a_recheck(workers, plan):
+    _commit_plan(PLAN)
+    workers.refuses = {"9"}
+    with tau_admission.open_context() as ctx:
+        _commit_plan(plan)
+        if plan == PLAN:
+            with pytest.raises(tau_admission.StepRefused):
+                ctx.step({1: "9"}, recheck=True)
+        else:
+            with pytest.raises(tau_admission.AdmissionUnavailable,
+                               match="a block committed during the recheck"):
+                ctx.step({1: "9"}, recheck=True)
+    assert [p for p, _ in workers.started] == [PLAN, tr.RepresentationPlan.no_shrink(8)]
+    assert all(session.disposed for _, session in workers.started)
 
 
 # --- sendtx and the fee estimate ---

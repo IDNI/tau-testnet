@@ -71,12 +71,13 @@ def _proposal(owner, *, rules=()):
                                 lend=False)
 
 
-def _commit(owner, steps, *, first=0, rules=(), reset=None, notify=True):
-    """One block through the real commit path, then the notice of the node."""
+def _commit(owner, steps, *, first=0, rules=(), candidates=(), reset=None, notify=True):
+    """One block through the real commit path, then the notice of the node.
+    The plan covers `candidates`, but no transaction applies them."""
     import tau_admission
     import tau_commit as tc
 
-    proposal = _proposal(owner, rules=rules)
+    proposal = _proposal(owner, rules=[*rules, *candidates])
     if reset is not None:
         proposal.reset(reset)
     if rules:
@@ -794,3 +795,102 @@ def test_a_block_that_commits_during_a_fork_recheck_changes_no_answer(owner):
     assert fed == [("step", REFUSED)]
     assert _head_seq() > anchor_seq == ctx.anchor["journal_sequence"]
     assert _warm(8)[0] is parent and _warm(8)[2] == _head_seq()
+
+
+# --- the standby and the committed plan ---
+
+#: An order comparison: i13 must be plain.
+NEEDS_PLAIN = ("always ( i13[t]:bv[384] < { #x" + "0" * 95 + "2 }:bv[384]"
+               " -> o20[t]:bv[24] = { #x000007 }:bv[24] ).")
+NEW_KEY = {1: "7", 13: "{ #x" + "c3" * 48 + " }:bv[384]"}
+
+
+def _fill_the_width(owner):
+    """A chain that interns i13, with one free id below the width."""
+    import db
+
+    _commit(owner, 5, rules=RULES)
+    while db.get_max_shrink_id() < 254:
+        db.get_shrink_id(f"bv384:{db.get_max_shrink_id():096x}")
+
+
+def _standby_ready():
+    import tau_admission
+
+    _until(lambda: tau_admission._standby._ready is not None, "standby")
+    return tau_admission._standby._ready[1]
+
+
+def _commit_without_entries(owner, *, candidates=(), notify=False):
+    import db
+
+    head = db.committed_journal_head()
+    plan_id = db.committed_anchor(rows=False)["plan_id"]
+    _commit(owner, 0, candidates=candidates, notify=notify)
+    assert db.committed_journal_head() == head
+    return db.committed_anchor(rows=False)["plan_id"] != plan_id
+
+
+def _step_of_a_new_key(old):
+    import tau_admission
+
+    with tau_admission.open_context(cwd=REPO, env=_env()) as ctx:
+        outputs = ctx.step(dict(NEW_KEY))
+        assert ctx.plan.plain == {13}
+        assert ctx._session is not old
+    _until(lambda: not tau_admission._standby._building, "end of the refill")
+    return outputs
+
+
+def test_a_new_key_before_the_notice_of_a_new_plan_needs_no_width_step(owner, monkeypatch):
+    import tau_admission
+
+    monkeypatch.setenv("TAU_NO_WIDTH_REEXEC", "1")
+    _fill_the_width(owner)
+    tau_admission.enable_standby(True, cwd=REPO, env=_env())
+    old = _standby_ready()
+    assert _commit_without_entries(owner, candidates=[NEEDS_PLAIN])
+    assert _step_of_a_new_key(old)
+
+
+def test_a_new_key_after_a_standby_build_across_a_new_plan_needs_no_width_step(
+        owner, monkeypatch):
+    import threading
+
+    import tau_admission
+
+    monkeypatch.setenv("TAU_NO_WIDTH_REEXEC", "1")
+    _fill_the_width(owner)
+    built, go = threading.Event(), threading.Event()
+    real = tau_admission._build
+
+    def held(**kwargs):
+        result = real(**kwargs)
+        if not built.is_set():
+            built.set()
+            # No assert here: it loses the built session.
+            go.wait(60)
+        return result
+
+    with patch.object(tau_admission, "_build", held):
+        try:
+            tau_admission.enable_standby(True, cwd=REPO, env=_env())
+            assert built.wait(60)
+            assert _commit_without_entries(owner, candidates=[NEEDS_PLAIN], notify=True)
+        finally:
+            go.set()
+        old = _standby_ready()
+        assert _step_of_a_new_key(old)
+
+
+def test_a_commit_with_no_entry_and_the_same_plan_keeps_the_standby(owner):
+    import tau_admission
+
+    _commit(owner, 5, rules=RULES)
+    tau_admission.enable_standby(True, cwd=REPO, env=_env())
+    waiting = _standby_ready()
+    assert not _commit_without_entries(owner)
+    with tau_admission.open_context(cwd=REPO, env=_env()) as ctx:
+        assert ctx._session is waiting
+        assert ctx.step(_step(0))
+    _until(lambda: not tau_admission._standby._building, "end of the refill")
