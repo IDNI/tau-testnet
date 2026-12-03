@@ -13,6 +13,12 @@ node** or the P2P handshake rejects the peer (fork protection).
 > `genesis.tau` and `genesis_consensus.tau` ship at the repo root and are
 > already correct for this network — no copy needed.
 
+> **Signature version:** this profile names no signature version. If this
+> network has accepted transactions without a `TAU_TX_V1` signature, this code
+> cannot replay its chain. A join then needs a network with the present
+> signature version and its genesis. See the note "Signature version" in the
+> [main README](../../README.md).
+
 ## Join (one command)
 
 ```bash
