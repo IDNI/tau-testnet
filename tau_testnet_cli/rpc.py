@@ -144,11 +144,12 @@ def answer_status(response: str) -> str | None:
     """The status of a node answer: ``"ok"``, ``"error"`` or None.
 
     None means that the answer has no readable status: an empty answer, a text
-    that is not a JSON object, or an envelope with another status.
+    that is not a JSON object or is nested too deep, or an envelope with another
+    status.
     """
     try:
         parsed = json.loads(response)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
