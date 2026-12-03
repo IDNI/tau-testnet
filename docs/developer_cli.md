@@ -38,6 +38,18 @@ the GHCR release workflow are documented in [packaging.md](packaging.md).
 | `3` | Connection / timeout / response too large |
 | `4` | Local file, key, or config error |
 
+Here, an answer is unreadable when it is no JSON object, or when it is an `ok`
+envelope whose `data` is neither empty nor an object. An automatic approver
+answer is also unreadable with no status, or with a status that is neither `ok`
+nor `error`.
+
+An unreadable sequence, fee estimate, or automatic approver answer gives one
+stderr line and exit code `1`. No final signature or `sendtx` follows it.
+Fee estimation still needs a signed draft. A plain policy preview also gives
+one stderr line and `1` for an unreadable answer. An unreadable offer gives one
+stderr line, with `1` for `rule accept` and `4` for
+`policy change request --kind accept`, including with `--preview`.
+
 ## Response envelope
 
 Every node command (everything except the `hello` handshake) replies with a
