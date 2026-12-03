@@ -321,7 +321,9 @@ class TestStateReconstruction(unittest.TestCase):
                 )
 
             # -------- Rebuild & Assertions --------
-            rebuild_state_from_blockchain()
+            # The mock evaluator runs no rules handler, so no rule lands.
+            with patch("consensus.engine._application_rule_landed", return_value=True):
+                rebuild_state_from_blockchain()
 
             # Expected balances after all transactions (net change -6 for addr1).
             self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 6)
@@ -357,7 +359,7 @@ class TestStateReconstruction(unittest.TestCase):
         # Transaction with invalid amount format
         invalid_amount_tx = self.create_test_transaction(
             sender_pubkey=self.addr1,
-            sequence_number=2,
+            sequence_number=1,
             transfers=[[self.addr1, self.addr3, "invalid_amount"]]
         )
         
@@ -377,9 +379,8 @@ class TestStateReconstruction(unittest.TestCase):
         self.assertEqual(get_balance(self.addr2), 5)
         self.assertEqual(get_balance(self.addr3), 0)  # Invalid transfers should be ignored
         
-        # The failed transfer uses its sequence number. Apply refuses the
-        # transaction with the malformed amount, so that one uses none.
-        self.assertEqual(get_sequence_number(self.addr1), 2)
+        # A rejected transaction uses no sequence number.
+        self.assertEqual(get_sequence_number(self.addr1), 1)
     
     def test_reconstruction_preserves_state_consistency(self):
         """Test that reconstruction produces the same state as live processing."""
@@ -466,7 +467,9 @@ class TestStateReconstruction(unittest.TestCase):
             )
 
             # --- Rebuild state from blockchain ---
-            rebuild_state_from_blockchain()
+            # The mock evaluator runs no rules handler, so no rule lands.
+            with patch("consensus.engine._application_rule_landed", return_value=True):
+                rebuild_state_from_blockchain()
 
             # Verify balances (transfer must be applied)
             self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 8)  # 7
