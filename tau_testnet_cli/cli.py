@@ -182,6 +182,19 @@ def _inner_query_data(response: str, command: str) -> dict:
     return {}
 
 
+def _inner_object(data: dict, field: str, command: str) -> dict:
+    value = data.get(field) or {}
+    if not isinstance(value, dict):
+        raise _InnerAnswerError(_unreadable_answer(command))
+    return value
+
+
+def _refuse_number(data: dict, field: str, command: str) -> None:
+    value = data.get(field)
+    if value and isinstance(value, (int, float)):
+        raise _InnerAnswerError(_unreadable_answer(command))
+
+
 def _simple_query_response(args: argparse.Namespace, response: str, command: str) -> int:
     """Print a query answer. Only an ok envelope gives exit code 0."""
     status = rpc_mod.answer_status(response)
@@ -239,7 +252,7 @@ def _fetch_block_page(args: argparse.Namespace, start: int, heights: int) -> dic
     response = _send(args, f"getblocks {heights} {start}")
     parsed = parse_json_response(response)
     if rpc_mod.is_error_response(response):
-        error = (parsed.get("error") if isinstance(parsed, dict) else None) or {}
+        error = _inner_object(parsed, "error", "getblocks") if isinstance(parsed, dict) else {}
         # A node without the start argument rejects the second argument.
         if error.get("code") == "INVALID_PARAMS" and "[start]" not in str(error.get("message")):
             raise _PagingUnsupported()
@@ -249,6 +262,13 @@ def _fetch_block_page(args: argparse.Namespace, start: int, heights: int) -> dic
             or not isinstance(data, dict) or "next_start" not in data):
         raise _PagingUnsupported()
     return data
+
+
+def _page_number(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, OverflowError):
+        raise _InnerAnswerError(_unreadable_answer("getblocks")) from None
 
 
 def _read_block_pages(args: argparse.Namespace, start: int) -> tuple[list, int]:
@@ -265,10 +285,13 @@ def _read_block_pages(args: argparse.Namespace, start: int) -> tuple[list, int]:
                 raise
             page //= 2
             continue
+        _refuse_number(data, "blocks", "getblocks")
         blocks.extend(data.get("blocks") or [])
-        total = int(data.get("total") or 0)
+        total = _page_number(data.get("total") or 0)
         following = data["next_start"]
-        if following is not None and int(following) <= next_start:
+        if following is not None and isinstance(next_start, str):
+            raise _InnerAnswerError(_unreadable_answer("getblocks"))
+        if following is not None and _page_number(following) <= next_start:
             raise _paging_error(
                 f"the node answered next_start={following} for start={next_start}",
                 "BAD_RESPONSE",
@@ -296,6 +319,8 @@ def _read_block_pages_below(
             page = heights // 2
             continue
         rows = data.get("blocks") or []
+        if not isinstance(rows, list):
+            raise _InnerAnswerError(_unreadable_answer("getblocks"))
         blocks = rows + blocks
         first -= heights
         # An empty answer is small, so a gap is crossed in few requests.
@@ -320,6 +345,7 @@ def cmd_blocks(args: argparse.Namespace) -> int:
             newest = _send(args, "getblocks 1")
             if rpc_mod.answer_status(newest) != "ok":
                 return _simple_query_response(args, newest, "getblocks")
+            _refuse_number(_inner_query_data(newest, "getblocks"), "blocks", "getblocks")
             # The tip can be an orphan above a gap, so the heights from
             # `tip - limit + 1` can hold fewer than `limit` rows.
             first = max(0, _tip_of_blocks(newest) - args.limit + 1)
@@ -999,6 +1025,7 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
                     print(line)
         except Exception:
             verdict = None
+            print_error(_unreadable_answer("getruleconflict"))
 
     if verdict in ("warn", "conflict") and not args.yes:
         print_error(
@@ -1827,7 +1854,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
             "Your own policy would never allow this transfer, whoever signs. "
             "Nothing would be gained by parking it."
         )
-    required = data.get("required_approvers") or {}
+    required = _inner_object(data, "required_approvers", "getapprovalpreview")
     if not required:
         raise _PayloadError("Node returned no required approvers.")
     return {int(k): v for k, v in required.items()}
@@ -1972,6 +1999,11 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
     return lines
 
 
+def _check_rule_change_row(row: dict, command: str) -> None:
+    _refuse_number(row, "body", command)
+    _inner_object(row, "approvers", command)
+
+
 def _approval_query(args: argparse.Namespace, command: str) -> int:
     """_simple_query, but rule-change rows print as readable text."""
     response = _send(args, command)
@@ -1982,6 +2014,7 @@ def _approval_query(args: argparse.Namespace, command: str) -> int:
         return _simple_query_response(args, response, command)
 
     if _is_rule_change_row(data):
+        _check_rule_change_row(data, command)
         extra = {k: data[k] for k in ("awaiting_slots", "all_answered") if k in data}
         print("\n".join(render_rule_change_row(data)))
         if extra:
@@ -1990,8 +2023,11 @@ def _approval_query(args: argparse.Namespace, command: str) -> int:
         return EXIT_OK
 
     sections = [k for k in ("incoming", "outgoing") if isinstance(data.get(k), list)]
-    if not any(_is_rule_change_row(r) for k in sections for r in data[k]):
+    changes = [r for k in sections for r in data[k] if _is_rule_change_row(r)]
+    if not changes:
         return _simple_query_response(args, response, command)
+    for row in changes:
+        _check_rule_change_row(row, command)
     for key in sections:
         print(f"{key}: {len(data[key])}")
         for row in data[key]:
@@ -2023,8 +2059,7 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
     )
     if rpc_mod.answer_status(slots_resp) != "ok":
         return _simple_query_response(args, slots_resp, "getapprovalslots")
-    candidates = (((parse_json_response(slots_resp) or {}).get("data") or {})
-                  .get("slots") or {})
+    candidates = _inner_query_data(slots_resp, "getapprovalslots").get("slots") or {}
     draft = json.dumps({
         "sender_pubkey": address,
         "recipient_pubkey": args.to,
@@ -2213,6 +2248,17 @@ def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
     return text
 
 
+def _check_rule_change_preview(data: dict, command: str) -> None:
+    """Refuse a bad field before the first print, so no partial output stays."""
+    _inner_object(data, "screen", command)
+    parks = (data.get("available", True) and not data.get("executes_immediately")
+             and data.get("satisfiable"))
+    if not parks:
+        return
+    _inner_object(data, "required_approvers", command)
+    _refuse_number(data, "allowing_subsets", command)
+
+
 def _print_rule_change_preview(data: dict) -> None:
     print(f"kind: {data.get('kind_name', '?')}")
     print(f"guard on this account: {'yes' if data.get('has_guard') else 'no'}")
@@ -2255,6 +2301,7 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> 
     if args.json or rpc_mod.answer_status(raw) != "ok":
         return _simple_query_response(args, raw, command)
     data = _inner_query_data(raw, command)
+    _check_rule_change_preview(data, command)
     _print_rule_change_preview(data)
     return EXIT_OK
 
@@ -2344,6 +2391,7 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
     raw = _send(args, command)
     if rpc_mod.answer_status(raw) != "ok":
         return _simple_query_response(args, raw, command)
+    _inner_query_data(raw, command)
     data = (parse_json_response(raw) or {}).get("data") or {}
     guard = data.get("rule_change_guard")
     if args.json:

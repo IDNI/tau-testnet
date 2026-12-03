@@ -60,6 +60,7 @@ def run_send(argv, command, answer, monkeypatch):
     def fake_send(request, *args, **kwargs):
         name = request.split()[0]
         sent.append(name)
+        assert len(sent) <= 20, "the command does not stop"
         return answer if name == command else ok_answer(name)
 
     def fake_sign(payload, key):
@@ -158,6 +159,193 @@ def test_auto_error_envelope_keeps_its_line_with_other_data(read, data, monkeypa
     assert err == AUTO_REFUSED[read]
     assert "sendtx" not in sent
     assert signed == []
+
+
+ACCEPT = ["rule", "accept", *KEY, "cd" * 32, "--fee", "1"]
+PARKS = {"available": True, "satisfiable": True}
+RULE_CHANGE = {"request_type": "rule_change"}
+TOO_DEEP = "[" * 200_000
+UNREADABLE = "error: the node gave no readable answer to {command}\n"
+NO_SEQUENCE = "error: unexpected getsequence response: {answer!r}\n"
+NO_FEE = ("error: the node gave no fee estimate ({detail}: {{answer!r}}); "
+          "give the fee limit with --fee\n")
+BAD_FEE = NO_FEE.format(detail="no estimated_fee in the checktx response")
+BAD_FEE_ANSWER = NO_FEE.format(detail="unexpected checktx response")
+
+
+def ok_data(**fields):
+    return json.dumps({"status": "ok", "data": fields})
+
+
+def error_answer(error):
+    return json.dumps({"status": "error", "error": error})
+
+
+DEEP_SHAPES = [
+    *(pytest.param(*READS["sequence"], answer, NO_SEQUENCE, 0, id=f"sequence-{name}")
+      for name, answer in {
+          "true": ok_data(sequence_number=True, tip_height=5),
+          "false": ok_data(sequence_number=False, tip_height=5),
+          "error-text": error_answer("BUSY"),
+          "error-list": error_answer([1]),
+      }.items()),
+    *(pytest.param(*READS["fee"], answer, line, 1, id=f"fee-{name}")
+      for name, answer, line in [
+          ("superscript", ok_data(estimated_fee="²"), BAD_FEE),
+          ("arabic", ok_data(estimated_fee="١"), BAD_FEE),
+          ("error-text", error_answer("BUSY"), BAD_FEE_ANSWER),
+          ("error-list", error_answer([1]), BAD_FEE_ANSWER),
+      ]),
+    *(pytest.param(*READS[read], ok_data(**PARKS, required_approvers=value),
+                   UNREADABLE, 0, id=f"{read}-required-{name}")
+      for read in ("approvers", "policy-preview")
+      for name, value in {"list": [OTHER], "text": "x", "number": 5}.items()),
+    *(pytest.param(*READS["policy-preview"], ok_data(**fields), UNREADABLE, 0,
+                   id=f"policy-preview-{name}")
+      for name, fields in {
+          "screen-list": {"screen": [1], "available": False},
+          "screen-text": {"screen": "x", "available": False},
+          "subsets-number": {**PARKS, "allowing_subsets": 5},
+          "subsets-float": {**PARKS, "allowing_subsets": 1.5},
+          "subsets-true": {**PARKS, "allowing_subsets": True},
+      }.items()),
+    pytest.param(*READS["policy-preview"], TOO_DEEP, UNREADABLE, 0,
+                 id="policy-preview-too-deep"),
+    *(pytest.param(*READS[read], TOO_DEEP, UNREADABLE, 0, id=f"{read}-too-deep")
+      for read in AUTO_REFUSED),
+    *(pytest.param([*mode, "balance", ADDRESS], "getbalance", TOO_DEEP, UNREADABLE, 0,
+                   id=f"balance-too-deep-{name}")
+      for name, mode in {"plain": [], "json": ["--json"]}.items()),
+    *(pytest.param(["blocks"], "getblocks", answer, UNREADABLE, 0, id=f"blocks-{name}")
+      for name, answer in {
+          "error-text": error_answer("BUSY"),
+          "error-list": error_answer([1]),
+          "rows-number": ok_data(blocks=5, total=1, next_start=None),
+          "total-list": ok_data(blocks=[], total=[1], next_start=None),
+          "total-infinity": ok_data(blocks=[], total=float("inf"), next_start=None),
+          "next-list": ok_data(blocks=[], total=1, next_start=[1]),
+          "next-text-again": ok_data(blocks=[], total=1, next_start="5"),
+      }.items()),
+    *(pytest.param(["blocks", "--limit", "200"], "getblocks", answer, UNREADABLE, 0,
+                   id=f"blocks-limit-{name}")
+      for name, answer in {
+          "data-list": '{"status":"ok","data":[1]}',
+          "rows-number": ok_data(blocks=5),
+      }.items()),
+    *(pytest.param([*argv, ADDRESS], command, ok_data(**fields), UNREADABLE, 0,
+                   id=f"{argv[1]}-{name}")
+      for name, bad in {"approvers-list": {"approvers": [1]}, "body-number": {"body": 5},
+                        "body-true": {"body": True}}.items()
+      for argv, command, fields in [
+          (["approval", "show"], "getapprovalrequest", {**RULE_CHANGE, **bad}),
+          (["approval", "list"], "getapprovalrequests",
+           {"incoming": [RULE_CHANGE], "outgoing": [{**RULE_CHANGE, **bad}]}),
+      ]),
+    *(pytest.param([*mode, *argv], command, '{"status":"ok","data":[1]}', UNREADABLE, 0,
+                   id=f"{argv[0]}-{argv[1]}-data-list-{name}")
+      for name, mode in {"plain": [], "json": ["--json"]}.items()
+      for argv, command in [
+          (["policy", "guard", "show", ADDRESS], "getruleoffers"),
+          (["approval", "preview", ADDRESS, *TRANSFER], "getapprovalslots"),
+      ]),
+]
+
+
+@pytest.mark.parametrize("body", [False, 0], ids=["false", "zero"])
+def test_empty_body_of_a_rule_change_is_not_printed(body, monkeypatch):
+    answer = ok_data(**RULE_CHANGE, body=body)
+    rc, out, err, _sent, _signed = run_send(
+        ["approval", "show", ADDRESS], "getapprovalrequest", answer, monkeypatch)
+    assert (rc, err) == (0, "")
+    assert out == ("rule change ?\n  kind: ? (?)\n  requester: ?\n  status: ?\n"
+                   "  created at height ?, time escape at height ?, expires at height ?\n"
+                   "  approvers: none (releases at the time escape)\n")
+
+
+def test_blocks_false_is_an_empty_page(monkeypatch):
+    answer = ok_data(blocks=False, total=0, next_start=None)
+    rc, out, err, _sent, _signed = run_send(["blocks"], "getblocks", answer, monkeypatch)
+    assert (rc, err) == (0, "")
+    assert json.loads(out)["data"] == {"blocks": [], "total": 0, "truncated": False}
+
+
+def test_approval_list_with_no_rule_change_prints_the_answer(monkeypatch):
+    answer = ok_data(incoming=[{"approvers": [1], "body": 5}], outgoing=[])
+    rc, out, err, _sent, _signed = run_send(
+        ["approval", "list", ADDRESS], "getapprovalrequests", answer, monkeypatch)
+    assert (rc, out, err) == (0, answer + "\n", "")
+
+
+def test_lower_block_page_needs_a_list(monkeypatch):
+    def answer(request, *args, **kwargs):
+        rows = [{"header": {"block_number": 400}}]
+        if request == "getblocks 1":
+            return ok_data(blocks=rows)
+        start = int(request.split()[2])
+        return ok_data(blocks=rows if start >= 201 else "x", total=1, next_start=None)
+
+    monkeypatch.setattr(cli.rpc_mod, "send_command", answer)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = cli.main(["blocks", "--limit", "200"])
+    assert rc == 1
+    assert err.getvalue() == UNREADABLE.format(command="getblocks")
+    assert out.getvalue() == ""
+
+
+@pytest.mark.parametrize("argv, command, answer, line, signatures", DEEP_SHAPES)
+def test_bad_inner_field_gives_one_line(
+        argv, command, answer, line, signatures, monkeypatch):
+    rc, out, err, sent, signed = run_send(argv, command, answer, monkeypatch)
+    assert rc == 1
+    assert err == line.format(command=command, answer=answer)
+    if answer != TOO_DEEP:
+        assert out == ""
+    assert "sendtx" not in sent
+    assert len(signed) == signatures
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["plain", "json"])
+def test_sendtx_answer_nested_too_deep_is_unknown(json_mode, monkeypatch):
+    argv = [*(["--json"] if json_mode else []), *READS["sequence"][0]]
+    rc, _out, err, sent, _signed = run_send(argv, "sendtx", TOO_DEEP, monkeypatch)
+    assert rc == 1
+    assert err == ("error: the node gave no readable answer to sendtx, "
+                   "so the outcome of the transaction is unknown\n")
+    assert sent[-1] == "sendtx"
+
+
+@pytest.mark.parametrize("answer", ["", "not JSON", '{"status":"ok","data":[1]}'],
+                         ids=["empty", "text", "data-list"])
+def test_unreadable_conflict_report_is_named_and_stays_advisory(answer, monkeypatch):
+    rc, _out, err, sent, _signed = run_send(ACCEPT, "getruleconflict", answer, monkeypatch)
+    assert rc == 0
+    assert err == UNREADABLE.format(command="getruleconflict")
+    assert sent[-1] == "sendtx"
+
+
+@pytest.mark.parametrize("fields, tail", [
+    ({"available": False, "satisfiable": True}, "preview unavailable: unknown reason\n"),
+    ({**PARKS, "executes_immediately": True},
+     "result: executes in the block that carries the request\n"),
+    ({"available": True},
+     "result: no declared approvers would let the guard allow this\n"),
+], ids=["unavailable", "immediate", "unsatisfiable"])
+def test_policy_preview_ignores_fields_that_it_does_not_print(fields, tail, monkeypatch):
+    argv, command = READS["policy-preview"]
+    answer = ok_data(**fields, required_approvers=[OTHER], allowing_subsets=5)
+    rc, out, err, _sent, _signed = run_send(argv, command, answer, monkeypatch)
+    assert rc == 0
+    assert err == ""
+    assert out.endswith(tail)
+
+
+def test_policy_preview_counts_other_combinations(monkeypatch):
+    argv, command = READS["policy-preview"]
+    answer = ok_data(**PARKS, required_approvers={"18": OTHER}, allowing_subsets=[1, 2, 3])
+    rc, out, _err, _sent, _signed = run_send(argv, command, answer, monkeypatch)
+    assert rc == 0
+    assert out.endswith(f"  i18: {OTHER}\n  (2 other approving combination(s) also work)\n")
 
 
 def test_verbose_raises_the_unreadable_answer(monkeypatch):
