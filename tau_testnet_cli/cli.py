@@ -162,6 +162,26 @@ def _simple_query(args: argparse.Namespace, command: str) -> int:
     return _simple_query_response(args, _send(args, command), command)
 
 
+def _unreadable_answer(command: str) -> str:
+    return f"the node gave no readable answer to {command.split()[0]}"
+
+
+class _InnerAnswerError(RuntimeError):
+    """An inner read cannot supply the data that the command needs."""
+
+
+def _inner_query_data(response: str, command: str) -> dict:
+    status = rpc_mod.answer_status(response)
+    if status is None:
+        raise _InnerAnswerError(_unreadable_answer(command))
+    data = parse_json_response(response).get("data") or {}
+    if isinstance(data, dict):
+        return data
+    if status == "ok":
+        raise _InnerAnswerError(_unreadable_answer(command))
+    return {}
+
+
 def _simple_query_response(args: argparse.Namespace, response: str, command: str) -> int:
     """Print a query answer. Only an ok envelope gives exit code 0."""
     status = rpc_mod.answer_status(response)
@@ -172,7 +192,7 @@ def _simple_query_response(args: argparse.Namespace, response: str, command: str
     else:
         print_result(parse_json_response(response), json_mode=True)
     if status is None:
-        print_error(f"the node gave no readable answer to {command.split()[0]}")
+        print_error(_unreadable_answer(command))
     return EXIT_OK if status == "ok" else EXIT_APP_ERROR
 
 
@@ -1773,7 +1793,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
         f"getapprovalslots {sender_pubkey}",
         host=args.host, port=args.port, timeout=args.timeout,
     )
-    slots_data = ((parse_json_response(slots_resp) or {}).get("data") or {})
+    slots_data = _inner_query_data(slots_resp, "getapprovalslots")
     candidates = slots_data.get("slots") or {}
     if not candidates:
         raise _PayloadError(
@@ -1791,7 +1811,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
         f"getapprovalpreview {draft}",
         host=args.host, port=args.port, timeout=args.timeout,
     )
-    data = ((parse_json_response(preview) or {}).get("data") or {})
+    data = _inner_query_data(preview, "getapprovalpreview")
     if not data.get("available", False):
         raise _PayloadError(
             "Node could not determine the required approvers "
@@ -2234,7 +2254,7 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> 
     raw = _send(args, command)
     if args.json or rpc_mod.answer_status(raw) != "ok":
         return _simple_query_response(args, raw, command)
-    data = parse_json_response(raw).get("data") or {}
+    data = _inner_query_data(raw, command)
     _print_rule_change_preview(data)
     return EXIT_OK
 
@@ -2872,6 +2892,11 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_LOCAL
     try:
         return handler(args)
+    except _InnerAnswerError as exc:
+        print_error(str(exc))
+        if args.verbose:
+            raise
+        return EXIT_APP_ERROR
     except (rpc_mod.RpcConnectionError, rpc_mod.RpcTimeoutError, rpc_mod.RpcSizeLimitError) as exc:
         print_error(str(exc))
         if args.verbose:
