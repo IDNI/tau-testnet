@@ -639,6 +639,12 @@ It opens the source read-only, never modifies it, needs the native engine, and
 exits 1 unless the replay is ok, no stored request has an old-invalid kind, and no
 account is UNSAFE.
 
+The audit can replay only a chain whose accepted transactions have the present
+signature version, `TAU_TX_V1`. Any other chain needs a new genesis: its replay
+stops with a state hash mismatch at the first block with an accepted transaction
+of an older version. Steps 5 and 6 without a reset apply only to a chain that the
+audit can replay.
+
 ```bash
 python scripts/audit_authority_cutover.py data/node.db --work-dir work/audit \
     --genesis data/genesis.json [--tip N] [--json]
