@@ -145,10 +145,10 @@ _sequence_lock = threading.Lock()
 # In-memory sequence numbers table: maps address to sequence number
 _sequence_numbers = {}
 
-# The sequences of the last committed head while a rebuild replays the chain.
-# The replay starts `_sequence_numbers` again at genesis.
+# The accounts of the last committed head while a rebuild replays the chain.
+# The replay starts `_balances` and `_sequence_numbers` again at genesis.
 # Guarded by _sequence_lock.
-_committed_sequences: Optional[dict] = None
+_committed_accounts: Optional["_HeldAccounts"] = None
 _rebuild_depth = 0
 
 # Block timestamp of each account's previous transfer, 0/absent = never sent
@@ -1189,7 +1189,7 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
     Rebuilds or updates the chain state by replaying transactions from the database.
     If start_block is 0, it clears existing state.
     """
-    with _sequences_held_for_admission():
+    with _committed_state_held():
         return _replay_chain(start_block, path_hashes)
 
 
@@ -1758,15 +1758,6 @@ def get_balance(address_hex: str) -> int:
             _balances, _sequence_numbers, address_hex, faucet.amount(_lifecycle_manager)
         )
 
-def get_balance_view(address_hex: str) -> tuple:
-    """(spendable balance, faucet_pending), read under one lock."""
-    with _balance_lock, _sequence_lock:
-        grant = faucet.amount(_lifecycle_manager)
-        return (
-            faucet.spendable(_balances, _sequence_numbers, address_hex, grant),
-            faucet.faucet_pending(_balances, _sequence_numbers, address_hex, grant),
-        )
-
 def get_committed_balance(address: str) -> int:
     """Raw committed balance lookup (no auto-faucet shim). Used for advisory
     eligibility dry-runs; consensus verification reads parent-snapshot balances
@@ -1823,20 +1814,52 @@ def get_sequence_number(address_hex: str) -> int:
         return _sequence_numbers.get(address_hex, 0)
 
 
+# The faucet grant is not held: the genesis pins it,
+# and the replay sets it under the state locks.
+@dataclass(frozen=True)
+class _HeldAccounts:
+    balances: dict
+    sequences: dict
+
+
+def _committed_view() -> _HeldAccounts:
+    """The accounts of the last committed head. Call under _balance_lock and _sequence_lock."""
+    if _committed_accounts is not None:
+        return _committed_accounts
+    return _HeldAccounts(_balances, _sequence_numbers)
+
+
 def get_committed_sequence_number(address_hex: str) -> int:
     """The sequence number of the last committed head, also while a rebuild runs."""
     with _sequence_lock:
-        sequences = _committed_sequences if _committed_sequences is not None else _sequence_numbers
+        held = _committed_accounts
+        sequences = held.sequences if held is not None else _sequence_numbers
         return sequences.get(address_hex, 0)
 
 
+def get_committed_balance_view(address_hex: str) -> tuple:
+    """(spendable balance, faucet_pending) of the last committed head, also while a rebuild runs."""
+    with _balance_lock, _sequence_lock:
+        view = _committed_view()
+        grant = faucet.amount(_lifecycle_manager)
+        return (
+            faucet.spendable(view.balances, view.sequences, address_hex, grant),
+            faucet.faucet_pending(view.balances, view.sequences, address_hex, grant),
+        )
+
+
+def get_committed_spendable_balance(address_hex: str) -> int:
+    """The spendable balance of the last committed head, a pending faucet grant included."""
+    return get_committed_balance_view(address_hex)[0]
+
+
 @contextmanager
-def _sequences_held_for_admission():
-    """Keep the committed sequences for admission while a rebuild rewrites them."""
-    global _committed_sequences, _rebuild_depth
-    with _sequence_lock:
+def _committed_state_held():
+    """Keep the committed accounts for admission and RPC reads while a rebuild rewrites them."""
+    global _committed_accounts, _rebuild_depth
+    with _balance_lock, _sequence_lock:
         if _rebuild_depth == 0:
-            _committed_sequences = dict(_sequence_numbers)
+            _committed_accounts = _HeldAccounts(dict(_balances), dict(_sequence_numbers))
         _rebuild_depth += 1
     try:
         yield
@@ -1844,7 +1867,7 @@ def _sequences_held_for_admission():
         with _sequence_lock:
             _rebuild_depth -= 1
             if _rebuild_depth == 0:
-                _committed_sequences = None
+                _committed_accounts = None
 
 
 def increment_sequence_number(address_hex: str):
@@ -2333,6 +2356,7 @@ def _restore_rule_change_requests(lm) -> None:
             voted=_index_map(row.get("voted_json")),
             declined=_slot_set(row.get("declined_json")),
             ready=bool(row.get("ready")),
+            failure_reason=row.get("failure_reason") or "",
         )
     lm.approval_requests.rule_change_requests = entries
 
@@ -3014,7 +3038,7 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     old_path = shared + old_suffix
 
     # The hold also covers the restore of the prior head after an abort.
-    with _sequences_held_for_admission():
+    with _committed_state_held():
         committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
     if not committed:
         return False

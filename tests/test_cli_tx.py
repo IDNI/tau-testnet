@@ -409,6 +409,7 @@ RETRIES = len(tx_mod.ESTIMATE_BUSY_BACKOFF)
     [BUSY] * (RETRIES + 1),
     ['{"status":"error","command":"checktx","error":{"code":"ADMISSION_UNAVAILABLE","message":"This node has no isolated admission context, so it cannot estimate a fee."}}'],
     ['{"status":"ok","command":"checktx","data":{"admissible":true,"tau_evaluated":false}}'],
+    ['{"status":"error","command":"checktx","error":{"message":"no code at all"}}'],
 ])
 def test_tx_send_stops_before_the_final_signature_without_an_estimate(
         tmp_path, monkeypatch, answers):
@@ -445,3 +446,21 @@ def test_tx_send_retries_a_busy_estimate_with_a_backoff(tmp_path, monkeypatch):
     assert rc == 0, err
     assert waits == list(tx_mod.ESTIMATE_BUSY_BACKOFF[:2])
     assert json.loads(recorded[-1][len("sendtx '") : -1])["fee_limit"] == "12"
+
+
+REFUSED = '{"status":"error","command":"checktx","error":{"code":"RULE_CHANGE_NEEDS_APPROVAL","message":"Your rule-change guard requires approval for this change."}}'
+
+
+def test_an_admission_refusal_is_not_framed_as_a_fee_problem(tmp_path, monkeypatch):
+    monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
+    keys_mod.save_key("alice", tmp_path)
+    recorded = []
+    rc, out, err = _run_cli(
+        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"],
+        send_responses=[SEQ, REFUSED],
+        recorded=recorded,
+    )
+    assert rc == 1
+    assert "the node refused this transaction: RULE_CHANGE_NEEDS_APPROVAL" in err
+    assert "--fee" not in err
+    assert not any(c.startswith("sendtx") for c in recorded)

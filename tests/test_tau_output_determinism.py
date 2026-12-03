@@ -53,7 +53,7 @@ for _ in range(spec["fresh"]):
 iface = build()
 repeated = [step(iface, spec["rows"][0]) for _ in range(spec["repeats"])]
 
-print(SENTINEL + json.dumps({"fresh": fresh, "repeated": repeated}))
+print("\n" + SENTINEL + json.dumps({"fresh": fresh, "repeated": repeated}))
 sys.stdout.flush()
 os._exit(0)
 ''' % {"sentinel": SENTINEL}
