@@ -347,8 +347,8 @@ def _gossip_text(tx_type_json):
 
 
 @pytest.mark.trio
-@pytest.mark.parametrize("tx_type_json", ["null", '""', '"foo"', "[]"],
-                         ids=BAD_TX_TYPE_IDS)
+@pytest.mark.parametrize("tx_type_json", ["null", '""', '"foo"', "[]", "true", "1", "1.5", "{}"],
+                         ids=[*BAD_TX_TYPE_IDS, "true", "integer", "float", "object"])
 async def test_gossip_drops_a_bad_tx_type(service, tx_type_json):
     seen = []
     service._queue_tx = lambda payload, propagate=True: seen.append(payload)
