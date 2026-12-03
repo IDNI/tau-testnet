@@ -121,7 +121,7 @@ def normalize_genesis_hash(old_hash: str, canonical_hash: str, block_payload: di
     """Rewrite a legacy block-0 hash and local references to the canonical artifact hash."""
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         changed = _rewrite_genesis_hash(_db_conn, old_hash, canonical_hash, block_payload)
         if changed:
             _db_conn.commit()
@@ -645,12 +645,29 @@ def get_db_connection():
     with _db_lock:
         yield _db_conn
 
+@contextmanager
+def _locked_write():
+    """Hold the db lock for a writer that commits itself.
+
+    An error rolls the open transaction back, so a later commit on the shared
+    connection cannot store a change that its caller saw fail.
+    """
+    with _db_lock:
+        try:
+            yield
+        except BaseException:
+            try:
+                _db_conn.rollback()
+            except Exception:
+                logger.warning("Rollback of a failed write failed", exc_info=True)
+            raise
+
 def reset_mempool_reservations():
     """Unreserves all mempool transactions, returning them to the pending pool."""
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         assert _db_conn is not None
         cur = _db_conn.cursor()
         cur.execute("UPDATE mempool SET status = 'pending', reserved_at = 0, batch_id = NULL")
@@ -663,7 +680,7 @@ def get_string_id(text: str) -> str:
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('SELECT id FROM tau_strings WHERE text = ?', (text,))
         row = cur.fetchone()
@@ -687,7 +704,7 @@ def get_shrink_id(key: str) -> int:
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('SELECT id FROM tau_shrink_ids WHERE key = ?', (key,))
         row = cur.fetchone()
@@ -1232,7 +1249,7 @@ def add_mempool_tx(tx_data: str, tx_hash: str, received_at: int,
     row_lane = classify_lane_payload(payload) if lane is None else int(lane)
     row_sender = _sender_of_payload(payload)
 
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
 
         # Prune expired pending txs (expiration_time is epoch seconds inside the JSON payload).
@@ -1577,7 +1594,7 @@ def record_dropped_txs(tx_hashes, reason: str, details=None) -> None:
         init_db()
     import time as _time
     now_ms = int(_time.time() * 1000)
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         _record_dropped_locked(cur, list(tx_hashes), reason, now_ms, details)
         _db_conn.commit()
@@ -1854,9 +1871,9 @@ def reserve_mempool_txs(limit: int = 1000, max_age_seconds: int = 60,
     now_ms = int(time.time() * 1000)
     stale_threshold = now_ms - (max_age_seconds * 1000)
     
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
-        
+
         # 1. Release stale reservations
         # Ensure we handle NULL reserved_at by checking for > 0 (assuming we only set it to non-null on reservation)
         # But for safety, checking (reserved_at IS NOT NULL AND reserved_at < ?) is better.
@@ -1907,8 +1924,9 @@ def reserve_mempool_txs(limit: int = 1000, max_age_seconds: int = 60,
         rows = list(fast_rows) + list(slow_rows)
 
         if not rows:
+            _db_conn.commit()
             return []
-            
+
         # 3. Mark reserved
         ids = [row[0] for row in rows]
         placeholders = ','.join(['?'] * len(ids))
@@ -1938,8 +1956,8 @@ def unreserve_mempool_txs(tx_ids: list[int]):
     if not tx_ids:
         return
         
-    with _db_lock:
-        try:
+    try:
+        with _locked_write():
             placeholders = ','.join('?' for _ in tx_ids)
             # Set reserved_at=0 to align with NOT NULL schema
             _db_conn.execute(f'''
@@ -1949,8 +1967,8 @@ def unreserve_mempool_txs(tx_ids: list[int]):
             ''', tx_ids)
             _db_conn.commit()
             logger.info("Unreserved %s transactions (returned to pending).", len(tx_ids))
-        except Exception as e:
-            logger.error("Failed to unreserve transactions: %s", e)
+    except Exception as e:
+        logger.error("Failed to unreserve transactions: %s", e)
 
 def remove_transactions(tx_ids: List[int]):
     """
@@ -1961,7 +1979,7 @@ def remove_transactions(tx_ids: List[int]):
     if _db_conn is None:
         init_db()
         
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         placeholders = ','.join(['?'] * len(tx_ids))
         cur.execute(f'DELETE FROM mempool WHERE id IN ({placeholders})', tuple(tx_ids))
@@ -1977,7 +1995,7 @@ def remove_mempool_by_hashes(tx_hashes: List[str]) -> int:
         return 0
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         placeholders = ",".join(["?"] * len(tx_hashes))
         cur.execute(f"DELETE FROM mempool WHERE tx_hash IN ({placeholders})", tuple(tx_hashes))
@@ -1996,7 +2014,7 @@ def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
         return 0
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         stale = []
         for row_id, tx_hash, sender, payload in cur.execute(
@@ -2028,7 +2046,7 @@ def clear_mempool():
     """Clears all transactions from the mempool."""
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('DELETE FROM mempool')
         _db_conn.commit()
@@ -3196,7 +3214,7 @@ def upsert_peer_basic(peer_id: str,
         "head_hash": head_hash,
         "last_seen": last_seen,
     }
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('''
             INSERT INTO peers (peer_id, addrs_json, agent, network_id, genesis_hash, head_number, head_hash, last_seen)

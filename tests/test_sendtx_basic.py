@@ -1,6 +1,6 @@
 
 
-import shutil, tempfile
+import shutil, sqlite3, tempfile
 import unittest, os, sys, json, time, hashlib, importlib, logging
 from unittest.mock import Mock, patch
 from py_ecc.bls import G2Basic as bls
@@ -223,6 +223,29 @@ class TestSendTxBasic(unittest.TestCase):
         self.assertTrue(answer["ok"], answer)
         self.assertEqual(answer["message"], "Transaction queued.")
         self.assertEqual(records, [])
+
+    def test_a_resend_after_a_failed_commit_is_queued(self):
+        class FailingOnce(sqlite3.Connection):
+            failed = False
+
+            def commit(self):
+                if not self.failed:
+                    self.failed = True
+                    raise sqlite3.OperationalError("commit failed")
+                super().commit()
+
+        db._db_conn.close()
+        db._db_conn = sqlite3.connect(
+            self.test_db, check_same_thread=False, factory=FailingOnce)
+        first = self._create_tx([[SENDER, ADDR_A, "1"]], sequence=0)
+        answer = sendtx.queue_transaction(first, propagate=False)
+        self.assertEqual(answer.get("code"), "INTERNAL_ERROR", answer)
+        self.assertEqual(db.get_mempool_txs(), [])
+        resend = self._create_tx([[SENDER, ADDR_B, "2"]], sequence=0)
+        answer = sendtx.queue_transaction(resend, propagate=False)
+        self.assertTrue(answer["ok"], answer)
+        rows = [json.loads(row) for row in db.get_mempool_txs()]
+        self.assertEqual(rows, [json.loads(resend)])
 
     def test_mempool_full_rejected(self):
         original_limit = config.MAX_MEMPOOL_TXS
