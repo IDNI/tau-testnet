@@ -18,7 +18,8 @@ from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
-from errors import DatabaseError
+from errors import (ChainStateRefused, DatabaseError, GenesisDatabaseRefused,
+                    GenesisFileMissing, GenesisFileUnreadable)
 from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
@@ -172,6 +173,7 @@ from consensus.governance import (
     ConsensusRuleUpdate,
     SharedRuleLimits,
     normalize_validator_set,
+    validate_quorum_policy,
     validate_shared_rule_limits,
 )
 from dataclasses import asdict
@@ -1572,17 +1574,109 @@ def rebuild_state_from_blockchain(start_block=0) -> RebuildResult:
 def _hex_bytes(h: str) -> bytes:
     return bytes.fromhex(h)
 
+def _checked_quorum_policy(policy, name: str):
+    # validate_quorum_policy refuses "", the sentinel "genesis did not pin".
+    if policy == "":
+        return policy
+    err = validate_quorum_policy(policy)
+    if err:
+        raise ChainStateRefused(f"FATAL: {name} {err}: {policy!r}")
+    return policy
+
+def _require_genesis(condition, path, key, shape):
+    if not condition:
+        raise ChainStateRefused(f"FATAL: genesis artifact {path!r} key {key!r} must be {shape}")
+
+
+def _check_genesis_seeds(data, path):
+    _require_genesis(isinstance(data, dict), path, "$", "an object")
+    _require_genesis(isinstance(data.get("accounts_state", {}), dict), path, "accounts_state", "an object")
+    meta = data.get("consensus_meta", {}) or {}
+    _require_genesis(isinstance(meta, dict), path, "consensus_meta", "an object or an empty value")
+    validators = meta.get("active_validators", []) or []
+    _require_genesis(isinstance(validators, (list, dict, str)), path,
+                     "consensus_meta.active_validators",
+                     "an array, an object, a string or an empty value")
+    mechanism = meta.get("mechanism_specific_metadata", {}) or {}
+    _require_genesis(isinstance(mechanism, dict), path,
+                     "consensus_meta.mechanism_specific_metadata", "an object or an empty value")
+
+
+def _checked_genesis_block(data, path):
+    _require_genesis("block_0" in data, path, "block_0", "present")
+    block = data["block_0"]
+    _require_genesis(isinstance(block, dict), path, "block_0", "an object")
+    _require_genesis(isinstance(block.get("header", {}), dict), path, "block_0.header", "an object")
+    return block
+
+
+def _check_genesis_meta(data, path):
+    _require_genesis("consensus_meta" in data, path, "consensus_meta", "present")
+    _require_genesis(isinstance(data["consensus_meta"], dict), path, "consensus_meta", "an object")
+
+
+def _check_genesis_new_chain(data, path):
+    header = _checked_genesis_block(data, path).get("header", {})
+    for key in ("block_number", "timestamp"):
+        value = header.get(key)
+        _require_genesis(not value or isinstance(value, (int, float, str)), path,
+                         f"block_0.header.{key}", "a number, a numeric string, or an empty value")
+    for key in ("accounts_state", "application_rules", "consensus_rules"):
+        _require_genesis(key in data, path, key, "present")
+    _check_genesis_meta(data, path)
+    meta = data["consensus_meta"]
+    _require_genesis("active_validators" in meta, path, "consensus_meta.active_validators", "present")
+    mechanism = meta.get("mechanism_specific_metadata", {})
+    _require_genesis(isinstance(mechanism, dict), path,
+                     "consensus_meta.mechanism_specific_metadata", "an object")
+    for key in ("application_rules", "consensus_rules"):
+        _require_genesis(isinstance(data[key], (str, int, float)), path, key, "a string or a number")
+    for key in ("eligibility_mode", "fee_beneficiary"):
+        value = mechanism.get(key, "")
+        _require_genesis(value is None or isinstance(value, (str, int, float)), path,
+                         f"consensus_meta.mechanism_specific_metadata.{key}", "a scalar or null")
+
+
+def _check_genesis_existing_chain(data, path):
+    block = _checked_genesis_block(data, path)
+    for key in ("hash", "header"):
+        _require_genesis(key in block, path, f"block_0.{key}", "present")
+
+
+def _check_genesis_storage_value(value, path, key):
+    _require_genesis(not isinstance(value, int) or -(2 ** 63) <= value < 2 ** 63,
+                     path, key, "within the SQLite integer range")
+    _require_genesis(not isinstance(value, str) or all(
+        not 0xD800 <= ord(char) <= 0xDFFF for char in value), path, key, "text without lone surrogates")
+    _require_genesis(not isinstance(value, float) or value == value,
+                     path, key, "a value other than NaN")
+
+
+def _checked_genesis_validators(payload, path):
+    try:
+        return normalize_validator_set(payload)
+    except (ValueError, OverflowError) as exc:
+        reason = " ".join(str(exc).splitlines())
+        raise ChainStateRefused(f"FATAL: genesis artifact {path!r} active_validators: {reason}") from exc
+
+
 def load_genesis(genesis_json_path: str, authority: bool = False):
     import json
-    import os
     import db
     import block as block_module
-    
-    if not os.path.exists(genesis_json_path):
-        raise FileNotFoundError(f"Missing genesis artifact: {genesis_json_path}")
-        
-    with open(genesis_json_path, "r", encoding="utf-8") as f:
-        genesis_data = json.load(f)
+
+    refusal = f"FATAL: Cannot read genesis artifact {genesis_json_path}"
+    try:
+        with open(genesis_json_path, "r", encoding="utf-8") as f:
+            genesis_data = json.load(f)
+    except FileNotFoundError as exc:
+        raise GenesisFileMissing(f"{refusal}: {exc}") from exc
+    except OSError as exc:
+        raise GenesisFileUnreadable(f"{refusal}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ChainStateRefused(f"{refusal}: {exc}") from exc
+
+    _check_genesis_seeds(genesis_data, genesis_json_path)
 
     # Remember the artifact's pre-funded accounts for rebuild/reorg seeding,
     # regardless of whether the DB is fresh or already provisioned.
@@ -1590,12 +1684,19 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     global _genesis_eligibility_mode, _genesis_fee_beneficiary, _genesis_faucet_amount
     global _genesis_approval_slots_active
     global _genesis_application_rules, _genesis_consensus_rules
-    _genesis_accounts_state = {
-        k: int(v) for k, v in genesis_data.get("accounts_state", {}).items()
-    }
+    accounts = {}
+    for address, balance in genesis_data.get("accounts_state", {}).items():
+        try:
+            accounts[address] = int(balance)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ChainStateRefused(
+                f"FATAL: genesis balance of {address!r} is not an integer: {balance!r}") from exc
+    _genesis_accounts_state = accounts
     _gmeta = genesis_data.get("consensus_meta", {}) or {}
     _genesis_active_validators = list(_gmeta.get("active_validators", []) or [])
-    _genesis_vote_quorum = (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("vote_quorum", "")
+    _genesis_vote_quorum = _checked_quorum_policy(
+        (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("vote_quorum", ""),
+        "genesis vote_quorum")
     _genesis_eligibility_mode = (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("eligibility_mode", "")
     _genesis_fee_beneficiary = (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("fee_beneficiary", "")
     from consensus.faucet import DEFAULT_FAUCET_AMOUNT, validate_faucet_amount
@@ -1603,7 +1704,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         "faucet_amount", DEFAULT_FAUCET_AMOUNT)
     _faucet_err = validate_faucet_amount(_faucet)
     if _faucet_err:
-        raise ValueError(f"FATAL: genesis faucet_amount {_faucet_err}: {_faucet!r}")
+        raise ChainStateRefused(f"FATAL: genesis faucet_amount {_faucet_err}: {_faucet!r}")
     _genesis_faucet_amount = _faucet
     _genesis_approval_slots_active = (
         (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("approval_slots_active") is True
@@ -1611,20 +1712,50 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     _genesis_application_rules = genesis_data.get("application_rules", "")
     _genesis_consensus_rules = genesis_data.get("consensus_rules", "")
 
-    db.init_db()
+    try:
+        db.init_db()
+    except DatabaseError as exc:
+        reason = " ".join(str(exc).splitlines())
+        raise GenesisDatabaseRefused(
+            f"FATAL: Failed to initialize database for genesis artifact {genesis_json_path!r}: {reason}") from exc
 
     # 1. Evaluate if empty
     latest = db.get_canonical_head_block()
     
     if not latest:
         if db.get_genesis_hash():
-            raise ValueError(
+            raise ChainStateRefused(
                 "FATAL: Canonical head is missing or unreadable while blocks exist; "
                 "refusing to re-provision genesis. Restore the database or resync the node."
             )
         print("[INFO][chain_state] No persistent state found, provisioning Genesis Block 0.")
+        _check_genesis_new_chain(genesis_data, genesis_json_path)
         block_0_payload = genesis_data["block_0"]
-        genesis_block = block_module.Block.from_dict(block_0_payload)
+        try:
+            genesis_block = block_module.Block.from_dict(block_0_payload)
+        except (ValueError, OverflowError) as exc:
+            reason = " ".join(str(exc).splitlines())
+            raise ChainStateRefused(
+                f"FATAL: genesis artifact {genesis_json_path!r} block_0: {reason}") from exc
+        _check_genesis_storage_value(genesis_block.block_hash, genesis_json_path, "block_0.hash")
+        _require_genesis(genesis_block.header.block_number == 0, genesis_json_path,
+                         "block_0.header.block_number", "0")
+        _check_genesis_storage_value(
+            genesis_block.header.timestamp, genesis_json_path, "block_0.header.timestamp")
+        for tx_id in genesis_block.tx_ids:
+            _check_genesis_storage_value(tx_id, genesis_json_path, "block_0.tx_ids")
+        for address, balance in accounts.items():
+            _check_genesis_storage_value(address, genesis_json_path, "accounts_state address")
+            _check_genesis_storage_value(balance, genesis_json_path, f"accounts_state.{address}")
+        for key in ("application_rules", "consensus_rules"):
+            _check_genesis_storage_value(genesis_data[key], genesis_json_path, key)
+        for key in ("eligibility_mode", "fee_beneficiary"):
+            _check_genesis_storage_value(
+                _gmeta.get("mechanism_specific_metadata", {}).get(key), genesis_json_path,
+                f"consensus_meta.mechanism_specific_metadata.{key}")
+        # No later start accepts a database that holds only the block row.
+        genesis_validators = _checked_genesis_validators(
+            genesis_data["consensus_meta"]["active_validators"], genesis_json_path)
         db.add_block(genesis_block)
         
         # Load memory state
@@ -1651,9 +1782,9 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 archival_updates=[],
                 votes={}
             )
-            _lifecycle_manager.active_validators = normalize_validator_set(meta["active_validators"])
+            _lifecycle_manager.active_validators = genesis_validators
             # Genesis may pin the quorum policy network-wide; overrides the local config knob.
-            _lifecycle_manager.quorum_policy = meta.get("mechanism_specific_metadata", {}).get("vote_quorum", "")
+            _lifecycle_manager.quorum_policy = _genesis_vote_quorum
             _lifecycle_manager.eligibility_mode = meta.get("mechanism_specific_metadata", {}).get("eligibility_mode", "")
             _lifecycle_manager.fee_beneficiary = meta.get("mechanism_specific_metadata", {}).get("fee_beneficiary", "")
             _lifecycle_manager.faucet_amount = _genesis_faucet_amount
@@ -1679,8 +1810,9 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     # 2. Existing chain logic: Validate Genesis hash matches
     db_genesis_hash = db.get_genesis_hash()
     if not db_genesis_hash:
-        raise ValueError("FATAL: Database initialized but Genesis Block 0 is missing!")
+        raise ChainStateRefused("FATAL: Database initialized but Genesis Block 0 is missing!")
 
+    _check_genesis_existing_chain(genesis_data, genesis_json_path)
     expected_genesis_hash = genesis_data["block_0"]["hash"]
     db_genesis = db.get_block_by_hash(db_genesis_hash)
     if db_genesis_hash != expected_genesis_hash:
@@ -1701,26 +1833,27 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 db_genesis = db.get_block_by_hash(db_genesis_hash)
 
     if db_genesis_hash != expected_genesis_hash:
-        raise ValueError(f"FATAL: Database initialized but Genesis Block 0 mismatched! Expected: {expected_genesis_hash}, Found: {db_genesis_hash}")
+        raise ChainStateRefused(f"FATAL: Database initialized but Genesis Block 0 mismatched! Expected: {expected_genesis_hash!r}, Found: {db_genesis_hash!r}")
 
     if not db_genesis:
-        raise ValueError("FATAL: Database corrupted! Genesis hash found but block body missing.")
+        raise ChainStateRefused("FATAL: Database corrupted! Genesis hash found but block body missing.")
 
     # Validate header fields match exactly
     for key, expected_val in genesis_data["block_0"]["header"].items():
         actual_val = db_genesis.get("header", {}).get(key)
         if actual_val != expected_val:
-            raise ValueError(f"FATAL: Genesis Block 0 header field '{key}' mismatched! Expected: {expected_val}, Found: {actual_val}")
+            raise ChainStateRefused(f"FATAL: Genesis Block 0 header field {key!r} mismatched! Expected: {expected_val!r}, Found: {actual_val!r}")
     loaded = load_state_from_db()
     if loaded:
         if not _lifecycle_manager.active_validators:
+            _check_genesis_meta(genesis_data, genesis_json_path)
             meta = genesis_data["consensus_meta"]
-            genesis_validators = normalize_validator_set(meta.get("active_validators", []))
+            genesis_validators = _checked_genesis_validators(meta.get("active_validators", []), genesis_json_path)
             if authority:
                 # Only the commit protocol writes canonical state here, and it never
                 # persists an empty set: an empty row on a committed chain is damage.
                 if genesis_validators and db.latest_block_commit() is not None:
-                    raise ValueError(
+                    raise ChainStateRefused(
                         "FATAL: Persisted active validator set is missing or unreadable "
                         "on a committed chain; refusing to start. "
                         "Restore the database or resync the node."
@@ -2346,7 +2479,7 @@ def _restore_retractables(lm) -> None:
     try:
         lm.retractable_transfers = RetractableBook.restore(rows, resolved_count, resolved_acc)
     except ValueError as exc:
-        raise DatabaseError(f"corrupt retractable transfer state: {exc}") from exc
+        raise ChainStateRefused(f"FATAL: corrupt retractable transfer state: {exc}") from exc
 
 
 def save_effective_tau_spec(canonical_rule_text: str):
@@ -2449,7 +2582,8 @@ def load_state_from_db() -> bool:
         _MISSING = "\x00missing"
         persisted_quorum = db.get_chain_state_value("quorum_policy", _MISSING)
         _lifecycle_manager.quorum_policy = (
-            _genesis_vote_quorum if persisted_quorum == _MISSING else persisted_quorum
+            _genesis_vote_quorum if persisted_quorum == _MISSING
+            else _checked_quorum_policy(persisted_quorum, "stored quorum_policy")
         )
         persisted_mode = db.get_chain_state_value("eligibility_mode", _MISSING)
         _lifecycle_manager.eligibility_mode = (
@@ -2656,7 +2790,7 @@ def initialize_persistent_state(genesis_json_path: str = "data/genesis.json",
     
     if _canonical_head_hash != latest_hash:
         if authority:
-            raise ValueError(
+            raise ChainStateRefused(
                 f"FATAL: Canonical head '{_canonical_head_hash}' disagrees with its stored "
                 f"block row '{latest_hash}'. Restore the database or resync the node."
             )
