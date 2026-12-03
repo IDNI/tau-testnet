@@ -185,6 +185,19 @@ def _inner_query_data(response: str, command: str) -> dict:
     return {}
 
 
+def _inner_object(data: dict, field: str, command: str) -> dict:
+    value = data.get(field) or {}
+    if not isinstance(value, dict):
+        raise _InnerAnswerError(_unreadable_answer(command))
+    return value
+
+
+def _refuse_number(data: dict, field: str, command: str) -> None:
+    value = data.get(field)
+    if value and isinstance(value, (int, float)):
+        raise _InnerAnswerError(_unreadable_answer(command))
+
+
 def _simple_query_response(args: argparse.Namespace, response: str, command: str) -> int:
     """Print a query answer. Only an ok envelope gives exit code 0."""
     status = rpc_mod.answer_status(response)
@@ -242,7 +255,7 @@ def _fetch_block_page(args: argparse.Namespace, start: int, heights: int) -> dic
     response = _send(args, f"getblocks {heights} {start}")
     parsed = parse_json_response(response)
     if rpc_mod.is_error_response(response):
-        error = (parsed.get("error") if isinstance(parsed, dict) else None) or {}
+        error = _inner_object(parsed, "error", "getblocks") if isinstance(parsed, dict) else {}
         # A node without the start argument rejects the second argument.
         if error.get("code") == "INVALID_PARAMS" and "[start]" not in str(error.get("message")):
             raise _PagingUnsupported()
@@ -252,6 +265,13 @@ def _fetch_block_page(args: argparse.Namespace, start: int, heights: int) -> dic
             or not isinstance(data, dict) or "next_start" not in data):
         raise _PagingUnsupported()
     return data
+
+
+def _page_number(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, OverflowError):
+        raise _InnerAnswerError(_unreadable_answer("getblocks")) from None
 
 
 def _read_block_pages(args: argparse.Namespace, start: int) -> tuple[list, int]:
@@ -268,10 +288,13 @@ def _read_block_pages(args: argparse.Namespace, start: int) -> tuple[list, int]:
                 raise
             page //= 2
             continue
+        _refuse_number(data, "blocks", "getblocks")
         blocks.extend(data.get("blocks") or [])
-        total = int(data.get("total") or 0)
+        total = _page_number(data.get("total") or 0)
         following = data["next_start"]
-        if following is not None and int(following) <= next_start:
+        if following is not None and isinstance(next_start, str):
+            raise _InnerAnswerError(_unreadable_answer("getblocks"))
+        if following is not None and _page_number(following) <= next_start:
             raise _paging_error(
                 f"the node answered next_start={following} for start={next_start}",
                 "BAD_RESPONSE",
@@ -299,6 +322,8 @@ def _read_block_pages_below(
             page = heights // 2
             continue
         rows = data.get("blocks") or []
+        if not isinstance(rows, list):
+            raise _InnerAnswerError(_unreadable_answer("getblocks"))
         blocks = rows + blocks
         first -= heights
         # An empty answer is small, so a gap is crossed in few requests.
@@ -323,6 +348,7 @@ def cmd_blocks(args: argparse.Namespace) -> int:
             newest = _send(args, "getblocks 1")
             if rpc_mod.answer_status(newest) != "ok":
                 return _simple_query_response(args, newest, "getblocks")
+            _refuse_number(_inner_query_data(newest, "getblocks"), "blocks", "getblocks")
             # The tip can be an orphan above a gap, so the heights from
             # `tip - limit + 1` can hold fewer than `limit` rows.
             first = max(0, _tip_of_blocks(newest) - args.limit + 1)
@@ -1849,12 +1875,31 @@ def _resolve_expire_at_height(args, *, tip: int | None = None) -> int:
     return tip + 1 + expire_in
 
 
+def _readable_slot_conflicts(conflicts) -> list | None:
+    """Each conflict as (slot, [(part, pubkey), ...]), or None for an unreadable report."""
+    if not isinstance(conflicts, list):
+        return None
+    readable = []
+    for c in conflicts:
+        approvers = c.get("approvers", {}) if isinstance(c, dict) else None
+        if not isinstance(approvers, dict) or "slot" not in c:
+            return None
+        try:
+            readable.append((c["slot"], sorted(approvers.items(), key=lambda kv: int(kv[0]))))
+        except ValueError:
+            return None
+    return readable
+
+
 def _slot_conflict_text(conflicts) -> str:
     """One sentence naming each slot that two policy parts give to different accounts."""
+    readable = _readable_slot_conflicts(conflicts)
+    if readable is None:
+        return ("Policy parts give different approvers to the same slot, "
+                "but the node report of them is not readable.")
     named = "; ".join(
-        f"slot {c['slot']} (parts "
-        + ", ".join(sorted(c.get("approvers", {}), key=int)) + ")"
-        for c in conflicts
+        f"slot {slot} (parts " + ", ".join(part for part, _ in approvers) + ")"
+        for slot, approvers in readable
     )
     return f"Policy parts give different approvers to the same slot: {named}."
 
@@ -1909,7 +1954,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
             "Your own policy would never allow this transfer, whoever signs. "
             "Nothing would be gained by parking it."
         )
-    required = data.get("required_approvers") or {}
+    required = _inner_object(data, "required_approvers", "getapprovalpreview")
     if not required:
         raise _PayloadError("Node returned no required approvers.")
     return {int(k): v for k, v in required.items()}
@@ -2074,6 +2119,11 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
     return lines
 
 
+def _check_rule_change_row(row: dict, command: str) -> None:
+    _refuse_number(row, "body", command)
+    _inner_object(row, "approvers", command)
+
+
 def _approval_query(args: argparse.Namespace, command: str) -> int:
     """_simple_query, but rule-change rows print as readable text."""
     response = _send(args, command)
@@ -2084,6 +2134,7 @@ def _approval_query(args: argparse.Namespace, command: str) -> int:
         return _simple_query_response(args, response, command)
 
     if _is_rule_change_row(data):
+        _check_rule_change_row(data, command)
         extra = {k: data[k] for k in ("awaiting_slots", "all_answered") if k in data}
         print("\n".join(render_rule_change_row(data)))
         if extra:
@@ -2092,8 +2143,11 @@ def _approval_query(args: argparse.Namespace, command: str) -> int:
         return EXIT_OK
 
     sections = [k for k in ("incoming", "outgoing") if isinstance(data.get(k), list)]
-    if not any(_is_rule_change_row(r) for k in sections for r in data[k]):
+    changes = [r for k in sections for r in data[k] if _is_rule_change_row(r)]
+    if not changes:
         return _simple_query_response(args, response, command)
+    for row in changes:
+        _check_rule_change_row(row, command)
     for key in sections:
         print(f"{key}: {len(data[key])}")
         for row in data[key]:
@@ -2127,7 +2181,7 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
     )
     if rpc_mod.answer_status(slots_resp) != "ok":
         return _simple_query_response(args, slots_resp, "getapprovalslots")
-    slots_data = (parse_json_response(slots_resp) or {}).get("data") or {}
+    slots_data = _inner_query_data(slots_resp, "getapprovalslots")
     candidates = slots_data.get("slots") or {}
     if slots_data.get("slot_conflicts"):
         print(_slot_conflict_text(slots_data["slot_conflicts"])
@@ -2354,6 +2408,17 @@ def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
     return text
 
 
+def _check_rule_change_preview(data: dict, command: str) -> None:
+    """Refuse a bad field before the first print, so no partial output stays."""
+    _inner_object(data, "screen", command)
+    parks = (data.get("available", True) and not data.get("executes_immediately")
+             and data.get("satisfiable"))
+    if not parks:
+        return
+    _inner_object(data, "required_approvers", command)
+    _refuse_number(data, "allowing_subsets", command)
+
+
 def _print_rule_change_preview(data: dict) -> None:
     print(f"kind: {data.get('kind_name', '?')}")
     judge = data.get("judge_level")
@@ -2411,6 +2476,7 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers,
     if args.json or rpc_mod.answer_status(raw) != "ok":
         return _simple_query_response(args, raw, command)
     data = _inner_query_data(raw, command)
+    _check_rule_change_preview(data, command)
     _print_rule_change_preview(data)
     return EXIT_OK
 
@@ -2502,6 +2568,7 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
     raw = _send(args, command)
     if rpc_mod.answer_status(raw) != "ok":
         return _simple_query_response(args, raw, command)
+    _inner_query_data(raw, command)
     data = (parse_json_response(raw) or {}).get("data") or {}
     rules = data.get("authority_rules") or []
     if args.json:
@@ -2524,26 +2591,36 @@ def cmd_policy_parts(args: argparse.Namespace) -> int:
     raw = _send(args, command)
     if rpc_mod.answer_status(raw) != "ok":
         return _simple_query_response(args, raw, command)
-    bodies = ((parse_json_response(raw) or {}).get("data") or {}).get("policy_parts") or []
+    bodies = _inner_query_data(raw, command).get("policy_parts") or []
+    if not isinstance(bodies, list) or not all(
+            isinstance(e, dict) and type(e.get("part")) is int and isinstance(e.get("body"), str)
+            for e in bodies):
+        raise _InnerAnswerError(_unreadable_answer(command))
     slots_raw = _send(args, f"getapprovalslots {address}")
     slots_data = {}
     # The slots read is advisory: an answer that is not ok shows no slots.
     if rpc_mod.answer_status(slots_raw) == "ok":
-        slots_data = (parse_json_response(slots_raw) or {}).get("data") or {}
-    by_part = {p.get("part"): p for p in slots_data.get("parts") or []}
+        data = parse_json_response(slots_raw).get("data")
+        slots_data = data if isinstance(data, dict) else {}
+    listed = slots_data.get("parts")
+    by_part = {p["part"]: p for p in (listed if isinstance(listed, list) else [])
+               if isinstance(p, dict) and type(p.get("part")) is int}
     parts = []
     for entry in bodies:
         extra = by_part.get(entry["part"]) or {}
+        slots = extra.get("slots")
         parts.append({
             "part": entry["part"],
             "body": entry["body"],
             "clause_sha256": extra.get("clause_sha256"),
-            "slots": extra.get("slots") or {},
+            "slots": slots if isinstance(slots, dict) else {},
         })
-    conflicts = slots_data.get("slot_conflicts") or []
+    reported = slots_data.get("slot_conflicts") or []
+    conflicts = _readable_slot_conflicts(reported)
     if args.json:
         print_result(
-            {"address": address, "parts": parts, "slot_conflicts": conflicts},
+            {"address": address, "parts": parts,
+             "slot_conflicts": reported if conflicts is not None else None},
             json_mode=True)
         return EXIT_OK
     if not parts:
@@ -2561,9 +2638,12 @@ def cmd_policy_parts(args: argparse.Namespace) -> int:
                 print(f"  slot {slot}: {pubkey}")
         else:
             print("  slots: none readable")
-    for conflict in conflicts:
-        print(f"slot {conflict['slot']} conflict:")
-        for part, pubkey in sorted(conflict["approvers"].items(), key=lambda kv: int(kv[0])):
+    if conflicts is None:
+        print("slot conflicts: none readable")
+        return EXIT_OK
+    for slot, approvers in conflicts:
+        print(f"slot {slot} conflict:")
+        for part, pubkey in approvers:
             print(f"  part {part}: {pubkey}")
     return EXIT_OK
 

@@ -378,6 +378,8 @@ def estimate_fee(
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         if parsed.get("status") == "error":
             err = parsed.get("error", {}) or {}
+            if not isinstance(err, dict):
+                raise RuntimeError(f"unexpected checktx response: {response!r}")
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
                 time.sleep(delay)
                 continue
@@ -386,7 +388,7 @@ def estimate_fee(
                 raise RuntimeError(text)
             raise EstimateRefused(text)
         fee = (parsed.get("data") or {}).get("estimated_fee")
-        if not isinstance(fee, str) or not fee.isdigit():
+        if not isinstance(fee, str) or not (fee.isascii() and fee.isdigit()):
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         return fee
 

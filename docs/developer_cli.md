@@ -50,6 +50,42 @@ one stderr line and `1` for an unreadable answer. An unreadable offer gives one
 stderr line, with `1` for `rule accept` and `4` for
 `policy change request --kind accept`, including with `--preview`.
 
+One stderr line and exit code `1` also follow a wrong type in one of the fields
+below. An empty value is `null`, `false`, zero, or an empty text, list or object.
+
+- The sequence number must be an integer. The fee estimate must be a text of ASCII
+  digits.
+- In the automatic approver answer, `required_approvers` must be empty or an object.
+  An empty value gives exit code `4`.
+- In a plain policy preview, `screen` and `required_approvers` must be empty or an
+  object. `allowing_subsets` must not be `true` or a number other than zero. The
+  preview checks only the fields that it prints.
+- In a rule-change request of a plain `approval show` or `approval list`, `approvers`
+  must be empty or an object. `body` must not be `true` or a number other than zero.
+- In `policy parts`, `policy_parts` must be empty or a list. Each entry must be an
+  object with an integer `part` and a text `body`. The slots read of the command
+  is advisory: a part with unreadable `slots` prints `slots: none readable`, and an
+  unreadable `slot_conflicts` prints `slot conflicts: none readable` (`null` in JSON).
+  `approval preview` and `approval request --auto` name an unreadable
+  `slot_conflicts` in their slot conflict line.
+- In `blocks` with no limit or a limit above 100, `blocks` must not be `true` or a
+  number other than zero. With a limit, `blocks` of a lower page must be empty or a
+  list. `total` must not be a list or an object with content. `next_start` must not
+  be a list or an object. Neither may be `Infinity` or `-Infinity`. A `next_start`
+  that is a text must lead to the last page.
+- In an error envelope for a sequence, a fee estimate or a block page, `error` must
+  be empty or an object.
+
+The conflict check of `rule accept` gives no verdict in each of these cases. The
+command then writes one stderr line that names the reason. Without `--yes`, it stops
+with exit code `1` and signs nothing:
+
+- The answer is empty, it is no JSON text, or it is an error envelope.
+- The answer is JSON that is nested too deep to decode.
+- The answer is JSON, but no object with an object in `data`.
+- The verdict is missing, is no text or is unknown.
+- The command cannot read `layers`, for example a number or a row with no `status`.
+
 ## Response envelope
 
 Every node command (everything except the `hello` handshake) replies with a
