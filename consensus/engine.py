@@ -2465,9 +2465,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         f"Approval request rejected: the engine refused "
                                         f"its transfer: {refused}"
                                     )
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
+                                    accepted_in_block = False
+                                    hard_reject = True
                                     execution_success = False
                                 elif allows:
                                     # Nothing to wait for: parking it would strand

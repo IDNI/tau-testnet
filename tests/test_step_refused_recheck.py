@@ -3,6 +3,7 @@
 A refusal that only this node's shrunk evaluator gives depends on the node, so
 the block apply stops with no verdict and the proposer defers the transaction.
 """
+import copy
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,7 @@ import tau_session
 import tau_speculation
 import test_apply_local_error_verdict as le
 import test_approval_apply as ap
+from block import Block
 from consensus import local_errors
 from consensus.approvals import STATUS_FAILED
 from consensus.engine import TauConsensusEngine
@@ -122,16 +124,11 @@ def test_a_refusal_that_the_recheck_confirms_keeps_its_verdict(name):
     assert result.receipts["tx1"]["status"] == baseline.receipts["tx1"]["status"]
 
 
-@pytest.mark.parametrize("replay_mode", [False, True])
-def test_a_confirmed_refusal_at_the_transfer_step_keeps_its_verdict_in_replay(replay_mode):
+def test_a_confirmed_refusal_at_the_transfer_step_rejects_the_transaction():
     rebuild = Rebuild(step_exc=_refused())
     result = _apply(_proposal(le.FakeSession(step_exc=_refused()), rebuild),
-                    le._transfer_tx(), replay_mode=replay_mode)
-    if replay_mode:
-        assert [t["tx_id"] for t in result.accepted_transactions] == ["tx1"]
-        assert result.receipts["tx1"]["status"] == "failed"
-    else:
-        assert [t["tx_id"] for t in result.rejected_transactions] == ["tx1"]
+                    le._transfer_tx())
+    assert [t["tx_id"] for t in result.rejected_transactions] == ["tx1"]
 
 
 @pytest.mark.parametrize("replay_mode", [False, True])
@@ -470,21 +467,31 @@ def test_a_refused_measure_of_an_approval_request_rejects_it():
     assert "Approval request rejected: the engine refused its transfer" in ap._logs(result)
 
 
-def test_a_refused_measure_of_an_approval_request_in_replay_stays_in_the_block():
-    """In replay the transaction stays in the block, as at a refused transfer step."""
+def test_a_refused_measure_of_an_approval_request_gives_one_verdict_live_and_in_replay():
     real = TauConsensusEngine.apply_block
-
-    def replayed(self, *args, **kwargs):
-        return real(self, *args, replay_mode=True, **kwargs)
-
     req = ap._request()
-    with _measure_raises(_refused(), req.amount), \
-            patch.object(TauConsensusEngine, "apply_block", replayed):
-        result, lm, _ = ap._apply([ap.request_tx(req)])
-    assert lm.approval_requests.get_request(req.request_id) is None
-    (outcome,) = result.outcomes
-    assert outcome.status != "invalid"
-    assert "Approval request rejected: the engine refused its transfer" in ap._logs(result)
+    tx = ap.request_tx(req)
+
+    def run(replay_mode):
+        # A proposer other than the sender makes a fee change the state hash.
+        def apply_block(self, view, block, parent, **kwargs):
+            block = Block.create(
+                block_number=block.header.block_number,
+                previous_hash=block.header.previous_hash,
+                transactions=block.transactions, proposer_pubkey=ap.AUTH,
+                timestamp=block.header.timestamp)
+            return real(self, view, block, parent, replay_mode=replay_mode, **kwargs)
+
+        with _measure_raises(_refused(), req.amount), \
+                patch.object(TauConsensusEngine, "apply_block", apply_block):
+            result, lm, _ = ap._apply([copy.deepcopy(tx)], fee=5)
+        assert lm.approval_requests.get_request(req.request_id) is None
+        return ([(o.status, o.reason, o.receipt_logs) for o in result.outcomes],
+                result.next_snapshot.state_hash)
+
+    live, replay = run(False), run(True)
+    assert live[0][0][0] == "invalid"
+    assert replay == live
 
 
 def test_a_refused_measure_of_a_vote_fails_the_request_and_keeps_the_vote():
