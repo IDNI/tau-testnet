@@ -381,7 +381,7 @@ the cap.
 
 ```bash
 tau-testnet governance
-tau-testnet --json governance | jq '.pending_updates'
+tau-testnet --json governance | jq '.data.pending_updates'
 ```
 
 ### Compute an update-id
@@ -617,7 +617,7 @@ RPC replies:
 ```bash
 # Inspect governance state (alias for `tau-testnet governance`)
 tau-testnet gov list
-tau-testnet --json gov list | jq '.pending_updates'
+tau-testnet --json gov list | jq '.data.pending_updates'
 
 # Compute the update-id for a candidate update
 tau-testnet gov update-id --file consensus_update.json
@@ -691,12 +691,12 @@ TAU_FORCE_FRESH_START=1 \
     python server.py
 
 # 4. Sanity-check the validator set.
-tau-testnet --json governance | jq '.active_validators'
+tau-testnet --json governance | jq -c '.data.active_validators'
 # → ["<ALICE_PK>"]
 
 # 5. Propose, vote, observe.
 tau-testnet gov propose --key alice --file consensus_update.json
-tau-testnet --json gov list | jq '.lifecycle, .pending_updates'
+tau-testnet --json gov list | jq '.data.lifecycle, .data.pending_updates'
 # … wait for one block, then …
 tau-testnet gov vote --key alice --update-id <update_id>
 ```
