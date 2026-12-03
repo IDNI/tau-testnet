@@ -904,9 +904,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 _prepared, _proposal = _artifact
                 try:
                     _prepared.verify(proposal=_proposal, execution_id=_execution_id)
-                    if (getattr(block.header, "state_hash", "")
-                            and _prepared.next_snapshot.state_hash
-                            != block.header.state_hash):
+                    if _prepared.next_snapshot.state_hash != block.header.state_hash:
                         raise tau_commit.PreparedCommitMismatch(
                             "the artifact's resulting state is not the one the "
                             "block commits to"
@@ -1050,7 +1048,7 @@ def _process_new_block_locked(block: Block) -> bool:
                     next_cons_rules = _consensus_rules_state
                     next_acc_hash = compute_accounts_hash(temp_balances, temp_sequences)
                     next_meta_hash = _lifecycle_manager.consensus_meta_hash()
-                    next_state_hash = block.header.state_hash or compute_consensus_state_hash(
+                    next_state_hash = compute_consensus_state_hash(
                         next_cons_rules.encode('utf-8'),
                         next_app_rules.encode('utf-8'),
                         next_acc_hash,
@@ -1072,7 +1070,7 @@ def _process_new_block_locked(block: Block) -> bool:
             # 5. Invariant Checks
             # The generated state hash MUST match the block's claim exactly. For a
             # received block evaluated in a proposal, this is the verification.
-            if getattr(block.header, 'state_hash', "") and next_snapshot.state_hash != block.header.state_hash:
+            if next_snapshot.state_hash != block.header.state_hash:
                  logger.error(f"[BLOCKCHAIN] State hash mismatch for extending block #{block.header.block_number}")
                  _dispose_quietly(_proposal)
                  return False
@@ -1202,6 +1200,20 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
     """
     with _committed_state_held():
         return _replay_chain(start_block, path_hashes)
+
+
+def _is_genesis_row(block_data, block_idx, start_block, path_hashes) -> bool:
+    """True for the stored genesis block at the start of the replayed path.
+
+    The parser does not check the hash of a block with number 0, so the hash is no proof.
+    """
+    import db
+    if block_idx != 0 or start_block != 0:
+        return False
+    genesis_hash = db.get_genesis_hash()
+    if path_hashes is not None and path_hashes[0] != genesis_hash:
+        return False
+    return block_data == db.get_block_by_hash(genesis_hash)
 
 
 def _replay_chain(start_block, path_hashes):
@@ -1351,8 +1363,13 @@ def _replay_chain(start_block, path_hashes):
                 print(f"[ERROR][chain_state] Block #{block_number} rejected: {invalid_reason}. Aborting rebuild!")
                 return RebuildResult(ok=False, stopped_at_block=block_number, reason=invalid_reason)
             block = Block.from_dict(block_data)
+            if block_number == 0 and not _is_genesis_row(
+                    block_data, block_idx, start_block, path_hashes):
+                print("[ERROR][chain_state] A row with number 0 is not the genesis block. Aborting rebuild!")
+                return RebuildResult(ok=False, stopped_at_block=0,
+                                     reason="row with number 0 is not the genesis block")
             engine = TauConsensusEngine()
-            
+
             # 1. Load Parent Snapshot
             app_rules = (_application_rules_state or "").encode('utf-8')
             cons_rules = (_consensus_rules_state or "").encode('utf-8')

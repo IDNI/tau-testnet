@@ -30,7 +30,7 @@ import tau_authority
 import tau_manager
 from block import Block, compute_tx_hash
 from bls_keys import SK_ALICE, pubkey_hex, sign_payload
-from state_hash_helpers import ChainStates
+from state_hash_helpers import ChainStates, head_snapshot, seal
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = "aabbccddee1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678"
@@ -213,10 +213,10 @@ class DurableFirstTestBase(unittest.TestCase):
             timestamp=timestamp,
             consensus_proof="c" * 192,
         )
-        # Empty skips the state-hash check. The transfer still moves balances,
-        # sequences and last_transfer_ts inside the snapshot that would be
-        # published.
-        block.header.state_hash = ""
+        # The transfer moves balances, sequences and last_transfer_ts inside
+        # the snapshot that would be published.
+        with _quiet():
+            seal(block, head_snapshot())
         return block
 
     def assert_memory_unchanged(self, before):

@@ -56,18 +56,20 @@ def genesis_snapshot() -> TauStateSnapshot:
             target.update(value)
 
 
-def next_snapshot(block, parent: TauStateSnapshot) -> TauStateSnapshot:
-    """The state after `block` on `parent`."""
+def next_snapshot(block, parent: TauStateSnapshot, proposal=None) -> TauStateSnapshot:
+    """The state after `block` on `parent`. With the authority on, the apply needs a `proposal`."""
     engine = TauConsensusEngine()
     view = engine.derive_active_consensus(parent, block.header.block_number)
     block_bytes, _reason = count_valid_block(block)
-    result = engine.apply_block(view, block, parent, replay_mode=True, block_bytes=block_bytes)
+    result = engine.apply_block(
+        view, block, parent, replay_mode=True, block_bytes=block_bytes,
+        session=proposal.session if proposal else None, proposal=proposal)
     return result.next_snapshot
 
 
-def seal(block, parent: TauStateSnapshot) -> TauStateSnapshot:
+def seal(block, parent: TauStateSnapshot, proposal=None) -> TauStateSnapshot:
     """Give `block` the state hash of its replay on `parent`. Sign the block after this call."""
-    snapshot = next_snapshot(block, parent)
+    snapshot = next_snapshot(block, parent, proposal)
     block.header.state_hash = snapshot.state_hash
     block.block_hash = sha256_hex(block.header.canonical_bytes())
     return snapshot
@@ -83,8 +85,11 @@ class ChainStates:
         self._genesis_hash = genesis_hash
         self._states = {}
 
-    def seal(self, block):
-        """Seal `block` on the state of its parent. A block with an unknown parent stays as it is."""
+    def seal(self, block, *, allow_unknown_parent=False):
+        """Seal `block` on the state of its parent.
+
+        With `allow_unknown_parent`, a block with an unknown parent stays as it is.
+        """
         previous = block.header.previous_hash
         if previous == self._genesis_hash and previous not in self._states:
             self._states[previous] = genesis_snapshot()
@@ -92,4 +97,6 @@ class ChainStates:
         if parent is not None:
             snapshot = seal(block, parent)
             self._states[block.block_hash] = snapshot
+        elif not allow_unknown_parent:
+            raise ValueError(f"no state for the parent {previous!r}: the block would keep its state hash")
         return block

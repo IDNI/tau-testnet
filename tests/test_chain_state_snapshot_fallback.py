@@ -25,7 +25,12 @@ def test_process_new_block_falls_back_to_replay_when_dht_snapshot_missing(monkey
         target_rules = "always (o1[t]:bv[24] = i1[t]:bv[24])."
 
         accounts_hash = chain_state.compute_accounts_hash(target_balances, target_sequences)
-        expected_state_hash = compute_consensus_state_hash(target_rules.encode("utf-8"), b"", accounts_hash, b"")
+        expected_state_hash = compute_consensus_state_hash(
+            chain_state._consensus_rules_state.encode("utf-8"),
+            target_rules.encode("utf-8"),
+            accounts_hash,
+            chain_state._lifecycle_manager.consensus_meta_hash(),
+        )
 
         from block import Block
         import config
