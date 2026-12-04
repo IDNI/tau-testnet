@@ -113,7 +113,7 @@ def has_err(outs):
     return any("Error" in str(v) for v in outs.values())
 
 def emit(obj):
-    print(SENTINEL + json.dumps(obj))
+    print("\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     # The native engine segfaults on interpreter teardown/GC (a known pre-existing
     # flaky crash, unrelated to spike logic -- the result above is already fully
