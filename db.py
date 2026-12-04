@@ -775,23 +775,29 @@ def committed_journal_head():
     return row[0], int(row[1])
 
 
-def committed_journal_entries(limit=None):
-    """The committed journal in order. This is what a reconstruction replays."""
+def committed_journal_entries(limit=None, *, after=None):
+    """The committed journal in order. This is what a reconstruction replays.
+
+    `after` gives only the entries with a greater sequence number."""
     global _db_conn
     if _db_conn is None:
         init_db()
     with _db_lock:
-        return _journal_rows(_db_conn.cursor(), limit=limit)
+        return _journal_rows(_db_conn.cursor(), limit=limit, after=after)
 
 
-def _journal_rows(cur, limit=None):
+def _journal_rows(cur, limit=None, after=None):
     """The committed journal, on a cursor the caller already holds the lock for."""
     sql = ('SELECT seq, kind, phase, rule_text, inputs, target, accumulate, '
-           'units, outcome, result_fp, identity, prev, link FROM tau_journal_v1 '
-           'ORDER BY seq')
+           'units, outcome, result_fp, identity, prev, link FROM tau_journal_v1')
+    params = ()
+    if after is not None:
+        sql += ' WHERE seq > ?'
+        params = (int(after),)
+    sql += ' ORDER BY seq'
     if limit is not None:
         sql += f' LIMIT {int(limit)}'
-    cur.execute(sql)
+    cur.execute(sql, params)
     rows = cur.fetchall()
     out = []
     for r in rows:

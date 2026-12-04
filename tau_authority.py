@@ -311,14 +311,13 @@ class AuthoritativeTauOwner:
         getter = getattr(store, "latest_block_commit", None)
         if getter is not None:
             latest = getter()
+        history = [e.rule_text for e in journal.entries()
+                   if e.kind == tau_journal.REVISION and e.rule_text]
         if latest is None or not latest.get("plan_json"):
             # Nothing committed yet: plan over the (empty or genesis) history.
             import tau_manager
             with tau_manager.reexec_on_width_overflow():
-                return tau_reconstruction.plan_representation(
-                    history_rules=[e.rule_text for e in journal.entries()
-                                   if e.kind == tau_journal.REVISION and e.rule_text],
-                )
+                return tau_reconstruction.plan_representation(history_rules=history)
         plan = tau_reconstruction.RepresentationPlan.from_json(latest["plan_json"])
         if latest.get("plan_id") and plan.plan_id != latest["plan_id"]:
             self.mark_unavailable(
@@ -326,6 +325,9 @@ class AuthoritativeTauOwner:
                 f"{plan.plan_id} != {latest['plan_id']}"
             )
             raise AuthorityMismatch("representation plan")
+        if plan.widths is None:
+            # An old stored plan keeps the streams it ran under.
+            plan = plan.with_declared_widths(history)
         return plan
 
     # --- proposals ------------------------------------------------------------
@@ -354,6 +356,7 @@ class AuthoritativeTauOwner:
         import tau_proposal
         import tau_reconstruction
         import tau_session
+        import tau_shrink
 
         store = self.store
         baseline = baseline or self._baseline
@@ -376,29 +379,35 @@ class AuthoritativeTauOwner:
                     history_rules=history, candidate_rules=list(candidate_rules),
                 )
         snapshot = tau_allocator.DbMappingSnapshot()
-        allocator = tau_allocator.Allocator(snapshot, width=plan.width,
+        allocator = tau_allocator.Allocator(snapshot, width=tau_shrink.allocator_width(plan),
                                             label="proposal")
 
-        def _respawn(current_plan):
-            return tau_session.WorkerSession.spawn(
-                baseline, cwd=cwd, env=env, plan=current_plan, allocation=allocator,
+        def _respawn(current_plan, allocation=None, on_spawn=None):
+            session = tau_session.WorkerSession.spawn(
+                baseline, cwd=cwd, env=env, plan=current_plan,
+                allocation=allocation or allocator,
             )
+            if on_spawn is not None:
+                on_spawn(session)
+            return session
 
-        def _spawn(current_plan):
+        def _spawn(current_plan, allocation=None, on_spawn=None):
             # Semantic fingerprints, so a replay under a different representation
             # still has to MEAN the same thing. A proposal built on a state the
             # committed journal does not describe is worse than no proposal.
             return tau_session.replay_entries(
-                None, committed.entries(), respawn=lambda: _respawn(current_plan),
+                None, committed.entries(),
+                respawn=lambda: _respawn(current_plan, allocation, on_spawn),
                 expected=fingerprints, start_at_last_reset=True,
             )
 
-        def rebuild(proposal_journal, current_plan):
-            session = _spawn(current_plan)
+        def rebuild(proposal_journal, current_plan, *, allocation=None,
+                    on_spawn=None, extra=()):
+            session = _spawn(current_plan, allocation, on_spawn)
             try:
                 return tau_session.replay_entries(
-                    session, proposal_journal.entries(),
-                    respawn=lambda: _respawn(current_plan),
+                    session, list(proposal_journal.entries()) + list(extra),
+                    respawn=lambda: _respawn(current_plan, allocation, on_spawn),
                 )
             except BaseException:
                 session.dispose()
@@ -647,6 +656,7 @@ class AuthoritativeTauOwner:
         import tau_journal
         import tau_reconstruction
         import tau_session
+        import tau_shrink
 
         store = self.store
         if not self._baseline:
@@ -660,7 +670,8 @@ class AuthoritativeTauOwner:
             plan = tau_reconstruction.plan_representation(
                 history_rules=[u["text"] for u in units])
         snapshot = tau_allocator.DbMappingSnapshot()
-        allocator = tau_allocator.Allocator(snapshot, width=plan.width, label="genesis")
+        allocator = tau_allocator.Allocator(snapshot, width=tau_shrink.allocator_width(plan),
+                                            label="genesis")
         journal = tau_journal.Journal(authoritative=False)
 
         try:

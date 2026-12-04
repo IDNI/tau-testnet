@@ -315,29 +315,33 @@ def _speculative_proposal(candidate_rules=()):
 
     snapshot = tau_allocator.DbMappingSnapshot()
 
-    def _spawn(replay_trace, current_plan):
+    def _spawn(replay_trace, current_plan, allocation=None, on_spawn=None):
         session = tau_session.WorkerSession.spawn(
             baseline, trace=replay_trace, plan=current_plan,
-            allocation=tau_allocator.Allocator(snapshot, width=current_plan.width,
-                                               label="proposal"),
+            allocation=allocation or tau_allocator.Allocator(
+                snapshot, width=tau_shrink.allocator_width(current_plan), label="proposal"),
         )
+        if on_spawn is not None:
+            on_spawn(session)
         return session
 
-    def rebuild(proposal_journal, current_plan):
+    def rebuild(proposal_journal, current_plan, *, allocation=None, on_spawn=None,
+                extra=()):
         """Re-run the accepted prefix after a rejection stepped the evaluator.
 
         The committed history is replayed first, then the block-local prefix the
         proposal journal holds -- which by construction never contained the
-        rejected transaction.
+        rejected transaction -- then `extra`.
         """
-        session = _spawn(trace, current_plan)
-        for entry in proposal_journal.entries():
-            if entry.kind == tau_journal.REVISION:
-                session.apply_rule(entry.rule_text, record=False,
-                                   accumulate=entry.accumulate)
-            else:
-                session.evaluate(entry.inputs, multi=True, record=False)
-        return session
+        session = _spawn(trace, current_plan, allocation, on_spawn)
+        try:
+            return tau_session.replay_entries(
+                session, list(proposal_journal.entries()) + list(extra),
+                respawn=lambda: _spawn([], current_plan, allocation, on_spawn),
+            )
+        except BaseException:
+            session.dispose()
+            raise
 
     try:
         session = _spawn(trace, plan)
@@ -348,7 +352,7 @@ def _speculative_proposal(candidate_rules=()):
     return tau_proposal.ProposalContext(
         session=session,
         journal=tau_journal.Journal(authoritative=False),
-        allocator=tau_allocator.Allocator(snapshot, width=plan.width,
+        allocator=tau_allocator.Allocator(snapshot, width=tau_shrink.allocator_width(plan),
                                           label="proposal"),
         plan=plan, rebuild=rebuild, label="miner",
         respawn=lambda current_plan: _spawn([], current_plan),
@@ -770,6 +774,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             sim_proposal = _speculative_proposal(candidate_rules=candidate_rules)
         if sim_proposal is not None:
             sim_proposal.budget = config.MINING_BUDGET
+            # Only a proposer may give up on a slow recheck: it defers the tx.
+            sim_proposal.recheck_budget = tau_proposal.RECHECK_BUDGET_SECONDS
         sim_session = sim_proposal.session if sim_proposal is not None else None
         # The terminal catch for an isolation breach. Inside apply the leak is a
         # BaseException precisely so no broad handler can turn it into a rejected
