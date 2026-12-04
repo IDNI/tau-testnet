@@ -203,7 +203,9 @@ def test_swap_rows_match_the_database_commit_format(temp_database):
              units=[('unit-two', True)], prev='link-1', link='link-2'),
     ]
     _seed()
-    db.reset_committed_journal()
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("DELETE FROM tau_journal_v1")
+        db._db_conn.execute("DELETE FROM block_commits_v1")
     for number, entry in enumerate(entries, start=1):
         _commit(db, number, journal_entries=[entry], canonical={})
     direct = _disk()

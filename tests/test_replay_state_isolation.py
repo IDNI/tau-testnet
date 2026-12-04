@@ -179,7 +179,7 @@ def _failing_replay(blocks, on_replay=None, hits=None):
     return patch.object(TauConsensusEngine, "apply_block", apply_block)
 
 
-def test_failed_replay_and_restore_keep_memory_at_the_head(engine):
+def test_a_failed_replay_keeps_memory_at_the_head_with_no_second_replay(engine):
     chain = _fork()
     before = _memory()
     assert before["head"] == chain["o1"].block_hash
@@ -188,7 +188,7 @@ def test_failed_replay_and_restore_keep_memory_at_the_head(engine):
     with _failing_replay([chain["n2"], chain["o1"]], hits=hits):
         assert chain_state.maybe_update_canonical_head() is False
 
-    assert hits == [chain["n2"].block_hash, chain["o1"].block_hash]
+    assert hits == [chain["n2"].block_hash]
     assert _memory() == before
     assert db.get_canonical_head()["block_hash"] == chain["o1"].block_hash
 
@@ -238,10 +238,10 @@ def test_an_aborted_replay_loads_the_interpreter_again(engine):
         if blk.block_hash == chain["o1"].block_hash:
             events.append("o1")
 
-    with _failing_replay([chain["n2"], chain["o1"]], on_replay=mark), \
+    with _failing_replay([chain["n2"]], on_replay=mark), \
             patch.object(tau_manager, "restore_full_tau_spec", restore):
         assert chain_state.maybe_update_canonical_head() is False
-    assert "o1" in events
+    assert "o1" not in events
     assert events[-1] == "load"
     assert tau_manager.tau_ready.is_set()
 
@@ -304,7 +304,7 @@ def test_a_rule_of_a_failed_replay_stays_out_of_memory(engine, monkeypatch):
     with patch.object(db, "set_chain_state_value", write), \
             _failing_replay([], on_replay=read_from_another_thread):
         assert chain_state.maybe_update_canonical_head() is False
-    assert any("o8[t]" in value for value in written)
+    assert written == []
     assert len(seen) == 1 and "o8[t]" not in seen[0]["application_rules"]
     assert _memory() == before
 

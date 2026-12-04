@@ -3,7 +3,7 @@
 The non-authority path used to insert the block, publish the child into
 memory, and only then write the canonical rows. A failure of that second
 write left memory at a head disk does not have. The same window exists in
-``reorg_to`` after the replay and before ``save_canonical_state_atomically``.
+``reorg_to`` after the replay and before the staged swap.
 
 The fault calls the real canonical write and then raises, so the assertions
 cover a rollback of rows that were actually staged, not only a failure that

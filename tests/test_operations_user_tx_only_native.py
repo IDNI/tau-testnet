@@ -21,6 +21,7 @@ from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
 from consensus.lanes import classify_lane
+from tests.test_journal_migration_native import _forget_journal
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HISTORY_RULE = "always ( o12[t]:bv[24] = i1[t-1]:bv[24] )."
@@ -196,7 +197,7 @@ def test_rebuild_replays_the_block(authority, extra):
     assert "error" not in out, out
     before = _snapshot()
 
-    db.reset_committed_journal()
+    _forget_journal()
     rebuilt = _fresh_owner()
     auth.reset(rebuilt)
     with _Spy() as spy:
