@@ -634,3 +634,26 @@ def test_view_lists_open_rule_changes(temp_database):
     assert r2["escape_eligible"] is False
     assert r2["escape_height"] is None
     assert r2["ready"] is True
+
+
+def test_shadow_reset_collapses_resend_history():
+    shadow = ShadowSpec(ScriptedTauDriver(), driver_factory=ScriptedTauDriver)
+    shadow.advance_journal([PROBE_UNIT_1], height=1, block_hash="b1")
+    shadow.advance_journal([PROBE_UNIT_2], height=2, block_hash="b2")
+    shadow.advance_journal([PROBE_UNIT_1], height=3, block_hash="b3")
+    assert "o26[t]:bv[24] = { 7 }" in shadow.normalized_text
+    snap = shadow.reset(
+        [(PROBE_UNIT_1, True), (PROBE_UNIT_2, True)],
+        height=4, block_hash="b4")
+    assert snap["reset"] is True
+    assert "o26[t]:bv[24] = { 3 }" in snap["normalized_text"]
+    assert "o27[t]:bv[24] = { 9 }" in snap["normalized_text"]
+
+
+def test_shadow_replay_fails_closed_on_outcome_mismatch():
+    from consensus.shadow_spec import ShadowDivergence
+    shadow = ShadowSpec(ScriptedTauDriver(), driver_factory=ScriptedTauDriver)
+    with pytest.raises(ShadowDivergence):
+        shadow.advance_journal(
+            [PROBE_UNIT_1], height=1, block_hash="b1",
+            expected_outcomes=["ACCEPTED_NOOP"])
