@@ -1,3 +1,4 @@
+import copy
 import threading
 import json
 import logging
@@ -145,10 +146,10 @@ _sequence_lock = threading.Lock()
 # In-memory sequence numbers table: maps address to sequence number
 _sequence_numbers = {}
 
-# The accounts of the last committed head while a rebuild replays the chain.
-# The replay starts `_balances` and `_sequence_numbers` again at genesis.
+# The state of the last committed head while a rebuild replays the chain.
+# The replay starts the accounts, the lifecycle and the rules again at genesis.
 # Guarded by _sequence_lock.
-_committed_accounts: Optional["_HeldAccounts"] = None
+_committed_state: Optional["_CommittedState"] = None
 _rebuild_depth = 0
 
 # Block timestamp of each account's previous transfer, 0/absent = never sent
@@ -1758,9 +1759,9 @@ def get_balance(address_hex: str) -> int:
             _balances, _sequence_numbers, address_hex, faucet.amount(_lifecycle_manager)
         )
 
-def get_committed_balance(address: str) -> int:
-    """Raw committed balance lookup (no auto-faucet shim). Used for advisory
-    eligibility dry-runs; consensus verification reads parent-snapshot balances
+def get_live_stake_balance(address: str) -> int:
+    """Raw balance of the live map (no auto-faucet shim), for the advisory stake of
+    eligibility dry-runs. Consensus verification reads parent-snapshot balances
     instead."""
     with _balance_lock:
         return int(_balances.get(address, 0))
@@ -1814,34 +1815,71 @@ def get_sequence_number(address_hex: str) -> int:
         return _sequence_numbers.get(address_hex, 0)
 
 
-# The faucet grant is not held: the genesis pins it,
-# and the replay sets it under the state locks.
 @dataclass(frozen=True)
-class _HeldAccounts:
+class _CommittedState:
     balances: dict
     sequences: dict
+    lifecycle: ConsensusLifecycleManager
+    application_rules: str
+    consensus_rules: str
+    active_consensus_id: str
 
 
-def _committed_view() -> _HeldAccounts:
-    """The accounts of the last committed head. Call under _balance_lock and _sequence_lock."""
-    if _committed_accounts is not None:
-        return _committed_accounts
-    return _HeldAccounts(_balances, _sequence_numbers)
+def committed_view() -> _CommittedState:
+    """The state of the last committed head, also while a rebuild runs.
+
+    Call under _balance_lock, _sequence_lock and _rules_lock. Read it, never change it."""
+    if _committed_state is not None:
+        return _committed_state
+    return _CommittedState(
+        _balances, _sequence_numbers, _lifecycle_manager,
+        _application_rules_state, _consensus_rules_state, _active_consensus_id,
+    )
 
 
 def get_committed_sequence_number(address_hex: str) -> int:
     """The sequence number of the last committed head, also while a rebuild runs."""
     with _sequence_lock:
-        held = _committed_accounts
+        held = _committed_state
         sequences = held.sequences if held is not None else _sequence_numbers
         return sequences.get(address_hex, 0)
 
 
+def get_committed_lifecycle_manager() -> ConsensusLifecycleManager:
+    """The lifecycle manager of the last committed head, also while a rebuild runs. Read only."""
+    with _sequence_lock:
+        held = _committed_state
+        return held.lifecycle if held is not None else _lifecycle_manager
+
+
+def get_committed_application_rules_state() -> str:
+    """The application rules of the last committed head, also while a rebuild runs."""
+    with _sequence_lock, _rules_lock:
+        held = _committed_state
+        return held.application_rules if held is not None else _application_rules_state
+
+
+def get_committed_consensus_rules_state() -> str:
+    """The consensus rules of the last committed head, also while a rebuild runs."""
+    with _sequence_lock, _rules_lock:
+        held = _committed_state
+        return held.consensus_rules if held is not None else _consensus_rules_state
+
+
+def get_committed_rules_state() -> str:
+    """get_rules_state of the last committed head, also while a rebuild runs."""
+    with _sequence_lock, _rules_lock:
+        held = _committed_state
+        if held is not None:
+            return _restoreable_spec(held.application_rules, held.consensus_rules)
+        return _restoreable_spec(_application_rules_state, _consensus_rules_state)
+
+
 def get_committed_balance_view(address_hex: str) -> tuple:
     """(spendable balance, faucet_pending) of the last committed head, also while a rebuild runs."""
-    with _balance_lock, _sequence_lock:
-        view = _committed_view()
-        grant = faucet.amount(_lifecycle_manager)
+    with _balance_lock, _sequence_lock, _rules_lock:
+        view = committed_view()
+        grant = faucet.amount(view.lifecycle)
         return (
             faucet.spendable(view.balances, view.sequences, address_hex, grant),
             faucet.faucet_pending(view.balances, view.sequences, address_hex, grant),
@@ -1855,11 +1893,15 @@ def get_committed_spendable_balance(address_hex: str) -> int:
 
 @contextmanager
 def _committed_state_held():
-    """Keep the committed accounts for admission and RPC reads while a rebuild rewrites them."""
-    global _committed_accounts, _rebuild_depth
-    with _balance_lock, _sequence_lock:
+    """Keep the committed state for admission and RPC reads while a rebuild rewrites it."""
+    global _committed_state, _rebuild_depth
+    with _balance_lock, _sequence_lock, _rules_lock:
         if _rebuild_depth == 0:
-            _committed_accounts = _HeldAccounts(dict(_balances), dict(_sequence_numbers))
+            # A copy: a legacy governance tick changes the live manager.
+            _committed_state = _CommittedState(
+                dict(_balances), dict(_sequence_numbers), copy.deepcopy(_lifecycle_manager),
+                _application_rules_state, _consensus_rules_state, _active_consensus_id,
+            )
         _rebuild_depth += 1
     try:
         yield
@@ -1867,7 +1909,7 @@ def _committed_state_held():
         with _sequence_lock:
             _rebuild_depth -= 1
             if _rebuild_depth == 0:
-                _committed_accounts = None
+                _committed_state = None
 
 
 def increment_sequence_number(address_hex: str):
@@ -1945,28 +1987,18 @@ def _load_tau_bootstrap_spec() -> str:
         return ""
 
 
-def get_tau_restore_state() -> str:
+def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
     """
     Returns a Tau-native restoreable spec. The application rules natively encode the
     entire spec (due to u state retention). No concatenation needed.
     """
-    with _rules_lock:
-        app = (_application_rules_state or "").strip()
-        cons = (_consensus_rules_state or "").strip()
-
-    return app if app else cons
+    app = (application_rules or "").strip()
+    return app if app else (consensus_rules or "").strip()
 
 
 def get_rules_state() -> str:
-    """
-    Returns a Tau-native restoreable spec. The application rules natively encode the
-    entire spec (due to u state retention). No concatenation needed.
-    """
     with _rules_lock:
-        app = (_application_rules_state or "").strip()
-        cons = (_consensus_rules_state or "").strip()
-
-    return app if app else cons
+        return _restoreable_spec(_application_rules_state, _consensus_rules_state)
 
 
 def get_persisted_full_tau_spec() -> str:

@@ -604,15 +604,14 @@ def _tip_effective_spec_texts():
 
     texts = []
     try:
-        # get_consensus_rules_state, NOT get_rules_state: the latter returns the
-        # application accumulation (it prefers `app` because the `u` state
-        # retention makes it a restoreable whole spec), so using it here audited
-        # the application rules twice and never looked at a consensus revision.
-        texts.append(("consensus_rules", chain_state.get_consensus_rules_state() or ""))
+        # The consensus rules, NOT the rules state: the rules state prefers
+        # the application accumulation, so it would audit the application
+        # rules twice and never look at a consensus revision.
+        texts.append(("consensus_rules", chain_state.get_committed_consensus_rules_state() or ""))
     except Exception:  # noqa: BLE001 - advisory read
         pass
     try:
-        texts.append(("application_rules", chain_state.get_application_rules_state() or ""))
+        texts.append(("application_rules", chain_state.get_committed_application_rules_state() or ""))
     except Exception:  # noqa: BLE001
         pass
     try:
