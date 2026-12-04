@@ -23,6 +23,7 @@ node_modules/
 .idea
 .vscode
 .claude
+.local
 *.suo
 *.ntvs*
 *.njsproj
@@ -40,6 +41,7 @@ MagicMock
 !NOTICE.txt
 !LICENSE.md
 !WALLET_USAGE.md
+!SECURITY.md
 !docs/CONSENSUS_ARCHITECTURE.md
 !docs/developer_cli.md
 !docs/approvals.md

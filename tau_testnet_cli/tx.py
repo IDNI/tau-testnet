@@ -302,6 +302,16 @@ def submit_tx(
 ESTIMATE_BUSY_BACKOFF = (0.5, 1.0, 2.0)
 
 
+#: Codes that mean the node could not estimate, as opposed to refusing the tx.
+ESTIMATE_UNAVAILABLE_CODES = frozenset(
+    {"ESTIMATE_BUSY", "ADMISSION_UNAVAILABLE", "ADMISSION_TIMEOUT"}
+)
+
+
+class EstimateRefused(RuntimeError):
+    """The node refused the transaction at admission, so it has no fee for it."""
+
+
 def estimate_fee(
     payload: dict,
     *,
@@ -331,9 +341,10 @@ def estimate_fee(
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
                 time.sleep(delay)
                 continue
-            raise RuntimeError(
-                f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
-            )
+            text = f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
+            if not err.get("code") or err.get("code") in ESTIMATE_UNAVAILABLE_CODES:
+                raise RuntimeError(text)
+            raise EstimateRefused(text)
         fee = (parsed.get("data") or {}).get("estimated_fee")
         if not isinstance(fee, str) or not fee.isdigit():
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
@@ -594,20 +605,27 @@ def build_rule_change_request_tx(
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
     Kinds 1 and 4 carry the clause in ``rule_text``; kind 3 carries the exact
-    offered text and the offer id; kinds 6 and 8 carry a payout rule's
-    canonical spec text (``payout_spec_text`` without a sequence number) —
-    kind 8 also carries the id of the rule version it replaces in
-    ``offer_id``; kinds 2, 5 and 7 carry neither. Zero approvers is
-    valid: the time escape alone can release the request.
+    offered text and the offer id; kinds 6, 8 and 10 carry the authority
+    clause for their level; kinds 12 and 14 carry a payout rule's canonical
+    spec text (``payout_spec_text`` without a sequence number) — kind 14 also
+    carries the id of the rule version it replaces in ``offer_id``; kinds 2,
+    5, 7, 9, 11 and 13 carry neither. Zero approvers is valid: a request
+    that targets R1 or below may release at the time escape.
     """
-    if isinstance(kind, bool) or kind not in (1, 2, 3, 4, 5, 6, 7, 8):
-        raise ValueError("kind must be 1..8")
-    has_body = kind in (1, 3, 4, 6, 8)
+    import tau_defs
+
+    if isinstance(kind, bool) or not isinstance(kind, int) \
+            or not 1 <= kind <= tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT:
+        raise ValueError(
+            f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT}")
+    has_body = (kind in (1, 3) or tau_defs.is_authority_set_kind(kind)
+                or kind in (tau_defs.RULE_CHANGE_KIND_SET_PAYOUT,
+                            tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT))
     if has_body and not (isinstance(rule_text, str) and rule_text.strip()):
         raise ValueError("this kind needs a non-empty rule text")
     if not has_body and rule_text:
         raise ValueError("this kind carries no rule text")
-    if kind in (3, 8):
+    if kind in (3, tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT):
         if not isinstance(offer_id, str) or len(offer_id) != 64:
             raise ValueError("offer_id must be a 64-character hex string")
     elif offer_id:

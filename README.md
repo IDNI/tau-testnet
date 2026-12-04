@@ -257,6 +257,7 @@ tau-testnet balance <pubkey>
 tau-testnet sequence <pubkey>
 tau-testnet history <pubkey>
 tau-testnet blocks --limit 10
+tau-testnet blocks                # the whole chain, read in pages
 tau-testnet mempool
 tau-testnet governance
 
@@ -385,8 +386,9 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `TAU_NETWORK_LISTEN` | `/ip4/0.0.0.0/tcp/0` | libp2p bind multiaddr(s); use a fixed port (e.g. `/ip4/0.0.0.0/tcp/4001`) to be reachable. |
-| `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). |
+| `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). When empty, the node advertises only the bound addrs that `TAU_ALLOW_PRIVATE_PEER_ADDRS` accepts. A node on `0.0.0.0` on a public network then advertises no addr. Only libp2p identify then sends the bound addrs, and peers do not store them. |
 | `TAU_BOOTSTRAP_PEERS` | `[]` | JSON `[{"peer_id":…,"addrs":[…]}]` for discovery. |
+| `TAU_ALLOW_PRIVATE_PEER_ADDRS` | `auto` | `true` = store and dial loopback, private and `0.0.0.0` addrs that peers advertise, and send such addrs to peers. `auto` allows them only when the node listens on a loopback or private IP, or a bootstrap peer has such an IP. `auto` resolves each `/dns`, `/dns4` and `/dns6` bootstrap name at start and uses the resolved IPs. The lookups have 5 seconds in total. The node logs the decision and its reason at start, and logs a warning for a name that does not resolve. A configured bootstrap addr is always dialed. On a LAN or Docker chain, set `true` on the bootnode that listens on `0.0.0.0`, and on each node whose bootstrap name does not resolve at start. |
 | `TAU_IDENTITY_KEY_PATH` | `data/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
 | `TAU_PEERSTORE_PATH` | `data/peerstore` | Persisted known-peer store. |
 
@@ -433,6 +435,7 @@ The node pins the engine configuration at startup (`tau_engine_profile.py`): eng
 - `o9` — consensus base fee (strict); `o8` — optional user fee (lenient).
 - `o5` — user policy on a transfer (`0` = block, `1`/absent = allow). A user's `o5` rule is registered as that account's own policy clause and judges only that account's transfers; **consensus-enforced** at both admission and block apply. A block on any transfer rejects the whole `user_tx`. Lets users express recipient whitelists (`i4`), time-locks (`i5`), and spending limits (`i1`). See [WALLET_USAGE.md](WALLET_USAGE.md).
   Tiered co-signature approvals build on `o5`: a sender requires an approver's signature above an amount threshold, and the transfer parks on-chain until the rule is satisfied. See [docs/approvals.md](docs/approvals.md).
+  Changes to the policy itself can be guarded by co-signers too (the rule-change guard), and guards can be stacked into an authority chain of up to four levels, each protecting the one below. See [Guarding policy changes](docs/approvals.md#guarding-policy-changes) and [Authority chains](docs/approvals.md#authority-chains).
   **An `o5` rule is a per-account clause.** A user rule (`operations["0"]`) that writes `o5` is registered as the sender's clause in a per-account registry, replacing the one already registered, and never joins the shared specification. A clause carries no `i12` guard (a reference to `i12` is refused, `CLAUSE_SHAPE`): it is evaluated on its own, only for transfers sent by its owner. See [Rule sharing](#rule-sharing).
   **Fee rules (`o8`) are scoped to the sender** (`UNSCOPED_USER_RULE`, enforced at admission and at block apply): `o8` rules accumulate in one shared specification, so a rule writing `o8` must have exactly the top-level form `always ( (i12[t]:bv[384] = { #x<your pubkey> }:bv[384]) -> ( ... ) ).`, with the submitting account's own sender pubkey (case and leading zeros are ignored). Without that fence, one unconditional or total-form `o8` rule would levy its fee on every account, or override other accounts' fee rules. A rule whose guard names a different account is refused.
   **Rule syntax** (`RULE_FRAGMENT`, `TEMPORAL_REFERENCE`): every user rule, clause body and consensus revision is exactly one `always ( ... ).` unit, checked at admission and again at block apply, including for rules offered, accepted or routed as clauses.
@@ -682,7 +685,7 @@ Semantics:
 - **All or nothing.** `1 <= total <= cap_per_execution`, period total `<= cap_per_period`, `total <=` the account's balance; an open slot pays only a recipient the executor named, never the account itself.
 - **Periods.** Every `period_blocks` blocks or `period_seconds` of block time, counted from the install; nothing carries over.
 - **Per sale.** A rule installed with `per_sale` (`--per-sale`) pays only against sales the chain recorded: every signed transfer into the account is an open sale (id = its transaction hash). An execution names one (`--sale <tx_hash>`), the rule reads its amount and payer (`i27`, `i28`), and a paid sale is closed, so a royalty is paid once per sale and never on the claimant's word. At most 64 open per rule.
-- **Policy.** The account's `o5` clause is not consulted: the payout rule is its own authorization. Installing, updating and revoking are rule changes (kinds 6 and 7) that a rule-change guard judges; a guarded account uses `--request` (set and revoke only — no update request kind exists). Payout rule + blocking `o5` + guard = escrow.
+- **Policy.** The account's `o5` clause is not consulted: the payout rule is its own authorization. Installing, updating and revoking are rule changes (kinds 12, 13 and 14) that a rule-change guard judges; a guarded account uses `--request`. Payout rule + blocking `o5` + guard = escrow.
 - **Fees.** The account pays one fee to install or update; each execution's executor pays its fee after the legs; revoke is fee-free. A refused execution is not included.
 - **Caps.** Many rules per account, 4096 in total, 8 slots, 16 executions per block.
 - **Standing payments.** A rule with `--due-at` (and `--due-every` / `--due-months`) and one fixed slot is a standing payment: the node runs it at each due point, retries a point that could not pay while its window is open, then counts it missed, never caught up. Read them with `getstandingpayments` / `getstandingpayment`.
@@ -767,6 +770,8 @@ governance activation boundary. Tune the waits with `TAU_BLOCK_PRODUCTION_LOCK_T
 what the account can spend. For an account with no record on the chain yet, it
 includes the faucet grant of the genesis, and `faucet_pending` is `true`. The
 first transaction that touches the account writes the grant into the chain.
+While the node rebuilds its state, `getbalance`, `getaccountstate` and
+`getsequence` give the values of the last committed head.
 For a wallet view that accounts for queued sends, use the additive commands
 (both read-only):
 
@@ -798,7 +803,9 @@ For a wallet view that accounts for queued sends, use the additive commands
   `rejected`, or `unknown`. `unknown` is a normal answer, not an error.
 
 `sendtx` returns the computed `tx_hash` in its success `data`, so a wallet can
-poll `gettxstatus` immediately after queuing.
+poll `gettxstatus` immediately after queuing. When a block seals the transaction
+while `sendtx` admits it, the success `data` also has `status: "confirmed"`,
+`block_hash` and `block_number`.
 
 - **`checktx <json_payload>`** — read-only admission dry-run: would `sendtx`
   accept this? Nothing enters the mempool, nothing is broadcast, nothing is
@@ -851,6 +858,8 @@ CI builds tau-lang and runs the consensus suite against the real engine ([.githu
 ## Submitting issues
 
 [Tau Testnet issues](https://github.com/IDNI/tau-testnet/issues).
+
+Do not report security vulnerabilities in a public issue. Report them privately as described in [SECURITY.md](SECURITY.md). There is no paid security bounty at this alpha stage.
 
 ## Production safety checklist
 

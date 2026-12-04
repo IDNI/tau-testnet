@@ -12,7 +12,7 @@ cooldown stamps against an oracle that knows only the documented rules:
     the account's balance; an open slot pays only a recipient the executor named;
   * the payer's CURRENT o5 clause is re-checked at execution -- a frozen payer
     pays nothing, no debt, no completion event; the rule-change guard is
-    (kinds 6 and 7).
+    (kinds 12 and 13).
 
 `apply_block` itself raises on any supply drift, so every block is also a
 conservation check.

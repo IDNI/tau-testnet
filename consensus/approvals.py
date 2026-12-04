@@ -520,7 +520,7 @@ def parse_transfer_vote(tx: Dict[str, Any]) -> Optional[TransferVote]:
 
 @dataclass
 class RuleChangeRequest:
-    """A parked change to an account's o5 policy or rule-change guard."""
+    """A parked change to an account's o5 policy or authority rule."""
 
     sender_pubkey: str
     sequence_number: int
@@ -587,16 +587,12 @@ class RuleChangeCancel:
         return self.request_id.hex()
 
 
-_RULE_CHANGE_BODY_KINDS = frozenset({
-    tau_defs.RULE_CHANGE_KIND_SET_POLICY,
-    tau_defs.RULE_CHANGE_KIND_SET_GUARD,
-    tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
-    tau_defs.RULE_CHANGE_KIND_SET_PAYOUT,
-    tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
-})
 _RULE_CHANGE_KINDS = frozenset(range(
     tau_defs.RULE_CHANGE_KIND_SET_POLICY, tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT + 1
 ))
+_RULE_CHANGE_BODY_KINDS = frozenset(
+    k for k in _RULE_CHANGE_KINDS if tau_defs.kind_target(k)[1] != "revoke"
+)
 
 
 def parse_rule_change_request_checked(
@@ -647,7 +643,7 @@ def parse_rule_change_request_checked(
         return None, "offer_id must be a string"
     if kind in (tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
                 tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT):
-        # Kind 3 names the offer it accepts; kind 8 names the rule version
+        # Kind 3 names the offer it accepts; kind 14 names the rule version
         # it replaces. Both are 64 hex digits.
         offer_id = offer_id.strip().lower()
         if len(offer_id) != 64 or any(c not in "0123456789abcdef" for c in offer_id):
@@ -773,6 +769,8 @@ class RuleChangeRequestEntry:
     # The sender's guard allowed it (or the delay passed): the next release
     # sweep writes it.
     ready: bool = False
+    # Node-local, never hashed: why a failed request failed. Replay re-derives it.
+    failure_reason: str = ""
 
     @property
     def body_hash(self) -> bytes:
@@ -1266,6 +1264,7 @@ class ApprovalRequestLifecycleManager:
         due = sorted(
             rid for rid, e in self.open_rule_changes().items()
             if not e.ready
+            and tau_defs.escape_eligible(e.kind)
             and height >= e.created_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
         )
         for rid in due:
@@ -1334,16 +1333,20 @@ class ApprovalRequestLifecycleManager:
             return False, "request has expired"
         return True, ""
 
-    def resolve_rule_change(self, request_id: bytes, status: int) -> bool:
+    def resolve_rule_change(
+        self, request_id: bytes, status: int, reason: str = ""
+    ) -> bool:
         """Move an OPEN request to a terminal status. False when it was not open."""
         entry = self.rule_change_requests.get(request_id)
         if entry is None or entry.status != STATUS_OPEN:
             return False
         entry.status = status
+        entry.failure_reason = reason
         return True
 
     def resolve_open_rule_changes_for_sender(
-        self, pubkey: str, status: int, *, except_id: Optional[bytes] = None
+        self, pubkey: str, status: int, *, except_id: Optional[bytes] = None,
+        reason: str = "",
     ) -> List[bytes]:
         """Terminate every open rule-change request of one sender, in id order."""
         target = _normalize_pubkey(pubkey)
@@ -1352,7 +1355,7 @@ class ApprovalRequestLifecycleManager:
             if e.sender_pubkey == target and rid != except_id
         )
         for rid in doomed:
-            self.resolve_rule_change(rid, status)
+            self.resolve_rule_change(rid, status, reason)
         return doomed
 
     # -- persistence helpers ------------------------------------------------
@@ -1427,5 +1430,6 @@ class ApprovalRequestLifecycleManager:
                 "created_height": entry.created_height,
                 "expire_at_height": entry.expire_at_height,
                 "status": entry.status,
+                "failure_reason": entry.failure_reason,
             })
         return rows

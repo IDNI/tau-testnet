@@ -47,8 +47,6 @@ jobs:
         run: >
           python -m pytest tests/
           --ignore=tests/test_web_wallet_examples.py
-          --deselect tests/test_consensus_time.py::TestConsensusTime::test_complex_rule_temporary_spending_limit
-          --deselect tests/test_consensus_time.py::TestConsensusTime::test_complex_rule_time_decaying_multisig
           -p no:asyncio -q
 
   native-tau-tests:
@@ -81,7 +79,7 @@ jobs:
 
       - name: Run real-Tau consensus suite
         run: >
-          docker run --rm -e TAU_FORCE_TEST=0 -w /app/tau-testnet tau-node:ci
+          docker run --rm -e TAU_FORCE_TEST=0 -v "$PWD/web-wallet:/app/tau-testnet/web-wallet:ro" -w /app/tau-testnet tau-node:ci
           sh -c "
           python scripts/generate_miner_keys.py &&
           python scripts/gen_genesis.py --validator-privkey \"\$(cat test_miner.key)\" --out data/genesis.json &&
@@ -101,8 +99,15 @@ jobs:
           tests/test_shrink_bare_ref_native.py
           tests/test_special_stream_native.py
           tests/test_rule_fragment_native.py
+          tests/test_o8_sender_guard_native.py
+          tests/test_authority_chain_native.py
+          tests/test_wallet_templates_native.py
+          tests/test_rule_change_guard_native.py
           tests/test_tau_output_determinism.py
           tests/test_tau_engine_profile_native.py
+          tests/test_tau_engine_concurrency.py
+          tests/test_tau_speculation.py
+          tests/test_tau_preflight.py
           --deselect tests/test_consensus_time.py::TestConsensusTime::test_complex_rule_temporary_spending_limit
           --deselect tests/test_consensus_time.py::TestConsensusTime::test_complex_rule_time_decaying_multisig
           -p no:asyncio -v

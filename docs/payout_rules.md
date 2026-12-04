@@ -293,7 +293,7 @@ under the same lineage, version + 1, with a fresh execution schedule. The
 period spend, paid total, execution count, history and open arrivals do **not**
 carry over — the new version starts clean, as a fresh install does. An update
 that changes nothing is refused. It costs one fee, like an install, and is a
-rule change (kind 8) for the guard. A guarded account files an update request
+rule change (kind 14) for the guard. A guarded account files an update request
 instead of sending the update directly:
 
 ```bash
@@ -368,7 +368,7 @@ tau-testnet payout update --key treasury --rule-id <rule_id> --file payout-v2.ta
 tau-testnet payout revoke --key treasury --request --approver 18=<cosigner_pubkey>
 ```
 
-A guard that blocks every change without its co-signers covers kinds 6, 7 and 8
+A guard that blocks every change without its co-signers covers kinds 12, 13 and 14
 with no edit. A guard that names the kinds it blocks (like the weaker wallet
 template, which names 2 and 5) does not block 6, 7 or 8.
 
@@ -438,8 +438,8 @@ has no single recipient:
 always ((i4[t]:bv[384] = {#x00…00 (48 bytes)}:bv[384] ? o5[t]:bv[24] = { #x000001 }:bv[24] : (i5[t]:bv[64] < {DL}:bv[64] ? o5[t]:bv[24] = { #x000000 }:bv[24] : o5[t]:bv[24] = { #x000001 }:bv[24] )))
 ```
 
-The guard requires the grantee's co-signature for rule changes (kinds 6, 7,
-8), so the grantor cannot revoke or rewrite the rule unilaterally. This is
+The guard requires the grantee's co-signature for rule changes (kinds 12, 13,
+14), so the grantor cannot revoke or rewrite the rule unilaterally. This is
 the standard Tau governance for every rule change, and it is a delay, not a
 veto: a change request becomes escapable after 1,000 blocks
 (`mark_escape_due_ready` releases any request then, with no guard check), so

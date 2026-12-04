@@ -1,4 +1,4 @@
-"""Payout rules behind a rule-change guard (#63): kinds 6, 7 and 8.
+"""Payout rules behind a rule-change guard (#63): kinds 12, 13 and 14.
 
 An account with a guard cannot install, replace or revoke its payout rule
 directly; it files a rule-change request that releases on co-signatures or after

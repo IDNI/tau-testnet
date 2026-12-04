@@ -17,6 +17,7 @@ from network.protocols import (
     TAU_GOSSIP_TOPIC_RULES,
     TAU_GOSSIP_TOPIC_TRANSACTIONS,
     TAU_MAX_RULE_OFFER_BYTES,
+    TAU_MAX_USER_TX_BYTES,
     TAU_MEMPOOL_SNAPSHOT_MAX_RULE_TXS,
 )
 from network.service import NetworkService
@@ -160,10 +161,9 @@ async def test_oversized_offer_is_dropped(service):
 async def test_offer_within_the_cap_is_accepted(service):
     seen = []
     service._queue_tx = lambda payload, propagate=True: seen.append(payload)
-    # Comfortably larger than the 8 KiB user_tx cap, which is why the rule topic
-    # needs its own bound.
-    sized = _offer(rule_text=RULE + " # " + "y" * 9000)
-    assert len(json.dumps(sized).encode()) > 8192
+    # Larger than the user_tx cap, so the rule topic needs its own bound.
+    sized = _offer(rule_text=RULE + " # " + "y" * 17000)
+    assert TAU_MAX_USER_TX_BYTES < len(json.dumps(sized).encode()) <= TAU_MAX_RULE_OFFER_BYTES
     await service._on_rule_gossip(_envelope(sized))
     assert len(seen) == 1
 

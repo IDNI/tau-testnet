@@ -3,8 +3,8 @@
 The new CLI paths build a placeholder payout tx, render its canonical spec
 with `payout_spec_text`, and file it as a rule-change request through
 `_submit_rule_change`. These tests pin the exact request the node sees: an
-update files kind 8 with the replaced rule's id as offer_id, a set files
-kind 6 with no offer_id, and both carry the canonical spec as rule_text.
+update files kind 14 with the replaced rule's id as offer_id, a set files
+kind 12 with no offer_id, and both carry the canonical spec as rule_text.
 
 Uses the canned-response harness from tests/test_cli_policy.py so the
 assertions are on the exact wire strings and payload schemas the node sees.
@@ -108,13 +108,13 @@ UPDATE_ARGV = [
 ]
 
 
-def test_payout_update_request_is_kind_8_with_rule_id_as_offer_id(alice):
+def test_payout_update_request_is_kind_14_with_rule_id_as_offer_id(alice):
     recorded = []
     rc, out, err = _run(UPDATE_ARGV, [SEQ, SENT], recorded)
     assert rc == 0, err
     tx = _sent(recorded)
     assert tx["tx_type"] == "rule_change_request"
-    assert tx["kind"] == tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT == 8
+    assert tx["kind"] == tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT == 14
     assert tx["offer_id"] == RULE_ID
     assert tx["rule_text"] == EXPECTED_SPEC
     assert tx["expire_at_height"] == TIP + 1 + 2 * tau_defs.RULE_CHANGE_DELAY_BLOCKS
@@ -131,13 +131,13 @@ def test_payout_update_request_is_kind_8_with_rule_id_as_offer_id(alice):
     assert terms.expires_at == FIXED_NOW + 100000
 
 
-def test_payout_set_request_is_kind_6_with_no_offer_id(alice):
+def test_payout_set_request_is_kind_12_with_no_offer_id(alice):
     recorded = []
     rc, out, err = _run(SET_ARGV, [SEQ, SENT], recorded)
     assert rc == 0, err
     tx = _sent(recorded)
     assert tx["tx_type"] == "rule_change_request"
-    assert tx["kind"] == tau_defs.RULE_CHANGE_KIND_SET_PAYOUT == 6
+    assert tx["kind"] == tau_defs.RULE_CHANGE_KIND_SET_PAYOUT == 12
     assert tx.get("offer_id", "") == ""
     assert tx["rule_text"] == EXPECTED_SPEC
     assert tx["expire_at_height"] == TIP + 1 + 2 * tau_defs.RULE_CHANGE_DELAY_BLOCKS
