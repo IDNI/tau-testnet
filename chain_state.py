@@ -2,6 +2,7 @@ import threading
 import json
 import logging
 import os
+from contextlib import contextmanager, ExitStack
 from typing import Dict, List, Optional
 import db
 import tau_manager
@@ -75,6 +76,18 @@ logger = logging.getLogger(__name__)
 # restore/replay path: a producer holding it can block on `tau_ready`, so a
 # restart thread that needed the lock would close a real cycle.
 _chain_lock = threading.RLock()
+
+# Order: _chain_lock -> _admission_lock -> _balance_lock -> _sequence_lock.
+# A holder never takes _chain_lock, calls Tau or waits for the network, so
+# admission never waits for a block round or a sync batch.
+_admission_lock = threading.Lock()
+
+
+@contextmanager
+def admission_window():
+    """Guard committed publication and mempool insertion."""
+    with _admission_lock:
+        yield
 
 
 def chain_write_lock(timeout: float = -1):
@@ -690,6 +703,24 @@ def _swap_in_memory_state(next_snapshot, block) -> None:
         _canonical_head_hash = block.block_hash
 
 
+def _sweep_settled_block(block) -> Optional[Exception]:
+    """Evict the rows that `block` settles. Returns the error: the caller
+    raises it after the evaluator change. Call inside `admission_window`."""
+    try:
+        _evict_settled_from_mempool(
+            compute_tx_hash(tx) for tx in (block.transactions or []) if isinstance(tx, dict))
+    except Exception as exc:
+        return exc
+    return None
+
+
+def _publish_block_state(next_snapshot, block) -> Optional[Exception]:
+    """Publish accounts and remove settled rows before admission can insert."""
+    with admission_window():
+        _swap_in_memory_state(next_snapshot, block)
+        return _sweep_settled_block(block)
+
+
 def _sync_inprocess_consensus(prepared) -> None:
     """Keep the in-process interpreter's consensus unit current.
 
@@ -1108,7 +1139,7 @@ def _process_new_block_locked(block: Block) -> bool:
                     return False
 
                 if _commit_outcome.get("committed"):
-                    _swap_in_memory_state(next_snapshot, block)
+                    _sweep_error = _publish_block_state(next_snapshot, block)
                     # The previous evaluator is obsolete the instant persistence
                     # succeeds, so it goes out of service BEFORE promotion can
                     # fail. Otherwise a failed promotion leaves the node serving a
@@ -1134,6 +1165,8 @@ def _process_new_block_locked(block: Block) -> bool:
                     # before this block. Best effort; never raises.
                     tau_admission.committed()
                 else:
+                    with admission_window():
+                        _sweep_error = _sweep_settled_block(block)
                     logger.info(
                         "[BLOCKCHAIN] block #%s was already committed (%s)",
                         block.header.block_number, _prepared.execution_id[:12],
@@ -1156,7 +1189,7 @@ def _process_new_block_locked(block: Block) -> bool:
                         "persisted: %s", block.header.block_number, exc,
                     )
                     return False
-                _swap_in_memory_state(next_snapshot, block)
+                _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
 
@@ -1167,8 +1200,8 @@ def _process_new_block_locked(block: Block) -> bool:
             if _consensus_rules_state != _cons_rules_before:
                 reload_consensus_interpreter_from_state(source_prefix="activation")
 
-            _evict_settled_from_mempool(
-                compute_tx_hash(tx) for tx in (block.transactions or []) if isinstance(tx, dict))
+            if _sweep_error is not None:
+                raise _sweep_error
             return True
         else:
             # Reorg or Orphan Path (delegates to legacy ingest and rebuild)
@@ -1189,8 +1222,12 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
     Rebuilds or updates the chain state by replaying transactions from the database.
     If start_block is 0, it clears existing state.
     """
-    with _committed_state_held():
-        return _replay_chain(start_block, path_hashes)
+    with ExitStack() as publication:
+        with _committed_state_held():
+            try:
+                return _replay_chain(start_block, path_hashes)
+            finally:
+                publication.enter_context(admission_window())
 
 
 def _replay_chain(start_block, path_hashes):
@@ -1628,7 +1665,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         db.add_block(genesis_block)
         
         # Load memory state
-        with _balance_lock, _sequence_lock, _rules_lock:
+        with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
             _balances.clear()
             _balances.update(genesis_data["accounts_state"])
             _sequence_numbers.clear()
@@ -1794,8 +1831,6 @@ def update_balances_after_transfer(from_address_hex: str, to_address_hex: str, a
         print(f"[INFO][chain_state] Balances updated: {from_address_hex[:10]}... now {_balances[from_address_hex]}, {to_address_hex[:10]}... now {_balances[to_address_hex]}")
         return True
 
-
-from contextlib import contextmanager
 
 @contextmanager
 def get_all_state_locks():
@@ -2423,7 +2458,7 @@ def load_state_from_db() -> bool:
     if not balances and not last_processed_block_hash:
         return False
         
-    with _balance_lock, _sequence_lock, _rules_lock:
+    with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
         _balances.clear()
         _sequence_numbers.clear()
         _balances.update(balances)
@@ -3038,14 +3073,19 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     old_path = shared + old_suffix
 
     # The hold also covers the restore of the prior head after an abort.
-    with _committed_state_held():
-        committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
-    if not committed:
-        return False
+    with ExitStack() as publication:
+        with _committed_state_held():
+            try:
+                committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
+            finally:
+                # Hold the window through publication and eviction.
+                publication.enter_context(admission_window())
+        if not committed:
+            return False
+
+        _evict_settled_from_mempool(new_txs)
 
     # Phase 5: Mempool Restore
-    _evict_settled_from_mempool(new_txs)
-
     orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
     if orphaned:
         try:
