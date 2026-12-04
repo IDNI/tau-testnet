@@ -93,7 +93,8 @@ class DHTManager:
                 if val:
                     return getattr(val, "value", val)
 
-        if not (self._dht and self._trio_token):
+        # A network lookup dials the closer peers that the queried peers return.
+        if not (self._dht and self._trio_token) or self._config.isolated:
             return None
 
         key_to_use = encoded_key.decode("utf-8") if isinstance(encoded_key, bytes) else encoded_key
@@ -323,7 +324,7 @@ class DHTManager:
             except Exception:
                 return False
 
-        if self._dht and self._trio_token:
+        if self._dht and self._trio_token and not self._config.isolated:
             from .libp2p_compat import run_trio_from_thread
             key_to_use = encoded_key.decode("utf-8") if isinstance(encoded_key, bytes) else encoded_key
             try:

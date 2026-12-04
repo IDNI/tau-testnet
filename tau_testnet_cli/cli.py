@@ -1014,6 +1014,15 @@ def _now() -> float:
 # --------------------------------------------------------------------------- #
 
 
+def _has_bootstrap_list(env: dict) -> bool:
+    try:
+        peers = json.loads(env.get("TAU_BOOTSTRAP_PEERS", "[]"))
+    except ValueError:
+        # config reports the bad value when it loads the settings.
+        return False
+    return isinstance(peers, list) and bool(peers)
+
+
 def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dict:
     """Translate `node run` CLI flags into environment variables.
 
@@ -1023,7 +1032,9 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
     ``--no-isolated``, ``--listen``) override unconditionally.
 
     ``--test`` implies ``--miner --isolated`` unless the user supplies the
-    explicit ``--no-miner`` / ``--no-isolated`` opposites.
+    explicit ``--no-miner`` / ``--no-isolated`` opposites. A non-empty
+    ``TAU_BOOTSTRAP_PEERS`` list in ``env`` turns off the implied
+    ``--isolated``, except with ``--open-governance``.
     """
     import os as _os
 
@@ -1042,17 +1053,24 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
         env.setdefault("TAU_MINING_ENABLED", "true")
 
     isolated_explicit = args.isolated is not None
-    isolated = args.isolated if isolated_explicit else bool(args.test)
+    open_gov_explicit = getattr(args, "open_governance", None) is not None
+    open_gov = getattr(args, "open_governance", None)
+    if isolated_explicit:
+        isolated = args.isolated
+    else:
+        # --open-governance requires an isolated node.
+        isolated = bool(args.test) and (
+            bool(open_gov) or not _has_bootstrap_list(env)
+        )
     if isolated:
         if isolated_explicit:
             env["TAU_BOOTSTRAP_PEERS"] = "[]"
+            env["TAU_NETWORK_ISOLATED"] = "true"
         else:
             env.setdefault("TAU_BOOTSTRAP_PEERS", "[]")
-    # `isolated == False` (explicit --no-isolated or default without --test):
-    # don't touch TAU_BOOTSTRAP_PEERS — let the shell or config default win.
+            env.setdefault("TAU_NETWORK_ISOLATED", "true")
+    # Not isolated: the bootstrap list of the shell or of config applies.
 
-    open_gov_explicit = getattr(args, "open_governance", None) is not None
-    open_gov = getattr(args, "open_governance", None)
     if open_gov_explicit:
         if open_gov and not isolated:
             raise ValueError(
@@ -1368,7 +1386,9 @@ def _add_node_subparsers(sub) -> None:
         "--test",
         action="store_true",
         help="Set TAU_ENV=test and TAU_FORCE_TEST=1, and default --miner / "
-        "--isolated to true (override with --no-miner / --no-isolated).",
+        "--isolated to true (override with --no-miner / --no-isolated). "
+        "A non-empty TAU_BOOTSTRAP_PEERS list in the shell turns off the implied "
+        "--isolated, except with --open-governance.",
     )
     p_run.add_argument(
         "--miner",
@@ -1381,9 +1401,12 @@ def _add_node_subparsers(sub) -> None:
         "--isolated",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Toggle TAU_BOOTSTRAP_PEERS=[] (no peer bootstrap). "
-        "--no-isolated lets the node use the configured bootstrap list. "
-        "Default: implied true by --test, otherwise defer to env/config.",
+        help="Toggle TAU_BOOTSTRAP_PEERS=[] and TAU_NETWORK_ISOLATED=true "
+        "(no peer bootstrap, and the peers stored in the database are not dialed). "
+        "--no-isolated lets the node use the configured bootstrap list, "
+        "but a shell value TAU_NETWORK_ISOLATED=true still wins. "
+        "Default: implied true by --test (see --test for a shell bootstrap list), "
+        "otherwise defer to env/config.",
     )
     p_run.add_argument(
         "--open-governance",
@@ -1459,7 +1482,8 @@ def _add_node_subparsers(sub) -> None:
     p_drun.add_argument(
         "--isolated",
         action="store_true",
-        help="Inject -e TAU_BOOTSTRAP_PEERS=[] (do not join the public testnet)",
+        help="Inject -e TAU_BOOTSTRAP_PEERS=[] and -e TAU_NETWORK_ISOLATED=true "
+        "(do not join the public testnet, do not dial stored peers)",
     )
     p_drun.add_argument(
         "--env",
