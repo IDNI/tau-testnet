@@ -419,6 +419,7 @@ def test_a_rebuild_with_a_local_error_stops(node_state, enabled_owner, accept_he
     assert chain_state.process_new_block(block) is True
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     _serve(enabled_owner, FakeSession(step_exc=tau_shrink.ShrinkUnavailable("capacity")))
     result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -608,6 +609,7 @@ def test_a_width_overflow_in_the_rebuild_reaches_the_reexec(
     assert reexec_calls == []
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     _serve(enabled_owner, FakeSession(step_exc=_overflow()))
     result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -1008,6 +1010,7 @@ def test_a_local_error_in_the_header_check_of_the_rebuild_names_it(
         raise TauCommunicationError("pipe")
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     with patch.object(TauConsensusEngine, "verify_block_header", _local):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -1025,6 +1028,7 @@ def test_a_refused_header_in_the_rebuild_keeps_its_reason(
     assert chain_state.process_new_block(block) is True
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     with patch.object(TauConsensusEngine, "verify_block_header", lambda *a, **k: False):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok

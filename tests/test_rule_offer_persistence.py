@@ -319,8 +319,8 @@ def test_every_commit_site_persists_rule_offers():
 
     A commit site may pass the arguments explicitly, or delegate to
     `_canonical_state_kwargs` -- in which case the BUILDER is audited instead,
-    so centralising the arguments cannot quietly drop one. The two-step
-    `save_canonical_state_atomically` sites, the one-transaction
+    so centralising the arguments cannot quietly drop one. The startup
+    `save_canonical_state_atomically` site, the staged swap of a reorg, the one-transaction
     `commit_prepared_block` site, and the non-authority
     `commit_block_and_canonical_state` site are covered; a naive audit of the
     first alone would never see the other two.
@@ -361,7 +361,7 @@ def test_every_commit_site_persists_rule_offers():
                     return True
         return False
 
-    saves, commits, block_commits = [], [], []
+    saves, commits, block_commits, swaps = [], [], [], []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
@@ -371,11 +371,39 @@ def test_every_commit_site_persists_rule_offers():
             commits.append(node)
         elif node.func.attr == "commit_block_and_canonical_state":
             block_commits.append(node)
+        elif node.func.attr == "swap":
+            swaps.append(node)
 
-    assert len(saves) == 2, (
-        f"expected 2 save_canonical_state_atomically sites in chain_state "
-        f"(startup snapshot, reorg), found {len(saves)}; a new one must also "
+    assert len(saves) == 1, (
+        f"expected 1 save_canonical_state_atomically site in chain_state "
+        f"(startup snapshot), found {len(saves)}; a new one must also "
         "pass every hash-bound argument"
+    )
+    # The swaps of a reorg and a start take their rows from one builder.
+    replay_names = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "_replay_canonical_kwargs"):
+            replay_names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    assert len(swaps) == 2, f"expected 2 staged swap sites (reorg, start), found {len(swaps)}"
+    for swap in swaps:
+        assert (swap.args and isinstance(swap.args[0], ast.Name)
+                and swap.args[0].id in replay_names), (
+            f"chain_state.py:{swap.lineno}: the swap must take its canonical rows "
+            "from _replay_canonical_kwargs"
+        )
+    replay_builder = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_replay_canonical_kwargs"
+    )
+    replay_returned = set()
+    for n in ast.walk(replay_builder):
+        if (isinstance(n, ast.Return) and isinstance(n.value, ast.Call)
+                and isinstance(n.value.func, ast.Name) and n.value.func.id == "dict"):
+            replay_returned |= {kw.arg for kw in n.value.keywords}
+    assert not required - replay_returned, (
+        f"_replay_canonical_kwargs omits {sorted(required - replay_returned)}"
     )
     assert len(commits) == 2, (
         f"expected 2 commit_prepared_block sites in chain_state (block apply, "

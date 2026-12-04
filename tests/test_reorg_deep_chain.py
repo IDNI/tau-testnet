@@ -24,7 +24,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
@@ -35,6 +35,7 @@ import db
 import chain_state
 import tau_manager
 import tau_authority
+import tau_staging
 from chain_state import GENESIS_BALANCE
 from block import Block, compute_tx_hash
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_payload, signed_block
@@ -205,8 +206,13 @@ class TestDeepReorg(DeepChainTestCase):
         self.assertEqual(self.head(), branch[-1].block_hash)
         # One replay, from genesis, along the whole winning chain.
         expected_path = [b.block_hash for b in main[:fork_at] + branch]
-        self.assertEqual(spy.call_args_list,
-                         [call(0, path_hashes=expected_path, publish=False)])
+        self.assertEqual(len(spy.call_args_list), 1)
+        args, kwargs = spy.call_args_list[0]
+        self.assertEqual((args, kwargs["path_hashes"], kwargs["publish"]),
+                         ((0,), expected_path, False))
+        # No authority: no replay owner, only a staged store.
+        self.assertIsNone(kwargs["owner"])
+        self.assertIsInstance(kwargs["staged"], tau_staging.StagedStore)
         self.assertEqual(chain_state.get_balance(ADDR2), 0)
         self.assertEqual(chain_state.get_balance(ADDR3), 7)
         # The losing branch's transaction goes back to the mempool.
@@ -421,7 +427,7 @@ class TestExtensionFastPathUnderAuthority(DeepChainTestCase):
         super().setUp()
         self.main = self.extend(self.genesis_hash, 0, 20)
         self.adopt(self.main)
-        owner = type("Owner", (), {"enabled": True})()
+        owner = type("Owner", (), {"enabled": True, "for_replay": lambda self, store: None})()
         self.owner_patch = self.enterContext(
             patch.object(tau_authority, "owner", return_value=owner))
         self.extension = self.enterContext(

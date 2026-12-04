@@ -185,6 +185,31 @@ class AuthoritativeTauOwner:
                 except Exception:
                     pass
 
+    def for_replay(self, store):
+        """A new owner on the same program that commits only to `store`."""
+        return AuthoritativeTauOwner(program_baseline=self._baseline, store=store)
+
+    def adopt(self, replay) -> None:
+        """Serve the evaluator of a replay owner whose state is now committed."""
+        with replay._lock:
+            session, replay._session = replay._session, None
+            descriptor = replay.descriptor
+            replay.state = UNINITIALIZED
+        with self._lock:
+            self.enabled = True
+            if session is None:
+                self.mark_unavailable("the replay left no serving evaluator")
+                return
+            old, self._session = self._session, None
+            self._serve(session, descriptor=descriptor)
+            self.generation += 1
+            if old is not None:
+                try:
+                    old.dispose()
+                except Exception:
+                    logger.warning("could not dispose the superseded evaluator",
+                                   exc_info=True)
+
     # --- promotion ------------------------------------------------------------
 
     def promote(self, proposal, prepared) -> None:
@@ -597,28 +622,23 @@ class AuthoritativeTauOwner:
         anchors are verified like any other start.
         """
         import chain_state
-        import db as _db
 
         logger.warning("rebuilding the committed journal from the stored blocks")
-        result = chain_state.rebuild_state_from_blockchain(start_block=0)
+        result = chain_state.rebuild_state_from_blockchain(start_block=0, owner=self)
         if not result.ok:
             self.mark_unavailable(
                 f"journal rebuild stopped at block {result.stopped_at_block}: "
                 f"{result.reason}"
             )
             raise AuthorityMismatch(self.reason)
-        latest = _db.get_canonical_head_block()
-        if latest:
-            chain_state.commit_state_to_db(
-                latest["block_hash"], int(latest["header"]["block_number"]))
         self.verify_committed_anchors()
         return self._session
 
     def rebuild_genesis(self, genesis_hash, *, cwd=None, env=None):
         """Re-commit genesis at the start of a full rebuild.
 
-        The caller has already reset the committed journal and the genesis
-        globals. Canonical state is NOT written here: a rebuild commits it once,
+        This owner is a replay owner over an empty staged journal, and the caller
+        has reset the genesis globals. Canonical state is NOT written here: a rebuild commits it once,
         at the end, for the head it actually replayed -- writing it now would put
         the canonical head back at genesis in the middle of the rebuild.
         """
@@ -834,3 +854,17 @@ def reset(new=None) -> None:
     if _owner is not None and new is not _owner:
         _owner.dispose()
     _owner = new
+
+
+def switch_to(new) -> None:
+    """Serve a replay owner whose state is now the committed state."""
+    ready = owner()._ready
+    with new._lock:
+        new._store = None
+        new._ready = ready
+    reset(new)
+    if new.active:
+        if ready is not None:
+            ready.set()
+    else:
+        new.mark_unavailable("the replay left no serving evaluator")
