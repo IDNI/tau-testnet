@@ -23,7 +23,11 @@ from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError
 from block import Block, compute_tx_hash
 import hashlib
-from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
+from consensus.state import (
+    GENESIS_CONSENSUS_ID,
+    compute_state_hash as compute_rules_hash,
+    compute_consensus_state_hash,
+)
 
 def compute_accounts_hash(balances: Dict[str, int], sequences: Dict[str, int]) -> bytes:
     """
@@ -180,7 +184,7 @@ _rules_lock = threading.Lock()
 # In-memory rules state storage
 _application_rules_state = ""
 _consensus_rules_state = ""
-_active_consensus_id = "tau_poa_v1"
+_active_consensus_id = GENESIS_CONSENSUS_ID
 from consensus.governance import (
     ConsensusLifecycleManager,
     ConsensusRuleUpdate,
@@ -1333,7 +1337,7 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
         # and the replayed state hash would diverge from the mined chain).
         state.application_rules = _genesis_application_rules
         state.consensus_rules = _genesis_consensus_rules
-        state.active_consensus_id = "tau_poa_v1"
+        state.active_consensus_id = GENESIS_CONSENSUS_ID
         # Re-seed the genesis validator set + quorum policy so a rebuilt
         # node verifies blocks against the correct PoA set (governance
         # updates in replayed blocks mutate from this baseline).
@@ -1618,6 +1622,8 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
             state.lifecycle_manager = next_snapshot.metadata["lifecycle_manager"]
             state.application_rules = next_snapshot.tau_bytes.decode('utf-8', errors='ignore')
             state.consensus_rules = next_snapshot.metadata["consensus_rules_state"]
+            state.active_consensus_id = next_snapshot.metadata.get(
+                "active_consensus_id", state.active_consensus_id)
             state.tau_engine_state_hash = next_snapshot.state_hash
 
             if _enabled:
@@ -1785,7 +1791,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
             global _application_rules_state, _consensus_rules_state, _active_consensus_id, _tau_engine_state_hash, _canonical_head_hash
             _application_rules_state = genesis_data["application_rules"]
             _consensus_rules_state = genesis_data["consensus_rules"]
-            _active_consensus_id = ""
+            _active_consensus_id = GENESIS_CONSENSUS_ID
             _canonical_head_hash = genesis_block.block_hash
             _tau_engine_state_hash = genesis_block.header.state_hash
             

@@ -6,6 +6,9 @@ from typing import Any, Dict, Optional
 
 from blake3 import blake3
 
+# The active consensus id before any activation. No state hash uses it.
+GENESIS_CONSENSUS_ID = ""
+
 
 def compute_state_hash(payload: bytes) -> str:
     """Return the canonical BLAKE3 hex digest for a Tau state payload."""
