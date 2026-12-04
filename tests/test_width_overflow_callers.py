@@ -63,17 +63,34 @@ def test_createblock_does_not_fall_back_in_process(temp_database, overflow, monk
     _assert_reexec(overflow, lambda: createblock._speculative_proposal([RULE]))
 
 
-def test_admission_conflict_check(temp_database, overflow):
+def _assert_answer_then_reexec(seen, call, monkeypatch):
+    import tau_admission
+
+    monkeypatch.setattr(tau_manager, "tau_test_mode", False)
+    monkeypatch.delenv("TAU_NO_WIDTH_REEXEC", raising=False)
+    monkeypatch.setattr(tau_manager, "WIDTH_REEXEC_GRACE", 3600.0, raising=False)
+    try:
+        with pytest.raises(tau_admission.WidthStep):
+            call()
+        assert seen == []
+        _assert_reexec(seen, tau_manager.run_deferred_width_reexec)
+    finally:
+        tau_manager.reset_deferred_width_reexec()
+
+
+def test_admission_conflict_check(temp_database, overflow, monkeypatch):
     import tau_admission
 
     plan = SimpleNamespace(interned=frozenset({4}))
-    _assert_reexec(overflow, lambda: tau_admission._conflicts(plan, [RULE]))
+    _assert_answer_then_reexec(
+        overflow, lambda: tau_admission._conflicts(plan, [RULE]), monkeypatch)
 
 
-def test_admission_plan(temp_database, overflow):
+def test_admission_plan(temp_database, overflow, monkeypatch):
     import tau_admission
 
-    _assert_reexec(overflow, lambda: tau_admission._plan_for({}, [], [RULE]))
+    _assert_answer_then_reexec(
+        overflow, lambda: tau_admission._plan_for({}, [], [RULE]), monkeypatch)
 
 
 def _owner(store=None, baseline="always ( o0[t] = 0 )."):

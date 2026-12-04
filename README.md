@@ -711,6 +711,9 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
   and a retry is reasonable.
+- When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
+  Then the node restarts its process to grow the width, and is away for one boot.
+  Send the transaction again after the node is back.
 - The `hello version=N` handshake stays plain text (versions 1 and 2).
 
 **`createblock`** takes one optional argument: `createblock allow-empty`. Block production is
