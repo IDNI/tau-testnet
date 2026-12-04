@@ -205,7 +205,8 @@ class TestDeepReorg(DeepChainTestCase):
         self.assertEqual(self.head(), branch[-1].block_hash)
         # One replay, from genesis, along the whole winning chain.
         expected_path = [b.block_hash for b in main[:fork_at] + branch]
-        self.assertEqual(spy.call_args_list, [call(0, path_hashes=expected_path)])
+        self.assertEqual(spy.call_args_list,
+                         [call(0, path_hashes=expected_path, publish=False)])
         self.assertEqual(chain_state.get_balance(ADDR2), 0)
         self.assertEqual(chain_state.get_balance(ADDR3), 7)
         # The losing branch's transaction goes back to the mempool.

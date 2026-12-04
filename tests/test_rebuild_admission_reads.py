@@ -6,6 +6,7 @@ here must give the state of the last committed head, not the partial replay.
 import json
 import os
 import sys
+import threading
 from unittest.mock import patch
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -65,13 +66,18 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
             calls.append(1)
             if fail_first_replay and len(calls) == 1:
                 raise RuntimeError("forced replay failure")
-            if not results and not errors and chain_state._rebuild_depth \
-                    and ALICE not in chain_state._balances:
-                # The replay turns an exception into an abort.
-                try:
-                    results.append(probe())
-                except Exception as exc:
-                    errors.append(exc)
+            replay = chain_state._replay_state.get()
+            if not results and not errors and replay is not None \
+                    and ALICE not in replay.balances:
+                # Another thread reads, as an admission request does.
+                def read():
+                    try:
+                        results.append(probe())
+                    except Exception as exc:
+                        errors.append(exc)
+                reader = threading.Thread(target=read)
+                reader.start()
+                reader.join(timeout=60)
             return real_engine(*args, **kwargs)
 
         b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)

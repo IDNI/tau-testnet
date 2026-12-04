@@ -106,6 +106,15 @@ tau_ready = threading.Event()
 tau_process_ready = threading.Event()
 restart_in_progress = threading.Event()
 server_should_stop = threading.Event()
+# Set when the in-process interpreter holds rules that memory does not describe.
+# Only a restart of the node clears it.
+inprocess_out_of_service = threading.Event()
+_OUT_OF_SERVICE = "the in-process interpreter is out of service; restart the node"
+
+
+def inprocess_ready() -> bool:
+    """True when the in-process interpreter may answer."""
+    return tau_ready.is_set() and not inprocess_out_of_service.is_set()
 
 tau_test_mode = False
 _rules_handler = None
@@ -581,6 +590,8 @@ def communicate_with_tau(
 ):
     global tau_ready, tau_comm_lock, last_known_tau_spec, tau_direct_interface
 
+    if inprocess_out_of_service.is_set():
+        raise TauEngineCrash(_OUT_OF_SERVICE)
     total_wait_time = 0.0
     while wait_for_ready:
         wait_step = config.CLIENT_WAIT_TIMEOUT * 2
@@ -785,6 +796,8 @@ def communicate_with_tau_multi(
 ) -> dict[int, str]:
     global tau_direct_interface, tau_test_mode
 
+    if inprocess_out_of_service.is_set():
+        raise TauEngineCrash(_OUT_OF_SERVICE)
     if tau_test_mode:
         result = {}
         if input_stream_values:
@@ -969,6 +982,8 @@ def restore_full_tau_spec(spec_text: str, *, runtime_shrunk_streams: "frozenset 
 
 def get_tau_process_status():
     global tau_ready, tau_direct_interface
+    if inprocess_out_of_service.is_set():
+        return "Running, Out of Service (restart the node)"
     if tau_direct_interface:
         if tau_ready.is_set():
             return "Running and Ready"
