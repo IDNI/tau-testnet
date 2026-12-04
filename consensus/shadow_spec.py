@@ -182,6 +182,10 @@ class TauInterfaceShadowDriver:
         )
 
 
+class ShadowDivergence(RuntimeError):
+    """A replayed journal entry did not reproduce its recorded outcome."""
+
+
 class ShadowSpec:
     """An isolated spec replay plus the snapshots it produces.
 
@@ -203,8 +207,9 @@ class ShadowSpec:
       later ones and end on the wrong spec.
     """
 
-    def __init__(self, driver):
+    def __init__(self, driver, driver_factory=None):
         self._driver = driver
+        self._driver_factory = driver_factory
         self._fed_units: List[str] = []
         self._fed_set = set()
         self._revision: Optional[int] = driver.spec_revision()
@@ -281,9 +286,25 @@ class ShadowSpec:
 
     # -- feeding ------------------------------------------------------------
 
-    def _feed_one(self, unit: str) -> None:
-        """Feed one unit and record its step (the ledger's diff input)."""
+    def _feed_one(self, unit: str, expected_outcome=None) -> None:
+        """Feed one unit and record its step (the ledger's diff input).
+
+        Fail closed: a journal revision was accepted when the chain
+        committed it, so a replay receipt that is not accepted -- or
+        whose outcome differs from the journal's recorded outcome --
+        withholds the snapshot instead of serving a divergent text.
+        """
         receipt = self._driver.feed(unit)
+        if receipt is not None:
+            if receipt.get("accepted") is False:
+                raise ShadowDivergence(
+                    f"shadow replay refused a committed revision: {receipt.get('outcome')}"
+                )
+            outcome = receipt.get("outcome")
+            if expected_outcome and outcome and outcome != expected_outcome:
+                raise ShadowDivergence(
+                    f"shadow replay outcome {outcome} != journal outcome {expected_outcome}"
+                )
         self._fed_units.append(unit)
         self._fed_set.add(unit)
         revision = None
@@ -301,12 +322,67 @@ class ShadowSpec:
             "revision_after": self._revision,
         })
 
+    def reset(
+        self,
+        units: Iterable,
+        *,
+        height: int,
+        block_hash: str,
+    ) -> Optional[Dict]:
+        """Re-initialize the shadow at a journal RESET (governance activation).
+
+        Main collapses the evaluator to the program baseline plus the
+        stored units (each exact text once, first-sent order). The
+        shadow must do the same in a fresh driver: replaying the
+        pre-reset revisions would keep a resent unit's later position
+        and diverge (A,B,A must become A,B after the reset). Persist
+        units are the application units and become ledger steps;
+        non-persist units are consensus units fed for evaluator
+        parity but not attributed to a submitter.
+        """
+        if self._driver_factory is None:
+            raise ShadowDivergence("shadow reset needs a fresh driver factory")
+        self._driver = self._driver_factory()
+        self._fed_units = []
+        self._fed_set = set()
+        self._revision = self._driver.spec_revision()
+        self._text = self._driver.current_spec() or ""
+        self._last_steps = []
+        fed = 0
+        for raw in units or []:
+            if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+                unit, persist = str(raw[0] or "").strip(), bool(raw[1])
+            elif isinstance(raw, dict):
+                unit = str(raw.get("text") or "").strip()
+                persist = bool(raw.get("persist"))
+            else:
+                unit, persist = str(raw or "").strip(), True
+            if not unit:
+                continue
+            before_steps = len(self._last_steps)
+            self._feed_one(unit)
+            if not persist and len(self._last_steps) > before_steps:
+                self._last_steps.pop()
+            fed += 1
+        if not fed:
+            return None
+        self._text = self._driver.current_spec() or ""
+        return {
+            "height": int(height),
+            "block_hash": block_hash,
+            "shadow_revision": self._revision,
+            "normalized_text": self._text,
+            "sha256": sha256_text(self._text),
+            "reset": True,
+        }
+
     def advance_journal(
         self,
         units: Iterable[str],
         *,
         height: int,
         block_hash: str,
+        expected_outcomes: Optional[Iterable] = None,
     ) -> Optional[Dict]:
         """Feed one block's journal rule revisions, in journal order.
 
@@ -320,11 +396,12 @@ class ShadowSpec:
         """
         self._last_steps = []
         fed = 0
-        for raw in units or []:
+        expected = list(expected_outcomes or [])
+        for index, raw in enumerate(units or []):
             unit = (raw or "").strip()
             if not unit:
                 continue
-            self._feed_one(unit)
+            self._feed_one(unit, expected[index] if index < len(expected) else None)
             fed += 1
         if not fed:
             return None
