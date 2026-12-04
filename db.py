@@ -2023,6 +2023,9 @@ def get_survival_ledger(height: Optional[int] = None,
             displacer_height = entry["displacer_block_height"]
         entries.append({
             "unit": unit_text,
+            "effect": status,
+            "holds": status != "displaced",
+            "replaced_by": ({"tx_hash": displacer_tx, "block_height": displacer_height} if displacer_tx is not None else None),
             "tx_hash": entry["tx_hash"],
             "account": entry["account"],
             "block_height": entry["block_height"],
