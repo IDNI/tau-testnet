@@ -16,11 +16,12 @@ from .host import HostManager, NetworkListenError
 from .dht_manager import DHTManager
 from .discovery import DiscoveryManager
 from .gossip import GossipManager
-from .gossip_payloads import block_announce, decode_tx_gossip, decode_tx_payload, peer_advert, tx_type_of
+from .gossip_payloads import block_announce, decode_tx_gossip, decode_tx_payload, peer_advert
 from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 from .tasks import run_contained
 from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_TX_BYTES_BY_TYPE
 from commands import sendtx
+from consensus.tx_form import known_tx_type, tx_field
 
 logger = logging.getLogger(__name__)
 
@@ -619,7 +620,7 @@ class NetworkService:
                 tx, _, tx_type = decoded
 
                 # Legacy / Invalid drops
-                if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
+                if tx_type not in _SNAPSHOT_TX_TYPES:
                     continue
 
                 # 3. Typified restrictions
@@ -911,9 +912,9 @@ class NetworkService:
         payload_str, p_dict, tx_type = decoded
         payload_bytes = payload_str.encode("utf-8")
 
-        # Network Edge: explicit drop of legacy/unknown objects globally 
-        if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
-            logger.debug("Gossip payload rejected: legacy or unknown tx_type '%s'", tx_type)
+        # Network Edge: explicit drop of legacy/unknown objects globally
+        if tx_type not in _SNAPSHOT_TX_TYPES:
+            logger.debug("Gossip payload rejected: legacy or unknown tx_type %r", tx_type)
             return
             
         # Topic Mismatch Isolation
@@ -933,10 +934,10 @@ class NetworkService:
                 logger.debug("Gossip rejected: consensus_rule_update missing required structural fields")
                 return
         elif tx_type == "consensus_rule_vote":
-            if "update_id" not in p_dict or "approve" not in p_dict:
+            if "update_id" not in p_dict:
                 logger.debug("Gossip rejected: consensus_rule_vote missing required structural fields")
                 return
-            if p_dict.get("approve") is False:
+            if tx_field(p_dict, "approve") is False:
                 logger.debug("Gossip rejected: consensus_rule_vote approve attribute must be true")
                 return
         elif tx_type == "rule_offer":
@@ -1632,7 +1633,8 @@ class NetworkService:
 
         topic = TAU_GOSSIP_TOPIC_TRANSACTIONS
         try:
-            topic = self.topic_for_tx_type(tx_type_of(json.loads(payload)))
+            p_dict = json.loads(payload)
+            topic = self.topic_for_tx_type(known_tx_type(p_dict))
         except Exception:
             pass
 

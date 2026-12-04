@@ -77,10 +77,10 @@ FEE_BEARING_TX_TYPES = frozenset(
 )
 
 
-def tx_receipt_key(tx: Dict[str, Any], index: int) -> str:
-    """The key of a transaction in its receipt, the ApplyBlockResult id lists
+def _tx_keys(transactions) -> List[str]:
+    """The key of each transaction in its receipt, the ApplyBlockResult id lists
     and the owner of a local error."""
-    return tx.get("tx_id") or str(index)
+    return tx_keys(list(transactions or []))
 
 # Branches that mutate the lifecycle manager in place. They write only to the
 # fork of the tx, which both apply paths drop on a rejection. A tx that is
@@ -91,7 +91,9 @@ _LIFECYCLE_TX_TYPES = frozenset(
     | set(APPROVAL_TX_TYPES)
     | set(RULE_CHANGE_TX_TYPES)
 )
+from block import tx_keys
 from consensus.tx_checks import apply_tx_error
+from consensus.tx_form import known_tx_type, tx_field
 from consensus import bls
 from consensus.clause_registry import clause_corpus_label
 from consensus.tx_signing import verify_tx_signature
@@ -611,7 +613,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         Rule-sharing types and every user_tx with an op-0 rule do: an o5 rule
         registers a clause, any other rule rebuilds the shared spec.
         """
-        tx_type = tx.get("tx_type", "user_tx")
+        tx_type = known_tx_type(tx)
         if tx_type in RULE_OFFER_TX_TYPES or tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
             return True
         return user_tx_carries_rule(tx)
@@ -952,8 +954,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
         # Receipt keys match apply(); id() membership keeps a content-equal
         # rejected duplicate distinct from the accepted object.
+        block_tx_keys = _tx_keys(block.transactions)
         for i, tx in enumerate(block.transactions):
-            tx_id = tx_receipt_key(tx, i)
+            tx_id = block_tx_keys[i]
             if id(tx) in accepted_obj:
                 # We consider all accepted ones as "applied" or "skipped/no-op"
                 # Internal execution logs tell us if it was essentially a no-op 
@@ -975,7 +978,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
         retractable_events = []
         for i, tx in enumerate(block.transactions):
-            event = (exec_result.receipts.get(tx_receipt_key(tx, i)) or {}).get(
+            event = (exec_result.receipts.get(block_tx_keys[i]) or {}).get(
                 "retractable_event"
             )
             if event and id(tx) in accepted_obj:
@@ -1562,22 +1565,21 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
             return lifecycle_mgr
 
+        apply_tx_keys = _tx_keys(transactions)
         for i, tx in enumerate(transactions):
             # One branch per transaction. Its journal child, allocator child and
             # state delta resolve together; a rejection that already stepped the
             # evaluator rebuilds the proposal worker from the accepted prefix.
             _OPEN_TX.set(None)  # No transaction owns an error of that rebuild.
+            tx_id = apply_tx_keys[i]
             _branch = None
             lifecycle_mgr = _block_lifecycle
             if proposal is not None:
-                _branch = proposal.transaction(
-                    str(tx.get("tx_id") or tx.get("tx_hash") or f"tx{i}")
-                )
+                _branch = proposal.transaction(tx_id)
                 _session = proposal.session
-            tx_id = tx_receipt_key(tx, i)
             _OPEN_TX.set(tx_id)
             # operations is signed only for user_tx.
-            operations = tx.get('operations', {}) if tx.get('tx_type', 'user_tx') == 'user_tx' else {}
+            operations = tx_field(tx, "operations") if known_tx_type(tx) == "user_tx" else {}
             sender = tx.get('sender_pubkey')
             
             accepted_in_block = True
@@ -1675,7 +1677,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # 2. Custom inputs (keys >= 5)
             # 3. Transfers (key "1") - applied last to state, though input validation happened upstream
 
-            tx_type = tx.get('tx_type', 'user_tx')
+            tx_type = known_tx_type(tx)
 
             # --- Fee preamble ---
             # Governance txs are exempt by design so validators never need

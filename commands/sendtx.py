@@ -25,26 +25,15 @@ from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER_REJECT,
     RULE_OFFER_TX_TYPES,
 )
-from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER, RETRACTABLE_TX_TYPES
+from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER
+from consensus.tx_form import KNOWN_TX_TYPES, known_tx_type, tx_field, tx_type_of  # noqa: F401
 from consensus.approvals import (
-    APPROVAL_TX_TYPES,
     approval_slots_active,
-    RULE_CHANGE_TX_TYPES,
     TX_TYPE_APPROVAL_REQUEST,
     TX_TYPE_RULE_CHANGE_REQUEST,
     TX_TYPE_TRANSFER_VOTE,
 )
 
-# Every transaction type the node will admit. Governance types are fee-exempt
-# so validators never need funds to govern; the rule-sharing types are
-# user-initiated and expensive, so they pay like a user_tx does.
-KNOWN_TX_TYPES = frozenset(
-    {"user_tx", "consensus_rule_update", "consensus_rule_vote"}
-    | set(RULE_OFFER_TX_TYPES)
-    | set(APPROVAL_TX_TYPES)
-    | set(RULE_CHANGE_TX_TYPES)
-    | set(RETRACTABLE_TX_TYPES)
-)
 # `approval_request` pays: it parks a transfer and is the ONLY charge for it, so
 # execution later is free and there is no second fee to drift. `transfer_vote` is
 # exempt like a governance vote -- approver bots would otherwise all need funding
@@ -644,12 +633,13 @@ def _check_tx_envelope(payload: dict) -> dict | None:
             fee_limit=str(payload.get('fee_limit'))[:64],
         )
 
-    tx_type = payload.get("tx_type", "user_tx")
-    if tx_type not in KNOWN_TX_TYPES:
+    tx_type = known_tx_type(payload)
+    if tx_type is None:
+        raw_tx_type = tx_type_of(payload)
         return _qt_err(
             "TX_REJECTED",
-            f"Unknown or legacy tx_type explicitly rejected natively: {tx_type}",
-            tx_type=tx_type,
+            f"Unknown or legacy tx_type explicitly rejected natively: {raw_tx_type}",
+            tx_type=raw_tx_type,
         )
 
     if tx_type != "user_tx":
@@ -841,7 +831,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     sender_pubkey = payload['sender_pubkey']
     sequence_number = payload['sequence_number']
     fee_limit_int = fees.parse_fee_limit(payload['fee_limit'])
-    tx_type = payload.get("tx_type", "user_tx")
+    tx_type = known_tx_type(payload)
 
     expected_seq = chain_state.get_committed_sequence_number(sender_pubkey)
 
@@ -907,7 +897,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             )
 
     if tx_type == "user_tx":
-        operations = payload.get("operations", {})
+        operations = tx_field(payload, "operations")
         has_transfers = "1" in operations
         has_rules = "0" in operations
     elif tx_type == TX_TYPE_RETRACTABLE_TRANSFER:

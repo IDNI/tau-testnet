@@ -11,12 +11,14 @@ from consensus.approvals import TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RULE_CHANGE_RE
 from consensus.retractable import TX_TYPE_RETRACTABLE_TRANSFER
 from consensus.rule_offers import TX_TYPE_RULE_OFFER
 from consensus import bls
+from consensus.tx_form import known_tx_type, tx_field, tx_type_of
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _AMOUNT_LIMIT = 1 << 256
 
 APPLY_REASON_TRANSFER = "invalid_transfer"
 APPLY_REASON_RECIPIENT_KEY = "invalid_recipient_key"
+APPLY_REASON_TX_TYPE = "unknown_tx_type"
 
 
 def validate_bls_pubkey(key_hex: Any, key_name: str) -> Optional[str]:
@@ -53,7 +55,7 @@ def check_transfer(transfer: Any, sender_pubkey: Any) -> Optional[str]:
 
 
 def _recipient_keys(tx: dict) -> list:
-    tx_type = tx.get("tx_type", "user_tx")
+    tx_type = known_tx_type(tx)
     if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RETRACTABLE_TRANSFER):
         return [("recipient_pubkey", tx.get("recipient_pubkey"))]
     if tx_type in (TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RULE_CHANGE_REQUEST):
@@ -71,11 +73,14 @@ def _recipient_keys(tx: dict) -> list:
 def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
     """(receipt reason, detail) when block apply must refuse `tx`, else None.
 
-    Checks each transfer of a user_tx and the recipient keys of the other types.
-    The signature check runs before this one, in the apply loop.
+    Checks the type, each transfer of a user_tx and the recipient keys of the
+    other types. The signature check runs before this one, in the apply loop.
     """
-    if tx.get("tx_type", "user_tx") == "user_tx":
-        operations = tx.get("operations")
+    tx_type = known_tx_type(tx)
+    if tx_type is None:
+        return APPLY_REASON_TX_TYPE, f"unknown tx_type: {tx_type_of(tx)!r}"
+    if tx_type == "user_tx":
+        operations = tx_field(tx, "operations")
         transfers = operations.get("1") if isinstance(operations, dict) else None
         if transfers is not None:
             if not isinstance(transfers, list):

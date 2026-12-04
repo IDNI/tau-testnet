@@ -6,6 +6,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 from block import Block
+from tx_labels import by_label
 from consensus.admission import (
     TEMPORAL_REFERENCE_CODE,
     TipAdmissionView,
@@ -225,8 +226,8 @@ def _apply(tx, lm, *, replay_mode=False):
                side_effect=lambda: "\n".join(persisted)), \
          patch("tau_manager.tau_ready") as ready:
         ready.is_set.return_value = True
-        result = TauConsensusEngine().apply_block(
-            view, block, parent, replay_mode=replay_mode)
+        result = by_label(TauConsensusEngine().apply_block(
+            view, block, parent, replay_mode=replay_mode), block.transactions)
     return result, result.next_snapshot.metadata["lifecycle_manager"], fed
 
 

@@ -4,6 +4,7 @@ import json
 from typing import Any, Optional
 
 from commands import sendtx
+from consensus.tx_form import tx_type_of
 
 from .protocols import TAU_GOSSIP_MAX_RAW_TX_BYTES
 
@@ -84,17 +85,12 @@ def decode_tx_payload(payload: Any) -> Optional[tuple[str, dict]]:
     return (text, obj) if isinstance(obj, dict) else None
 
 
-def tx_type_of(obj: dict) -> Optional[str]:
-    # Only the top-level key counts.
-    # A user_tx operation can also have a "tx_type" key.
-    tx_type = obj.get("tx_type", "user_tx")
-    return tx_type if isinstance(tx_type, str) else None
-
-
 def decode_tx_gossip(payload: Any) -> Optional[tuple[str, dict, str]]:
     decoded = decode_tx_payload(payload)
     if decoded is None:
         return None
     text, obj = decoded
+    # Only the top-level key counts.
+    # A user_tx operation can also have a "tx_type" key.
     tx_type = tx_type_of(obj)
-    return None if tx_type is None else (text, obj, tx_type)
+    return (text, obj, tx_type) if isinstance(tx_type, str) else None

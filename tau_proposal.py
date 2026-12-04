@@ -34,10 +34,10 @@ logger = logging.getLogger(__name__)
 MAX_REPRESENTATION_RETRIES = 3
 
 
-def branch_id(tx, index: int) -> str:
-    """The id a transaction's branch is opened under. consensus/engine.py spells
-    the same expression; the tests pin the two together."""
-    return str(tx.get("tx_id") or tx.get("tx_hash") or f"tx{index}")
+def branch_ids(transactions) -> list:
+    """The id each transaction's branch is opened under, as consensus/engine.py opens it."""
+    import block
+    return block.tx_keys(list(transactions or []))
 
 
 @contextlib.contextmanager
