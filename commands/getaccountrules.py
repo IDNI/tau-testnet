@@ -257,6 +257,9 @@ def execute(raw_command: str, container):
             "tx_hash": entry["tx_hash"],
             "block_height": entry["block_height"],
             "status": entry["status"],
+            "effect": entry.get("effect", entry["status"]),
+            "holds": bool(entry.get("holds", entry["status"] != "displaced")),
+            "replaced_by": entry.get("replaced_by"),
         }
         if entry["surviving_fragment"] is not None:
             item["surviving_fragment"] = entry["surviving_fragment"]
