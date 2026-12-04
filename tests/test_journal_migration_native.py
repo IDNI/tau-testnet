@@ -154,6 +154,13 @@ def _start(mode, **patches):
     return owner, owner.initialize(cwd=REPO, env=_env(), rebuild=mode)
 
 
+def _forget_journal():
+    """The state of a chain from before the journal: blocks, no journal, no records."""
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("DELETE FROM tau_journal_v1")
+        db._db_conn.execute("DELETE FROM block_commits_v1")
+
+
 def _refuses(mode, *, match):
     before = _metadata()
     owner = _owner()
@@ -180,7 +187,7 @@ def _consistent(chain, owner):
 # --- state 1: a chain from before the journal ----------------------------------
 
 def test_a_chain_without_a_journal_is_rebuilt_only_when_asked(chain):
-    db.reset_committed_journal()
+    _forget_journal()
     _refuses(None, match="TAU_REBUILD_JOURNAL=1")
     owner, _ = _start(auth.REBUILD_MISSING)
     try:
@@ -334,7 +341,7 @@ def interpreter_down():
 def _migrate_verifying(capsys):
     """Migrate with the real verifier; returns (height, verdict) per verified
     block, the advisory answers, and the number of 'skipping' warnings."""
-    db.reset_committed_journal()
+    _forget_journal()
     verified, answers = [], []
 
     def spy(self, active_view, block, *a, **k):
@@ -371,7 +378,7 @@ def test_migration_refuses_a_block_the_consensus_rules_reject(
     """Block 1 was mined by a proposer the genesis validator set does not name:
     hash-consistent, so only header verification can refuse it."""
     monkeypatch.setattr(chain_state, "_genesis_active_validators", ["cd" * 48])
-    db.reset_committed_journal()
+    _forget_journal()
     owner = _owner()
     auth.reset(owner)
     with patch.object(TauConsensusEngine, "verify_block_header", REAL_VERIFY):
@@ -381,7 +388,7 @@ def test_migration_refuses_a_block_the_consensus_rules_reject(
 
 
 def test_migration_refuses_at_once_when_nothing_can_verify(chain, interpreter_down):
-    db.reset_committed_journal()
+    _forget_journal()
     owner = _owner()
     auth.reset(owner)
     started = time.monotonic()
@@ -396,7 +403,7 @@ def test_migration_refuses_at_once_when_nothing_can_verify(chain, interpreter_do
 
 
 def test_migration_refuses_a_block_zero_that_is_not_the_genesis(chain):
-    db.reset_committed_journal()
+    _forget_journal()
     owner = _owner()
     auth.reset(owner)
     real_from_dict = chain_state.Block.from_dict

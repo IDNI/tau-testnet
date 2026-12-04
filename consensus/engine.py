@@ -690,7 +690,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     )
                     return False
 
-        if not _advisory_is_available() and not tau_manager.tau_ready.is_set():
+        if not _advisory_is_available() and not tau_manager.inprocess_ready():
             raise TauUnavailable("Tau not ready for block verification")
             
         try:
@@ -740,7 +740,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         _consensus_rules_for(active_view), tau_inputs, (6, 7)
                     )
                 if outputs is None:
-                    if not tau_manager.tau_ready.is_set():
+                    if not tau_manager.inprocess_ready():
                         raise TauUnavailable(_NO_HEADER_EVALUATOR)
                     with tau_manager.tau_comm_lock:
                         outputs = tau_manager.communicate_with_tau_multi(
@@ -766,7 +766,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     )
                     output = None if answered is None else answered.get(6)
                 if output is None:
-                    if not tau_manager.tau_ready.is_set():
+                    if not tau_manager.inprocess_ready():
                         raise TauUnavailable(_NO_HEADER_EVALUATOR)
                     output = tau_manager.communicate_with_tau(
                         target_output_stream_index=6,
@@ -1214,6 +1214,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
                 output = None if answered is None else answered.get(7)
             if output is None:
+                if not tau_manager.inprocess_ready():
+                    return False
                 output = tau_manager.communicate_with_tau(
                     target_output_stream_index=7,
                     input_stream_values=tau_inputs,

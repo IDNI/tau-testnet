@@ -491,7 +491,9 @@ def test_a_lost_journal_is_rebuilt_from_the_stored_blocks(authority, monkeypatch
     head_before = db.get_canonical_head()["block_hash"]
     continuation_before = _continue(authority.current())
 
-    db.reset_committed_journal()
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute("DELETE FROM tau_journal_v1")
+        db._db_conn.execute("DELETE FROM block_commits_v1")
 
     fresh, _ = _fresh_owner()
     with pytest.raises(auth.AuthorityMismatch, match="TAU_REBUILD_JOURNAL"):

@@ -6,6 +6,7 @@ here must give the state of the last committed head, not the partial replay.
 import json
 import os
 import sys
+import threading
 from unittest.mock import patch
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -54,24 +55,28 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
             self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertEqual(self.head(), blk.block_hash)
 
-    def reorg_with_probe(self, probe, *, fail_first_replay=False):
+    def reorg_with_probe(self, probe, *, fail_after_probe=False):
         """(reorg result, new tip, probe result). `probe` runs once in a replay, before
-        the replay records ALICE. With `fail_first_replay`, the new branch fails at its
-        first block, so the probe runs while `reorg_to` restores the prior head."""
-        results, errors, calls = [], [], []
+        the replay records ALICE. With `fail_after_probe`, the replay fails at the
+        block after the probe."""
+        results, errors = [], []
         real_engine = chain_state.TauConsensusEngine
 
         def engine_after_probe(*args, **kwargs):
-            calls.append(1)
-            if fail_first_replay and len(calls) == 1:
+            if fail_after_probe and (results or errors):
                 raise RuntimeError("forced replay failure")
-            if not results and not errors and chain_state._rebuild_depth \
-                    and ALICE not in chain_state._balances:
-                # The replay turns an exception into an abort.
-                try:
-                    results.append(probe())
-                except Exception as exc:
-                    errors.append(exc)
+            replay = chain_state._replay_state.get()
+            if not results and not errors and replay is not None \
+                    and ALICE not in replay.balances:
+                # Another thread reads, as an admission request does.
+                def read():
+                    try:
+                        results.append(probe())
+                    except Exception as exc:
+                        errors.append(exc)
+                reader = threading.Thread(target=read)
+                reader.start()
+                reader.join(timeout=60)
             return real_engine(*args, **kwargs)
 
         b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)
@@ -203,12 +208,12 @@ class TestPreviewDuringRebuild(RebuildReadsTestCase):
 
 
 class TestAbortRestore(RebuildReadsTestCase):
-    def test_reads_keep_the_committed_copy_while_the_prior_head_is_restored(self):
+    def test_reads_keep_the_committed_copy_in_a_replay_that_aborts(self):
         old_head = self.head()
         moved, _, (balance, sequence) = self.reorg_with_probe(lambda: (
             self.rpc(getbalance, f"getbalance {ALICE}"),
             self.rpc(getsequence, f"getsequence {ALICE}"),
-        ), fail_first_replay=True)
+        ), fail_after_probe=True)
         self.assertFalse(moved)
         self.assertEqual(self.head(), old_head)
         self.assertEqual(balance["balance"], str(FUNDING))
