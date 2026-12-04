@@ -815,6 +815,8 @@ CI builds tau-lang and runs the consensus suite against the real engine ([.githu
 
 [Tau Testnet issues](https://github.com/IDNI/tau-testnet/issues).
 
+Do not report security vulnerabilities in a public issue. Report them privately as described in [SECURITY.md](SECURITY.md). There is no paid security bounty at this alpha stage.
+
 ## Production safety checklist
 
 `TAU_ENV=production` enforces exactly one thing in code: it **refuses to boot with `TAU_FORCE_TEST=1`** (no mock Tau in production). Every other safe default below is global, not production-gated, and several can be overridden by env vars with no guard — so verify them yourself before exposing a node:
