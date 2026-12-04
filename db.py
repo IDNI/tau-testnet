@@ -837,7 +837,7 @@ def committed_anchor(rows: bool = True) -> dict:
         row = cur.fetchone()
         high_water = int(row[0]) if row and row[0] is not None else 0
         cur.execute('SELECT plan_id, plan_json FROM block_commits_v1 '
-                    'ORDER BY committed_at DESC, rowid DESC LIMIT 1')
+                    'ORDER BY rowid DESC LIMIT 1')
         row = cur.fetchone()
         plan_id, plan_json = (row[0], row[1]) if row else (None, None)
     return {
@@ -878,6 +878,8 @@ def latest_block_commit():
 
     The durable statement of what the node last committed. Startup checks the
     journal, the allocator and the tip against it before publishing readiness.
+    The rowid gives the write order: `committed_at` is the wall clock and can
+    step back, and records are only appended or all deleted together.
     """
     global _db_conn
     if _db_conn is None:
@@ -887,7 +889,7 @@ def latest_block_commit():
         cur.execute(
             'SELECT execution_id, tip, parent, journal_head, allocator_digest, '
             'plan_id, plan_json, spec_revision, time_point, committed_at '
-            'FROM block_commits_v1 ORDER BY committed_at DESC, rowid DESC LIMIT 1'
+            'FROM block_commits_v1 ORDER BY rowid DESC LIMIT 1'
         )
         row = cur.fetchone()
     if row is None:
