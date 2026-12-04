@@ -2618,9 +2618,9 @@ def cmd_retractable_id(args: argparse.Namespace) -> int:
 
 # --- Payout rules -----------------------------------------------------------
 
-_KIND_PAYOUT_SET = 6
-_KIND_PAYOUT_REVOKE = 7
-_KIND_PAYOUT_UPDATE = 8
+_KIND_PAYOUT_SET = 12  # tau_defs.RULE_CHANGE_SET_PAYOUT
+_KIND_PAYOUT_REVOKE = 13  # tau_defs.RULE_CHANGE_REVOKE_PAYOUT
+_KIND_PAYOUT_UPDATE = 14  # tau_defs.RULE_CHANGE_UPDATE_PAYOUT
 
 
 def _payout_fields(args, tip: int, now: int) -> dict:

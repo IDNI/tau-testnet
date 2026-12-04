@@ -278,9 +278,13 @@ def test_no_authority_rules_executes_immediately():
 
 def test_kind_names_cover_every_kind():
     names = getapprovalrequests.KIND_NAMES
-    assert sorted(names) == list(range(1, tau_defs.RULE_CHANGE_KIND_MAX + 1))
+    # Kinds 1..14: the authority range ends at RULE_CHANGE_KIND_MAX (11);
+    # payout kinds 12/13/14 sit above it (tau_defs.RULE_CHANGE_KIND_*_PAYOUT).
+    assert sorted(names) == list(range(1, tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT + 1))
     assert names[4] == "set_guard" and names[5] == "revoke_guard"
     assert names[6] == "set_guard_r2" and names[11] == "revoke_guard_r4"
+    assert names[12] == "set_payout_rule" and names[13] == "revoke_payout_rule"
+    assert names[14] == "update_payout_rule"
     assert len(set(names.values())) == len(names)
 
 

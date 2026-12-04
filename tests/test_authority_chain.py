@@ -69,7 +69,12 @@ def test_kind_target_round_trip_and_bounds():
         assert tau_defs.kind_target(tau_defs.authority_kind("revoke", level)) == (level, "revoke")
     assert tau_defs.authority_kind("set", 1) == 4
     assert tau_defs.authority_kind("revoke", 4) == 11
-    for bad in (0, 12, -1, True, None):
+    # Payout kinds sit above the authority range and are judged by the
+    # account's R1 rule-change guard (target level 1), not the chain.
+    assert tau_defs.kind_target(tau_defs.RULE_CHANGE_KIND_SET_PAYOUT) == (1, "set")
+    assert tau_defs.kind_target(tau_defs.RULE_CHANGE_KIND_REVOKE_PAYOUT) == (1, "revoke")
+    assert tau_defs.kind_target(tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT) == (1, "set")
+    for bad in (0, 15, -1, True, None):
         with pytest.raises(ValueError):
             tau_defs.kind_target(bad)
     for args in (("set", 0), ("set", 5), ("accept", 1)):
@@ -117,7 +122,7 @@ def test_request_shape_by_kind(kind):
 
 
 def test_kinds_outside_range_refused_at_parse():
-    for kind in (0, 12, 100, -1):
+    for kind in (0, 15, 100, -1):
         req, why = parse_rule_change_request_checked(_tx(kind, CLAUSE))
         assert req is None and "kind" in why
 
@@ -203,7 +208,7 @@ def test_judge_matrix(top, target, op):
     assert len(chain.lookups) <= tau_defs.MAX_AUTHORITY_LEVELS + 1
 
 
-@pytest.mark.parametrize("kind", [0, 12, 99])
+@pytest.mark.parametrize("kind", [0, 15, 99])
 def test_invalid_kind_is_invalid_without_lookups(kind):
     chain = _Chain(2)
     choice = sender_policy.rule_change_judge(chain, ALICE, kind)

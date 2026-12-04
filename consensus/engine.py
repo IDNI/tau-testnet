@@ -566,7 +566,7 @@ def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tupl
 
 
 def _payout_request_problem(lm, sender, body, height, timestamp) -> Optional[str]:
-    """Why a payout rule spec (a kind-6 body) may not be installed now, or None."""
+    """Why a payout rule spec (a kind-12 body) may not be installed now, or None."""
     from consensus.payout import PayoutShapeError, parse_payout_spec
 
     try:
@@ -580,7 +580,7 @@ def _payout_request_problem(lm, sender, body, height, timestamp) -> Optional[str
 
 def _payout_update_request_problem(lm, sender, body, offer_id, height,
                                    timestamp) -> Optional[str]:
-    """Why a payout rule update (a kind-8 body + the id it replaces) may not
+    """Why a payout rule update (a kind-14 body + the id it replaces) may not
     be installed now, or None."""
     from consensus.payout import PayoutShapeError, parse_payout_spec
 

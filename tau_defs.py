@@ -146,6 +146,8 @@ RULE_CHANGE_KIND_UPDATE_PAYOUT = 14
 MAX_AUTHORITY_LEVELS = 4
 
 # Kinds beyond the level-0 trio: set R(L) = 2L+2, revoke R(L) = 2L+3.
+# RULE_CHANGE_KIND_MAX is the max AUTHORITY kind; payout kinds 12/13/14
+# (RULE_CHANGE_KIND_*_PAYOUT above) sit above it by design.
 _AUTHORITY_KIND_BASE = 2
 RULE_CHANGE_KIND_MAX = 2 * MAX_AUTHORITY_LEVELS + 3
 
