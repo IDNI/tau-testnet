@@ -192,6 +192,10 @@ def validate_max_rule_txs_per_block(value: Any) -> Optional[str]:
 INT_LIMIT_MAX = 2**31 - 1
 
 
+class GovernanceActivationError(ValueError):
+    """A scheduled update whose host contract patch cannot be applied at its height."""
+
+
 @dataclass(frozen=True)
 class SharedRuleLimits:
     """Resource limits on the op-0 rules that accumulate in the shared spec."""
@@ -927,10 +931,13 @@ class ConsensusLifecycleManager:
                 # Activate
                 if uid in self.update_payloads:
                     update = self.update_payloads[uid]
-                    self.apply_host_contract_patch(
-                        update.host_contract_patch,
-                        effective_spec_texts=effective_spec_texts,
-                    )
+                    try:
+                        self.apply_host_contract_patch(
+                            update.host_contract_patch,
+                            effective_spec_texts=effective_spec_texts,
+                        )
+                    except ValueError as exc:
+                        raise GovernanceActivationError(str(exc)) from exc
                     newly_active.append(update)
                 self.archival_updates.add(uid)
                 if uid in self.votes:
