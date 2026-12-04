@@ -116,6 +116,19 @@ def _estimate_busy(message: str = "Another fee estimate is running on this node;
     return _qt_err("ESTIMATE_BUSY", message)
 
 
+def _funds_refusal(sender_pubkey: str, required: int, purpose: str):
+    """The rejection envelope when the committed balance is below `required`, or None."""
+    balance = chain_state.get_committed_spendable_balance(sender_pubkey)
+    if balance >= required:
+        return None
+    return _qt_err(
+        "INSUFFICIENT_FUNDS",
+        f"Sender balance {balance} cannot cover {purpose}.",
+        balance=balance,
+        required=required,
+    )
+
+
 def _admission_i2(address: str) -> str:
     """i2 (sender balance) for the admission-time Tau steps.
 
@@ -470,12 +483,13 @@ class _AdmissionTau:
     pays for a replay.
     """
 
-    def __init__(self, *, candidate_rules=(), estimate=False, facts=None):
+    def __init__(self, *, candidate_rules=(), estimate=False, facts=None, precheck=None):
         import tau_admission
         self.isolated = tau_admission.enabled()
         self.budget = tau_admission.default_budget()
         self._candidates = tuple(c for c in candidate_rules if c)
         self._estimate = estimate
+        self._precheck = precheck
         self._context = None
         self.facts = facts if facts is not None else _TauFacts()
 
@@ -485,7 +499,7 @@ class _AdmissionTau:
             self._context = tau_admission.open_context(
                 candidate_rules=self._candidates, budget=self.budget,
                 label="estimate" if self._estimate else "admission",
-                estimate=self._estimate,
+                estimate=self._estimate, precheck=self._precheck,
             )
         return self._context
 
@@ -1018,14 +1032,14 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # Refused before the one estimate slot is taken, so unfunded keys cannot hold it.
         # The floor assumes a fee of at least 1. On a network with no fee rule, give --fee 0.
         floor = sum(amt for _, _, amt in all_validated_transfers) + 1
-        sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
-        if sender_balance < floor:
-            return _qt_err(
-                "INSUFFICIENT_FUNDS",
-                f"Sender balance {sender_balance} cannot cover transfers and a fee.",
-                balance=sender_balance,
-                required=floor,
-            )
+        refusal = _funds_refusal(sender_pubkey, floor, "transfers and a fee")
+        if refusal is not None:
+            return refusal
+    precheck = None
+    if all_validated_transfers and not estimate:
+        # A fee is never below 0: the final funds check asks for this or more.
+        transfer_sum = sum(amt for _, _, amt in all_validated_transfers)
+        precheck = lambda: _funds_refusal(sender_pubkey, transfer_sum, f"transfers {transfer_sum}")
     estimate_started = None
     if estimate:
         if not _estimate_buckets.admit(sender_pubkey):
@@ -1033,7 +1047,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         estimate_started = _estimate_buckets.clock()
     admission_tau = _AdmissionTau(
         candidate_rules=(admission_candidate,) if admission_candidate else (),
-        estimate=estimate, facts=facts,
+        estimate=estimate, facts=facts, precheck=precheck,
     )
 
     # Advisory block timestamp for i5 at admission (see _admission_timestamp).
@@ -1552,6 +1566,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             extra["update_id"] = update_id
         return _qt_ok(tx_message_id, message=msg, **extra)
 
+    except tau_admission.RequestRefused as e:
+        return e.verdict
     except ValueError as e:
         return _qt_err("INVALID_PARAMS", f"Could not process transaction. {e}")
     except TauCommunicationError as e:

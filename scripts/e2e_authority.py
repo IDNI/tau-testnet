@@ -1016,7 +1016,7 @@ def step15(root, keys, chain, nodes, *, patched):
     else:
         export_ref("main", tree)
     make_genesis(tree, keys, validators=("minerA",),
-                 accounts={"dave": 100000, "erin": 100000, "alice": 100000, "inf": 1})
+                 accounts={"dave": 100000, "erin": 100000, "alice": 100000, "inf": 90})
     node = Node("C", tree, keys, "minerA", wrapper=patched)
     nodes.append(node)
     node.start()
