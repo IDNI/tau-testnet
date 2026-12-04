@@ -148,6 +148,7 @@ class _Node:
         env.update({
             "PYTHONPATH": REPO_ROOT + os.pathsep + env.get("PYTHONPATH", ""),
             "TAU_DB_PATH": str(workdir / "node.db"),
+            "TAU_DATA_DIR": str(workdir / "data"),
             "TAU_HEAD_REANNOUNCE_INTERVAL": "0",
             "NODE_RPC_PORT": str(rpc_port),
             "NODE_LISTEN": listen,
