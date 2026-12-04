@@ -18,6 +18,7 @@ from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
+from consensus.engine import count_steps_without_evaluator, note_step_without_evaluator
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError
@@ -153,6 +154,9 @@ class RebuildResult:
     computed_hash: str = ""
     stored_hash: str = ""
     reason: str = ""
+    # Set only when the block itself fails (header, fee rule, state hash),
+    # never for a node-local stop.
+    refused_block: str = ""
 
 # Lock for thread-safe access to sequence numbers
 _sequence_lock = threading.Lock()
@@ -798,6 +802,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 "[BLOCKCHAIN] Block #%s rejected: its body does not match its header (%s).",
                 block.header.block_number, body_reason,
             )
+            _note_verdict_refusal(block)
             return False
 
         current_head = db.get_canonical_head()
@@ -857,6 +862,7 @@ def _process_new_block_locked(block: Block) -> bool:
 
             if not verify_ok:
                 logger.error(f"[BLOCKCHAIN] Block #{block.header.block_number} failed network verification.")
+                _note_verdict_refusal(block)
                 return False
 
             valid_ts, ts_reason = _validate_block_timestamp(block, parent_block_data)
@@ -1000,6 +1006,8 @@ def _process_new_block_locked(block: Block) -> bool:
                         block.header.block_number, exc,
                     )
                     _dispose_quietly(_proposal)
+                    if exc.__cause__ is None and exc.__context__ is None:
+                        _note_verdict_refusal(block)
                     return False
                 except GovernanceActivationError as exc:
                     logger.error(
@@ -1111,6 +1119,7 @@ def _process_new_block_locked(block: Block) -> bool:
             if getattr(block.header, 'state_hash', "") and next_snapshot.state_hash != block.header.state_hash:
                  logger.error(f"[BLOCKCHAIN] State hash mismatch for extending block #{block.header.block_number}")
                  _dispose_quietly(_proposal)
+                 _note_verdict_refusal(block)
                  return False
 
             # 6. Persist.
@@ -1286,12 +1295,16 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, pub
     result = None
     with ExitStack() as publication:
         try:
-            with _committed_state_held():
+            with _committed_state_held(), count_steps_without_evaluator() as unsure:
                 try:
                     result = _replay_chain(start_block, path_hashes, state, owner=owner)
                 finally:
                     if publish:
                         publication.enter_context(admission_window())
+            if result is not None and unsure[0]:
+                # A step without a parent state evaluator can explain
+                # the refusal.
+                result.refused_block = ""
         finally:
             _replay_state.reset(token)
             if publish:
@@ -1299,6 +1312,15 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, pub
     if result is not None:
         result.state = state
     return result
+
+
+def _replay_header_refusal(engine, active_view, block):
+    """None when the header passes. Else the hash to record, or "" when the
+    verdict did not come from an evaluator of the parent state."""
+    with count_steps_without_evaluator() as unsure:
+        if engine.verify_block_header(active_view, block, {"proof_ok": True}):
+            return None
+    return "" if unsure[0] else block.block_hash
 
 
 def _replay_chain(start_block, path_hashes, state, owner=None):
@@ -1365,6 +1387,7 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
         # an arbitrary current spec would stack revisions and produce a
         # divergent post-state. Reorgs always reach this branch via
         # `reorg_to -> _rebuild_state_from_blockchain_internal(0, ...)`.
+        reset_done = False
         if tau_manager.tau_ready.is_set() and not _inprocess_out_of_service("the reset before the rebuild"):
             try:
                 with open(config.TAU_PROGRAM_FILE, "r", encoding="utf-8", errors="replace") as f:
@@ -1381,8 +1404,12 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                         source_prefix="rebuild",
                     )
                 print(f"[INFO][chain_state] Reset live Tau interpreter to {config.TAU_PROGRAM_FILE} + genesis consensus/builtin rules for replay.")
+                reset_done = True
             except Exception:
                 logger.exception("Failed to reset Tau interpreter before rebuild; replay activation determinism is not guaranteed.")
+        if not _enabled and not reset_done:
+            # The replay then runs on a live interpreter with another spec.
+            note_step_without_evaluator()
 
         # Initialize genesis state from the loaded genesis artifact so rebuild
         # matches load_genesis exactly (multi-account aware). Fallbacks: read
@@ -1478,10 +1505,11 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                         state.canonical_head_hash = block_data['block_hash']
                         last_block_number = 0
                         continue
-                    elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                    elif (refused := _replay_header_refusal(engine, active_view, block)) is not None:
                         print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
                         return RebuildResult(ok=False, stopped_at_block=block_number,
-                                             reason="header verification failed")
+                                             reason="header verification failed",
+                                             refused_block=refused)
                 elif tau_manager.tau_ready.is_set():
                     if block_number == 0:
                         # Genesis has no proof. Its identity anchors it.
@@ -1489,12 +1517,14 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                             print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
                             return RebuildResult(ok=False, stopped_at_block=0,
                                                  reason="block 0 does not match the genesis hash")
-                    elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                    elif (refused := _replay_header_refusal(engine, active_view, block)) is not None:
                         print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
                         return RebuildResult(ok=False, stopped_at_block=block_number,
-                                             reason="header verification failed")
+                                             reason="header verification failed",
+                                             refused_block=refused)
                 else:
                     print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+                    note_step_without_evaluator()
             except Exception as exc:
                 if not is_local_apply_error(exc):
                     raise
@@ -1531,7 +1561,11 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                 _dispose_quietly(_proposal)
                 print(f"[ERROR][chain_state] Fee rule failure replaying block #{block_number}: {e}")
                 return RebuildResult(ok=False, stopped_at_block=block_number,
-                                     reason=f"fee rule failure: {e}")
+                                     reason=f"fee rule failure: {e}",
+                                     # A wrapped error can be node-local.
+                                     refused_block=(block.block_hash
+                                                    if e.__cause__ is None and e.__context__ is None
+                                                    else ""))
             except Exception as e:
                 if not _enabled:
                     raise
@@ -1559,7 +1593,8 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                  return RebuildResult(ok=False, stopped_at_block=block_number,
                                       computed_hash=next_snapshot.state_hash,
                                       stored_hash=block.header.state_hash,
-                                      reason="state_hash invariant mismatch")
+                                      reason="state_hash invariant mismatch",
+                                      refused_block=block.block_hash)
 
             _record_retractable_events(block, next_snapshot)
 
@@ -2634,7 +2669,8 @@ def load_state_from_db() -> bool:
     Returns True if accounts were found in the database, False if no state exists.
     """
     import db
-    
+
+    _refused_blocks.clear()
     balances, sequences, app_rules, cons_rules, cons_id, last_processed_block_hash, pending_updates, votes, scheduled, archival = db.load_chain_state()
     
     def _update_id_bytes(value):
@@ -2991,16 +3027,17 @@ def _resolve_fork(old_head_hash: str, new_head_hash: str,
     return genesis_hash, [], new_path
 
 
-def _connects_to_canonical_chain(cand_hash: str, head_hash: str, genesis_hash: str) -> bool:
-    """True if `cand_hash`'s lineage meets the chain ending at `head_hash`.
+def _branch_from_canonical_chain(cand_hash: str, head_hash: str,
+                                 genesis_hash: str) -> Optional[list[str]]:
+    """The blocks of `cand_hash`'s lineage after it meets the chain ending at
+    `head_hash`, or None when it does not meet it.
 
     A branch whose parent has not arrived yet is routine while syncing and is
     logged at DEBUG. A malformed or foreign lineage is logged at WARNING.
     """
     import db
     try:
-        _resolve_fork(head_hash, cand_hash, genesis_hash)
-        return True
+        return _resolve_fork(head_hash, cand_hash, genesis_hash)[2]
     except db.ChainAncestryError as exc:
         if exc.kind == "missing":
             logger.debug("[chain_state] Candidate head %s... is not connected yet: %s",
@@ -3008,7 +3045,37 @@ def _connects_to_canonical_chain(cand_hash: str, head_hash: str, genesis_hash: s
         else:
             logger.warning("[chain_state] Ignoring candidate head %s... (%s): %s",
                            cand_hash[:16], exc.kind, exc)
-        return False
+        return None
+
+
+# Blocks that a reorg replay refused on their own verdict, oldest first. A
+# verdict on a fixed parent state does not change, so a branch through such a
+# block is no candidate. Memory only: a restart checks each branch again.
+REFUSED_BLOCKS_MAX = 1024
+_refused_blocks: dict[str, None] = {}
+
+
+def _record_refused_block(block_hash: str) -> None:
+    _refused_blocks.pop(block_hash, None)
+    _refused_blocks[block_hash] = None
+    while len(_refused_blocks) > REFUSED_BLOCKS_MAX:
+        del _refused_blocks[next(iter(_refused_blocks))]
+
+
+def _holds_refused_block(suffix) -> bool:
+    return any(block_hash in _refused_blocks for block_hash in suffix)
+
+
+# The blocks that a commit refused on their own verdict, while an extension
+# collects them. Each other refusal of a commit can have a node-local cause.
+_verdict_refusals: contextvars.ContextVar = contextvars.ContextVar(
+    "verdict_refusals", default=None)
+
+
+def _note_verdict_refusal(block) -> None:
+    refused = _verdict_refusals.get()
+    if refused is not None:
+        refused.append(block.block_hash)
 
 
 def _head_rank(cand: tuple[str, int]):
@@ -3096,34 +3163,49 @@ def maybe_update_canonical_head() -> Optional[bool]:
     # best and comparing it against the head is a decision about the current
     # chain, and a writer landing a block mid-scan makes that decision stale.
     with _chain_lock:
-        candidates = db.get_candidate_heads()
-        if not candidates:
-            return None
+        verdict = None
+        # A second scan only after the reorg refused a block of its branch.
+        for _scan in range(2):
+            candidates = db.get_candidate_heads()
+            if not candidates:
+                return verdict
 
-        genesis_hash = db.get_genesis_hash()
-        current_head = db.get_canonical_head()
-        current_hash = current_head.get('block_hash') if current_head else ''
-        if current_hash and current_hash not in {h for h, _ in candidates}:
-            # Staying put is always an option. A head with a child is not
-            # childless, so without this a head whose only children are
-            # rejected below would lose to the tip of an old fork beneath it.
-            head_height = int((current_head.get('header') or {}).get('block_number', 0))
-            candidates = [*candidates, (current_hash, head_height)]
+            genesis_hash = db.get_genesis_hash()
+            current_head = db.get_canonical_head()
+            current_hash = current_head.get('block_hash') if current_head else ''
+            if current_hash and current_hash not in {h for h, _ in candidates}:
+                # Staying put is always an option. A head with a child is not
+                # childless, so without this a head whose only children are
+                # rejected below would lose to the tip of an old fork beneath it.
+                head_height = int((current_head.get('header') or {}).get('block_number', 0))
+                candidates = [*candidates, (current_hash, head_height)]
 
-        # Best first; the first candidate that connects is the best connected
-        # one, so nothing ranked below it is walked. The head connects by
-        # definition, so the tips of old forks below it -- walking one means
-        # walking the head down to its height -- are never reached.
-        best_hash = None
-        for cand_hash, _height in sorted(candidates, key=_head_rank):
-            if cand_hash == current_hash or _connects_to_canonical_chain(
-                    cand_hash, current_hash or genesis_hash, genesis_hash):
-                best_hash = cand_hash
+            # Best first; the first candidate that connects is the best connected
+            # one, so nothing ranked below it is walked. The head connects by
+            # definition, so the tips of old forks below it -- walking one means
+            # walking the head down to its height -- are never reached.
+            best_hash = best_suffix = None
+            for cand_hash, _height in sorted(candidates, key=_head_rank):
+                if cand_hash == current_hash:
+                    best_hash = cand_hash
+                    break
+                suffix = _branch_from_canonical_chain(
+                    cand_hash, current_hash or genesis_hash, genesis_hash)
+                if suffix is None:
+                    continue
+                if _holds_refused_block(suffix):
+                    logger.debug("[chain_state] Candidate head %s... is on a refused branch",
+                                 cand_hash[:16])
+                    continue
+                best_hash, best_suffix = cand_hash, suffix
                 break
 
-        if best_hash and best_hash != current_hash:
-            return reorg_to(best_hash)
-    return None
+            if not best_hash or best_hash == current_hash:
+                return verdict
+            verdict = reorg_to(best_hash)
+            if verdict is not False or not _holds_refused_block(best_suffix):
+                return verdict
+    return verdict
 
 def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
     """Commit blocks that extend the head, in order, through process_new_block.
@@ -3142,7 +3224,16 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
         except ValueError as exc:
             logger.error("[chain_state] stored block %s... is not a valid block: %s", block_hash[:16], exc)
             block = None
-        if block is None or not _process_new_block_locked(block):
+        refused = []
+        token = _verdict_refusals.set(refused)
+        try:
+            with count_steps_without_evaluator() as unsure:
+                committed = block is not None and _process_new_block_locked(block)
+        finally:
+            _verdict_refusals.reset(token)
+        if not committed:
+            if block_hash in refused and not unsure[0]:
+                _record_refused_block(block_hash)
             logger.error(
                 "[chain_state] extension to %s... stopped at %s...: the block did "
                 "not commit", new_head_hash[:16], block_hash[:16],
@@ -3257,7 +3348,7 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     with ExitStack() as publication:
         with _committed_state_held():
             try:
-                committed = _rebuild_and_commit(new_head_hash, new_path, old_head_hash)
+                committed = _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix)
             finally:
                 # Hold the window through publication and eviction.
                 publication.enter_context(admission_window())
@@ -3351,9 +3442,10 @@ def _switch_after_swap(st, canonical, replay_owner, new_head_hash) -> None:
             tau_manager.tau_ready.clear()
 
 
-def _rebuild_and_commit(new_head_hash, new_path, old_head_hash) -> bool:
+def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> bool:
     """Replay `new_path` on a staged store, then swap it in (phases 3 and 4 of
-    `reorg_to`). Returns False after an abort, which drops the new side."""
+    `reorg_to`). Returns False after an abort, which drops the new side.
+    A block of `new_suffix` that the replay refuses on its verdict is recorded."""
     import db
     import tau_staging
 
@@ -3380,6 +3472,9 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash) -> bool:
             new_head_hash[:16], stopped, reason, computed[:16], stored[:16],
             (old_head_hash or '')[:16],
         )
+        refused = rebuild.refused_block if rebuild else ''
+        if refused and refused in new_suffix:
+            _record_refused_block(refused)
         _abort_reorg(replay_owner)
         return False
 
