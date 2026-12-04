@@ -272,7 +272,7 @@ class AuthoritativeTauOwner:
             # contents must hash to the id they were recorded under.
             plan = self._committed_plan(store, journal)
 
-            snapshot = tau_allocator.DbMappingSnapshot()
+            snapshot = tau_allocator.DbMappingSnapshot(store=self.store)
             try:
                 session = tau_session.WorkerSession.reconstruct(
                     baseline, journal=journal, plan=plan, snapshot=snapshot,
@@ -375,7 +375,7 @@ class AuthoritativeTauOwner:
                 plan = tau_reconstruction.plan_representation(
                     history_rules=history, candidate_rules=list(candidate_rules),
                 )
-        snapshot = tau_allocator.DbMappingSnapshot()
+        snapshot = tau_allocator.DbMappingSnapshot(store=self.store)
         allocator = tau_allocator.Allocator(snapshot, width=plan.width,
                                             label="proposal")
 
@@ -659,7 +659,7 @@ class AuthoritativeTauOwner:
         with tau_manager.reexec_on_width_overflow():
             plan = tau_reconstruction.plan_representation(
                 history_rules=[u["text"] for u in units])
-        snapshot = tau_allocator.DbMappingSnapshot()
+        snapshot = tau_allocator.DbMappingSnapshot(store=self.store)
         allocator = tau_allocator.Allocator(snapshot, width=plan.width, label="genesis")
         journal = tau_journal.Journal(authoritative=False)
 
