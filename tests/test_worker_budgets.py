@@ -776,7 +776,7 @@ def test_a_round_with_no_proposal_to_budget_still_mines(node_state, clock):
 
 def _record_budget(seen, then):
     def apply(self, active_view, block, parent, *, session=None, replay_mode=False,
-              proposal=None):
+              proposal=None, block_bytes=None):
         seen["budget"] = proposal.budget
         return then(proposal, block)
     return apply

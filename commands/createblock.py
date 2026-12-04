@@ -11,8 +11,9 @@ import db
 import block
 import chain_state
 import config
-from errors import EvaluatorLost
+from errors import BlockByteCapExceeded, BlockNumberInvalid, EvaluatorLost
 from consensus.engine import tx_receipt_key
+from consensus.json_numbers import loads_strict, number_error
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES
@@ -36,6 +37,30 @@ try:
     _BLS_AVAILABLE = True
 except ImportError:
     _BLS_AVAILABLE = False
+
+
+def _fit_transactions_to_byte_cap(
+    transactions: List[Dict],
+    execution_transactions: List[Dict],
+    filtered_reserved_ids: List[int],
+    *,
+    block_number: int,
+    timestamp: int,
+) -> tuple[List[Dict], List[Dict], List[int], int]:
+    """Longest prefix of transactions that fits ``MAX_BLOCK_BYTES``, and its block bytes."""
+    total_bytes = block.empty_block_json_bytes(block_number=block_number, timestamp=timestamp)
+    kept_tx: List[Dict] = []
+    kept_exec: List[Dict] = []
+    kept_ids: List[int] = []
+    for tx, ex, rid in zip(transactions, execution_transactions, filtered_reserved_ids):
+        with_tx = total_bytes + block.transaction_json_bytes_in_block(tx, first=not kept_tx)
+        if with_tx > block.MAX_BLOCK_BYTES:
+            break
+        total_bytes = with_tx
+        kept_tx.append(tx)
+        kept_exec.append(ex)
+        kept_ids.append(rid)
+    return kept_tx, kept_exec, kept_ids, total_bytes
 
 
 def execute_batch(transactions: List[Dict], reserved_ids: List[int], block_timestamp: int):
@@ -474,6 +499,12 @@ def create_block_from_mempool(allow_empty: bool = False, wake_if_due: bool = Fal
         msg = "PoA mining requires a configured miner key."
         return {"error": msg, "message": msg}
 
+    # The config checks the key only with mining on.
+    if not block.is_lower_hex(config.MINER_PUBKEY, 96):
+        msg = "PoA mining requires a miner public key of 96 lower-case hex digits."
+        print(f"[ERROR][createblock] {msg}")
+        return {"error": msg, "message": msg}
+
     if not _BLS_AVAILABLE:
         print("[ERROR][createblock] BLS signing not available; cannot sign PoA block.")
         msg = "BLS signing is required for PoA blocks."
@@ -581,7 +612,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
     execution_transactions = []
     filtered_reserved_ids = []
     skipped_count = 0
-    
+    max_tx_bytes = block.max_transaction_json_bytes()
+
     for i, tx_data in enumerate(mempool_txs):
         r_id = reserved_ids[i]
         tx_hash = reserved_hashes[i]
@@ -590,18 +622,25 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             if clean_data.startswith("json:"):
                 clean_data = clean_data[5:]
             
-            tx = json.loads(clean_data)
+            tx = loads_strict(clean_data)
+            bad_number = number_error(tx)
+            if bad_number:
+                raise ValueError(f"transaction {bad_number}")
+            tx_bytes = len(json.dumps(tx).encode("utf-8"))
+            if tx_bytes > max_tx_bytes:
+                raise ValueError(f"transaction is {tx_bytes} bytes, an empty block has room for {max_tx_bytes}")
+            tx = block.sorted_transaction(tx)
             # Ensure every tx has a stable identifier so the consensus engine can
             # report acceptance/rejection. Keep this synthetic ID out of the
             # persisted block body so tx_ids remains the canonical ID surface.
             execution_tx = dict(tx) if isinstance(tx, dict) else tx
             if isinstance(execution_tx, dict) and not execution_tx.get("tx_id") and tx_hash:
-                execution_tx["tx_id"] = tx_hash
+                execution_tx = dict(sorted({**tx, "tx_id": tx_hash}.items()))
             transactions.append(tx)
             execution_transactions.append(execution_tx)
             filtered_reserved_ids.append(r_id)
-        except json.JSONDecodeError as e:
-            print(f"[WARN][createblock] Skipping invalid JSON transaction #{i+1}: {e}")
+        except ValueError as e:
+            print(f"[WARN][createblock] Skipping invalid transaction #{i+1}: {e}")
             skipped_count += 1
             # Not added to the filtered lists, so they stay aligned. Disposal
             # happens right below, not via `reserved_ids`.
@@ -609,12 +648,9 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
     if skipped_count > 0:
         print(f"[WARN][createblock] Skipped {skipped_count} invalid transactions")
 
-    # Drop the unparseable rows now. Unlike the engine's accept/reject verdicts
-    # (which depend on the parent state and so do not survive a lost race), "this
-    # payload is not JSON" is final. Left in place they would sit `reserved`,
-    # recycle through the 60s stale sweep forever, and consume a slot in every
-    # reservation batch. Record them first so gettxstatus reports `rejected`
-    # rather than `unknown`.
+    # These verdicts do not depend on the parent state, so they are final. Left
+    # in place, the rows take a slot in each batch. Record them first, so
+    # gettxstatus reports `rejected` and not `unknown`.
     _malformed = set(reserved_ids) - set(filtered_reserved_ids)
     if _malformed:
         malformed_ids = [i for i in reserved_ids if i in _malformed]
@@ -625,6 +661,27 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             db.record_dropped_txs(malformed_hashes, "rejected")
         db.remove_transactions(malformed_ids)
         reserved_ids = [i for i in reserved_ids if i not in _malformed]
+
+    ids_before_cap = filtered_reserved_ids
+    transactions, execution_transactions, filtered_reserved_ids, max_block_bytes = (
+        _fit_transactions_to_byte_cap(
+            transactions,
+            execution_transactions,
+            filtered_reserved_ids,
+            block_number=block_number,
+            timestamp=block_timestamp,
+        )
+    )
+    kept_after_cap = set(filtered_reserved_ids)
+    cap_dropped_ids = [i for i in ids_before_cap if i not in kept_after_cap]
+    if cap_dropped_ids:
+        print(
+            f"[INFO][createblock] Byte cap dropped {len(cap_dropped_ids)} "
+            f"transaction(s), kept {len(filtered_reserved_ids)}"
+        )
+        db.unreserve_mempool_txs(cap_dropped_ids)
+        cap_dropped = set(cap_dropped_ids)
+        reserved_ids = [i for i in reserved_ids if i not in cap_dropped]
 
     if not transactions and not empty_ok:
         msg = "Mempool is empty (no valid pending txs); no block produced."
@@ -786,10 +843,22 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             with tau_proposal.boundary(sim_proposal, label="createblock"), \
                     tau_manager.reexec_on_width_overflow():
                 # Call the unified path
-                apply_result = engine.apply_block(
-                    active_view, candidate_block, parent_snapshot,
-                    session=sim_session, proposal=sim_proposal,
-                )
+                try:
+                    apply_result = engine.apply_block(
+                        active_view, candidate_block, parent_snapshot,
+                        session=sim_session, proposal=sim_proposal,
+                        # The synthetic tx_id keys are not part of the block.
+                        block_bytes=max_block_bytes,
+                    )
+                except (BlockByteCapExceeded, BlockNumberInvalid) as exc:
+                    db.unreserve_mempool_txs(reserved_ids)
+                    if sim_proposal is not None:
+                        try:
+                            sim_proposal.dispose()
+                        except Exception:
+                            pass
+                    print(f"[ERROR][createblock] Block rejected: {exc}")
+                    return {"error": str(exc), "message": str(exc)}
         finally:
             # Deliberately NOT disposed here. The worker that evaluated this
             # block is what ingestion reuses instead of evaluating it again, so
@@ -863,7 +932,6 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         candidate_block.tx_ids = [block.compute_tx_hash(tx) for tx in final_txs]
         candidate_block.header.merkle_root = block.compute_merkle_root(candidate_block.tx_ids)
         candidate_block.header.state_hash = apply_result.next_snapshot.state_hash
-        candidate_block.header.state_locator = f"{config.STATE_LOCATOR_NAMESPACE}:{apply_result.next_snapshot.state_hash}"
         candidate_block.block_hash = block.sha256_hex(candidate_block.header.canonical_bytes())
         
         # Generate Consensus Proof (PoA)
@@ -886,6 +954,18 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
                     pass
             msg = f"Failed to sign block: {e}"
             return {"error": msg, "message": msg}
+
+        over = block.block_validity_reason(candidate_block)
+        if over:
+            import db as _db
+            _db.unreserve_mempool_txs(reserved_ids)
+            if sim_proposal is not None:
+                try:
+                    sim_proposal.dispose()
+                except Exception:
+                    pass
+            print(f"[ERROR][createblock] {over}")
+            return {"error": over, "message": over}
 
         # Hand the evaluated block to ingestion instead of making it evaluate the
         # block again. The artifact is keyed on the block AS IT WILL BE

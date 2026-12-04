@@ -780,8 +780,6 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 try:
                     import hashlib
                     block_sig = block.consensus_proof
-                    if isinstance(block_sig, dict):
-                        block_sig = block_sig.get("signature")
                     if not block_sig:
                         logger.warning("Consensus: Block #%s missing cryptographic proof", block.header.block_number)
                         return False
@@ -814,8 +812,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         session=None,
         replay_mode: bool = False,
         proposal=None,
+        block_bytes: Optional[int] = None,
     ) -> ApplyBlockResult:
         """Execute a full block; in proposal mode, behind the isolation guard.
+
+        `block_bytes` is the byte count of the block, or an upper bound of it,
+        from a caller that checks the numbers. Without it, apply checks both.
 
         Governance activation is BLOCK-level, not a transaction child: the
         height transition happens once, after the transaction loop, and belongs
@@ -827,6 +829,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         kwargs = dict(
             active_view=active_view, block=block, parent_snapshot=parent_snapshot,
             session=session, replay_mode=replay_mode, proposal=proposal,
+            block_bytes=block_bytes,
         )
         if proposal is None:
             _refuse_in_process_authority("apply_block")
@@ -849,6 +852,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         session=None,
         replay_mode: bool = False,
         proposal=None,
+        block_bytes: Optional[int] = None,
     ) -> ApplyBlockResult:
         """
         Executes a full block over the consensus boundaries.
@@ -856,9 +860,20 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         Pure Implementation: Operates on state passed implicitly through parent_snapshot.metadata and returns ApplyBlockResult.
         """
         import copy
+        from block import block_number_reason, block_storage_json_bytes, byte_cap_reason
+        from errors import BlockByteCapExceeded, BlockNumberInvalid
         from consensus.state import compute_consensus_state_hash
         from chain_state import compute_accounts_hash
         import chain_state
+
+        if block_bytes is None:
+            bad_number = block_number_reason(block)
+            if bad_number:
+                raise BlockNumberInvalid(bad_number)
+            block_bytes = block_storage_json_bytes(block)
+        over = byte_cap_reason(block_bytes)
+        if over:
+            raise BlockByteCapExceeded(over)
 
         # 1. State Extraction
         metadata = parent_snapshot.metadata
