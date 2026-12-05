@@ -24,7 +24,7 @@ import tau_speculation as spec
 from bls_keys import SK_ALICE, SK_CAROL, pubkey_hex, sign_tx
 from consensus import engine as engine_mod
 from consensus import local_errors, sender_policy
-from consensus.engine import TauConsensusEngine
+from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.fees import FeeRuleError
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
@@ -600,7 +600,8 @@ def test_a_local_error_in_one_transaction_defers_it_and_mines_the_others(
     assert db.get_dropped_tx(bad) is None
 
 
-def test_a_local_error_with_no_owner_returns_the_batch(node_state, clean_deferrals):
+def test_a_local_error_with_no_owner_returns_the_batch(
+        node_state, clean_deferrals, caplog):
     import db
 
     hashes = [h for _, h in _queued_transfers(["d", "e", "f"])]
@@ -609,7 +610,9 @@ def test_a_local_error_with_no_owner_returns_the_batch(node_state, clean_deferra
     def _fail(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
-    out = _mine(lambda **kw: _proposal(FakeSession()), apply=_fail)
+    with caplog.at_level("WARNING", logger="commands.createblock"):
+        out = _mine(lambda **kw: _proposal(FakeSession()), apply=_fail)
+    assert "node-local error with no owning transaction" in caplog.text
     assert "error" in out, out
     assert db.get_canonical_head()["block_hash"] == head
     assert not clean_deferrals
@@ -618,14 +621,17 @@ def test_a_local_error_with_no_owner_returns_the_batch(node_state, clean_deferra
         assert db.get_dropped_tx(tx_hash) is None
 
 
-def test_a_local_error_owned_by_no_queued_transaction_defers_nothing(clean_deferrals):
+def test_a_local_error_owned_by_no_queued_transaction_defers_nothing(
+        clean_deferrals, caplog):
     from commands import createblock
 
     exc = OSError(28, "full")
     local_errors.mark_owner(exc, "not-in-batch")
-    createblock._defer_local(exc, [{"tx_id": "t1"}], [7],
-                             [{"id": 7, "tx_hash": "h1"}])
+    with caplog.at_level("WARNING", logger="commands.createblock"):
+        createblock._defer_local(exc, [{"tx_id": "t1"}], [7],
+                                 [{"id": 7, "tx_hash": "h1"}])
     assert not clean_deferrals
+    assert "no queued transaction owns 'not-in-batch'" in caplog.text
 
 
 def test_the_first_owner_of_a_local_error_stays():
@@ -1041,6 +1047,18 @@ def test_a_header_check_without_an_evaluator_stops_with_no_refusal(no_evaluator)
         TauConsensusEngine().verify_block_header(_header_block())
 
 
+def test_a_header_check_without_an_evaluator_stops_before_a_stake_refusal(no_evaluator):
+    from errors import TauUnavailable
+
+    # Stake mode with no parent balances is a refusal inside the check.
+    # A missing evaluator must stop the check first.
+    view = ActiveConsensusView(
+        target_height=5, consensus_rules="", active_validators=[],
+        mechanism_specific_metadata={"eligibility_mode": "stake"}, parent_balances=None)
+    with pytest.raises(TauUnavailable, match="not ready"):
+        TauConsensusEngine().verify_block_header(view, _header_block(), {"proof_ok": True})
+
+
 def test_a_header_pre_check_without_an_evaluator_keeps_the_block(temp_database):
     import time
 
@@ -1099,6 +1117,24 @@ def test_a_refused_header_in_the_rebuild_keeps_its_reason(
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
     assert result.reason == "header verification failed"
+
+
+def test_an_ordinary_error_in_the_header_check_of_the_rebuild_is_not_named_local(
+        node_state, enabled_owner, accept_headers):
+    import chain_state
+
+    block = _transfer_block()
+    _serve(enabled_owner, FakeSession())
+    assert chain_state.process_new_block(block) is True
+
+    assert not local_errors.is_local_apply_error(RuntimeError("bad row"))
+    enabled_owner.rebuild_genesis = lambda *a, **k: None
+    with patch.object(TauConsensusEngine, "verify_block_header",
+                      side_effect=RuntimeError("bad row")):
+        result = chain_state.rebuild_state_from_blockchain(start_block=0)
+    assert not result.ok
+    assert result.stopped_at_block == block.header.block_number
+    assert result.reason == "unexpected error: bad row"
 
 
 # --- the receive path with the authority off ---
