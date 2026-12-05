@@ -894,10 +894,7 @@ class NetworkService:
         )
 
     async def _on_approval_gossip(self, envelope: Dict[str, Any]) -> None:
-        # Rule-change requests and cancels travel with the other co-signature
-        # traffic. Before they were listed here they fell through to the
-        # transactions topic, whose handler accepts user_tx alone, so a request
-        # reached only the node it was submitted to.
+        # Rule-change requests and cancels are co-signature traffic too.
         await self._process_gossip_payload(
             envelope,
             allowed_types={"approval_request", "transfer_vote",
