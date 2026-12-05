@@ -387,7 +387,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `TAU_MINING_ENABLED` | `true` | Run the internal block proposer. Set `false` for read nodes. **The standalone Docker image overrides this to `false`**, so the quickstart node does not mine; pass `-e TAU_MINING_ENABLED=true` to mine. |
-| `TAU_MINER_PUBKEY` | _(test key)_ | 96-hex validator public key. |
+| `TAU_MINER_PUBKEY` | _(test key)_ | Validator public key, 96 lower-case hex digits. |
 | `TAU_MINER_PRIVKEY` / `_PATH` | — / `data/test_miner.key` | 64-hex signing key (direct value wins over path). |
 | `TAU_ALLOW_REMOTE_CREATEBLOCK` | `false` | Allow non-loopback `createblock` RPC (leave off). |
 
@@ -478,7 +478,6 @@ state_hash = BLAKE3(
 
 **Deliberately _not_ in `state_hash`:**
 - `network_id` / `genesis_hash` — bound separately: the genesis hash is fixed by the `previous_hash` chain back to block 0, and both are enforced at the P2P handshake.
-- `state_locator` — a DHT lookup hint, not consensus data.
 - `consensus_proof` (the block signature) and the mempool — not state.
 
 > **Breaking change:** the `vote_quorum` policy is now folded into `state_hash` (previously it was not, which allowed two nodes with different quorum config to agree on the hash while computing different governance outcomes). Genesis artifacts and chains created before this change are incompatible — regenerate with `scripts/gen_genesis.py`.
@@ -487,7 +486,7 @@ state_hash = BLAKE3(
 
 | Identifier | Function → hash | Encoding |
 | --- | --- | --- |
-| Block hash | `BlockHeader.canonical_bytes` → SHA-256 | Fixed big-endian binary: `block_number`(8B) ‖ `previous_hash`(32B) ‖ `timestamp`(8B) ‖ `merkle_root`(32B) ‖ `proposer_pubkey`(48B, omitted if empty) ‖ `state_hash`(32B). Excludes `state_locator`, `consensus_proof`. |
+| Block hash | `BlockHeader.canonical_bytes` → SHA-256 | Fixed big-endian binary: `block_number`(8B) ‖ `previous_hash`(32B) ‖ `timestamp`(8B) ‖ `merkle_root`(32B) ‖ `proposer_pubkey`(48B, omitted if empty) ‖ `state_hash`(32B). Excludes `consensus_proof`. |
 | `tx_id` | `compute_tx_hash` → SHA-256 | Compact sorted-key JSON of the **whole transaction, including `signature`**. |
 | `merkle_root` | `compute_merkle_root` → SHA-256 | Leaves = `tx_id`s; odd levels duplicate the last node; empty tree = `SHA-256("")`. |
 | `update_id` | `compute_update_id` → BLAKE3 | Length-prefixed binary over `(rule_revisions, activate_at_height, host_contract_patch)`; excludes signature/sequence/fee. |
@@ -798,7 +797,7 @@ while `sendtx` admits it, the success `data` also has `status: "confirmed"`,
 
 ## Block structure
 
-A block header carries `block_number` (0-indexed height), `previous_hash`, `timestamp`, `merkle_root`, `state_hash` (the full post-state commitment — see [State hash & canonical encoding](#state-hash--canonical-encoding)), and `state_locator` (a DHT lookup hint, **not** consensus data). The body carries the ordered `transactions` and their `tx_ids`. Consensus is attested by `consensus_proof` — the proposer's BLS signature over the canonical header, verified by `Block.verify_consensus_proof()` and gated by the `o6 = i10` rule. There is **no proof-of-work**; validity and proposer eligibility are decided by the Tau consensus program at each height. See `block.py` (`Block`, `BlockHeader`, `compute_tx_hash`, `compute_merkle_root`).
+A block header carries `block_number` (0-indexed height), `previous_hash`, `timestamp`, `merkle_root`, `proposer_pubkey`, and `state_hash` (the full post-state commitment — see [State hash & canonical encoding](#state-hash--canonical-encoding)). The body carries the ordered `transactions` and their `tx_ids`. The keys of each object inside `transactions` are in code point order, and a block with another order is invalid (see [docs/block-byte-size.md](docs/block-byte-size.md)). Consensus is attested by `consensus_proof` — the proposer's BLS signature over the canonical header, verified by `Block.verify_consensus_proof()` and gated by the `o6 = i10` rule. There is **no proof-of-work**; validity and proposer eligibility are decided by the Tau consensus program at each height. See `block.py` (`Block`, `BlockHeader`, `compute_tx_hash`, `compute_merkle_root`).
 
 ---
 

@@ -239,6 +239,7 @@ def test_production_serializes_against_network_ingest(node_state, spawn):
         transactions=[],
         proposer_pubkey=bls.SkToPk(bls.KeyGen(b"ingest_peer_proposer")).hex(),
         timestamp=int(time.time()),
+        consensus_proof="c" * 192,
     )
 
     ingested_blocks: list[int] = []
@@ -329,6 +330,29 @@ def _forced_apply_result(execution_ids, outcomes=()):
     return _apply
 
 
+def test_an_upper_case_miner_key_ends_the_round_before_the_reservation(node_state, monkeypatch):
+    senders = _seed_senders(2, "upper_key")
+    recipient = bls.SkToPk(bls.KeyGen(b"upper_key_recipient")).hex()
+    hashes = _submit(senders, recipient)
+    head_before = db.get_canonical_head_block()
+    monkeypatch.setattr(config, "MINER_PUBKEY", "A" * 96)
+    reservations = []
+    reserve = db.reserve_mempool_txs
+    monkeypatch.setattr(
+        db, "reserve_mempool_txs", lambda *a, **k: reservations.append(1) or reserve(*a, **k)
+    )
+
+    with _mining_allowed():
+        result = createblock.create_block_from_mempool()
+
+    assert "block_hash" not in result, result
+    assert "96 lower-case hex digits" in result["error"]
+    assert createblock._classify_createblock_error(result)[0] == "MINING_CONFIG_ERROR"
+    assert db.get_canonical_head_block() == head_before
+    assert reservations == []
+    assert [db.get_mempool_entry(h)["status"] for h in hashes] == ["pending", "pending"]
+
+
 def test_failed_persist_returns_every_transaction_to_pending(node_state, monkeypatch):
     """A block that does not persist may not dispose of a single transaction.
 
@@ -402,6 +426,41 @@ def test_malformed_mempool_row_is_dropped_and_recorded(node_state):
         "malformed row vanished without a mempool_dropped record -> gettxstatus 'unknown'"
     )
     assert _locate(good_hash) != "LOST"
+
+
+def test_a_row_too_large_for_an_empty_block_does_not_stop_the_row_behind_it(node_state):
+    from types import SimpleNamespace
+    from commands import gettxstatus
+
+    big = {
+        "tx_type": "user_tx",
+        "sender_pubkey": "1" * 96,
+        "sequence_number": 0,
+        "padding": "p" * block_mod.max_transaction_json_bytes(),
+    }
+    big_hash = block_mod.compute_tx_hash(big)
+    db.add_mempool_tx(json.dumps(big), big_hash, 1)
+    (sk, pk), = _seed_senders(1, "too_large")
+    recipient = bls.SkToPk(bls.KeyGen(b"too_large_recipient")).hex()
+    good = json.loads(_sign_tx({
+        "tx_type": "user_tx",
+        "sender_pubkey": pk,
+        "sequence_number": 0,
+        "expiration_time": int(time.time()) + 3600,
+        "expire_at_height": 5000,
+        "operations": {"1": [[pk, recipient, "10"]]},
+        "fee_limit": "100",
+    }, sk))
+    good_hash = block_mod.compute_tx_hash(good)
+    db.add_mempool_tx(json.dumps(good), good_hash, 2)
+
+    with _mining_allowed():
+        result = createblock.create_block_from_mempool()
+
+    assert db.get_canonical_head_block()["tx_ids"] == [good_hash], result
+    assert db.get_mempool_entry(big_hash) is None
+    reply = json.loads(gettxstatus.execute(f"gettxstatus {big_hash}", SimpleNamespace(db=db)))
+    assert reply["data"]["status"] == "rejected", reply
 
 
 # --------------------------------------------------------------------------

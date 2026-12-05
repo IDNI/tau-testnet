@@ -319,8 +319,14 @@ async def test_dht_value_validators(two_nodes):
     with pytest.raises(ValueError):
         dht.value_store.put(b"block:bad", b"{}")
 
-    block_hash = "abc123"
-    block_payload = json.dumps({"block_hash": block_hash}).encode()
+    with pytest.raises(ValueError):
+        dht.value_store.put(b"block:abc123", json.dumps({"block_hash": "abc123"}).encode())
+
+    from block import Block
+
+    blk = Block.create(1, "b" * 64, [], "a" * 96, timestamp=1_700_000_000, consensus_proof="c" * 192)
+    block_hash = blk.block_hash
+    block_payload = json.dumps(blk.to_dict()).encode()
     dht.value_store.put(f"block:{block_hash}".encode(), block_payload)
     block_record = dht.value_store.get(f"block:{block_hash}".encode())
     assert block_record is not None
@@ -483,7 +489,6 @@ async def test_large_header_response_read_until_eof(two_nodes, monkeypatch):
                     "timestamp": 1_700_000_000 + i,
                     "merkle_root": "f" * 64,
                     "state_hash": "e" * 64,
-                    "state_locator": "d" * 64,
                 },
             }
             for i in range(start, 2000)

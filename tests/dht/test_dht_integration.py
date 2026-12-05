@@ -6,6 +6,7 @@ import pytest
 import trio
 from libp2p.peer.peerinfo import PeerInfo
 
+from block import Block
 from network.config import NetworkConfig
 from network.service import NetworkService
 
@@ -57,13 +58,23 @@ async def dht_two_nodes(temp_database):
         await svc2.stop()
 
 
+def _block_record():
+    block = Block.create(
+        block_number=1,
+        previous_hash="b" * 64,
+        transactions=[],
+        proposer_pubkey="a" * 96,
+        timestamp=1_700_000_000,
+        consensus_proof="c" * 192,
+    )
+    return f"/block/{block.block_hash}", json.dumps(block.to_dict()).encode()
+
+
 async def test_dht_value_propagation(dht_two_nodes):
     svc1, svc2 = dht_two_nodes
     assert svc1._dht is not None and svc2._dht is not None  # type: ignore[attr-defined]
 
-    block_hash = "abc123"
-    key = f"/block/{block_hash}"
-    payload = json.dumps({"block_hash": block_hash}).encode()
+    key, payload = _block_record()
 
     await svc1._dht.put_value(key, payload)  # type: ignore[call-arg]
     await trio.sleep(1.0)
@@ -76,9 +87,7 @@ async def test_dht_provider_propagation(dht_two_nodes):
     svc1, svc2 = dht_two_nodes
     assert svc1._dht is not None and svc2._dht is not None  # type: ignore[attr-defined]
 
-    block_hash = "abc123"
-    key = f"/block/{block_hash}"
-    payload = json.dumps({"block_hash": block_hash}).encode()
+    key, payload = _block_record()
 
     await svc1._dht.put_value(key, payload)  # type: ignore[call-arg]
     await svc1._dht.provide(key)  # type: ignore[call-arg]
