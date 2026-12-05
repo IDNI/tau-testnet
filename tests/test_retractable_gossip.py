@@ -33,6 +33,7 @@ TYPES = ("retractable_transfer", "retract_transfer")
 def service():
     cfg = MagicMock(spec=NetworkConfig)
     cfg.listen_addrs = []
+    cfg.isolated = False
     with patch("network.service.HostManager"), \
          patch("network.service.DHTManager"), \
          patch("network.service.DiscoveryManager"), \

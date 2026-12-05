@@ -90,7 +90,12 @@ class HostManager:
         )
         attach_resource_manager(self._host, resource_manager)
         self._host.get_network().register_notifee(self._notifee)
-        seed_peerstore_persisted(self._host, self._peerstore_persist)
+        # The libp2p auto connector dials peerstore entries, so an isolated node
+        # must not load the stored peers. The `peers` table stays as it is.
+        if self._config.isolated:
+            logger.info("Isolated node: stored peers are not loaded")
+        else:
+            seed_peerstore_persisted(self._host, self._peerstore_persist)
 
     async def run_loop(self) -> None:
         if self._host is None:

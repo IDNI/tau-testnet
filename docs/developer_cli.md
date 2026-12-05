@@ -724,8 +724,8 @@ unchanged, so this CLI group is purely additive.
 tau-testnet node run
 
 # Standalone test miner — mining + isolated (no public testnet bootstrap)
-# are implied by --test. Pair with --listen if you want to bind to localhost
-# only.
+# are implied by --test when the shell gives no TAU_BOOTSTRAP_PEERS list. Pair
+# with --listen if you want to bind to localhost only.
 tau-testnet node run --test --listen 127.0.0.1:4001
 
 # Mine without isolating (use the configured bootstrap list):
@@ -741,9 +741,9 @@ tau-testnet node run --ephemeral-identity # forwarded to server.py argparse
 
 | Flag | Env var(s) set | Notes |
 |---|---|---|
-| `--test` | `TAU_ENV=test`, `TAU_FORCE_TEST=1` | Also implies `--miner` and `--isolated` (shell env still wins for both). Override with `--no-miner` / `--no-isolated`. |
+| `--test` | `TAU_ENV=test`, `TAU_FORCE_TEST=1` | Also implies `--miner` and `--isolated` (shell env still wins for both). Override with `--no-miner` / `--no-isolated`. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Add `--isolated` to ignore the list. |
 | `--miner` / `--no-miner` | `TAU_MINING_ENABLED=true` / `=false` | Explicit form unconditionally overrides shell env. Default: implied true under `--test`, otherwise unset. |
-| `--isolated` / `--no-isolated` | `TAU_BOOTSTRAP_PEERS=[]` / unset | `--no-isolated` defers to shell or `config.bootstrap_peers`. |
+| `--isolated` / `--no-isolated` | `TAU_BOOTSTRAP_PEERS=[]`, `TAU_NETWORK_ISOLATED=true` / unset | An isolated node also does not dial the peers stored in its database or the addresses that it learns from an inbound peer. It forgets these addresses when the peer disconnects. The `peers` table stays unchanged. `--no-isolated` defers to shell or `config.bootstrap_peers`. |
 | `--fresh` | `TAU_FORCE_FRESH_START=1` | |
 | `--listen ADDR` | `TAU_NETWORK_LISTEN=ADDR` | Accepts `/ip4/host/tcp/port` or the `host:port` IPv4 shorthand (auto-rewritten). |
 | `--ephemeral-identity` | (none — appended to `sys.argv`) | Forwarded to `server.py`'s argparse: regenerate the libp2p identity for this run. |
@@ -800,7 +800,7 @@ Maps to:
 docker run [--rm] [-it] [-d] [--name <n>]
     -p 65432:65432 -p 65433:65433 -p 4001:4001
     -v <data-dir>:/data
-    [-e TAU_MINING_ENABLED=true] [-e TAU_BOOTSTRAP_PEERS=[]] [-e ...]
+    [-e TAU_MINING_ENABLED=true] [-e TAU_BOOTSTRAP_PEERS=[] -e TAU_NETWORK_ISOLATED=true] [-e ...]
     <image>
 ```
 
