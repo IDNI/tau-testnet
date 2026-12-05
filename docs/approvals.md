@@ -873,6 +873,11 @@ with the receipt reason `invalid_signature`, its effects are discarded (no fee, 
 sequence bump, no lifecycle change) and the **block stays valid**. Every node
 reaches that verdict from the block bytes alone.
 
+Every other reject of `apply` also gives the same verdict in a replay. Only a replay
+with no evaluator differs: it assumes a fee of 0 and that a parked transfer stays
+blocked, it does not check the transfer policy, and it keeps a rule transaction
+that it cannot check.
+
 ## Not in this release
 
 - **Balance locking / escrow.** A pending request reserves nothing.
