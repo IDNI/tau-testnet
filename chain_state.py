@@ -169,6 +169,7 @@ _active_consensus_id = "tau_poa_v1"
 from consensus.governance import (
     ConsensusLifecycleManager,
     ConsensusRuleUpdate,
+    GovernanceActivationError,
     SharedRuleLimits,
     normalize_validator_set,
     validate_shared_rule_limits,
@@ -967,10 +968,17 @@ def _process_new_block_locked(block: Block) -> bool:
                     )
                     _dispose_quietly(_proposal)
                     return False
-                except ValueError as exc:
+                except GovernanceActivationError as exc:
                     logger.error(
                         "[BLOCKCHAIN] Governance activation failed for block #%s: %s",
                         block.header.block_number, exc,
+                    )
+                    _dispose_quietly(_proposal)
+                    return False
+                except ValueError as exc:
+                    logger.error(
+                        "[BLOCKCHAIN] Block #%s refused: %s: %s",
+                        block.header.block_number, type(exc).__name__, exc,
                     )
                     _dispose_quietly(_proposal)
                     return False
@@ -1007,12 +1015,18 @@ def _process_new_block_locked(block: Block) -> bool:
                             block.header.block_number, exc,
                         )
                         return False
-                    except ValueError as exc:
-                        # e.g. a governance activation that would empty the validator set:
+                    except GovernanceActivationError as exc:
+                        # e.g. a delta that would empty the validator set:
                         # reject the block instead of crashing ingestion.
                         logger.error(
                             "[BLOCKCHAIN] Governance activation failed for block #%s: %s",
                             block.header.block_number, exc,
+                        )
+                        return False
+                    except ValueError as exc:
+                        logger.error(
+                            "[BLOCKCHAIN] Block #%s refused: %s: %s",
+                            block.header.block_number, type(exc).__name__, exc,
                         )
                         return False
                     except Exception as exc:
