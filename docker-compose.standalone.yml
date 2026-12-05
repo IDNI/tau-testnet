@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile.standalone
       args:
-        TAU_LANG_REF: 6ea436e8d3113a7d90635b9d06113e5bc506176c
+        TAU_LANG_REF: 8a7fdf73cd9503fdd9953d58b232e246d85935e9
         TAU_BUILD_JOBS: 4
     image: tau-testnet-standalone:latest
     container_name: tau-testnet-standalone
