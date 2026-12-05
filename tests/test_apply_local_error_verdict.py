@@ -29,6 +29,7 @@ from consensus.fees import FeeRuleError
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
 from errors import (
+    BlockchainBug,
     DatabaseError,
     TauCommunicationError,
     TauEngineCrash,
@@ -409,6 +410,75 @@ def test_a_received_block_with_a_local_error_is_not_accepted_then_applies(
     assert chain_state.process_new_block(block) is True
     assert db.get_canonical_head()["block_hash"] == block.block_hash
     assert chain_state.get_balance(RECIPIENT) == 5
+
+
+def test_an_eviction_error_replaces_the_evaluator_then_reaches_the_caller(
+        node_state, enabled_owner, accept_headers):
+    import chain_state
+    import db
+
+    block = _transfer_block()
+    _serve(enabled_owner, FakeSession())
+    calls = []
+    failure = sqlite3.OperationalError("disk I/O error")
+
+    def evict(_hashes):
+        calls.append(("evict", chain_state._admission_lock.locked()))
+        raise failure
+
+    def step(name):
+        return lambda *a, **k: calls.append((name, chain_state._admission_lock.locked()))
+
+    with patch.object(chain_state, "_evict_settled_from_mempool", evict), \
+            patch.object(enabled_owner, "mark_unavailable", step("unavailable")), \
+            patch.object(enabled_owner, "promote", step("promote")), \
+            pytest.raises(BlockchainBug, match="disk I/O error") as info:
+        chain_state.process_new_block(block)
+
+    assert info.value.__cause__ is failure
+    assert calls == [("evict", True), ("unavailable", False), ("promote", False)]
+    assert db.get_canonical_head()["block_hash"] == block.block_hash
+    assert not chain_state._admission_lock.locked()
+
+
+def test_an_eviction_error_of_a_block_without_a_proposal_reaches_the_caller(
+        node_state, accept_headers):
+    import chain_state
+    import db
+
+    block = _transfer_block()
+    failure = sqlite3.OperationalError("disk I/O error")
+    recorded = []
+
+    def record(*_args):
+        recorded.append(chain_state._admission_lock.locked())
+
+    with patch.object(chain_state, "_evict_settled_from_mempool", side_effect=failure), \
+            patch.object(chain_state, "_record_retractable_events", record), \
+            pytest.raises(BlockchainBug, match="disk I/O error") as info:
+        chain_state.process_new_block(block)
+
+    assert info.value.__cause__ is failure
+    assert recorded == [False]
+    assert db.get_canonical_head()["block_hash"] == block.block_hash
+
+
+def test_an_already_committed_block_still_evicts_inside_the_window(
+        node_state, enabled_owner, accept_headers):
+    import chain_state
+    import db
+
+    block = _transfer_block()
+    _serve(enabled_owner, FakeSession())
+    locked = []
+
+    def evict(_hashes):
+        locked.append(chain_state._admission_lock.locked())
+
+    with patch.object(db, "commit_prepared_block", return_value={"committed": False}), \
+            patch.object(chain_state, "_evict_settled_from_mempool", evict):
+        assert chain_state.process_new_block(block) is True
+    assert locked == [True]
 
 
 def test_a_rebuild_with_a_local_error_stops(node_state, enabled_owner, accept_headers):
