@@ -732,6 +732,8 @@ includes the faucet grant of the genesis, and `faucet_pending` is `true`. The
 first transaction that touches the account writes the grant into the chain.
 While the node rebuilds its state, `getbalance`, `getaccountstate` and
 `getsequence` give the values of the last committed head.
+`getgovernance`, `gettaustate` and `getruleconflict` also give the governance
+state and the rules of the last committed head.
 For a wallet view that accounts for queued sends, use the additive commands
 (both read-only):
 

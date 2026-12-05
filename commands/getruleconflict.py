@@ -135,7 +135,7 @@ def execute(raw_command: str, container):
 
     acceptor = (offer.get("recipient_pubkey") or "").lower()
     rule_text = offer.get("rule_text") or ""
-    app_rules = chain_state.get_rules_state() or ""
+    app_rules = chain_state.get_committed_rules_state() or ""
 
     import hashlib
 

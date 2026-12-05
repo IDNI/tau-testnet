@@ -3,9 +3,12 @@
 The replay starts the balances and the sequences again at genesis. Each read
 here must give the state of the last committed head, not the partial replay.
 """
+import copy
 import json
 import os
 import sys
+import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -13,15 +16,36 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 import chain_state
+import config
 import db
+import tau_manager
 from commands import (
-    checktx, getaccountstate, getapprovalpreview, getbalance, getsequence, sendtx,
+    checktx, getaccountstate, getapprovalpreview, getbalance, getgovernance,
+    getruleconflict, getsequence, gettaustate, sendtx,
 )
+from consensus import admission
+from consensus.facade import TipAdmissionView
+from consensus.governance import ConsensusRuleUpdate
 
 from test_reorg_mempool_restore import (
     ALICE, CAROL, FUNDING, MALLORY, PROPOSER_A, PROPOSER_B, SK_ALICE,
     ReorgRestoreTestCase, quiet, transfer,
 )
+
+
+class BoundedLock:
+    """A state lock that raises, so that a deadlock cannot hang the suite."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        if not self._lock.acquire(timeout=10):
+            raise RuntimeError("the state lock is still held after 10 seconds")
+        return self
+
+    def __exit__(self, *exc_info):
+        self._lock.release()
 
 
 class RebuildReadsTestCase(ReorgRestoreTestCase):
@@ -216,10 +240,146 @@ class TestAbortRestore(RebuildReadsTestCase):
         self.assertEqual(chain_state.get_balance(ALICE), FUNDING)
 
 
+class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
+    """The committed head differs from the genesis in its validator set, its
+    eligibility mode, its approval slots and its rules. The replay starts each
+    of them again at the genesis value."""
+
+    VALIDATORS = {CAROL, MALLORY}
+    MODE = "stake"
+    APP_RULES = "always ( o5[t]:bv[24] = { #x2 }:bv[24] )."
+    CONS_RULES = "always ( o6[t]:bv[24] = { #x3 }:bv[24] )."
+
+    def setUp(self):
+        super().setUp()
+        lm = copy.deepcopy(chain_state._lifecycle_manager)
+        lm.active_validators = set(self.VALIDATORS)
+        lm.eligibility_mode = self.MODE
+        lm.activate_approval_slots()
+        self.patch(chain_state, "_lifecycle_manager", lm)
+        self.patch(chain_state, "_application_rules_state", self.APP_RULES)
+        self.patch(chain_state, "_consensus_rules_state", self.CONS_RULES)
+        self.assertNotEqual(set(chain_state._genesis_active_validators), self.VALIDATORS)
+        self.assertNotEqual(chain_state._genesis_eligibility_mode, self.MODE)
+        self.assertFalse(chain_state._genesis_approval_slots_active)
+
+    def test_admission_reads_the_committed_lifecycle(self):
+        view = TipAdmissionView()
+        validators, mode, slots = self.during_replay(
+            lambda: (view.active_validators, view.eligibility_mode, view.approval_slots_active))
+        self.assertEqual(validators, self.VALIDATORS)
+        self.assertEqual(mode, self.MODE)
+        self.assertTrue(slots)
+
+    def test_admission_reads_the_committed_rules(self):
+        current, texts = self.during_replay(lambda: (
+            TipAdmissionView().current_consensus_rules,
+            dict(admission._tip_effective_spec_texts()),
+        ))
+        self.assertEqual(current, self.APP_RULES)
+        self.assertEqual(texts["application_rules"], self.APP_RULES)
+        self.assertEqual(texts["consensus_rules"], self.CONS_RULES)
+
+    def test_rpc_reads_give_the_committed_lifecycle_and_rules(self):
+        governance, tau_state = self.during_replay(lambda: (
+            self.rpc(getgovernance, "getgovernance"),
+            self.rpc(gettaustate, "gettaustate"),
+        ))
+        self.assertEqual(set(governance["active_validators"]), self.VALIDATORS)
+        self.assertEqual(governance["eligibility_mode"], self.MODE)
+        self.assertEqual(governance["application_rules"], self.APP_RULES)
+        self.assertEqual(governance["consensus_rules"], self.CONS_RULES)
+        self.assertEqual(tau_state["rules_state"], self.APP_RULES)
+
+    def test_the_getgovernance_precheck_reads_the_committed_head(self):
+        for name in ("_balance_lock", "_sequence_lock", "_rules_lock"):
+            self.patch(chain_state, name, BoundedLock())
+        # Each patch fails against the committed head, not against the genesis.
+        self.assertTrue(set(chain_state._genesis_active_validators) - self.VALIDATORS)
+        self.patch(chain_state, "_consensus_rules_state", "always ( o6[t] = i18[t] ).")
+        lm = chain_state._lifecycle_manager
+        removal = ConsensusRuleUpdate(["always (o6[t] = 1)."], 500, host_contract_patch={
+            "validator_removals": sorted(self.VALIDATORS)})
+        slots = ConsensusRuleUpdate(["always (o6[t] = 1)."], 501, host_contract_patch={
+            "approval_slots_active": True})
+        for update in (removal, slots):
+            lm.update_payloads[update.update_id] = update
+            lm.scheduled_updates.append((update.activate_at_height, update.update_id))
+
+        governance = self.during_replay(lambda: self.rpc(getgovernance, "getgovernance"))
+        verdicts = {e["update_id"]: e for e in governance["scheduled_updates"]}
+        self.assertEqual(verdicts[removal.update_id_hex]["precheck"], "fail")
+        self.assertEqual(verdicts[removal.update_id_hex]["precheck_error"],
+                         "Validator delta would leave no active validators.")
+        self.assertEqual(verdicts[slots.update_id_hex]["precheck"], "fail")
+        self.assertIn("consensus_rules already references approval slot(s) i18",
+                      verdicts[slots.update_id_hex]["precheck_error"])
+
+    def test_the_held_lifecycle_is_a_copy(self):
+        live = chain_state._lifecycle_manager
+
+        def change_live_then_read():
+            live.eligibility_mode = "tau_validator_set"
+            return chain_state.get_committed_lifecycle_manager().eligibility_mode
+
+        self.assertEqual(self.during_replay(change_live_then_read), self.MODE)
+
+    def test_getruleconflict_compares_widths_with_the_committed_rules(self):
+        # The committed rules declare o5 at bv[24]. The genesis rules do not.
+        rule = "always ( o5[t]:bv[16] = { #x0001 }:bv[16] )."
+        offer_id = "ab" * 32
+        offer = {"offer_id": offer_id, "recipient_pubkey": CAROL, "rule_text": rule,
+                 "status": "offered"}
+        container = SimpleNamespace(db=SimpleNamespace(
+            load_rule_offers=lambda: [offer], load_rule_clauses=lambda: []))
+        getruleconflict._CACHE.clear()
+        self.addCleanup(getruleconflict._CACHE.clear)
+
+        def conflict_report():
+            with patch("consensus.sender_policy.clause_builds", return_value=(True, None)):
+                resp = json.loads(getruleconflict.execute(f"getruleconflict {offer_id}", container))
+            self.assertEqual(resp["status"], "ok", resp)
+            return {layer["layer"]: layer for layer in resp["data"]["layers"]}
+
+        layers = self.during_replay(conflict_report)
+        self.assertEqual(layers["shape"]["status"], "ok")
+        self.assertEqual(layers["bv_widths"]["status"], "conflict")
+        self.assertEqual(layers["bv_widths"]["findings"],
+                         [{"stream": "o5", "offered": [16], "existing": [24]}])
+
+    def test_the_rule_baseline_of_sendtx_is_the_committed_rules(self):
+        self.assertEqual(self.during_replay(sendtx._genesis_baseline), self.APP_RULES)
+
+    def test_the_rule_compile_of_sendtx_starts_from_the_committed_rules(self):
+        rule = "always ( o13[t]:bv[24] = i1[t]:bv[24] )."
+        tx = transfer(SK_ALICE, CAROL, 5, 0, operations={"0": rule})
+        seen = []
+
+        def compile_rule(prior_spec, revisions, timeout):
+            seen.append((prior_spec, revisions))
+            return "refused by the test"
+
+        def queue():
+            # Outside the test env, sendtx compiles the rule.
+            config.reload_settings(env="development")
+            try:
+                with patch.object(tau_manager.tau_ready, "is_set", return_value=True), \
+                        patch.object(tau_manager, "tau_test_mode", False, create=True), \
+                        patch("tau_native.compile_revisions_isolated_subprocess",
+                              side_effect=compile_rule):
+                    return sendtx.queue_transaction(json.dumps(tx), propagate=False)
+            finally:
+                config.reload_settings(env="test")
+
+        result = self.during_replay(queue)
+        self.assertEqual(result["code"], "TX_REJECTED", result)
+        self.assertEqual(seen, [(self.APP_RULES, [rule])])
+
+
 class TestHoldEnds(RebuildReadsTestCase):
     def test_committed_reads_follow_the_live_state_after_the_replay(self):
         self.during_replay(lambda: None)
-        self.assertIsNone(chain_state._committed_accounts)
+        self.assertIsNone(chain_state._committed_state)
         self.assertEqual(chain_state.get_committed_spendable_balance(ALICE),
                          chain_state.get_balance(ALICE))
         self.assertEqual(chain_state.get_committed_sequence_number(ALICE),
