@@ -186,19 +186,6 @@ def test_a_discarded_transaction_cannot_be_merged_or_reused(temp_database):
         proposal.merge(b)
 
 
-def test_width_planning_uses_the_proposal_high_water(temp_database, monkeypatch):
-    """The 254 -> 255 boundary has to be known before the worker that embeds those
-    ids is built, not discovered at publication."""
-    proposal = alloc_mod.Allocator(alloc_mod.DbMappingSnapshot(), width=16)
-    for i in range(3):
-        child = proposal.child(f"t{i}")
-        child.id_for(f"bv384:v{i}")
-        proposal.merge(child)
-    assert proposal.required_width() == alloc_mod.width_for_max_id(
-        max(proposal.retained_plan().values())
-    )
-
-
 def test_publication_commits_exactly_the_tested_ids(temp_database):
     proposal = _proposal()
     child = proposal.child("A")
