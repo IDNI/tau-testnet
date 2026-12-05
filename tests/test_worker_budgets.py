@@ -28,6 +28,7 @@ import tau_speculation as spec
 from commands import createblock, gettxstatus
 from consensus.engine import TauConsensusEngine
 from consensus.state import TauStateSnapshot
+from block import tx_keys
 from errors import ConfigurationError, EvaluatorLost
 
 import test_worker_lost as wl
@@ -386,11 +387,12 @@ def test_a_deferral_that_was_never_registered_excludes_nothing(clock):
 def test_an_overrun_is_attributed_through_the_id_the_engine_opened():
     rows = [{"id": 10, "tx_hash": "h0"}, {"id": 11, "tx_hash": "h1"}, {"id": 12, "tx_hash": "h2"}]
     batch = [{"tx_id": "own-id"}, {"tx_id": "h1"}, {}]
-    lost = EvaluatorLost("evaluator lost", tx_id="own-id", timed_out=True)
+    keys = tx_keys(batch)
+    lost = EvaluatorLost("evaluator lost", tx_id=keys[0], timed_out=True)
     createblock._defer_lost(lost, batch, [10, 11, 12], rows)
     assert set(createblock._deferred) == {"h0"}
     createblock._deferred.clear()
-    createblock._defer_lost(EvaluatorLost("x", tx_id="tx2", timed_out=True),
+    createblock._defer_lost(EvaluatorLost("x", tx_id=keys[2], timed_out=True),
                             batch, [10, 11, 12], rows)
     assert set(createblock._deferred) == {"h2"}
 
@@ -412,7 +414,8 @@ def test_only_an_evaluator_lost_naming_a_transaction_is_deferred():
                     EvaluatorLost("x", tx_id=None, timed_out=False)):
         createblock._defer_lost(failure, [{"tx_id": "h0"}], [10], rows)
     assert createblock._deferred == {}
-    createblock._defer_lost(EvaluatorLost("x", tx_id="h0", timed_out=False),
+    (key,) = tx_keys([{"tx_id": "h0"}])
+    createblock._defer_lost(EvaluatorLost("x", tx_id=key, timed_out=False),
                             [{"tx_id": "h0"}], [10], rows)
     assert set(createblock._deferred) == {"h0"}
 
@@ -447,8 +450,9 @@ def test_the_branch_ids_the_owners_derive_are_the_ones_the_engine_opens(temp_dat
             target_lifecycle=proposal.lifecycle, proposer_pubkey=wl.PROPOSER,
             block_height=1, proposal=proposal, session=session,
         )
-    assert opened == [tp.branch_id(tx, i) for i, tx in enumerate(batch)]
-    assert opened == ["own-id", "by-hash", "tx2"]
+    assert opened == tp.branch_ids(batch)
+    assert opened == tx_keys(batch)
+    assert "own-id" not in opened and "by-hash" not in opened
 
 
 # --- mining ------------------------------------------------------------------------------------
@@ -738,7 +742,7 @@ def test_a_transaction_that_carries_its_own_id_is_deferred_under_its_mempool_row
     row_hash = _queue_transfer(sk, pk, 0, tx_id="my-own-id")
     assert row_hash != "my-own-id"
 
-    out = wl._mine_with(_slow_on("my-own-id"))
+    out = wl._mine_with(_slow_on(row_hash))
 
     assert "evaluator lost" in out["error"], out
     assert set(createblock._deferred) == {row_hash}
@@ -824,9 +828,11 @@ def test_a_ceiling_overrun_names_the_transaction_by_the_hash_the_block_holds():
     block = SimpleNamespace(
         transactions=[{"tx_id": "own-id"}, {}, {"tx_hash": "by-hash"}],
         tx_ids=["hash-0", "hash-1", "hash-2"])
-    assert chain_state._overrun_tx(block, "own-id") == "hash-0"
-    assert chain_state._overrun_tx(block, "tx1") == "hash-1"
-    assert chain_state._overrun_tx(block, "by-hash") == "hash-2"
+    keys = tx_keys(block.transactions)
+    assert chain_state._overrun_tx(block, keys[0]) == "hash-0"
+    assert chain_state._overrun_tx(block, keys[1]) == "hash-1"
+    assert chain_state._overrun_tx(block, keys[2]) == "hash-2"
+    assert chain_state._overrun_tx(block, "own-id") == "own-id"
     assert chain_state._overrun_tx(block, "unknown") == "unknown"
     assert chain_state._overrun_tx(block, None) == "?"
     assert chain_state._overrun_tx(SimpleNamespace(transactions=[{}]), "tx0") == "tx0"

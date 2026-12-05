@@ -17,6 +17,7 @@ import chain_state
 import db
 import tau_defs
 from block import Block
+from tx_labels import by_label
 from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_payload
 from consensus import sender_policy
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
@@ -131,7 +132,8 @@ class Chain:
                    side_effect=lambda: "\n".join(persisted)), \
              patch("tau_manager.tau_ready") as ready:
             ready.is_set.return_value = True
-            result = TauConsensusEngine().apply_block(view, block, self.snapshot)
+            result = by_label(TauConsensusEngine().apply_block(view, block, self.snapshot),
+                              block.transactions)
         self.snapshot = result.next_snapshot
         self.lifecycle = self.snapshot.metadata["lifecycle_manager"]
         self.height += 1

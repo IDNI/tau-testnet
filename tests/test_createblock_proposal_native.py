@@ -48,6 +48,7 @@ from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
 from block import Block
 from bls_keys import SK_ALICE, pubkey_hex, sign_tx
+from tx_labels import by_label
 
 RULE = os.environ["PROBE_RULE"]
 SENDER = pubkey_hex(SK_ALICE)
@@ -89,8 +90,9 @@ engine._state_store.commit.side_effect = lambda snap: snap
 
 watcher = tau_guard.ProposalIsolationGuard(strict=False)
 with watcher:
-    result = engine.apply_block(view, blk, parent,
-                                session=proposal.session, proposal=proposal)
+    result = by_label(engine.apply_block(view, blk, parent,
+                                         session=proposal.session, proposal=proposal),
+                      blk.transactions)
 staged = proposal.state.get("application_rules", "")
 proposal.dispose()
 

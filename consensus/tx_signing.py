@@ -42,15 +42,32 @@ from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER_ACCEPT,
     TX_TYPE_RULE_OFFER_REJECT,
 )
+from consensus.tx_form import tx_field, tx_type_of
 
 def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
-    """CONSENSUS-FROZEN. Canonical bytes over the signed fields of a transaction.
+    """CONSENSUS-FROZEN. Canonical bytes over the signed fields of a transaction."""
+    return json.dumps(signed_fields(payload), sort_keys=True, separators=(",", ":")).encode()
+
+
+def canonical_tx_form(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """CONSENSUS-FROZEN. The form that `block.compute_tx_hash` hashes.
+
+    The signed fields plus the signature. A change of the payload that keeps
+    the signature valid keeps this form, so it keeps the tx hash.
+    """
+    form = signed_fields(payload)
+    form["signature"] = payload.get("signature")
+    return form
+
+
+def signed_fields(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """CONSENSUS-FROZEN. The signed fields of a transaction, with the defaults filled in.
 
     Per-type field allowlist: a field absent from this dict is NOT signed and
     therefore NOT authenticated, so adding one to a transaction type without
     adding it here lets a proposer rewrite it freely.
     """
-    tx_type = payload.get("tx_type", "user_tx")
+    tx_type = tx_type_of(payload)
     signing_dict = {
         "sender_pubkey": payload["sender_pubkey"],
         "sequence_number": payload["sequence_number"],
@@ -67,15 +84,15 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
     if payload.get("expire_at_height") is not None:
         signing_dict["expire_at_height"] = payload["expire_at_height"]
     if tx_type == "user_tx":
-        signing_dict["operations"] = payload.get("operations", {})
+        signing_dict["operations"] = tx_field(payload, "operations")
     elif tx_type == "consensus_rule_update":
-        signing_dict["rule_revisions"] = payload.get("rule_revisions", [])
+        signing_dict["rule_revisions"] = tx_field(payload, "rule_revisions")
         signing_dict["activate_at_height"] = payload.get("activate_at_height")
         if "host_contract_patch" in payload:
             signing_dict["host_contract_patch"] = payload["host_contract_patch"]
     elif tx_type == "consensus_rule_vote":
         signing_dict["update_id"] = payload.get("update_id")
-        signing_dict["approve"] = payload.get("approve", True)
+        signing_dict["approve"] = tx_field(payload, "approve")
     elif tx_type == TX_TYPE_RULE_OFFER:
         signing_dict["recipient_pubkey"] = payload.get("recipient_pubkey")
         signing_dict["rule_text"] = payload.get("rule_text")
@@ -96,24 +113,23 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
         signing_dict["recipient_pubkey"] = payload.get("recipient_pubkey")
         signing_dict["amount"] = payload.get("amount")
         signing_dict["expire_at_height"] = payload.get("expire_at_height")
-        signing_dict["approvers"] = payload.get("approvers", {})
-        signing_dict["custom_inputs"] = payload.get("custom_inputs", {})
+        signing_dict["approvers"] = tx_field(payload, "approvers")
+        signing_dict["custom_inputs"] = tx_field(payload, "custom_inputs")
     elif tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
         # Everything the request id commits to, so the approvers' votes bind
         # the exact change and a proposer cannot swap the body or the slots.
         signing_dict["kind"] = payload.get("kind")
-        signing_dict["rule_text"] = payload.get("rule_text", "")
-        signing_dict["offer_id"] = payload.get("offer_id", "")
-        signing_dict["approvers"] = payload.get("approvers", {})
+        signing_dict["rule_text"] = tx_field(payload, "rule_text")
+        signing_dict["offer_id"] = tx_field(payload, "offer_id")
+        signing_dict["approvers"] = tx_field(payload, "approvers")
     elif tx_type == TX_TYPE_RULE_CHANGE_CANCEL:
         signing_dict["request_id"] = payload.get("request_id")
     elif tx_type == TX_TYPE_TRANSFER_VOTE:
         signing_dict["request_id"] = payload.get("request_id")
-        signing_dict["approve"] = payload.get("approve", True)
-        # Signed even though it carries no consensus meaning: it rides in the
-        # block merkle root via block.compute_tx_hash either way, so leaving it
-        # unsigned would let a proposer put words in an approver's mouth.
-        signing_dict["reason"] = payload.get("reason", "")
+        signing_dict["approve"] = tx_field(payload, "approve")
+        # Signed even though it carries no consensus meaning: unsigned, a
+        # proposer could put words in an approver's mouth.
+        signing_dict["reason"] = tx_field(payload, "reason")
     elif tx_type == TX_TYPE_RETRACTABLE_TRANSFER:
         # Every field that fixes where the escrowed funds go and when is signed;
         # the release is applied later by a sweep no signature covers.
@@ -124,7 +140,7 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
     elif tx_type == TX_TYPE_RETRACT_TRANSFER:
         signing_dict["retractable_id"] = payload.get("retractable_id")
 
-    return json.dumps(signing_dict, sort_keys=True, separators=(",", ":")).encode()
+    return signing_dict
 
 
 def verify_tx_signature(payload: Dict[str, Any]) -> Tuple[bool, str]:

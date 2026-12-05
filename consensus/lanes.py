@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from consensus.tx_form import known_tx_type, tx_field
+
 LANE_FAST = 0
 LANE_SLOW = 1
 
@@ -75,9 +77,9 @@ def user_tx_carries_rule(tx: Optional[Dict[str, Any]]) -> bool:
     The one predicate behind both the mempool slow lane and the per-block rule
     budget, so a proposer's selection cap and the validity check cannot disagree.
     """
-    if not isinstance(tx, dict) or (tx.get("tx_type") or "user_tx") != "user_tx":
+    if not isinstance(tx, dict) or known_tx_type(tx) != "user_tx":
         return False
-    operations = tx.get("operations")
+    operations = tx_field(tx, "operations")
     if not isinstance(operations, dict):
         return False
     rule_text = operations.get("0")
@@ -98,7 +100,7 @@ def classify_lane(tx: Optional[Dict[str, Any]]) -> int:
     if not isinstance(tx, dict):
         return LANE_FAST
 
-    tx_type = tx.get("tx_type") or "user_tx"
+    tx_type = known_tx_type(tx)
     if tx_type in SLOW_TX_TYPES:
         return LANE_SLOW
     if tx_type != "user_tx":

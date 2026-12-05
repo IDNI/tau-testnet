@@ -26,6 +26,7 @@ from unittest.mock import patch
 from py_ecc.bls import G2Basic
 
 from block import Block
+from tx_labels import by_label
 from consensus.approvals import (
     STATUS_EXECUTED,
     STATUS_FAILED,
@@ -182,7 +183,8 @@ def _apply(txs, lm=None, height=HEIGHT, balances=None, fee=0):
                side_effect=lambda: "\n".join(persisted)), \
          patch("tau_manager.tau_ready") as ready:
         ready.is_set.return_value = True
-        result = engine.apply_block(active_view, block_obj, parent_snapshot)
+        result = by_label(engine.apply_block(active_view, block_obj, parent_snapshot),
+                          block_obj.transactions)
 
     _apply.single_calls = single_calls
     return result, result.next_snapshot.metadata["lifecycle_manager"], calls
