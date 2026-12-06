@@ -38,6 +38,8 @@ docs/*.md
 .env*
 MagicMock
 !README.md
+!CONTRIBUTIONS.md
+!CHANGELOG.md
 !NOTICE.txt
 !LICENSE.md
 !WALLET_USAGE.md

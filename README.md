@@ -874,3 +874,13 @@ RPC (TCP, default `127.0.0.1:65432`) and WebSocket (`+1` → `65433`) bind to `T
 - Validator rotation policies and stronger fork-choice/finality rules.
 - Metrics/observability endpoints and operator runbooks.
 - Broader integration-test coverage.
+
+## Contributors
+
+Thank you to everyone who has improved the Tau testnet through a pull request or through code shared in an issue:
+
+- [jimb000o](https://github.com/jimb000o)
+- [kiranoye94-cmd](https://github.com/kiranoye94-cmd)
+- [mendhowtechnologies-eng](https://github.com/mendhowtechnologies-eng)
+- [TheDarkLightX](https://github.com/TheDarkLightX)
+- [treyfurg](https://github.com/treyfurg)
