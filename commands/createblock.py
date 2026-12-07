@@ -1007,6 +1007,10 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
                 sim_proposal.dispose()
             _defer_lost(e, execution_transactions, filtered_reserved_ids, reserved_txs)
             _defer_local(e, execution_transactions, filtered_reserved_ids, reserved_txs)
+        else:
+            logger.exception("Block #%s is committed, but its mempool disposition failed",
+                             candidate_block.header.block_number)
+            return candidate_block.to_dict()
         msg = str(e)
         return {"error": msg, "message": msg}
         

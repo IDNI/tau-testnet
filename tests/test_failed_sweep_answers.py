@@ -72,6 +72,17 @@ class TestFailedSweepAnswers(SealedEvictionTestCase):
     def test_an_own_block_with_a_failed_sweep_answers_its_hash(self):
         self.mine_with_failed_sweep(transfer(SK_ALICE, CAROL, 5, 0))
 
+    def test_a_failed_disposition_of_an_own_block_answers_its_hash(self):
+        a0 = transfer(SK_ALICE, CAROL, 5, 0)
+        self.queue(a0)
+        failure = sqlite3.OperationalError("database is locked")
+        with patch.object(createblock.db, "remove_transactions", side_effect=failure):
+            mined = self.mine()
+        self.assertIn("block_hash", mined, mined)
+        self.assertEqual(self.head(), mined["block_hash"])
+        self.assertEqual(mined["transactions"], [a0])
+        self.assertEqual(self.status(a0)["status"], "confirmed")
+
     def test_an_error_before_the_commit_still_answers_an_error(self):
         a0 = transfer(SK_ALICE, CAROL, 5, 0)
         self.queue(a0)
