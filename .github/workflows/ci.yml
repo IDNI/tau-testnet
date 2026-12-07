@@ -81,6 +81,7 @@ jobs:
         run: >
           docker run --rm -e TAU_FORCE_TEST=0 -v "$PWD/web-wallet:/app/tau-testnet/web-wallet:ro" -w /app/tau-testnet tau-node:ci
           sh -c "
+          unset TAU_MINER_PRIVKEY_PATH TAU_MINER_PUBKEY_PATH &&
           python scripts/generate_miner_keys.py &&
           python scripts/gen_genesis.py --validator-privkey \"\$(cat test_miner.key)\" --out data/genesis.json &&
           mv test_miner.key test_miner.pub data/ &&
@@ -97,6 +98,7 @@ jobs:
           tests/test_fee_model_native.py
           tests/test_rule_scoping_native.py
           tests/test_shrink_bare_ref_native.py
+          tests/test_shrink_width_capacity_native.py
           tests/test_special_stream_native.py
           tests/test_rule_fragment_native.py
           tests/test_o8_sender_guard_native.py

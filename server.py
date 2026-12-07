@@ -23,6 +23,7 @@ import api_response
 from commands import createblock, sendtx  # Import command handlers
 from errors import ConfigurationError, TauEngineCrash, TauTestnetError
 import tau_logging
+import tau_manager
 from rate_limit import TokenBucket as _TokenBucket
 
 
@@ -124,6 +125,8 @@ _WS_MAX_CONNECTIONS = 32
 _WS_IDLE_TIMEOUT = 120.0
 _WS_CONNECT_TIMEOUT = 10.0
 _WS_DISCONNECT_TIMEOUT = 5.0
+# A client that never answers the close frame must not hold the width re-exec.
+_WS_CLOSE_BEFORE_REEXEC = 1.0
 # trio-websocket's default inbound max is 1 MiB; stay under that for replies
 # so a client with the same default does not 1009-close the socket.
 _WS_MAX_RESPONSE_BYTES = 900_000
@@ -279,6 +282,17 @@ def process_command(raw_command: str, container: ServiceContainer, client_label:
             command_name, "Handler returned malformed response.", "INTERNAL_ERROR"
         )
     return True, resp.rstrip("\r\n")
+
+
+def _process_owing_reexec(raw_command: str, container: ServiceContainer, client_label: str,
+                          *, is_local: bool = False) -> tuple[bool, str, bool]:
+    """process_command, and whether its transport owes the width re-exec after the send.
+
+    It runs in the thread of the command, because the claim is local to that thread.
+    """
+    tau_manager.clear_width_reexec_claim()
+    success, response = process_command(raw_command, container, client_label, is_local=is_local)
+    return success, response, tau_manager.take_width_reexec_claim()
 
 
 
@@ -554,8 +568,8 @@ async def websocket_handler(request):
                 continue
 
             # Process in a worker thread to avoid blocking the Trio event loop
-            success, response = await trio.to_thread.run_sync(
-                process_command, message, container, client_label
+            success, response, owes_reexec = await trio.to_thread.run_sync(
+                _process_owing_reexec, message, container, client_label
             )
             if len(response) > _WS_MAX_RESPONSE_BYTES:
                 response = _payload_too_large_response(command_name, len(response))
@@ -563,6 +577,19 @@ async def websocket_handler(request):
                 await ws.send_message(response)
             except trio_websocket.ConnectionClosed:
                 break
+            finally:
+                if owes_reexec:
+                    # A client that sent more messages can get a reset
+                    # at the exec, which drops the answer.
+                    try:
+                        with trio.move_on_after(_WS_CLOSE_BEFORE_REEXEC) as close_scope:
+                            await ws.aclose()
+                        if close_scope.cancelled_caught:
+                            logger.info("WS client %s did not answer the close", client_label)
+                    except Exception as exc:
+                        logger.info("WS close before the width re-exec failed: %s", exc)
+                    finally:
+                        tau_manager.give_back_width_reexec_claim()
     except Exception as e:
         logger.error("WS Handler Error %s: %s", client_label, e)
     except BaseExceptionGroup:
@@ -746,7 +773,8 @@ def handle_client(conn, addr, container: ServiceContainer):
             return True
 
         # Use shared process_command logic
-        success, result_message = process_command(raw, container, client_label, is_local=is_local)
+        success, result_message, owes_reexec = _process_owing_reexec(
+            raw, container, client_label, is_local=is_local)
 
         # Append newline for TCP clients if missing (process_command returns raw response)
         if not result_message.endswith("\n"):
@@ -756,7 +784,17 @@ def handle_client(conn, addr, container: ServiceContainer):
             conn.sendall(result_message.encode('utf-8'))
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             logger.info("Client %s disconnected during send", client_label)
+            if owes_reexec:
+                tau_manager.give_back_width_reexec_claim()
             return False
+        if owes_reexec:
+            # The FIN follows the answer before the exec closes the
+            # socket, which sends RST when pipelined bytes are unread.
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            tau_manager.give_back_width_reexec_claim()
         return True
 
     try:
