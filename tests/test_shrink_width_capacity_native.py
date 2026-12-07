@@ -7,6 +7,7 @@ give the same state hash on a node at 10 ids and on a node at 254 ids.
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 
@@ -73,14 +74,19 @@ def reexec(node_state, monkeypatch):
     def _execv(path, argv):
         calls.append(os.environ.get(tau_shrink.MIN_WIDTH_ENV))
         # The process is gone here. Unwind with the overflow, as test mode does.
-        raise
+        # A deferred re-exec runs outside the handler of its overflow.
+        if sys.exc_info()[1] is not None:
+            raise
 
     monkeypatch.setattr(tau_manager, "tau_test_mode", False)
     monkeypatch.delenv("TAU_NO_WIDTH_REEXEC", raising=False)
     monkeypatch.delenv(tau_shrink.MIN_WIDTH_ENV, raising=False)
     monkeypatch.setattr(os, "execv", _execv)
     monkeypatch.setattr(createblock, "_deferred", {})
+    # The test runs the deferred re-exec itself, before the timer.
+    monkeypatch.setattr(tau_manager, "WIDTH_REEXEC_GRACE", 3600.0)
     yield calls
+    tau_manager.reset_deferred_width_reexec()
     # The handler writes os.environ itself, so monkeypatch cannot undo it.
     os.environ.pop(tau_shrink.MIN_WIDTH_ENV, None)
     tc.registry().discard()
@@ -226,6 +232,8 @@ def test_admission_and_proposal_at_254_ids_grow_the_width(reexec):
 
     out = _submit(tx)
     assert out.get("code") == "ADMISSION_UNAVAILABLE", out
+    assert reexec == []
+    tau_manager.run_deferred_width_reexec()
     assert reexec == ["16"]
 
     # The proposer holds the transfer back, and never rejects it.
