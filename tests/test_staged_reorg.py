@@ -492,6 +492,24 @@ def test_a_start_rebuild_swaps_one_record_for_each_block(engine):
     assert _memory()["head"] == chain["o1"].block_hash
 
 
+def test_a_start_rebuild_publishes_inside_the_admission_window(engine):
+    # Admission must not check a transaction against half-published memory.
+    if engine != "native":
+        pytest.skip("only worker-backed authority takes the staged path")
+    _fork()
+    held = []
+    real_publish = chain_state._publish_replay_state
+
+    def publish(state):
+        held.append(chain_state._admission_lock.locked())
+        real_publish(state)
+
+    with patch.object(chain_state, "_publish_replay_state", publish):
+        result = chain_state.rebuild_state_from_blockchain(0)
+    assert result.ok
+    assert held == [True]
+
+
 def test_the_audit_with_a_tip_replays_on_a_replay_owner(engine, tmp_path, monkeypatch):
     if engine != "native":
         pytest.skip("the audit replays on native only")
