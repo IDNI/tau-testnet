@@ -51,13 +51,14 @@ class BoundedLock:
 class RebuildReadsTestCase(ReorgRestoreTestCase):
     GRANT = 0
 
-    def setUp(self):
-        super().setUp()
+    def set_genesis_values(self):
         if self.GRANT:
             # The replay takes the grant from the genesis value.
             self.patch(chain_state, "_genesis_faucet_amount", self.GRANT)
             self.patch(chain_state._lifecycle_manager, "faucet_amount", self.GRANT)
-        self.before_first_apply()
+
+    def setUp(self):
+        super().setUp()
         with quiet():
             self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertEqual(self.head(), self.prefix.block_hash)
@@ -67,9 +68,6 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
         p = patch.object(target, name, value)
         p.start()
         self.addCleanup(p.stop)
-
-    def before_first_apply(self):
-        pass
 
     def commit(self, txs):
         blk = self.block(2, self.head(), txs, PROPOSER_A)
@@ -200,7 +198,8 @@ class TestWalletReadsDuringRebuild(RebuildReadsTestCase):
 
 
 class TestPreviewDuringRebuild(RebuildReadsTestCase):
-    def before_first_apply(self):
+    def set_genesis_values(self):
+        super().set_genesis_values()
         # The replay activates the approval slots from the genesis value.
         self.patch(chain_state, "_genesis_approval_slots_active", True)
         db.set_chain_state_value("approval_slots_active", "1")

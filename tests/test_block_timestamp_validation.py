@@ -15,6 +15,7 @@ import chain_state
 import db
 from block import Block
 from bls_keys import SK_ALICE, pubkey_hex, sign_header
+from state_hash_helpers import head_snapshot, seal
 
 
 class BlockTimestampTestBase(unittest.TestCase):
@@ -68,7 +69,7 @@ class TestBlockTimestampMonotonic(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=1000
         )
-        block1.header.state_hash = ""
+        seal(block1, head_snapshot())
         # Process block #1
         res1 = chain_state.process_new_block(block1)
         self.assertTrue(res1)
@@ -81,7 +82,7 @@ class TestBlockTimestampMonotonic(BlockTimestampTestBase):
             proposer_pubkey=pubkey_hex(SK_ALICE),
             timestamp=999
         )
-        block2.header.state_hash = ""
+        seal(block2, head_snapshot())
         block2.consensus_proof = sign_header(block2.header, SK_ALICE)
         # Process block #2: should be rejected
         res2 = chain_state.process_new_block(block2)
@@ -103,7 +104,7 @@ class TestBlockTimestampMonotonic(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=1000
         )
-        block1.header.state_hash = ""
+        seal(block1, head_snapshot())
         res1 = chain_state.process_new_block(block1)
         self.assertTrue(res1)
         
@@ -114,7 +115,7 @@ class TestBlockTimestampMonotonic(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=1000  # Equal to parent timestamp
         )
-        block2.header.state_hash = ""
+        seal(block2, head_snapshot())
         res2 = chain_state.process_new_block(block2)
         self.assertTrue(res2)
 
@@ -129,7 +130,7 @@ class TestBlockTimestampMonotonic(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=1000
         )
-        block1.header.state_hash = ""
+        seal(block1, head_snapshot())
         res1 = chain_state.process_new_block(block1)
         self.assertTrue(res1)
         
@@ -140,7 +141,7 @@ class TestBlockTimestampMonotonic(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=1001  # Greater than parent timestamp
         )
-        block2.header.state_hash = ""
+        seal(block2, head_snapshot())
         res2 = chain_state.process_new_block(block2)
         self.assertTrue(res2)
 
@@ -161,7 +162,7 @@ class TestBlockTimestampWallClockBounds(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=now + limit + 10
         )
-        block1.header.state_hash = ""
+        seal(block1, head_snapshot())
         res1 = chain_state.process_new_block(block1)
         self.assertFalse(res1)
         
@@ -184,7 +185,7 @@ class TestBlockTimestampWallClockBounds(BlockTimestampTestBase):
             proposer_pubkey=config.MINER_PUBKEY,
             timestamp=now + limit - 5
         )
-        block1.header.state_hash = ""
+        seal(block1, head_snapshot())
         res1 = chain_state.process_new_block(block1)
         self.assertTrue(res1)
 

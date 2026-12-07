@@ -38,6 +38,7 @@ import tau_authority
 from chain_state import GENESIS_BALANCE
 from block import Block, compute_tx_hash
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_payload, signed_block
+from state_hash_helpers import ChainStates
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = pubkey_hex(SK_CAROL)
@@ -103,6 +104,7 @@ class DeepChainTestCase(unittest.TestCase):
         # block that carries a transaction.
         self.enterContext(patch.object(tau_manager.tau_ready, 'wait', return_value=False))
         self.genesis_hash = db.get_genesis_hash()
+        self.states = ChainStates(self.genesis_hash)
 
     def tearDown(self):
         config.set_database_path(self.original_db_path)
@@ -112,15 +114,17 @@ class DeepChainTestCase(unittest.TestCase):
         if os.path.exists(self.temp_db_path):
             os.remove(self.temp_db_path)
 
-    @staticmethod
-    def extend(parent_hash, parent_number, count, proposer=SK_ALICE, txs=None):
+    def extend(self, parent_hash, parent_number, count, proposer=SK_ALICE, txs=None,
+               allow_unknown_parent=False):
         """`count` blocks on top of `parent_hash`, oldest first. `txs` maps a
         block number to its transactions; every other block is empty."""
         txs = txs or {}
         blocks = []
         prev = parent_hash
         for n in range(parent_number + 1, parent_number + count + 1):
-            blk = signed_block(proposer, block_number=n, previous_hash=prev,
+            blk = signed_block(proposer, states=self.states,
+                               allow_unknown_parent=allow_unknown_parent,
+                               block_number=n, previous_hash=prev,
                                transactions=txs.get(n, []), timestamp=BASE_TS + n)
             blocks.append(blk)
             prev = blk.block_hash
@@ -260,7 +264,7 @@ class TestFindForkPoint(DeepChainTestCase):
         self.assertEqual(ancestor, self.main[9].block_hash)
 
     def test_missing_parent(self):
-        orphan = self.extend("e" * 64, 30, 2)
+        orphan = self.extend("e" * 64, 30, 2, allow_unknown_parent=True)
         for blk in orphan:
             db.add_block(blk)
         with self.assertRaises(db.ChainAncestryError) as ctx:
@@ -283,7 +287,8 @@ class TestFindForkPoint(DeepChainTestCase):
         other_root = Block.create(block_number=0, previous_hash="0" * 64, transactions=[],
                                   proposer_pubkey="d" * 96, timestamp=BASE_TS)
         db.add_block(other_root)
-        other = self.extend(other_root.block_hash, 0, 3, proposer=SK_MALLORY)
+        other = self.extend(other_root.block_hash, 0, 3, proposer=SK_MALLORY,
+                            allow_unknown_parent=True)
         for blk in other:
             db.add_block(blk)
         with self.assertRaises(db.ChainAncestryError) as ctx:
@@ -303,7 +308,7 @@ class TestUnresolvableAncestry(DeepChainTestCase):
         self.adopt(self.main)
 
     def test_reorg_to_an_orphan_is_refused_loudly(self):
-        orphan = self.extend("e" * 64, 40, 1)
+        orphan = self.extend("e" * 64, 40, 1, allow_unknown_parent=True)
         self.ingest(orphan, expect='orphan')
         with self.assertLogs('chain_state', level='ERROR') as logs:
             self.assertIsNone(chain_state.reorg_to(orphan[-1].block_hash))
@@ -313,7 +318,7 @@ class TestUnresolvableAncestry(DeepChainTestCase):
 
     def test_orphan_candidates_are_routine_and_do_not_block_the_head(self):
         # Ranks first (#41 beats #21), but its parent has not arrived.
-        orphan = self.extend("e" * 64, 40, 1)
+        orphan = self.extend("e" * 64, 40, 1, allow_unknown_parent=True)
         self.ingest(orphan, expect='orphan')
         nxt = self.extend(self.main[-1].block_hash, 20, 1)
         self.ingest(nxt)
@@ -420,6 +425,8 @@ class TestExtensionFastPathUnderAuthority(DeepChainTestCase):
         super().setUp()
         self.main = self.extend(self.genesis_hash, 0, 20)
         self.adopt(self.main)
+        # Both outcomes are stubs, so the later blocks need no state hash.
+        self.states = None
         owner = type("Owner", (), {"enabled": True})()
         self.owner_patch = self.enterContext(
             patch.object(tau_authority, "owner", return_value=owner))

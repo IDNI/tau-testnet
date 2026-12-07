@@ -36,6 +36,7 @@ from errors import (
     TauSpecIntegrationError,
     TauSpecRejected,
 )
+from state_hash_helpers import head_snapshot, seal
 
 SENDER = pubkey_hex(SK_ALICE)
 RECIPIENT = pubkey_hex(SK_CAROL)
@@ -387,21 +388,20 @@ def _transfer_block():
         previous_hash=head["block_hash"], transactions=[tx],
         proposer_pubkey="d4" * 48, timestamp=1700000100, consensus_proof="c" * 192,
     )
-    # Empty skips the state-hash check, so the verdict alone decides acceptance.
-    block.header.state_hash = ""
+    seal(block, head_snapshot(), _proposal(FakeSession()))
     return block
 
 
 def _stored_transfer_block():
-    """A transfer block whose stored row parses: the rebuild skips a state hash of 64 zeros."""
-    import copy
-    import block as block_mod
+    """A transfer block with a stored row.
+
+    The live state here is not the genesis seed, so the rebuild of this row stops at
+    the state hash or earlier. The tests check only what happens before that point.
+    """
     import db
 
     block = _transfer_block()
-    stored = copy.deepcopy(block)
-    stored.header.state_hash = block_mod.EMPTY_STATE_HASH
-    db.add_block(stored)
+    db.add_block(block)
     return block
 
 
@@ -430,6 +430,8 @@ def test_process_and_rebuild_under_the_authority_count_a_block_one_time(
     import block as block_mod
     import chain_state
 
+    # The seal of the block also counts and applies it, so it comes first.
+    block = _stored_transfer_block()
     counted = []
     real = block_mod.block_storage_json_bytes
     monkeypatch.setattr(
@@ -443,7 +445,6 @@ def test_process_and_rebuild_under_the_authority_count_a_block_one_time(
 
     monkeypatch.setattr(TauConsensusEngine, "apply_block", record)
 
-    block = _stored_transfer_block()
     _serve(enabled_owner, FakeSession())
     assert chain_state.process_new_block(block) is True
     assert len(counted) == len(given) == 1
@@ -943,9 +944,10 @@ def test_an_ordinary_error_in_the_header_check_stays_a_node_bug(node_state):
     def _bug(*args, **kwargs):
         raise KeyError("header")
 
+    block = _transfer_block()
     with patch.object(TauConsensusEngine, "verify_block_header", _bug):
         with pytest.raises(BlockchainBug):
-            chain_state.process_new_block(_transfer_block())
+            chain_state.process_new_block(block)
 
 
 def test_a_local_error_in_the_header_check_is_not_accepted_now(node_state):
@@ -1169,6 +1171,7 @@ def test_an_ordinary_error_with_the_authority_off_stays_a_node_bug(
     import chain_state
     from errors import BlockchainBug
 
+    block = _transfer_block()
     with patch.object(TauConsensusEngine, "apply_block", side_effect=KeyError("x")):
         with pytest.raises(BlockchainBug):
-            chain_state.process_new_block(_transfer_block())
+            chain_state.process_new_block(block)
