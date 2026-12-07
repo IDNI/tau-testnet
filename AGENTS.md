@@ -7,7 +7,7 @@ not repeat it.
 
 ## Python and tests
 
-- Use Python 3.14 or later in a virtual environment in `./venv`, as in "Run
+- Use Python 3.15 or later in a virtual environment in `./venv`, as in "Run
   from source" in `README.md`. Run Python and tests through `./venv/bin/python3`.
 - Run the test suite with the asyncio plugin disabled:
 

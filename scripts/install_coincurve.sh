@@ -1,5 +1,5 @@
 #!/bin/sh
-# coincurve 21.0.0 has no cp314 wheel, and its sdist build hook cannot find the
+# coincurve 21.0.0 has no cp315 wheel, and its sdist build hook cannot find the
 # LICENSE that cffi 2.x ships under dist-info/licenses/; patch the hook and build locally.
 set -eu
 VERSION="${COINCURVE_VERSION:-21.0.0}"
