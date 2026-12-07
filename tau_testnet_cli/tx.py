@@ -226,6 +226,8 @@ def get_sequence_and_tip(
     )
     try:
         parsed = json.loads(response)
+    except RecursionError:
+        raise RuntimeError("the node gave no readable answer to getsequence") from None
     except (ValueError, TypeError):
         raise RuntimeError(f"unexpected getsequence response: {response!r}")
     if not isinstance(parsed, dict):
@@ -288,6 +290,8 @@ def estimate_fee(
         )
         try:
             parsed = json.loads(response)
+        except RecursionError:
+            raise RuntimeError("no readable checktx response") from None
         except (ValueError, TypeError):
             raise RuntimeError(f"unexpected checktx response: {response!r}")
         if not isinstance(parsed, dict):

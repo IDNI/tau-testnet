@@ -131,13 +131,27 @@ def is_error_response(response: str) -> bool:
     Data API responses are JSON envelopes: ``{"status":"error",...}`` -> error.
     Handshake replies (``ok version=...`` / ``error <code>``) are plain text and
     handled separately by the handshake code path; this helper still flags the
-    ``error `` prefix so direct callers can short-circuit.
+    ``error `` prefix so direct callers can short-circuit. A JSON text that is
+    nested too deep to decode is an error too.
     """
     try:
         parsed = json.loads(response)
+    except RecursionError:
+        return True
     except (ValueError, TypeError):
         return response.startswith("error ")
     return isinstance(parsed, dict) and parsed.get("status") == "error"
+
+
+def nested_too_deep(response: str) -> bool:
+    """Whether the answer is a JSON text that is nested too deep to decode."""
+    try:
+        json.loads(response)
+    except RecursionError:
+        return True
+    except (ValueError, TypeError):
+        return False
+    return False
 
 
 def answer_status(response: str) -> str | None:

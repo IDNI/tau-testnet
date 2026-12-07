@@ -155,6 +155,8 @@ def cmd_rpc(args: argparse.Namespace) -> int:
         print_result({"response": parse_json_response(response)}, json_mode=True)
     else:
         print(response)
+    if rpc_mod.nested_too_deep(response):
+        print_error(_unreadable_answer(args.command.strip() or "rpc"))
     return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
 
 
@@ -987,6 +989,8 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
     them and refuses anything that does not match.
     """
     detail_raw = _send(args, f"getruleoffer {args.offer_id}")
+    if rpc_mod.nested_too_deep(detail_raw):
+        raise _InnerAnswerError(_unreadable_answer("getruleoffer"))
     if rpc_mod.is_error_response(detail_raw):
         print(detail_raw)
         return EXIT_APP_ERROR
@@ -1012,7 +1016,9 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
 
     verdict = None
     conflict_raw = _send(args, f"getruleconflict {args.offer_id}")
-    if not rpc_mod.is_error_response(conflict_raw):
+    if rpc_mod.nested_too_deep(conflict_raw):
+        print_error(_unreadable_answer("getruleconflict"))
+    elif not rpc_mod.is_error_response(conflict_raw):
         try:
             report = parse_json_response(conflict_raw)["data"]
             verdict = report.get("verdict")
@@ -1024,7 +1030,7 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
                         line += f" -- {layer['detail']}"
                     print(line)
         except Exception:
-            verdict = None
+            # A verdict read before a bad `layers` field still asks for --yes.
             print_error(_unreadable_answer("getruleconflict"))
 
     if verdict in ("warn", "conflict") and not args.yes:
@@ -1821,7 +1827,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
         host=args.host, port=args.port, timeout=args.timeout,
     )
     slots_data = _inner_query_data(slots_resp, "getapprovalslots")
-    candidates = slots_data.get("slots") or {}
+    candidates = _inner_object(slots_data, "slots", "getapprovalslots")
     if not candidates:
         raise _PayloadError(
             "Could not read your policy clause, so --auto has nothing to work "
@@ -2059,7 +2065,8 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
     )
     if rpc_mod.answer_status(slots_resp) != "ok":
         return _simple_query_response(args, slots_resp, "getapprovalslots")
-    candidates = _inner_query_data(slots_resp, "getapprovalslots").get("slots") or {}
+    slots_data = _inner_query_data(slots_resp, "getapprovalslots")
+    candidates = _inner_object(slots_data, "slots", "getapprovalslots")
     draft = json.dumps({
         "sender_pubkey": address,
         "recipient_pubkey": args.to,
@@ -2234,6 +2241,8 @@ def _read_policy_body(args: argparse.Namespace) -> str:
 
 def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
     raw = _send(args, f"getruleoffer {offer_id}")
+    if rpc_mod.nested_too_deep(raw):
+        raise _InnerAnswerError(_unreadable_answer("getruleoffer"))
     if rpc_mod.is_error_response(raw):
         raise _PayloadError(f"cannot read offer {offer_id}: {raw}")
     try:
