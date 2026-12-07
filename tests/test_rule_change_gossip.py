@@ -28,6 +28,7 @@ RULE_CHANGE_TYPES = ("rule_change_request", "rule_change_cancel")
 def service():
     cfg = MagicMock(spec=NetworkConfig)
     cfg.listen_addrs = []
+    cfg.isolated = False
     with patch("network.service.HostManager"), \
          patch("network.service.DHTManager"), \
          patch("network.service.DiscoveryManager"), \

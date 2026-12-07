@@ -51,6 +51,7 @@ def mock_config():
     cfg.dht_bootstrap_peers = []
     cfg.peer_advertisement_interval = 0
     cfg.MINER_PUBKEY = ""
+    cfg.isolated = False
     return cfg
 
 
