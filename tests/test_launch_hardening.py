@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -766,12 +767,14 @@ class TestPolicyWidthScreen:
             _balance_lock = _Lock()
             _sequence_lock = _Lock()
             _rules_lock = _Lock()
-            _active_consensus_id = None
-            _consensus_rules_state = "rules"
-            _application_rules_state = "apps"
-            _lifecycle_manager = ConsensusLifecycleManager(
-                active_validators=["aa" * 48]
-            )
+
+            def committed_view(self):
+                return SimpleNamespace(
+                    lifecycle=ConsensusLifecycleManager(active_validators=["aa" * 48]),
+                    active_consensus_id=None,
+                    consensus_rules="rules",
+                    application_rules="apps",
+                )
 
         class _DB:
             def get_canonical_head_block(self):

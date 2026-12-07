@@ -15,6 +15,7 @@ def mock_config():
     config.bootstrap_peers = []
     config.dht_bootstrap_peers = []
     config.peer_advertisement_interval = 0
+    config.isolated = False
     return config
 
 @pytest.fixture

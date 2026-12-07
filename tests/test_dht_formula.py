@@ -30,6 +30,7 @@ class TestDHTFormula(unittest.TestCase):
         self.NetworkConfig = NetworkConfig
 
         self.config = MagicMock(spec=self.NetworkConfig)
+        self.config.isolated = False
         self.dht_manager = self.DHTManager(self.config)
         # Mock DHT + an in-memory value store so we can validate put/get locally.
         mock_dht = MagicMock()

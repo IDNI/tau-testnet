@@ -8,5 +8,5 @@ def execute(raw_command: str, container):
             "gettaustate", "Usage: gettaustate", "INVALID_PARAMS"
         )
 
-    state = container.chain_state.get_rules_state()
+    state = container.chain_state.get_committed_rules_state()
     return api_response.success_response("gettaustate", {"rules_state": state or ""})
