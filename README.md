@@ -99,7 +99,7 @@ python3 -m venv venv && source venv/bin/activate
 pip install -e .                       # installs deps + the `tau-testnet` CLI
 ```
 
-**Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. Great for trying the CLI/API without compiling tau-lang.
+**Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API without compiling tau-lang.
 
 ```bash
 tau-testnet node run --test
@@ -121,7 +121,7 @@ export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
 tau-testnet node run --miner --isolated        # real-Tau isolated dev chain
 ```
 
-`tau-testnet node run` wraps `server.py` (you can also run `python server.py` directly with the same `TAU_*` env vars). Useful flags: `--miner/--no-miner`, `--isolated/--no-isolated`, `--listen <multiaddr|host:port>`, `--ephemeral-identity`, `--fresh`, `--open-governance` (isolated dev only), `--port`, `--host`.
+`tau-testnet node run` wraps `server.py` (you can also run `python server.py` directly with the same `TAU_*` env vars). Useful flags: `--miner/--no-miner`, `--isolated/--no-isolated`, `--listen <multiaddr|host:port>`, `--ephemeral-identity`, `--fresh`, `--open-governance` (isolated dev only), `--port`, `--host`. An `--isolated` node also does not dial the peers stored in its database.
 
 ---
 
@@ -381,6 +381,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | `TAU_IDENTITY_KEY_PATH` | `<TAU_DATA_DIR>/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
 | `TAU_PEERSTORE_PATH` | `<TAU_DATA_DIR>/peerstore` | Persisted known-peer store. |
 | `TAU_DATA_DIR` | `data` | Node state folder: status file, watchdog log, and the default peerstore and identity key. |
+| `TAU_NETWORK_ISOLATED` | `false` | Dial no peer: ignore the bootstrap lists, the stored peers and the addresses learned from peers. Inbound peers can still connect. When an inbound peer disconnects, the node forgets its addresses. The `peers` table stays unchanged. `--isolated` sets it. |
 
 **Mining / validator**
 
@@ -712,6 +713,9 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
   and a retry is reasonable.
+- When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
+  Then the node restarts its process to grow the width, and is away for one boot.
+  Send the transaction again after the node is back.
 - The `hello version=N` handshake stays plain text (versions 1 and 2).
 
 **`createblock`** takes one optional argument: `createblock allow-empty`. Block production is
@@ -729,6 +733,8 @@ includes the faucet grant of the genesis, and `faucet_pending` is `true`. The
 first transaction that touches the account writes the grant into the chain.
 While the node rebuilds its state, `getbalance`, `getaccountstate` and
 `getsequence` give the values of the last committed head.
+`getgovernance`, `gettaustate` and `getruleconflict` also give the governance
+state and the rules of the last committed head.
 For a wallet view that accounts for queued sends, use the additive commands
 (both read-only):
 
@@ -815,6 +821,8 @@ CI builds tau-lang and runs the consensus suite against the real engine ([.githu
 ## Submitting issues
 
 [Tau Testnet issues](https://github.com/IDNI/tau-testnet/issues).
+
+Do not report security vulnerabilities in a public issue. Report them privately as described in [SECURITY.md](SECURITY.md). There is no paid security bounty at this alpha stage.
 
 ## Production safety checklist
 

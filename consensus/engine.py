@@ -705,7 +705,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         getattr(getattr(block, "header", None), "block_number", "?"),
                     )
                     return False
-                # Stake is consensus data: like get_committed_balance, it ignores a pending faucet grant.
+                # Stake is consensus data: like get_live_stake_balance,
+                # it ignores a pending faucet grant.
                 proposer_stake = int(balances.get((block.header.proposer_pubkey or "").lower(), 0))
             tau_inputs = self._build_consensus_input_streams(
                 proposer_pubkey=block.header.proposer_pubkey,
@@ -1183,12 +1184,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             
         try:
             # Advisory dry-run only (never binds validity), so tip state is
-            # acceptable here. Use committed balance (no auto-faucet shim).
+            # acceptable here. Use the live balance (no auto-faucet shim).
             import chain_state
             lm = getattr(chain_state, "_lifecycle_manager", None)
             mode = getattr(lm, "effective_eligibility_mode", lambda: "validator_set")() if lm is not None else "validator_set"
             stake_mode = mode == "stake"
-            my_stake = chain_state.get_committed_balance((my_pubkey or "").lower()) if stake_mode else 0
+            my_stake = chain_state.get_live_stake_balance((my_pubkey or "").lower()) if stake_mode else 0
             tau_inputs = self._build_consensus_input_streams(
                 proposer_pubkey=my_pubkey,
                 block_number=block_number,

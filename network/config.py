@@ -25,6 +25,7 @@ class NetworkConfig:
     agent: str = "tau-testnet/0.1"
     genesis_hash: str = ""
     peerstore_path: Optional[str] = None
+    isolated: bool = False
     # Optional raw private key bytes for persistent identity (implementation-specific)
     identity_key: Optional[bytes] = None
     

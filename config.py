@@ -117,9 +117,11 @@ class NetworkSettings:
     # None: allow loopback/private peer addrs only on a local network.
     allow_private_peer_addrs: Optional[bool] = None
     peerstore_path: Optional[str] = None
+    # Dial no peer: no bootstrap list, no stored peer, no learned address.
+    isolated: bool = False
     # Optional path to a private key file for persistent libp2p identity
     identity_key_path: Optional[str] = None
-    
+
     # Connection Limits
     conn_low_water: int = 50
     conn_high_water: int = 100
@@ -299,6 +301,7 @@ BASE_DEFAULTS: Dict[str, Any] = {
         "bootstrap_peers": [],
         "announce_addrs": [],
         "allow_private_peer_addrs": None,
+        "isolated": False,
         "conn_low_water": 50,
         "conn_high_water": 100,
         "conn_grace_period": 20.0,
@@ -366,6 +369,7 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
         lambda v: None if v.strip().lower() in ("", "auto") else v.strip().lower() in ("true", "1", "yes"),
     ),
     "TAU_PEERSTORE_PATH": ("network", "peerstore_path", str),
+    "TAU_NETWORK_ISOLATED": ("network", "isolated", lambda v: v.lower() in ("true", "1", "yes")),
     "TAU_IDENTITY_KEY_PATH": ("network", "identity_key_path", str),
     "TAU_CONN_LOW_WATER": ("network", "conn_low_water", int),
     "TAU_CONN_HIGH_WATER": ("network", "conn_high_water", int),
