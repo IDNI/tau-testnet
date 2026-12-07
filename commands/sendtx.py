@@ -337,7 +337,7 @@ def _genesis_baseline():
     import os as _os
     try:
         import chain_state
-        prior = chain_state.get_rules_state()
+        prior = chain_state.get_committed_rules_state()
         if prior and str(prior).strip():
             return str(prior)
     except Exception:
@@ -1122,7 +1122,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         ):
                             import tau_native
                             try:
-                                prior_spec = chain_state.get_rules_state()
+                                prior_spec = chain_state.get_committed_rules_state()
                                 # Compile the rule in a throwaway subprocess
                                 # with a hard timeout. This killable subprocess
                                 # is the SOLE op-"0" rule-validation path -- there

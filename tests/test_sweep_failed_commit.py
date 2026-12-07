@@ -250,10 +250,11 @@ class TestFailedSweep(SealedEvictionTestCase):
                     worker.start()
                     self.assertTrue(tried.wait(10), "the rebuild did not try the window")
                     self.assertFalse(held.is_set())
-                    self.assertIsNone(chain_state._committed_accounts)
+                    self.assertIsNone(chain_state._committed_state)
                     # The documented order takes the window before these locks.
                     self.assertFalse(chain_state._balance_lock.locked())
                     self.assertFalse(chain_state._sequence_lock.locked())
+                    self.assertFalse(chain_state._rules_lock.locked())
             finally:
                 worker.join(10)
         self.assertFalse(worker.is_alive())

@@ -151,18 +151,18 @@ def test_derive_active_consensus_no_lifecycle_manager_defaults_validator_set():
     assert view.mechanism_specific_metadata["poa"] is True
 
 
-# --- get_committed_balance --------------------------------------------------
+# --- get_live_stake_balance -------------------------------------------------
 
-def test_get_committed_balance_no_faucet(monkeypatch):
+def test_get_live_stake_balance_no_faucet(monkeypatch):
     import chain_state
     with chain_state._balance_lock:
         chain_state._balances.clear()
         chain_state._balances["known"] = 42
     monkeypatch.setattr(chain_state._lifecycle_manager, "faucet_amount", 100000)
     # Unknown address returns 0 (NOT the faucet amount get_balance would mint).
-    assert chain_state.get_committed_balance("missing") == 0
+    assert chain_state.get_live_stake_balance("missing") == 0
     assert chain_state.get_balance("missing") == 100000
-    assert chain_state.get_committed_balance("known") == 42
+    assert chain_state.get_live_stake_balance("known") == 42
 
 
 # --- Real-engine end-to-end (native tau) -------------------------------------
