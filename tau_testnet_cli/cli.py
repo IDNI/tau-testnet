@@ -158,6 +158,8 @@ def cmd_rpc(args: argparse.Namespace) -> int:
         print_result({"response": parse_json_response(response)}, json_mode=True)
     else:
         print(response)
+    if rpc_mod.nested_too_deep(response):
+        print_error(_unreadable_answer(args.command.strip() or "rpc"))
     return EXIT_APP_ERROR if rpc_mod.is_error_response(response) else EXIT_OK
 
 
@@ -347,7 +349,9 @@ def cmd_blocks(args: argparse.Namespace) -> int:
         else:
             newest = _send(args, "getblocks 1")
             if rpc_mod.answer_status(newest) != "ok":
-                return _simple_query_response(args, newest, "getblocks")
+                if not rpc_mod.nested_too_deep(newest):
+                    tx_mod.getblocks_data(newest)
+                raise _InnerAnswerError(_unreadable_answer("getblocks"))
             _refuse_number(_inner_query_data(newest, "getblocks"), "blocks", "getblocks")
             # The tip can be an orphan above a gap, so the heights from
             # `tip - limit + 1` can hold fewer than `limit` rows.
@@ -1039,6 +1043,8 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
     them and refuses anything that does not match.
     """
     detail_raw = _send(args, f"getruleoffer {args.offer_id}")
+    if rpc_mod.nested_too_deep(detail_raw):
+        raise _InnerAnswerError(_unreadable_answer("getruleoffer"))
     if rpc_mod.is_error_response(detail_raw):
         print(detail_raw)
         return EXIT_APP_ERROR
@@ -1921,7 +1927,7 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
             _slot_conflict_text(slots_data["slot_conflicts"])
             + " Declare approvers explicitly with --approver <slot>=<pubkey>."
         )
-    candidates = slots_data.get("slots") or {}
+    candidates = _inner_object(slots_data, "slots", "getapprovalslots")
     if not candidates:
         raise _PayloadError(
             "Could not read your policy clause, so --auto has nothing to work "
@@ -2182,7 +2188,7 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
     if rpc_mod.answer_status(slots_resp) != "ok":
         return _simple_query_response(args, slots_resp, "getapprovalslots")
     slots_data = _inner_query_data(slots_resp, "getapprovalslots")
-    candidates = slots_data.get("slots") or {}
+    candidates = _inner_object(slots_data, "slots", "getapprovalslots")
     if slots_data.get("slot_conflicts"):
         print(_slot_conflict_text(slots_data["slot_conflicts"])
               + " The preview leaves them out.", file=sys.stderr)
@@ -2394,6 +2400,8 @@ def _read_policy_body(args: argparse.Namespace) -> str:
 
 def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
     raw = _send(args, f"getruleoffer {offer_id}")
+    if rpc_mod.nested_too_deep(raw):
+        raise _InnerAnswerError(_unreadable_answer("getruleoffer"))
     if rpc_mod.is_error_response(raw):
         raise _PayloadError(f"cannot read offer {offer_id}: {raw}")
     try:

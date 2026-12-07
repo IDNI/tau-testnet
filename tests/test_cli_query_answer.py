@@ -155,6 +155,14 @@ FIRST_READS = {
     "blocks-limit-150": (["blocks", "--limit", "150"], "getblocks 1"),
 }
 
+# A failed tip read of `blocks --limit` gives the line of `tx.get_tip_height`.
+BLOCKS_TIP_READ_LINES = {
+    "": "error: unexpected getblocks response: ''\n",
+    "Balance 5": "error: unexpected getblocks response: 'Balance 5'\n",
+    '["ok"]': "error: unexpected getblocks response: '[\"ok\"]'\n",
+    '{"data":{}}': "error: the node gave no readable answer to getblocks\n",
+}
+
 
 def _run_first_read(read, answer, *, json_mode):
     """The first request gets `answer`, and each later request gets a good one."""
@@ -182,6 +190,9 @@ def _run_first_read(read, answer, *, json_mode):
 def test_unreadable_first_read_exits_1(read, answer, json_mode):
     rc, out, err = _run_first_read(read, answer, json_mode=json_mode)
     assert rc == cli.EXIT_APP_ERROR
+    if read == "blocks-limit-150":
+        assert (out, err) == ("", BLOCKS_TIP_READ_LINES[answer])
+        return
     command = FIRST_READS[read][1].split()[0]
     assert err == f"error: the node gave no readable answer to {command}\n"
     if not json_mode:
@@ -194,6 +205,9 @@ def test_error_envelope_to_the_first_read_exits_1(read, json_mode):
     answer = '{"status":"error","error":{"code":"BUSY","message":"no"}}'
     rc, out, err = _run_first_read(read, answer, json_mode=json_mode)
     assert rc == cli.EXIT_APP_ERROR
+    if read == "blocks-limit-150":
+        assert (out, err) == ("", "error: node rejected getblocks: BUSY no\n")
+        return
     assert err == ""
     if json_mode:
         assert json.loads(out) == {"error": answer}

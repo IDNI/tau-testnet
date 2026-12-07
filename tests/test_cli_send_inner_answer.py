@@ -174,6 +174,11 @@ NO_FEE = ("error: the node gave no fee estimate ({detail}: {{answer!r}}); "
           "give the fee limit with --fee\n")
 BAD_FEE = NO_FEE.format(detail="no estimated_fee in the checktx response")
 BAD_FEE_ANSWER = NO_FEE.format(detail="unexpected checktx response")
+DEEP_FEE = ("error: the node gave no fee estimate (no readable checktx response); "
+            "give the fee limit with --fee\n")
+OFFER_ID = "cd" * 32
+POLICY_ACCEPT = ["policy", "change", "request", *KEY, "--kind", "accept",
+                 "--offer-id", OFFER_ID, "--preview"]
 
 
 def ok_data(**fields):
@@ -253,6 +258,27 @@ DEEP_SHAPES = [
           (["policy", "guard", "show", ADDRESS], "getruleoffers"),
           (["approval", "preview", ADDRESS, *TRANSFER], "getapprovalslots"),
       ]),
+    pytest.param(*READS["sequence"], TOO_DEEP,
+                 "error: unexpected getsequence response: the JSON nesting is too deep\n", 0,
+                 id="sequence-too-deep"),
+    pytest.param(*READS["fee"], TOO_DEEP, DEEP_FEE, 1, id="fee-too-deep"),
+    *(pytest.param(argv, "getapprovalslots", ok_data(slots=value), UNREADABLE, 0,
+                   id=f"{name}-slots-{kind}")
+      for kind, value in {"list": [OTHER], "text": "x", "number": 5}.items()
+      for name, argv in {
+          "auto": AUTO,
+          "preview-plain": ["approval", "preview", ADDRESS, *TRANSFER],
+          "preview-json": ["--json", "approval", "preview", ADDRESS, *TRANSFER],
+      }.items()),
+    *(pytest.param([*mode, *argv], command, TOO_DEEP, UNREADABLE, 0,
+                   id=f"{name}-too-deep-{mode_name}")
+      for mode_name, mode in {"plain": [], "json": ["--json"]}.items()
+      for name, argv, command in [
+          ("rule-accept-offer", ACCEPT, "getruleoffer"),
+          ("policy-offer", POLICY_ACCEPT, "getruleoffer"),
+          ("blocks", ["blocks"], "getblocks"),
+          ("rpc", ["rpc", "getmempool"], "getmempool"),
+      ]),
 ]
 
 
@@ -320,13 +346,26 @@ def test_sendtx_answer_nested_too_deep_is_unknown(json_mode, monkeypatch):
     assert sent[-1] == "sendtx"
 
 
-@pytest.mark.parametrize("answer", ["", "not JSON", '{"status":"ok","data":[1]}'],
-                         ids=["empty", "text", "data-list"])
+@pytest.mark.parametrize("answer", ["", "not JSON", '{"status":"ok","data":[1]}', TOO_DEEP],
+                         ids=["empty", "text", "data-list", "too-deep"])
 def test_unreadable_conflict_report_is_named_and_needs_yes(answer, monkeypatch):
     rc, _out, err, sent, signed = run_send(ACCEPT, "getruleconflict", answer, monkeypatch)
+    shown = "the JSON nesting is too deep" if answer == TOO_DEEP else repr(answer)
     assert rc == 1
-    assert err == NO_VERDICT.format(
-        reason=f"unexpected getruleconflict response: {answer!r}")
+    assert err == NO_VERDICT.format(reason=f"unexpected getruleconflict response: {shown}")
+    assert "sendtx" not in sent
+    assert signed == []
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["plain", "json"])
+@pytest.mark.parametrize("verdict", ["warn", "conflict"])
+@pytest.mark.parametrize("layers", [5, [{"layer": "shape"}]], ids=["number", "no-status"])
+def test_verdict_before_unreadable_layers_needs_yes(layers, verdict, json_mode, monkeypatch):
+    argv = [*(["--json"] if json_mode else []), *ACCEPT]
+    answer = ok_data(verdict=verdict, layers=layers)
+    rc, _out, err, sent, signed = run_send(argv, "getruleconflict", answer, monkeypatch)
+    assert rc == 1
+    assert err == NO_VERDICT.format(reason="unreadable layers")
     assert "sendtx" not in sent
     assert signed == []
 
