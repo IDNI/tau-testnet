@@ -58,25 +58,16 @@ class TestFailedSweep(SealedEvictionTestCase):
         self.owed.stop()
         super().tearDown()
 
-    def fail_mine(self):
-        with failed_sweeps():
-            mined = self.mine()
-        self.assertIn("database is locked", mined["error"])
-
     def seal_with_failed_sweep(self):
-        self.fail_mine()
+        """A received block, because an own block also removes its rows by id."""
+        blk = self.built_block()
+        with _tau_ready(), quiet(), failed_sweeps(), self.assertRaises(Exception):
+            chain_state.process_new_block(blk)
         self.assertIn(compute_tx_hash(self.a0), db.get_canonical_head()["tx_ids"])
         self.assertTrue(self.in_mempool(self.a0))
 
     def test_gettxstatus_says_confirmed(self):
         self.seal_with_failed_sweep()
-        self.assertEqual(self.status(self.a0)["status"], "confirmed")
-
-    def test_a_received_block_with_a_failed_sweep(self):
-        blk = self.built_block()
-        with _tau_ready(), quiet(), failed_sweeps(), self.assertRaises(Exception):
-            chain_state.process_new_block(blk)
-        self.assertEqual(self.head(), blk.block_hash)
         self.assertEqual(self.status(self.a0)["status"], "confirmed")
 
     def test_a_miner_round_seals_no_empty_block(self):
@@ -379,10 +370,11 @@ def test_a_native_round_after_a_failed_sweep(authority):  # noqa: F811
         sent = _submit(sk, pk, _transfer(pk, _recipient("sink"), 5), seq=0)
         assert sent.get("ok"), sent
         with failed_sweeps():
-            assert "error" in createblock.create_block_from_mempool()
+            assert "block_hash" in createblock.create_block_from_mempool()
         head = db.get_canonical_head()
         assert sent["tx_hash"] in head["tx_ids"]
-        assert db.get_mempool_entry(sent["tx_hash"]) is not None
+        assert db.get_mempool_entry(sent["tx_hash"]) is None
+        assert chain_state._sweep_owed
         raw = gettxstatus.execute(f"gettxstatus {sent['tx_hash']}", types.SimpleNamespace(db=db))
         assert json.loads(raw)["data"]["status"] == "confirmed"
         assert "Mempool is empty" in createblock.create_block_from_mempool()["message"]

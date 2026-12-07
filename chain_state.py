@@ -3159,7 +3159,13 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         if not committed:
             return False
 
-        _evict_settled_from_mempool(new_txs)
+        sweep_error = None
+        try:
+            _evict_settled_from_mempool(new_txs)
+        except Exception as exc:
+            # The owed mark repeats the sweep. The orphaned rows have
+            # no other restore.
+            sweep_error = exc
 
     # Phase 5: Mempool Restore
     orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
@@ -3170,6 +3176,8 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         except Exception as e:
             logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
 
+    if sweep_error is not None:
+        raise sweep_error
     return True
 
 
