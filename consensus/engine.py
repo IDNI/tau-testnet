@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
 import os
@@ -136,6 +137,28 @@ def _stops_apply(exc: Exception, step: str, tx_id=None) -> bool:
         "verdict: %s: %s", where, type(exc).__name__, exc,
     )
     return True
+
+
+# The steps that ran without an evaluator of the parent state, while a caller
+# counts them. A refusal after such a step can have a node-local cause.
+_steps_without_evaluator: contextvars.ContextVar = contextvars.ContextVar(
+    "steps_without_evaluator", default=None)
+
+
+@contextlib.contextmanager
+def count_steps_without_evaluator():
+    counter = [0]
+    token = _steps_without_evaluator.set(counter)
+    try:
+        yield counter
+    finally:
+        _steps_without_evaluator.reset(token)
+
+
+def note_step_without_evaluator() -> None:
+    counter = _steps_without_evaluator.get()
+    if counter is not None:
+        counter[0] += 1
 
 
 def _application_rule_landed(rule_text: str) -> bool:
@@ -743,6 +766,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 if outputs is None:
                     if not tau_manager.inprocess_ready():
                         raise TauUnavailable(_NO_HEADER_EVALUATOR)
+                    # The live interpreter holds the rules of the own head.
+                    note_step_without_evaluator()
                     with tau_manager.tau_comm_lock:
                         outputs = tau_manager.communicate_with_tau_multi(
                             input_stream_values=tau_inputs,
@@ -769,6 +794,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 if output is None:
                     if not tau_manager.inprocess_ready():
                         raise TauUnavailable(_NO_HEADER_EVALUATOR)
+                    note_step_without_evaluator()
                     output = tau_manager.communicate_with_tau(
                         target_output_stream_index=6,
                         input_stream_values=tau_inputs,
@@ -804,6 +830,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     getattr(block, "header", None), "block_number", "?")):
                 raise
             logger.error("Header verification failed: %s", e)
+            note_step_without_evaluator()
             return False
 
     def apply_block(
@@ -1055,6 +1082,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                             receipt = proposal.session.last_receipt()
                             if receipt is not None and not receipt.get("accepted", False):
+                                # INCOMPLETE can come from the worker.
+                                note_step_without_evaluator()
                                 raise FeeRuleError(
                                     "Governance rule activation revision rejected "
                                     f"by the proposal evaluator: {receipt.get('outcome')}"
@@ -1067,6 +1096,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 apply_rules_update=False,
                             )
                         if output and "error" in output.lower() and "x1001" not in output.lower():
+                            # The live spec is not the parent spec.
+                            note_step_without_evaluator()
                             raise FeeRuleError(
                                 f"Governance rule activation revision rejected by live Tau interpreter: {output}"
                             )
@@ -1886,6 +1917,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             "Replay without Tau: parked transfer for tx %s assumed "
                             "blocked, fee 0.", tx_id,
                         )
+                        note_step_without_evaluator()
                         return False, 0
                     raise FeeRuleError(
                         f"Tau unavailable measuring a parked transfer (tx {tx_id})"
@@ -1968,6 +2000,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 "Replay without Tau: fee step assumed 0 for tx %s.",
                                 tx_id,
                             )
+                            note_step_without_evaluator()
                             fee_components.append(0)
                         else:
                             # The fee value is unknowable without
@@ -2064,6 +2097,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     if _stops_apply(e, "transfer step", tx_id):
                         raise
                     logger.error("Error applying transfer: %s", e)
+                    # The engine cannot tell a node-local cause of this error.
+                    note_step_without_evaluator()
                     if not replay_mode:
                         accepted_in_block = False
                         hard_reject = True
@@ -2843,6 +2878,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         f"Tau unavailable during rule execution (tx {tx_id})"
                                     )
                                 logger.error("Tau process not ready for rule execution")
+                                note_step_without_evaluator()
                                 execution_success = False
                                 tx_receipt["logs"].append("Tau not ready")
                             else:
@@ -2927,6 +2963,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     except Exception as e:
                                         if _stops_apply(e, "rules read after the rule", tx_id):
                                             raise
+                                        # The cause can be node-local.
+                                        note_step_without_evaluator()
 
                                     if rules_text is not None:
                                         current_tau_bytes = rules_text.encode("utf-8")
@@ -2956,6 +2994,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if _stops_apply(e, "rule step", tx_id):
                                 raise
                             logger.error("Error applying rule: %s", e)
+                            # The cause can be node-local.
+                            note_step_without_evaluator()
                             execution_success = False
                             tx_receipt["logs"].append(f"Error: {e}")
                             # Live apply: a rule that did not land must not sit
@@ -3059,6 +3099,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     if _stops_apply(e, "transfer step", tx_id):
                                         raise
                                     logger.error("Error applying transfer: %s", e)
+                                    # The cause can be node-local.
+                                    note_step_without_evaluator()
                                     if not replay_mode:
                                         accepted_in_block = False
                                         hard_reject = True
@@ -3116,6 +3158,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             logger.warning(
                                 "Replay without Tau: fee-query step assumed 0 for tx %s.", tx_id
                             )
+                            note_step_without_evaluator()
                         else:
                             raise FeeRuleError(
                                 f"Tau unavailable during fee-query step (tx {tx_id})"
@@ -3141,6 +3184,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     if _stops_apply(e, "fee-query step", tx_id):
                         raise
                     logger.error("Error during fee-query step for tx %s: %s", tx_id, e)
+                    # The engine cannot tell a node-local cause of this error.
+                    note_step_without_evaluator()
                     if not replay_mode:
                         accepted_in_block = False
                         hard_reject = True
@@ -3314,6 +3359,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             chain_state.increment_sequence_number(sender)
                     except Exception:
                         logger.error("Failed to increment sequence number for %s", sender, exc_info=True)
+                        # The cause can be node-local.
+                        note_step_without_evaluator()
                         tx_receipt["logs"].append("Error: failed to increment sequence number")
                         # execution_success = False ? No, sequence failure is bad but processed.
 
