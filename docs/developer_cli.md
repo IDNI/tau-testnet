@@ -69,15 +69,24 @@ below. An empty value is `null`, `false`, zero, or an empty text, list or object
   that is a text must lead to the last page.
 - In an error envelope for a sequence, a fee estimate or a block page, `error` must
   be empty or an object.
+- In the approval slots answer of `approval request --auto` and `approval preview`,
+  `slots` must be empty or an object.
+
+A JSON text that is nested too deep to decode also gives one stderr line that names
+the node command, and exit code `1`. This applies to `rpc`, `blocks`, the offer of
+`rule accept` and `policy change request --kind accept`, and the sequence and fee reads.
 
 The conflict report of `rule accept` is advisory. The command writes one stderr line
 and continues without a verdict in each of these cases:
 
 - The answer is empty, or it is no JSON text and does not start with `error `.
+- The answer is JSON that is nested too deep to decode.
 - The answer is JSON, but no object with an object in `data`. An error envelope gives
   no line.
-- In plain mode, the command cannot print `layers`, for example a number or a row with
-  no `status`.
+
+In plain mode, the command also writes one stderr line when it cannot print `layers`,
+for example a number or a row with no `status`. A `warn` or `conflict` verdict then
+still needs `--yes`, as in JSON mode.
 
 ## Response envelope
 
