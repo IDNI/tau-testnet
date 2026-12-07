@@ -283,6 +283,12 @@ def test_settled_hashes_open_the_database(temp_database):
     assert db.get_settled_mempool_hashes() == []
 
 
+def test_the_settled_count_opens_the_database(temp_database):
+    db._db_conn.close()
+    db._db_conn = None
+    assert db.count_settled_pending_mempool_txs() == 0
+
+
 def store_chain(parents, head, number, locations):
     """Replace the stored chain. None for `head` or `number` stores no row."""
     with db._db_lock:

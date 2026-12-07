@@ -1365,6 +1365,19 @@ def add_mempool_tx(tx_data: str, tx_hash: str, received_at: int,
             "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
             (LANE_SLOW,),
         ).fetchone()[0]
+        pending = cur.execute("SELECT COUNT(*) FROM mempool WHERE status='pending'").fetchone()[0]
+        if pending >= cap or slow_pending > slow_cap or (
+                row_lane == LANE_SLOW and slow_pending >= slow_cap):
+            # A block holds a settled row, so it leaves before any
+            # pending row is evicted.
+            settled = _settled_mempool_hashes_locked(cur)
+            if settled:
+                marks = ",".join("?" for _ in settled)
+                cur.execute(f"DELETE FROM mempool WHERE tx_hash IN ({marks})", tuple(settled))
+                slow_pending = cur.execute(
+                    "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
+                    (LANE_SLOW,),
+                ).fetchone()[0]
         if row_lane == LANE_SLOW and slow_pending >= slow_cap:
             _evict(slow_pending - slow_cap + 1, LANE_SLOW)
         elif slow_pending > slow_cap:
@@ -1499,17 +1512,29 @@ def mempool_has_room(lane: int) -> bool:
     if _db_conn is None:
         init_db()
     cap = _configured_mempool_max()
+    slow = int(lane) == LANE_SLOW
+    slow_cap = _slow_lane_cap(cap)
     with _db_lock:
         cur = _db_conn.cursor()
         pending = cur.execute("SELECT COUNT(*) FROM mempool WHERE status='pending'").fetchone()[0]
+        slow_pending = cur.execute(
+            "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
+            (LANE_SLOW,),
+        ).fetchone()[0] if slow else 0
+        if pending >= cap or (slow and slow_pending >= slow_cap):
+            # The insert removes the settled rows first, and that evicts nobody.
+            settled = _settled_mempool_hashes_locked(cur)
+            if settled:
+                marks = ",".join("?" for _ in settled)
+                lanes = [row[0] for row in cur.execute(
+                    f"SELECT lane FROM mempool WHERE status='pending' AND tx_hash IN ({marks})",
+                    tuple(settled)).fetchall()]
+                pending -= len(lanes)
+                slow_pending -= lanes.count(LANE_SLOW)
         if pending >= cap:
             return False
-        if int(lane) == LANE_SLOW:
-            slow_pending = cur.execute(
-                "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
-                (LANE_SLOW,),
-            ).fetchone()[0]
-            return slow_pending < _slow_lane_cap(cap)
+        if slow:
+            return slow_pending < slow_cap
     return True
 
 
@@ -2004,17 +2029,33 @@ def get_settled_mempool_hashes() -> List[str]:
     if _db_conn is None:
         init_db()
     with _db_lock:
+        return _settled_mempool_hashes_locked(_db_conn.cursor())
+
+def count_settled_pending_mempool_txs() -> int:
+    """The pending rows of `count_mempool_txs` that a canonical block holds."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
         cur = _db_conn.cursor()
-        indexed = cur.execute(
-            "SELECT m.tx_hash, t.block_hash, t.block_number FROM mempool m "
-            "JOIN tx_index t ON t.tx_hash = m.tx_hash"
-        ).fetchall()
-        if not indexed:
-            return []
-        lowest = min(number for _, _, number in indexed)
-        canonical = _canonical_path_locked(cur, lowest)
-        return list({tx_hash for tx_hash, block_hash, number in indexed
-                     if canonical.get(number) == block_hash})
+        settled = _settled_mempool_hashes_locked(cur)
+        if not settled:
+            return 0
+        marks = ",".join("?" for _ in settled)
+        return cur.execute(
+            f"SELECT COUNT(*) FROM mempool WHERE status='pending' AND tx_hash IN ({marks})",
+            tuple(settled)).fetchone()[0]
+
+def _settled_mempool_hashes_locked(cur) -> List[str]:
+    indexed = cur.execute(
+        "SELECT m.tx_hash, t.block_hash, t.block_number FROM mempool m "
+        "JOIN tx_index t ON t.tx_hash = m.tx_hash"
+    ).fetchall()
+    if not indexed:
+        return []
+    lowest = min(number for _, _, number in indexed)
+    canonical = _canonical_path_locked(cur, lowest)
+    return list({tx_hash for tx_hash, block_hash, number in indexed
+                 if canonical.get(number) == block_hash})
 
 def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
     """{height: block hash} of the canonical chain, from its head to `lowest`."""
