@@ -777,8 +777,11 @@ class TestPolicyWidthScreen:
                 )
 
         class _DB:
-            def get_canonical_head_block(self):
-                return {"block_hash": "abc", "header": {"block_number": 1}}
+            def current_tip(self):
+                return "abc"
+
+            def get_block_by_hash(self, block_hash):
+                return {"block_hash": block_hash, "header": {"block_number": 1}}
 
         class _Container:
             chain_state = _Chain()
