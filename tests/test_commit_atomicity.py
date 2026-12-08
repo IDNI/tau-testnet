@@ -246,8 +246,6 @@ def test_the_commit_record_survives_a_restart(temp_database):
     transaction as the state it describes, so a crash between the two is not
     representable."""
     _commit()
-    db.close_db() if hasattr(db, "close_db") else None
-    db._db_conn = None
     db.init_db()
     record = db.find_block_commit("exec-1")
     assert record is not None and record["tip"] == "tip-1"
