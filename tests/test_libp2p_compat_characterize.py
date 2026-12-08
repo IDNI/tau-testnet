@@ -518,6 +518,7 @@ def _make_connector(*, connections: int = 5, min_connections: int = 3):
 
     swarm = SimpleNamespace(
         get_total_connections=lambda: connections,
+        get_connected_peer_count=lambda: connections,
         connection_config=SimpleNamespace(min_connections=min_connections),
     )
     return AutoConnector(swarm)
