@@ -1787,7 +1787,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         rebuild = rebuild_state_from_blockchain(start_block=0)
         latest = db.get_canonical_head_block()
         if rebuild.ok and latest:
-            commit_state_to_db(latest["block_hash"], latest["block_number"])
+            commit_state_to_db(latest["block_hash"], latest["header"]["block_number"])
         elif not rebuild.ok:
             # Preserve "advertised head == applied-state head": commit only the
             # head we actually replayed (_canonical_head_hash), never the DB tip.
@@ -2048,14 +2048,6 @@ def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
 def get_rules_state() -> str:
     with _rules_lock:
         return _restoreable_spec(_application_rules_state, _consensus_rules_state)
-
-
-def get_persisted_full_tau_spec() -> str:
-    try:
-        return db.get_chain_state_value("full_tau_spec", "")
-    except Exception:
-        logger.exception("Failed to load persisted full Tau spec from DB")
-        return ""
 
 
 def get_tau_restore_plan(use_persisted_state: bool = True) -> List[Dict[str, object]]:
