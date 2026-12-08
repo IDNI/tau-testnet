@@ -228,7 +228,7 @@ class TestGenesisReplay(unittest.TestCase):
         chain_state.load_genesis(GENESIS_PATH)
 
         self.assertEqual(chain_state.get_application_rules_state(), genesis["application_rules"])
-        self.assertEqual(chain_state.get_consensus_rules_state(), genesis["consensus_rules"])
+        self.assertEqual(chain_state.get_committed_consensus_rules_state(), genesis["consensus_rules"])
 
     def test_canonical_head_is_genesis(self):
         """After genesis load, canonical head hash points to Block 0."""

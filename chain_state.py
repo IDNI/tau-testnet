@@ -2218,10 +2218,6 @@ def get_application_rules_state() -> str:
     with _rules_lock:
         return _application_rules_state
 
-def get_consensus_rules_state() -> str:
-    with _rules_lock:
-        return _consensus_rules_state
-
 def save_application_rules_state(rules_content: str):
     global _application_rules_state
     with _rules_lock:

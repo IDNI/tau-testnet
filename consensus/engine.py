@@ -1403,6 +1403,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         def _balance_of(address) -> int:
             # The overlay already holds the parent state: reading chain_state
             # here would judge a block against the node's live head instead.
+            # Each node caller passes a parent copy, so only tests fall back.
             if target_balances is not None:
                 return faucet.spendable(
                     target_balances, target_sequences, address, faucet_grant

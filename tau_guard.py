@@ -85,7 +85,6 @@ FORBIDDEN_WRITES = (
 #: is running.
 FORBIDDEN_READS = (
     ("chain_state", "get_application_rules_state", "application rules"),
-    ("chain_state", "get_consensus_rules_state", "consensus rules"),
     ("chain_state", "get_balance", "balances"),
     ("chain_state", "get_live_stake_balance", "balances"),
     ("chain_state", "get_sequence_number", "sequence numbers"),

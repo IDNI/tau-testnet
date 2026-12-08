@@ -307,7 +307,7 @@ class TestGovernanceFeeChangeE2E(_NativeFeeE2EBase):
         # Block 4: empty block crosses the activation height — the engine
         # pushes the new spec into the LIVE interpreter via i0.
         self._mine(expect_txs=0)
-        self.assertIn("#x000014", chain_state.get_consensus_rules_state())
+        self.assertIn("#x000014", chain_state.get_committed_consensus_rules_state())
 
         # Block 5: user tx now pays the governance-voted fee (20).
         res = sendtx.queue_transaction(self._tx(100, 50), propagate=False)
