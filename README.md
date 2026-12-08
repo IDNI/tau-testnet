@@ -92,12 +92,18 @@ The `tau-testnet` CLI is pure Python and runs under native Windows Python to que
 
 > On Windows, run these inside **WSL2** (see [Windows](#windows)). On Linux/macOS, run them directly.
 
-**Prerequisites:** Python **3.14+**.
+**Prerequisites:** Python **3.15+**, and the tools `pip` needs to build the dependencies that publish no Python 3.15 wheel:
+
+- **A C compiler and the GMP headers.** Debian/Ubuntu: `sudo apt-get install build-essential cmake pkg-config libgmp-dev libffi-dev`. macOS: `xcode-select --install` and `brew install gmp`.
+- **A Rust toolchain** (`cargo`, `rustc`), wherever `py_arkworks_bls12381` has no Python 3.15 wheel. At the pinned version only glibc Linux on x86 (64- and 32-bit) has one.
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
+./scripts/install_coincurve.sh         # coincurve has no Python 3.15 wheel, and pip cannot build its sdist unpatched
 pip install -e .                       # installs deps + the `tau-testnet` CLI
 ```
+
+On macOS, point the build at Homebrew's GMP: `CFLAGS="-I$(brew --prefix)/include" LDFLAGS="-L$(brew --prefix)/lib" pip install -e .`
 
 **Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API without compiling tau-lang.
 
@@ -112,8 +118,8 @@ tau-testnet node run --test
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 6ea436e8d3113a7d90635b9d06113e5bc506176c   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.14 )   # → build-Release/bindings/python/nanobind/tau*.so
-# set -DTAU_PYTHON_VERSION to the major.minor of that python (default 3.14, as in the Docker image)
+  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
+# set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
 
 # only needed if auto-discovery of ../tau-lang fails:
 export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
@@ -161,16 +167,17 @@ RPC is exposed on `localhost:65432`, WebSocket on `65433`.
 For development, or to run without Docker. **On Windows, run these inside [WSL2](#windows)** — the node is Unix-only.
 
 ```bash
-# 1. clone + install the CLI (Python 3.14+)
+# 1. clone + install the CLI (Python 3.15+; build prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-testnet.git && cd tau-testnet
 python3 -m venv venv && source venv/bin/activate
+./scripts/install_coincurve.sh
 pip install -e .
 
 # 2. build the tau-lang native engine once (prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 6ea436e8d3113a7d90635b9d06113e5bc506176c   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.14 )
+  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
 # only if auto-discovery of ../tau-lang fails:
 # export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
 
@@ -199,7 +206,7 @@ tau-testnet --host localhost status      # node started via Docker (CLI installe
 
 > The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no `tau-lang` build needed — the CLI is a thin RPC client), or just read the container's foreground logs.
 
-A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `204421c4…4f9f`). The node logs the exact reason for any mismatch.
+A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `03f96531…7f77`). The node logs the exact reason for any mismatch.
 
 ### Run as a validator
 
@@ -332,6 +339,10 @@ The command below builds `networks/tau-testnet-v2/genesis.json` again, byte for 
 ```bash
 python scripts/gen_genesis.py \
   --validator-key a1fe40d5e4f155a1af7cb5804ec1ecba9ee3fb1f594e8a7b398b7ed69a6b0ccfd5bb6fd6d8ff965f8e1eb98d5abe7d2b \
+  --validator-key 9689f5f8ffe6b73bb549e4058e54a3fc6a96ef2e784c415adeffd83d9488c9b435f075b59a778308f86226074f8b09b0 \
+  --validator-key 916b92be0561ee21d042d033cabdf58d1c2f9ed110b2e173ab9cdd2a585442bec6232ffe0d97b779976a1dfd6a9d38fc \
+  --validator-key b9e4b8fbe06a12f4702617f71ef031206426c4205ca0bc3436d2e0cb047fd18473ad125ceefc7ef18b851a19af2f370b \
+  --validator-key 8df32da800ad4b0657e333774889e6b08f768ab055ffb964d5935bbc8460aa8f91fa60a6a042f64ec144c7ec18ae02a3 \
   --account 838d089401687e4ba5fe844f1241b2f6cf63cf73a7f8fb6aa0e45b3c6b85454f4e7ca19960b71d847655486495b64cb4:100000 \
   --account 93da919aed3b83e517190b8362528b35cbd51beb754289c5d99db12a306ac7f4980fbb96108a9cb812a46aede0c5f9ca:100000 \
   --account 8a39b9d9498535492290c52b44959b5a6e9177dc85ae6a1d97f54462f03c15a38052a85c7ace5cd81858e343a3b789d0:100000 \
@@ -342,6 +353,7 @@ python scripts/gen_genesis.py \
   --account 916b92be0561ee21d042d033cabdf58d1c2f9ed110b2e173ab9cdd2a585442bec6232ffe0d97b779976a1dfd6a9d38fc:100000 \
   --account b9e4b8fbe06a12f4702617f71ef031206426c4205ca0bc3436d2e0cb047fd18473ad125ceefc7ef18b851a19af2f370b:100000 \
   --account 8df32da800ad4b0657e333774889e6b08f768ab055ffb964d5935bbc8460aa8f91fa60a6a042f64ec144c7ec18ae02a3:100000 \
+  --vote-quorum count:2 \
   --approval-slots --base-fee 10 --faucet-amount 100000 \
   --out data/genesis.json
 ```
@@ -871,3 +883,13 @@ RPC (TCP, default `127.0.0.1:65432`) and WebSocket (`+1` → `65433`) bind to `T
 - Validator rotation policies and stronger fork-choice/finality rules.
 - Metrics/observability endpoints and operator runbooks.
 - Broader integration-test coverage.
+
+## Contributors
+
+Thank you to everyone who has improved the Tau testnet through a pull request or through code shared in an issue:
+
+- [jimb000o](https://github.com/jimb000o)
+- [kiranoye94-cmd](https://github.com/kiranoye94-cmd)
+- [mendhowtechnologies-eng](https://github.com/mendhowtechnologies-eng)
+- [TheDarkLightX](https://github.com/TheDarkLightX)
+- [treyfurg](https://github.com/treyfurg)
