@@ -66,6 +66,7 @@ class TestDHTFormula(unittest.TestCase):
             transactions=[],
             proposer_pubkey="a" * 96,
             timestamp=1234567890,
+            consensus_proof="c" * 192,
         )
         key = f"block:{block.block_hash}".encode("ascii")
         noncanonical_json = json.dumps(block.to_dict(), sort_keys=False, indent=2).encode("utf-8")
@@ -81,6 +82,7 @@ class TestDHTFormula(unittest.TestCase):
             transactions=[],
             proposer_pubkey="a" * 96,
             timestamp=1234567890,
+            consensus_proof="c" * 192,
         )
         tampered = block.to_dict()
         tampered["header"]["timestamp"] = 1234567891

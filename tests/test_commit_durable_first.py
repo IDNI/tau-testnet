@@ -210,6 +210,7 @@ class DurableFirstTestBase(unittest.TestCase):
             transactions=[_tx(self.sender, 0, transfers)],
             proposer_pubkey=proposer,
             timestamp=timestamp,
+            consensus_proof="c" * 192,
         )
         # Empty skips the state-hash check. The transfer still moves balances,
         # sequences and last_transfer_ts inside the snapshot that would be

@@ -21,6 +21,7 @@ from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 from .tasks import run_contained
 from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_TX_BYTES_BY_TYPE
 from commands import sendtx
+from consensus.json_numbers import loads_strict
 
 logger = logging.getLogger(__name__)
 
@@ -934,6 +935,13 @@ class NetworkService:
             return
             
         # Stage 3: Lightweight Structural Check
+        # decode_tx_gossip parses with json.loads,
+        # which accepts NaN and Infinity.
+        try:
+            p_dict = loads_strict(payload_str)
+        except Exception:
+            return
+
         if tx_type == "consensus_rule_update":
             if "rule_revisions" not in p_dict or "activate_at_height" not in p_dict:
                 logger.debug("Gossip rejected: consensus_rule_update missing required structural fields")
@@ -1310,7 +1318,6 @@ class NetworkService:
                         "timestamp": hdr.get("timestamp"),
                         "merkle_root": hdr.get("merkle_root"),
                         "state_hash": hdr.get("state_hash"),
-                        "state_locator": hdr.get("state_locator"),
                         "block_hash": bh,
                     }
                 )
@@ -1696,7 +1703,6 @@ class NetworkService:
                         "timestamp": header.get("timestamp"),
                         "merkle_root": header.get("merkle_root"),
                         "state_hash": header.get("state_hash"),
-                        "state_locator": header.get("state_locator"),
                         "block_hash": block_hash,
                     }
                 ],
@@ -2032,7 +2038,7 @@ class NetworkService:
                     stream, 2 * 1024 * 1024, read_timeout=SYNC_READ_TIMEOUT
                 )
             await close_stream_safely(stream)
-            resp = json.loads((resp_raw or b"{}").decode())
+            resp = loads_strict((resp_raw or b"{}").decode())
             headers = resp.get("headers") or []
         except Exception:
             logger.warning("Failed to sync headers from %s", peer_id, exc_info=True)
@@ -2144,7 +2150,7 @@ class NetworkService:
             if len(hashes) == 1:
                 raise BlockOverReplyCap(hashes[0], [])
         else:
-            resp = json.loads((resp_raw or b"{}").decode())
+            resp = loads_strict((resp_raw or b"{}").decode())
             blocks = list(resp.get("blocks") or [])
             remaining = _remaining_hashes_after_partial(hashes, blocks)
             if remaining:
