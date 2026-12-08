@@ -390,8 +390,9 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). When empty, the node advertises only the bound addrs that `TAU_ALLOW_PRIVATE_PEER_ADDRS` accepts. A node on `0.0.0.0` on a public network then advertises no addr. Only libp2p identify then sends the bound addrs, and peers do not store them. |
 | `TAU_BOOTSTRAP_PEERS` | `[]` | JSON `[{"peer_id":…,"addrs":[…]}]` for discovery. |
 | `TAU_ALLOW_PRIVATE_PEER_ADDRS` | `auto` | `true` = store and dial loopback, private and `0.0.0.0` addrs that peers advertise, and send such addrs to peers. `auto` allows them only when the node listens on a loopback or private IP, or a bootstrap peer has such an IP. `auto` resolves each `/dns`, `/dns4` and `/dns6` bootstrap name at start and uses the resolved IPs. The lookups have 5 seconds in total. The node logs the decision and its reason at start, and logs a warning for a name that does not resolve. A configured bootstrap addr is always dialed. On a LAN or Docker chain, set `true` on the bootnode that listens on `0.0.0.0`, and on each node whose bootstrap name does not resolve at start. |
-| `TAU_IDENTITY_KEY_PATH` | `data/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
-| `TAU_PEERSTORE_PATH` | `data/peerstore` | Persisted known-peer store. |
+| `TAU_IDENTITY_KEY_PATH` | `<TAU_DATA_DIR>/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
+| `TAU_PEERSTORE_PATH` | `<TAU_DATA_DIR>/peerstore` | Persisted known-peer store. |
+| `TAU_DATA_DIR` | `data` | Node state folder: status file, watchdog log, and the default peerstore and identity key. |
 | `TAU_NETWORK_ISOLATED` | `false` | Dial no peer: ignore the bootstrap lists, the stored peers and the addresses learned from peers. Inbound peers can still connect. When an inbound peer disconnects, the node forgets its addresses. The `peers` table stays unchanged. `--isolated` sets it. |
 
 **Mining / validator**
