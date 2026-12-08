@@ -672,7 +672,7 @@ Timing caveats:
 - **Selection order** — the fast lane is filled first, then the slow lane up to a quota. Within each lane the order is unchanged: `estimated_fee DESC, fee_limit DESC, received_at ASC`. Inflating `fee_limit` does not outrank a higher estimate. Selection is proposer-local policy — validators replay the stored block body order — so lane ordering cannot fork.
 - **Sequences** — admission checks projected (confirmed + pending) state; a sender may stack contiguous sequences, but a **gap is rejected**. There is **no replacement / RBF** — a stuck low-fee tx must expire or be evicted, not be replaced.
 - **Duplicates** — a repeat `tx_id` is idempotently ignored.
-- **Capacity & eviction** — the cap is `TAU_MAX_MEMPOOL_TXS` (default 5000), enforced on both the soft admission pre-check and the DB-layer eviction, each counting pending rows only. Eviction is **quota-first**: the slow lane may hold at most `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` of the cap (default 0.1) and overflow inside it is evicted from its own rows, so a burst of rule transactions cannot evict queued fee-paying transfers. Otherwise the **oldest pending** tx is evicted (FIFO, fee-blind; reserved txs are never evicted).
+- **Capacity & eviction** — the cap is `TAU_MAX_MEMPOOL_TXS` (default 5000), enforced on both the soft admission pre-check and the DB-layer eviction, each counting pending rows only. Eviction is **quota-first**: the slow lane may hold at most `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` of the cap (default 0.1) and overflow inside it is evicted from its own rows, so a burst of rule transactions cannot evict queued fee-paying transfers. Before any eviction, the rows that a canonical block already holds leave the mempool, and these rows do not count while their sweep is owed. Otherwise the **oldest pending** tx is evicted (FIFO, fee-blind; reserved txs are never evicted).
 - **Per-block rule budget** — a block may carry at most `max_rule_txs_per_block` rule transactions (default 8, governance-patchable, bound into the state hash when non-default): every rule-sharing transaction, and every `user_tx` carrying a rule in `operations["0"]`. This is **block validity**, not policy: without it a proposer could author a block every validator times out on. A proposer may be more conservative via `TAU_BLOCK_MAX_RULE_TXS`, never more permissive.
 - **Sequence contiguity under quotas** — lane quotas can leave a sender's lower-numbered tx behind while including a higher one. The engine hard-rejects such a gap and the tx would be disposed with the block, so the builder defers the whole sender instead and it waits for its predecessor.
 - **Expiry** — expired txs are pruned opportunistically on insert (no background reaper).
@@ -729,7 +729,9 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   wallet retrying a `consensus_rule_update` can tell "already landed" from a real
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
-  and a retry is reasonable.
+  and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
+  head changes during admission, and the sequence number or the balance of the sender
+  does not fit the new head. This admission adds no row in that case.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.

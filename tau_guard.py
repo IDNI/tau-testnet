@@ -68,7 +68,6 @@ FORBIDDEN_WRITES = (
     ("chain_state", "save_application_rules_state", "canonical application rules"),
     ("chain_state", "commit_state_to_db", "canonical state"),
     ("chain_state", "save_consensus_rules_state", "canonical consensus rules"),
-    ("chain_state", "increment_sequence_number", "canonical sequence numbers"),
     ("db", "get_shrink_id", "committed allocator (inserts and commits)"),
     ("db", "publish_shrink_ids", "committed allocator publication"),
     ("db", "add_block", "committed chain"),

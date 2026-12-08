@@ -1651,6 +1651,7 @@ class NetworkService:
             pass
 
         token = getattr(self, "_trio_token", None)
+        token_error = None
         if token is not None:
             try:
                 token.run_sync_soon(
@@ -1661,9 +1662,9 @@ class NetworkService:
                     message_id,
                 )
                 return
-            except Exception:
+            except Exception as exc:
                 # Fall back to direct scheduling (works if called on the Trio thread).
-                pass
+                token_error = exc
 
         try:
             # `topic`, not the transactions topic: this fallback used to publish
@@ -1671,8 +1672,9 @@ class NetworkService:
             # above, so any non-user_tx taking this path was dropped by every
             # peer's handler.
             self._nursery.start_soon(self._gossip_manager.publish, topic, payload, message_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Broadcast of transaction %s is lost: %r (first try: %r)",
+                           message_id, exc, token_error)
 
     def broadcast_block(self, block_data: Dict[str, Any],
                         message_id: Optional[str] = None) -> None:

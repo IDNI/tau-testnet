@@ -1341,9 +1341,14 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         """
         import chain_state  # Import here to avoid circular dependency
 
+        # apply never writes the live sequence table, so each call counts the
+        # sequences of its transactions in its own table.
+        if target_sequences is None:
+            raise ValueError("apply requires its own target_sequences table")
+
         if block_timestamp is None:
             block_timestamp = 0
-            
+
         # Proposal mode owns ALL of its state. The `x if x is not None else
         # <global>` conveniences below are exactly how committed state leaks back
         # into a speculative execution, so in proposal mode a missing owned value
@@ -1351,7 +1356,6 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         if proposal is not None:
             missing = [name for name, value in (
                 ("target_balances", target_balances),
-                ("target_sequences", target_sequences),
                 ("target_lifecycle", target_lifecycle),
             ) if value is None]
             if missing:
@@ -1390,13 +1394,6 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 proposal.state["application_rules"] = text
                 return
             chain_state.save_application_rules_state(text)
-
-        def _sequence_of(address) -> int:
-            if proposal is not None:
-                return int(target_sequences.get(address, 0))
-            if target_sequences is not None and address in target_sequences:
-                return int(target_sequences[address])
-            return chain_state.get_sequence_number(address)
 
         faucet_grant = faucet.amount(lifecycle_mgr)
 
@@ -1621,11 +1618,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             sequence_number = tx.get('sequence_number')
             should_increment_seq = False
             if sequence_number is not None and isinstance(sender, str) and sender:
-                if target_sequences is not None:
-                    current_seq = target_sequences.get(sender, 0)
-                else:
-                    current_seq = _sequence_of(sender)
-                    
+                current_seq = target_sequences.get(sender, 0)
+
                 if sequence_number == current_seq:
                     should_increment_seq = True
                 else:
@@ -3300,17 +3294,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                 if should_increment_seq and sender:
                     try:
-                        if target_sequences is not None:
-                            # A record made by the nonce alone still gets the grant.
-                            if (faucet_grant and target_balances is not None
-                                    and not faucet.has_account(
-                                        target_balances, target_sequences, sender)):
-                                target_balances[sender] = faucet_grant
-                            target_sequences[sender] = target_sequences.get(sender, 0) + 1
-                        else:
-                            if proposal is not None:
-                                raise ValueError("proposal execution owns its sequences")
-                            chain_state.increment_sequence_number(sender)
+                        # A record made by the nonce alone still gets the grant.
+                        if (faucet_grant and target_balances is not None
+                                and not faucet.has_account(
+                                    target_balances, target_sequences, sender)):
+                            target_balances[sender] = faucet_grant
+                        target_sequences[sender] = target_sequences.get(sender, 0) + 1
                     except Exception:
                         logger.error("Failed to increment sequence number for %s", sender, exc_info=True)
                         tx_receipt["logs"].append("Error: failed to increment sequence number")

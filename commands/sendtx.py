@@ -817,6 +817,18 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     return {"restored": restored, "dropped": dropped}
 
 
+def _next_sequence(sender_pubkey: str, below: int | None = None) -> int:
+    """The sequence number after the committed one and the sender's pending rows.
+
+    With `below`, only pending rows under that sequence number count.
+    """
+    expected = chain_state.get_committed_sequence_number(sender_pubkey)
+    pending = db.get_pending_sequence(sender_pubkey, below=below)
+    if pending is not None and pending >= expected:
+        return pending + 1
+    return expected
+
+
 def queue_transaction(json_blob: str, propagate: bool = True, *,
                       dry_run: bool = False, skip_tau_eval: bool = False,
                       estimate: bool = False) -> dict:
@@ -860,13 +872,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     fee_limit_int = fees.parse_fee_limit(payload['fee_limit'])
     tx_type = payload.get("tx_type", "user_tx")
 
-    expected_seq = chain_state.get_committed_sequence_number(sender_pubkey)
-
-    # Adjust expected sequence if the sender has pending transactions in the mempool
-    pending_seq = db.get_pending_sequence(sender_pubkey)
-    if pending_seq is not None and pending_seq >= expected_seq:
-        expected_seq = pending_seq + 1
-
+    # Read before the first account read: a later head shows up in the window.
+    admission_head = chain_state.get_committed_head_hash()
+    expected_seq = _next_sequence(sender_pubkey)
     if sequence_number != expected_seq:
         return _qt_err(
             "INVALID_SEQUENCE",
@@ -1477,8 +1485,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     fee_limit=fee_limit_int,
                 )
             sum_amounts = sum(amt for _, _, amt in all_validated_transfers)
+            required_funds = sum_amounts + estimated_fee_total
             sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
-            if sender_balance < sum_amounts + estimated_fee_total:
+            if sender_balance < required_funds:
                 return _qt_err(
                     "INSUFFICIENT_FUNDS",
                     (
@@ -1486,7 +1495,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         f"{sum_amounts} plus estimated fee {estimated_fee_total}."
                     ),
                     balance=sender_balance,
-                    required=sum_amounts + estimated_fee_total,
+                    required=required_funds,
                 )
 
         tx_message_id, tx_canonical_blob = _compute_transaction_message_id(payload)
@@ -1514,13 +1523,33 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # A block apply and a reorg take the same lock, so no head change runs
         # between the insert and the sequence check below.
         with chain_state.admission_window():
-            if db.count_mempool_txs() >= config.MAX_MEMPOOL_TXS:
+            settled = chain_state.settle_owed_sweep()
+            pending = db.count_mempool_txs()
+            if not settled:
+                # The insert removes the settled rows before it evicts
+                # a pending row.
+                pending -= db.count_settled_pending_mempool_txs()
+            if pending >= config.MAX_MEMPOOL_TXS:
                 return _qt_err(
                     "MEMPOOL_FULL",
                     f"Mempool is full ({config.MAX_MEMPOOL_TXS} pending transactions). Please try again later.",
-                    current_count=db.count_mempool_txs(),
+                    current_count=pending,
                     limit=config.MAX_MEMPOOL_TXS
                 )
+            if chain_state.get_committed_head_hash() != admission_head:
+                # A next sequence above this one means that a block used it.
+                # The check after the insert answers that case.
+                next_seq = _next_sequence(sender_pubkey, below=sequence_number)
+                if next_seq < sequence_number or (
+                    next_seq == sequence_number
+                    and tx_type in FEE_BEARING_TX_TYPES
+                    and chain_state.get_committed_spendable_balance(sender_pubkey)
+                    < required_funds
+                ):
+                    return _qt_err(
+                        "ADMISSION_UNAVAILABLE",
+                        "The chain head changed during admission; please resubmit.",
+                    )
             # Use canonical blob for storage to ensure consistency
             # Use milliseconds for received_at for better ordering resolution
             received_at = int(time.time() * 1000)
@@ -1556,7 +1585,13 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             if network_bus is not None:
                 svc = network_bus.get()
                 if svc:
-                    svc.broadcast_transaction(tx_canonical_blob, tx_message_id)
+                    # The row is in the mempool, so the sender must not count
+                    # the transaction as refused.
+                    try:
+                        svc.broadcast_transaction(tx_canonical_blob, tx_message_id)
+                    except Exception as e:
+                        logger.warning("Transaction %s is queued, but its broadcast failed: %s",
+                                       tx_message_id, e, exc_info=True)
         msg = (
             "Transaction queued (empty transfer list)."
             if empty_transfer_list
