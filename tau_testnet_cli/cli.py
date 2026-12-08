@@ -291,6 +291,9 @@ def cmd_blocks(args: argparse.Namespace) -> int:
             blocks = blocks[-args.limit:]
     except _BlockPagingError as exc:
         return _simple_query_response(args, str(exc))
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return EXIT_APP_ERROR
     except _PagingUnsupported:
         # One request: the full list, or exit code 3 over the cap.
         command = "getblocks" if args.limit is None else f"getblocks {args.limit}"
@@ -581,6 +584,7 @@ def cmd_tx_send(args: argparse.Namespace) -> int:
             port=args.port,
             timeout=args.timeout,
         )
+        expire_at_height = _resolve_expire_at_height(args, tip=tip)
     except RuntimeError as exc:
         print_error(str(exc))
         return EXIT_APP_ERROR
@@ -589,7 +593,7 @@ def cmd_tx_send(args: argparse.Namespace) -> int:
         sender_pubkey=sender_pubkey,
         sequence_number=sequence_number,
         expiration_time=int(_now()) + int(args.expiry),
-        expire_at_height=_resolve_expire_at_height(args, tip=tip),
+        expire_at_height=expire_at_height,
         operations=operations,
     )
     try:
@@ -716,6 +720,7 @@ def cmd_gov_propose(args: argparse.Namespace) -> int:
         sequence_number, tip = tx_mod.get_sequence_and_tip(
             sender_pubkey, host=args.host, port=args.port, timeout=args.timeout
         )
+        expire_at_height = _resolve_expire_at_height(args, tip=tip)
     except RuntimeError as exc:
         print_error(str(exc))
         return EXIT_APP_ERROR
@@ -725,7 +730,7 @@ def cmd_gov_propose(args: argparse.Namespace) -> int:
             sender_pubkey=sender_pubkey,
             sequence_number=sequence_number,
             expiration_time=int(_now()) + args.expiry,
-            expire_at_height=_resolve_expire_at_height(args, tip=tip),
+            expire_at_height=expire_at_height,
             rule_revisions=rule_revisions or [],
             activate_at_height=activate_at_height or 0,
             host_contract_patch=host_contract_patch,
@@ -763,6 +768,7 @@ def cmd_gov_vote(args: argparse.Namespace) -> int:
         sequence_number, tip = tx_mod.get_sequence_and_tip(
             sender_pubkey, host=args.host, port=args.port, timeout=args.timeout
         )
+        expire_at_height = _resolve_expire_at_height(args, tip=tip)
     except RuntimeError as exc:
         print_error(str(exc))
         return EXIT_APP_ERROR
@@ -771,7 +777,7 @@ def cmd_gov_vote(args: argparse.Namespace) -> int:
         sender_pubkey=sender_pubkey,
         sequence_number=sequence_number,
         expiration_time=int(_now()) + args.expiry,
-        expire_at_height=_resolve_expire_at_height(args, tip=tip),
+        expire_at_height=expire_at_height,
         update_id=args.update_id,
         approve=True,
     )
@@ -845,6 +851,9 @@ def _submit_rule_tx(args: argparse.Namespace, build, *, pass_tip: bool = False) 
     except (_PayloadError, ValueError) as exc:
         print_error(str(exc))
         return EXIT_LOCAL
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return EXIT_APP_ERROR
 
     try:
         _sign_with_fee(args, payload, sk_int)
@@ -1683,25 +1692,7 @@ def _parse_kv_pairs(values, what, sep="="):
 
 
 def _tip_height(args) -> int:
-    """The node's tip, from getblocks. Last resort: `getsequence` carries it.
-
-    Asks for the most recent block only: a bare `getblocks` returns the whole
-    chain, which on a long one outgrows the 4 MiB read ceiling. A node old
-    enough to ignore the limit answers with every block, and the max below
-    still finds the tip.
-    """
-    response = rpc_mod.send_command(
-        "getblocks 1", host=args.host, port=args.port, timeout=args.timeout
-    )
-    parsed = parse_json_response(response)
-    blocks = ((parsed or {}).get("data") or {}).get("blocks") or []
-    tip = 0
-    for block in blocks:
-        try:
-            tip = max(tip, int(block["header"]["block_number"]))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return tip
+    return tx_mod.get_tip_height(host=args.host, port=args.port, timeout=args.timeout)
 
 
 def _block_count(text: str) -> int:
