@@ -5,7 +5,7 @@ FROM python:3.15-trixie@sha256:3d1658e01618252971a86afa386e04d9ec4128d65815a685f
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TAU_LANG_REPO=https://github.com/IDNI/tau-lang.git
-ARG TAU_LANG_REF=6ea436e8d3113a7d90635b9d06113e5bc506176c
+ARG TAU_LANG_REF=8a7fdf73cd9503fdd9953d58b232e246d85935e9
 ARG TAU_BUILD_JOBS=4
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -43,6 +43,8 @@ RUN set -eux; \
     if [ "${TAU_JOBS}" -le 0 ]; then TAU_JOBS=4; fi; \
     TAU_PYTHON=/opt/tau-build-venv/bin/python ./dev build Release \
       -DTAU_BUILD_JOBS="${TAU_JOBS}" \
+      -DCMAKE_C_COMPILER=gcc \
+      -DCMAKE_CXX_COMPILER=g++ \
       -DTAU_BUILD_EXECUTABLE=ON \
       -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON \
       -DTAU_PYTHON_VERSION=3.15 \
