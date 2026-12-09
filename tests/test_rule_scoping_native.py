@@ -75,7 +75,7 @@ B = "bb" * 48
 C = "cc" * 48
 
 _PREAMBLE = r'''
-import json, os, sys, tempfile
+import json, os, pathlib, sys, tempfile
 os.environ["TAU_ENV"] = "test"
 os.environ["TAU_FORCE_TEST"] = "0"
 # Deliberately no config/db import: these cases exercise TauInterface at the
@@ -304,7 +304,7 @@ def test_genesis_leaves_o5_absent_until_a_policy_rule_lands(tmp_path):
     proc, parsed = _run_child(tmp_path, "genesis_o5", r'''
 res = {}
 tau_mod = tau_native.load_tau_module()
-GENESIS = open(os.path.join(os.environ["REPO_ROOT"], "genesis.tau")).read().strip()
+GENESIS = pathlib.Path(os.environ["REPO_ROOT"], "genesis.tau").read_text().strip()
 
 def build(spec):
     itp = tau_mod.get_interpreter(tau_native.TauInterface.preprocess_spec_text(spec))

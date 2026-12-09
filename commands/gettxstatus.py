@@ -2,7 +2,8 @@
 
 Resolution order:
   1. mempool  -> "queued"  (both 'pending' and 'reserved'), or "expired" if the
-                 row is past its expiration_time but not yet pruned.
+                 row is past its expiration_time but not yet pruned. A row that
+                 the canonical chain holds is skipped.
   2. tx_index -> "confirmed" for the first location on the canonical chain
                  (with block_hash/number and confirmation depth). Fork-only
                  locations fall through (a reorged-out tx is re-queued into the
@@ -86,7 +87,8 @@ def execute(raw_command: str, container):
     try:
         # 1. In the mempool?
         entry = db.get_mempool_entry(tx_hash)
-        if entry is not None:
+        loc = db.get_canonical_tx_location(tx_hash)
+        if entry is not None and loc is None:
             payload = {}
             try:
                 payload = json.loads(entry.get("payload") or "{}")
@@ -111,7 +113,6 @@ def execute(raw_command: str, container):
             return api_response.success_response("gettxstatus", data)
 
         # 2. Confirmed on the canonical chain?
-        loc = db.get_canonical_tx_location(tx_hash)
         if loc is not None:
             confirmations = loc["head_number"] - loc["block_number"] + 1
             data = {

@@ -63,6 +63,8 @@ class TestInvalidRuleRegression(unittest.TestCase):
                     "fee_limit": "0",
                 }, SK_ALICE)
 
+                # Run alone, admission reads the tip height from this mocked db.
+                sys.modules['db'].get_canonical_head_block.return_value = None
                 sys.modules['chain_state'].get_committed_sequence_number.return_value = 0
                 sys.modules['db'].get_pending_sequence.return_value = None
                 sys.modules['chain_state'].get_committed_rules_state.return_value = None

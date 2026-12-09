@@ -110,10 +110,6 @@ class _Worker(SpeculationSession):
 
     def dispose(self) -> None:
         self.kill()
-        try:
-            self._proc.stdin.close()
-        except (OSError, ValueError):
-            pass
 
     def call(self, payload: dict, timeout) -> dict:
         self.requests += 1

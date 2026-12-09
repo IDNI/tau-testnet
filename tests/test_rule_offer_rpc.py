@@ -168,6 +168,20 @@ def test_getruleoffers_surfaces_unmined_offers_from_the_mempool(container):
     assert data["mempool"][0]["tx_type"] == "rule_offer"
 
 
+def test_getruleoffers_skips_mempool_rows_that_are_not_objects(container):
+    db.add_mempool_tx(json.dumps([1, 2]), "mp-list", 1000)
+    db.add_mempool_tx(json.dumps("text"), "mp-str", 1000)
+    db.add_mempool_tx(json.dumps({"tx_type": "rule_offer", "sender_pubkey": 5}), "mp-int", 1000)
+    db.add_mempool_tx(json.dumps({
+        "tx_type": "rule_offer", "sender_pubkey": A, "recipient_pubkey": B,
+        "rule_text": RULE, "expire_at_height": EXPIRE,
+        "expiration_time": 9999999999,
+    }), "mp-ok", 1000)
+    res = _call(getruleoffers, f"getruleoffers {B}", container)
+    assert res["status"] == "ok"
+    assert [e["tx_type"] for e in res["data"]["mempool"]] == ["rule_offer"]
+
+
 def test_getruleoffers_validates_input(container):
     assert _call(getruleoffers, "getruleoffers", container)["error"]["code"] == "INVALID_PARAMS"
     assert _call(getruleoffers, "getruleoffers nope", container)["error"]["code"] == "INVALID_PARAMS"

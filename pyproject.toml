@@ -7,7 +7,7 @@ name = "tau-testnet"
 version = "0.1.0"
 description = "Tau Testnet developer CLI and node packaging"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 license = { file = "LICENSE.md" }
 authors = [
     { name = "IDNI" },
@@ -19,7 +19,7 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
     "attrs==26.1.0",

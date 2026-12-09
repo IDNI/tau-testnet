@@ -971,9 +971,6 @@ def _run_server(container: ServiceContainer):
         restore_flag = os.environ.get("TAU_RESTORE_RULES_ON_STARTUP", "").strip().lower()
         restore_enabled = restore_flag not in {"0", "false", "no", "off"}
         use_persisted_state = restore_enabled
-        latest = db_module.get_canonical_head_block()
-        has_non_genesis_chain = bool(latest and int(latest.get("block_number", 0)) > 0)
-        persisted_full_spec = chain_state_module.get_persisted_full_tau_spec() if has_non_genesis_chain else ""
 
         # Safe Mode Fallback:
         # If TAU_FORCE_FRESH_START is set (e.g. by tau_manager after a crash),
@@ -985,13 +982,6 @@ def _run_server(container: ServiceContainer):
             logger.info("Persisted Tau restore disabled. Replaying only Genesis-derived Tau updates.")
 
         try:
-            if use_persisted_state:
-                if persisted_full_spec and not authority_enabled:
-                    logger.info("Restoring Tau spec from chain state (len=%s)...", len(persisted_full_spec))
-                    tau_module.restore_full_tau_spec(persisted_full_spec)
-                    logger.info("Tau restore completed via chain state snapshot.")
-                    return
-
             if authority_enabled:
                 restore_plan = chain_state_module.advisory_restore_plan(
                     use_persisted_state=use_persisted_state)

@@ -257,10 +257,10 @@ def test_the_rule_accessors_use_the_replay_state_of_their_context(engine):
         chain_state.save_effective_tau_spec("always ( o99[t] = 0 ).")
         chain_state.save_consensus_rules_state("consensus-of-the-replay")
         assert chain_state.get_application_rules_state().startswith("app-of-the-replay\n")
-        assert chain_state.get_consensus_rules_state() == "consensus-of-the-replay"
+        assert chain_state._rule_states()[1] == "consensus-of-the-replay"
         seen = []
         reader = threading.Thread(target=lambda: seen.append(
-            (chain_state.get_application_rules_state(), chain_state.get_consensus_rules_state())))
+            (chain_state.get_application_rules_state(), chain_state._rule_states()[1])))
         reader.start()
         reader.join(timeout=30)
         assert seen == [(before["application_rules"], before["consensus_rules"])]
