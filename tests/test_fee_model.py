@@ -366,16 +366,17 @@ class TestEngineFeeCharging(EngineFeeBase):
         self.assertEqual(balances[SENDER], 900)
         self.assertNotIn(PROPOSER, balances)
 
-    def test_replay_mode_soft_fails_fee_violations(self):
+    def test_replay_mode_rejects_fee_violations(self):
         self.mock_multi.return_value = {1: "1", 9: "100"}
         balances = {SENDER: 1000}
+        seqs = {}
         result = self.apply(
-            [self.transfer_tx(fee_limit="10")], balances, replay_mode=True
+            [self.transfer_tx(fee_limit="10")], balances, seqs, replay_mode=True
         )
-        # Stored block is canonical: tx stays accepted, fee skipped.
-        self.assertEqual(len(result.accepted_transactions), 1)
-        self.assertEqual(balances[SENDER], 900)
-        self.assertNotIn(PROPOSER, balances)
+        self.assertEqual(result.accepted_transactions, [])
+        self.assertEqual(result.receipts["tx1"]["reason"], "fee_limit_exceeded")
+        self.assertEqual(balances, {SENDER: 1000})
+        self.assertEqual(seqs, {})
 
     def test_legacy_apply_without_new_kwargs_unchanged(self):
         self.mock_multi.return_value = {1: "1", 9: "10"}
@@ -502,7 +503,7 @@ class TestAdmissionFees(unittest.TestCase):
 
     def test_insufficient_funds_rejected(self):
         self.mock_multi.return_value = {9: "50"}
-        with patch("chain_state.get_balance", return_value=10):
+        with patch("chain_state.get_committed_spendable_balance", return_value=10):
             result, _ = self.queue(self.payload(fee_limit="100"))
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "INSUFFICIENT_FUNDS")

@@ -46,6 +46,9 @@ def test_environment(tmp_path_factory) -> Iterator[None]:
     # Per-worker default DB so tests that never pick a path don't share a repo-root file.
     original_db_path = os.environ.get("TAU_DB_PATH")
     os.environ["TAU_DB_PATH"] = str(tmp_path_factory.mktemp("default_db") / "node.db")
+    # In-process Tau calls write their status file outside the checkout.
+    original_data_dir = os.environ.get("TAU_DATA_DIR")
+    os.environ["TAU_DATA_DIR"] = str(tmp_path_factory.mktemp("default_data"))
 
     config.reload_settings(env="test")
     tau_logging.configure(config.LOGGING, force=True)
@@ -56,6 +59,10 @@ def test_environment(tmp_path_factory) -> Iterator[None]:
         os.environ.pop("TAU_DB_PATH", None)
     else:
         os.environ["TAU_DB_PATH"] = original_db_path
+    if original_data_dir is None:
+        os.environ.pop("TAU_DATA_DIR", None)
+    else:
+        os.environ["TAU_DATA_DIR"] = original_data_dir
     if original_env is None:
         os.environ.pop("TAU_ENV", None)
         config.reload_settings(env="development")

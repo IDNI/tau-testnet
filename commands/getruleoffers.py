@@ -44,17 +44,21 @@ def _mempool_offers(address: str) -> list:
     except Exception:
         return pending
 
-    for raw in payloads:
-        text = raw[5:] if isinstance(raw, str) and raw.startswith("json:") else raw
+    for raw in payloads or []:
+        text = raw if isinstance(raw, str) else ""
+        if text.startswith("json:"):
+            text = text[5:]
         try:
             tx = json.loads(text)
         except Exception:
             continue
+        if not isinstance(tx, dict):
+            continue
         tx_type = tx.get("tx_type")
         if tx_type not in ("rule_offer", "rule_offer_accept", "rule_offer_reject"):
             continue
-        sender = (tx.get("sender_pubkey") or "").lower()
-        recipient = (tx.get("recipient_pubkey") or "").lower()
+        sender = str(tx.get("sender_pubkey") or "").lower()
+        recipient = str(tx.get("recipient_pubkey") or "").lower()
         if address not in (sender, recipient):
             continue
 
@@ -120,25 +124,28 @@ def execute(raw_command: str, container):
         clause for clause in clauses
         if (clause.get("acceptor_pubkey") or "").lower() == address
     ]
-    guard_index = tau_defs.RULE_CHANGE_GUARD_INDEX
     accepted = [
         {
             "target_stream": clause["target_stream"],
             "clause_body": clause["clause_body"],
         }
         for clause in own
-        if int(clause["target_stream"]) != guard_index
+        if not tau_defs.is_authority_index(int(clause["target_stream"]))
     ]
-    guard = next(
-        (c["clause_body"] for c in own if int(c["target_stream"]) == guard_index),
-        None,
+    authority_rules = sorted(
+        (
+            {"level": tau_defs.authority_level(int(c["target_stream"])),
+             "body": c["clause_body"]}
+            for c in own if tau_defs.is_authority_index(int(c["target_stream"]))
+        ),
+        key=lambda rule: rule["level"],
     )
 
     data = {
         "address": address,
         "pending_incoming": sum(1 for e in incoming if e["status"] == STATUS_OFFERED),
         "accepted_clauses": accepted,
-        "rule_change_guard": guard,
+        "authority_rules": authority_rules,
         "supported_target_streams": sorted(ALLOWED_TARGET_STREAMS),
         "mempool": _mempool_offers(address),
     }

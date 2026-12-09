@@ -63,9 +63,11 @@ Error codes emitted by the node, by origin:
 |---|---|
 | Server dispatch (`server.py`) | `UNKNOWN_COMMAND`, `RATE_LIMITED`, `FORBIDDEN`, `TIMEOUT`, `INTERNAL_ERROR` |
 | Argument / payload parsing (every command) | `INVALID_PARAMS`, `PARSE_ERROR` |
-| `sendtx` / `checktx` structural | `TX_INVALID`, `TX_EXPIRED`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_REJECTED` |
+| `sendtx` / `checktx` structural | `TX_INVALID`, `TX_EXPIRED`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_REJECTED`, `TX_TOO_LARGE`: the canonical JSON of the transaction is over the gossip cap of its type (`TAU_MAX_TX_BYTES_BY_TYPE` in `network/protocols.py`), so peers drop it. This check does not apply to a `user_tx`. |
 | `sendtx` fees & capacity | `FEE_LIMIT_TOO_LOW`, `FEE_RULE_ERROR`, `INSUFFICIENT_FUNDS`, `MEMPOOL_FULL`, `ESTIMATE_BUSY` (`checktx estimate` only) |
+| `sendtx` head change | `ADMISSION_UNAVAILABLE`: the chain head changed during admission, and the sequence number or the balance of the sender does not fit the new head. This admission adds no row. The same bytes can get `INVALID_SEQUENCE` or `INSUFFICIENT_FUNDS` until they fit the head. |
 | `sendtx` approval request | `APPROVAL_NOT_NEEDED`: the policy of the sender allows the transfer with no votes, so send it as an ordinary transfer. Only admission gives it, because block apply drops such a request. |
+| `sendtx` funds of a transfer | With isolated admission, `INSUFFICIENT_FUNDS` before the evaluation: the balance does not cover the transfers, and `details.required` has no fee. Only a `user_tx` with transfers and a `retractable_transfer` get this check. After the evaluation, the same error code covers the transfers and the estimated fee. |
 | Admission (`consensus/admission.py`) | `ADMISSION_TIMEOUT`, `ADMISSION_UNAVAILABLE`, `DUPLICATE_UPDATE`, `ALREADY_VOTED`, `UNSCOPED_USER_RULE`, `WIDTH_MISMATCH`, `RULE_WITH_TRANSFERS`, `MIXED_OUTPUT_RULE`, `CLAUSE_SHAPE`, `DUPLICATE_REQUEST`, `TOO_MANY_REQUESTS`, `NOT_AN_APPROVER`, `UNKNOWN_REQUEST`, `REQUEST_EXPIRED`, `REQUEST_RESOLVED`, `RULE_CHANGE_NEEDS_APPROVAL`, `INVALID_RULE_CHANGE_REQUEST`, `INVALID_RULE_CHANGE_CANCEL`, `NOT_REQUEST_SENDER` |
 | `createblock` | `MEMPOOL_EMPTY`, `MINING_NOT_ELIGIBLE`, `MINING_BUSY`, `MINING_CONFIG_ERROR`, `MINING_FAILED`, `BLOCK_NOT_CREATED` |
 | Governance / rule / approval reads | `GOVERNANCE_ERROR`, `OFFER_UNKNOWN`, `REQUEST_UNKNOWN`, `FEATURE_INACTIVE`, `TAU_UNAVAILABLE`, `TAU_ERROR` |
@@ -546,12 +548,28 @@ tau-testnet policy change request --key alice --kind accept --offer-id <offer_id
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 
-`guard set` and `guard revoke` are rule-change requests of kind 4 and 5; `change
-request --kind` is `set`, `revoke` or `accept`. All request commands take `--body`
+`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1;
+`--level N` (1 to 4) sets or revokes a higher authority rule instead, and `guard
+show` lists every level present. `change request --kind` is `set`, `revoke` or
+`accept`. All request commands take `--body`
 in place of `--file`, `--fee`, `--expire-in N` (default 2000 blocks, so the
 1000-block time escape can apply), `--expire-at-height`, `--preview` (ask the node,
 send nothing) and `--dry-run`, and print the request id. `cancel` is feeless.
 They exit like the other transaction commands.
+
+The slots a change needs belong to the rule that judges it, which is not always the
+rule it replaces. Ask the node before declaring approvers:
+
+```bash
+tau-testnet approval slots <address> --kind K
+tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
+```
+
+Without `--fee`, the commands ask the node for a fee estimate. If the node refuses
+the transaction at admission, they print `error: the node refused this transaction:
+<CODE message>`; the hint to give `--fee` appears only when the node produced no
+estimate. Levels, judges, escapes and a worked example are in
+[approvals.md](approvals.md#authority-chains).
 
 ## Retractable transfers
 
@@ -712,8 +730,8 @@ unchanged, so this CLI group is purely additive.
 tau-testnet node run
 
 # Standalone test miner — mining + isolated (no public testnet bootstrap)
-# are implied by --test. Pair with --listen if you want to bind to localhost
-# only.
+# are implied by --test when the shell gives no TAU_BOOTSTRAP_PEERS list. Pair
+# with --listen if you want to bind to localhost only.
 tau-testnet node run --test --listen 127.0.0.1:4001
 
 # Mine without isolating (use the configured bootstrap list):
@@ -729,9 +747,9 @@ tau-testnet node run --ephemeral-identity # forwarded to server.py argparse
 
 | Flag | Env var(s) set | Notes |
 |---|---|---|
-| `--test` | `TAU_ENV=test`, `TAU_FORCE_TEST=1` | Also implies `--miner` and `--isolated` (shell env still wins for both). Override with `--no-miner` / `--no-isolated`. |
+| `--test` | `TAU_ENV=test`, `TAU_FORCE_TEST=1` | Also implies `--miner` and `--isolated` (shell env still wins for both). Override with `--no-miner` / `--no-isolated`. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Add `--isolated` to ignore the list. |
 | `--miner` / `--no-miner` | `TAU_MINING_ENABLED=true` / `=false` | Explicit form unconditionally overrides shell env. Default: implied true under `--test`, otherwise unset. |
-| `--isolated` / `--no-isolated` | `TAU_BOOTSTRAP_PEERS=[]` / unset | `--no-isolated` defers to shell or `config.bootstrap_peers`. |
+| `--isolated` / `--no-isolated` | `TAU_BOOTSTRAP_PEERS=[]`, `TAU_NETWORK_ISOLATED=true` / unset | An isolated node also does not dial the peers stored in its database or the addresses that it learns from an inbound peer. It forgets these addresses when the peer disconnects. The `peers` table stays unchanged. `--no-isolated` defers to shell or `config.bootstrap_peers`. |
 | `--fresh` | `TAU_FORCE_FRESH_START=1` | |
 | `--listen ADDR` | `TAU_NETWORK_LISTEN=ADDR` | Accepts `/ip4/host/tcp/port` or the `host:port` IPv4 shorthand (auto-rewritten). |
 | `--ephemeral-identity` | (none — appended to `sys.argv`) | Forwarded to `server.py`'s argparse: regenerate the libp2p identity for this run. |
@@ -788,7 +806,7 @@ Maps to:
 docker run [--rm] [-it] [-d] [--name <n>]
     -p 65432:65432 -p 65433:65433 -p 4001:4001
     -v <data-dir>:/data
-    [-e TAU_MINING_ENABLED=true] [-e TAU_BOOTSTRAP_PEERS=[]] [-e ...]
+    [-e TAU_MINING_ENABLED=true] [-e TAU_BOOTSTRAP_PEERS=[] -e TAU_NETWORK_ISOLATED=true] [-e ...]
     <image>
 ```
 

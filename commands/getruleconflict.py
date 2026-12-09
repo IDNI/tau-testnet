@@ -36,6 +36,7 @@ import api_response
 import chain_state
 import config
 import db
+import tau_defs
 from consensus import sender_policy
 from tau_speculation import WorkerLost
 from consensus.rule_offers import (
@@ -117,7 +118,10 @@ def execute(raw_command: str, container):
     database = getattr(container, "db", db) or db
     try:
         rows = database.load_rule_offers()
-        registry = database.load_rule_clauses()
+        registry = [
+            c for c in database.load_rule_clauses()
+            if not tau_defs.is_authority_index(int(c.get("target_stream", -1)))
+        ]
     except Exception as exc:
         return api_response.error_response(
             _CMD, f"Failed to read rule offers: {exc}", "INTERNAL_ERROR"
@@ -131,7 +135,7 @@ def execute(raw_command: str, container):
 
     acceptor = (offer.get("recipient_pubkey") or "").lower()
     rule_text = offer.get("rule_text") or ""
-    app_rules = chain_state.get_rules_state() or ""
+    app_rules = chain_state.get_committed_rules_state() or ""
 
     import hashlib
 
