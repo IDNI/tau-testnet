@@ -87,6 +87,14 @@ class ScriptedTauDriver:
     def script_as(self, unit, normalized_unit):
         self._scripted[unit.strip()] = normalized_unit
 
+    def rewrite_extra(self, old_normalized, new_normalized):
+        """Simulate the engine rewriting a previously kept alternative
+        into another normalized form on a later step: the old extra is
+        replaced in the spec text, so its fragments are no longer
+        present verbatim."""
+        self.extras = [new_normalized if e == old_normalized else e
+                       for e in self.extras]
+
     # -- the TauInterface shape the shadow driver uses --------------------
 
     def feed(self, unit):

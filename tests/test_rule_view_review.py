@@ -461,7 +461,7 @@ def test_alternative_form_boundary_is_verbatim(temp_database, shadow_driver):
     reads in_force / holds=true -- the ledger reports verbatim
     presence of the normalized fragment, it does not decide whether
     the alternative still protects the account semantically. The
-    converse also holds by construction: if the engine rewrites the
+    converse is pinned below: when a later step rewrites the
     alternative into another form, the determined fragment is absent
     verbatim and the entry reads displaced / holds=false. What is
     pinned is the ledger boundary, not Tau semantics; a native run
@@ -483,3 +483,20 @@ def test_alternative_form_boundary_is_verbatim(temp_database, shadow_driver):
     # even though o26's assignment fragment was displaced to { 3 }.
     assert status[alt_unit]["status"] == "in_force"
     assert status[alt_unit]["holds"] is True
+
+    # Converse: a later step rewrites the alternative into another
+    # form (scripted: o26 = { 7 } becomes o26 <= { 8 }), so the
+    # fragment the alternative unit determined is absent verbatim.
+    # The entry must read displaced / holds=false even though a
+    # reader could argue o26 <= { 8 } still covers the { 7 } case --
+    # the ledger reports verbatim presence, not protection.
+    shadow_driver.rewrite_extra(
+        "always ( o26[t]:bv[24] = { 7 }:bv[24] ).",
+        "always ( o26[t]:bv[24] <= { 8 }:bv[24] ).")
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 3, 4)
+    b3 = chain.apply([step1._rule_tx(
+        "always ( o28[t]:bv[24] = { 1 }:bv[24] ).", seq=2)])
+    step2._commit(chain, [b3])
+    _data, status = _unit_status()
+    assert status[alt_unit]["status"] == "displaced"
+    assert status[alt_unit]["holds"] is False
