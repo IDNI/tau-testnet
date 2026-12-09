@@ -11,8 +11,25 @@ because the declaration IS the inbox scoping. The wallet that generated the rule
 knows them; a fresh CLI on another machine, or a recovered key, does not — and
 guessing means over-declaring, which is the over-notification this feature exists
 to avoid.
+
+`clause_sha256` (default path, no `--kind`/`--request-id`) is the lowercase
+64-hex SHA-256 of the UTF-8 bytes of the exact `o5` clause body string stored
+in the registry — the `clause_body_v1` output that `validate_o5_clause_routing`
+returns as `o5_clause_body` and block apply registers verbatim without
+re-parsing — or `null` when `has_clause` is false (including after revocation
+with the neutral clause). `clause_body_v1` normalises a submitted unit by:
+- stripping `#` comments to end-of-line while preserving `#b`/`#x` literals;
+- dropping `tau ` / `#tau ` directive lines;
+- joining non-empty lines and collapsing every whitespace run (`\\s+`) to one
+  ASCII space;
+- stripping trailing `.` characters and unwrapping the single outer
+  `always ( <body> )`, then trimming outer whitespace from `<body>`;
+- preserving inner parentheses, operators, literal casing and typing
+  annotations (such as `:bv[24]` and `:bv[384]`) verbatim.
 """
+import hashlib
 import re
+from typing import Optional
 
 import api_response
 import tau_defs
@@ -27,6 +44,13 @@ _SLOT_PAIR_RE = re.compile(
     r"\bi(\d+)\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*%d\s*\]\s*=\s*\{\s*#x([0-9a-fA-F]{96})\s*\}"
     % tau_defs.APPROVAL_SLOT_BV_WIDTH
 )
+
+
+def _clause_sha256(clause_body: Optional[str]) -> Optional[str]:
+    """Lowercase hex SHA-256 of the stored UTF-8 clause body, or None."""
+    if clause_body is None:
+        return None
+    return hashlib.sha256(clause_body.encode("utf-8")).hexdigest()
 
 
 def extract_slot_approvers(clause_body: str) -> dict:
@@ -129,12 +153,19 @@ def execute(raw_command: str, container):
         "address": address,
         "advisory": True,
         "has_clause": clause is not None,
+        "clause_sha256": _clause_sha256(clause),
         "slots": {str(k): v for k, v in slots.items()},
         "unreadable": clause is not None and not slots,
         "authority_rules": _authority_rules(tip, address),
         "note": (
             "Advisory: read from the clause text by pattern, never "
             "consensus-binding. An empty map means the clause shape could not be "
-            "read confidently; declare approvers explicitly."
+            "read confidently; declare approvers explicitly. "
+            "clause_sha256 is the lowercase hex SHA-256 of the UTF-8 bytes of "
+            "the stored clause_body_v1 string (comments and tau directives "
+            "stripped, whitespace collapsed to single spaces, outer "
+            "`always ( ... ).` wrapper and trailing period removed, typing "
+            "annotations and inner tokens preserved verbatim), or null when "
+            "has_clause is false."
         ),
     })

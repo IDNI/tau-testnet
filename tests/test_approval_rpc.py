@@ -10,6 +10,7 @@ The two discovery RPCs are advisory: they exist because a client must declare th
 right approver set, the wallet that wrote the rule knows it and a fresh CLI does
 not, and guessing means over-declaring.
 """
+import hashlib
 import json
 
 import pytest
@@ -246,6 +247,7 @@ def test_slots_are_read_from_the_registered_clause(temp_database):
     data = _data(getapprovalslots.execute("getapprovalslots " + A, None))
     assert data["advisory"] is True
     assert data["has_clause"] is True
+    assert data["clause_sha256"] == hashlib.sha256(CLAUSE.encode("utf-8")).hexdigest()
     assert data["slots"] == {"18": AUTH, "19": SCAN}
 
 
@@ -253,23 +255,25 @@ def test_an_unreadable_clause_returns_an_empty_map_not_an_error(temp_database):
     """Never consensus-binding, so an unrecognised shape must degrade, not fail:
     the client falls back to explicit flags."""
     _activate()
+    unreadable = "(o5[t]:bv[24] = { #x000000 }:bv[24])"
     db.save_canonical_state_atomically(
         head_hash="h", head_num=1, balances={}, sequences={},
         application_rules="", consensus_rules="", active_consensus_id="",
         pending_updates=[], votes=[], scheduled=[], archival=[],
         rule_clauses=[{"acceptor_pubkey": A, "target_stream": 5,
-                       "clause_body": "(o5[t]:bv[24] = { #x000000 }:bv[24])"}],
+                       "clause_body": unreadable}],
         approval_slots_active=True,
     )
     data = _data(getapprovalslots.execute("getapprovalslots " + A, None))
     assert data["slots"] == {} and data["unreadable"] is True
+    assert data["clause_sha256"] == hashlib.sha256(unreadable.encode("utf-8")).hexdigest()
 
 
 def test_no_clause_at_all(temp_database):
     _activate()
     _persist()
     data = _data(getapprovalslots.execute("getapprovalslots " + A, None))
-    assert data["has_clause"] is False and data["slots"] == {}
+    assert data["has_clause"] is False and data["clause_sha256"] is None and data["slots"] == {}
 
 
 # --- advisory: which approvers does this transfer need ----------------------
