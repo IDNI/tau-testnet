@@ -175,7 +175,7 @@ def step(iface, sender, amount, slots=None):
 
 
 def emit(obj):
-    print(SENTINEL + json.dumps(obj))
+    print("\n" + SENTINEL + json.dumps(obj))
     sys.stdout.flush()
     # The engine segfaults on interpreter teardown (known, pre-existing). The
     # result is already computed; hard-exit before any destructor runs so the

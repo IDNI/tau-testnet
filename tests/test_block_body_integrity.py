@@ -629,7 +629,7 @@ class TestDHTBlockRecords(unittest.TestCase):
         from network.dht_manager import DHTManager
         from network.config import NetworkConfig
 
-        self.dht_manager = DHTManager(MagicMock(spec=NetworkConfig))
+        self.dht_manager = DHTManager(MagicMock(spec=NetworkConfig, isolated=False))
         self.honest = _block(_txs(3))
         self.key = f"block:{self.honest.block_hash}".encode("ascii")
 

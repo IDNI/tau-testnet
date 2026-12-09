@@ -66,14 +66,6 @@ def usable_ceiling(width: int) -> int:
     return (1 << width) - 2
 
 
-def width_for_max_id(max_id: int) -> int:
-    """Smallest byte-multiple width that can express `max_id`."""
-    width = 8
-    while usable_ceiling(width) < max_id:
-        width += 8
-    return width
-
-
 class DbMappingSnapshot:
     """A read-through view of the committed mapping, pinned at an epoch.
 
@@ -236,11 +228,6 @@ class Allocator:
             plan.update(self._parent.retained_plan())
         plan.update(self._own)
         return plan
-
-    def required_width(self) -> int:
-        """Width that fits the retained plan -- never recomputed from the store."""
-        plan = self.retained_plan()
-        return width_for_max_id(max(plan.values(), default=self._root.high_water))
 
     # --- nesting --------------------------------------------------------------
 
