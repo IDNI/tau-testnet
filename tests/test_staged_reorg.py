@@ -25,6 +25,10 @@ from test_replay_state_isolation import (  # noqa: F401 - the engine fixture
 # The engine fixture replaces the header check, so take the real one at import.
 REAL_VERIFY = TauConsensusEngine.verify_block_header
 
+# Some runners have no procfs, and _workers counts the workers there.
+needs_proc_tasks = pytest.mark.skipif(
+    not os.path.isdir("/proc/self/task"), reason="/proc/self/task is missing: the workers cannot be counted")
+
 
 def _workers():
     """The live child processes of this test process (the evaluator workers)."""
@@ -89,6 +93,7 @@ def _next_block(n):
     return _commit([_pay(3, n)], int(time.time()) - 500)
 
 
+@needs_proc_tasks
 def test_a_failed_reorg_then_the_next_block_and_a_restart(engine):
     chain = _fork()
     live = auth.owner()
@@ -114,6 +119,7 @@ def test_a_failed_reorg_then_the_next_block_and_a_restart(engine):
         assert db.latest_block_commit()["tip"] == o2.block_hash
 
 
+@needs_proc_tasks
 def test_a_refused_swap_changes_nothing(engine):
     if engine != "native":
         pytest.skip("only a swap with an owner checks the shrink mapping")
@@ -358,6 +364,7 @@ def test_the_writes_before_the_swap_of_a_reorg_are_named_exceptions(engine, monk
         assert any(rule == row.get("rule_text") for row in db.committed_journal_entries())
 
 
+@needs_proc_tasks
 @pytest.mark.parametrize("moved", [False, True], ids=["staged-id", "staged-id-and-moved-mapping"])
 def test_a_native_reorg_that_allocates_a_new_shrink_id(engine, monkeypatch, moved):
     if engine != "native":
@@ -419,6 +426,7 @@ class _Stop(BaseException):
     pass
 
 
+@needs_proc_tasks
 def test_an_exception_out_of_the_replay_drops_the_new_side(engine):
     if engine != "native":
         pytest.skip("only worker-backed authority has a replay owner")
@@ -472,6 +480,7 @@ def test_a_switch_to_a_serving_owner_sets_the_ready_event(ready):
         auth.reset(None)
 
 
+@needs_proc_tasks
 def test_a_start_rebuild_swaps_one_record_for_each_block(engine):
     if engine != "native":
         pytest.skip("only worker-backed authority has a journal")
@@ -540,6 +549,7 @@ def test_the_audit_with_a_tip_replays_on_a_replay_owner(engine, tmp_path, monkey
     assert registry == dict(chain_state._lifecycle_manager.rule_offers.accepted_clauses)
 
 
+@needs_proc_tasks
 def test_a_failed_start_rebuild_writes_nothing_and_keeps_memory(engine):
     if engine != "native":
         pytest.skip("only worker-backed authority has a journal")
