@@ -983,16 +983,22 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 retractable_events.append(event)
         retractable_events.extend((rid, "released") for rid in released_retractables)
 
-        # Issue #42: confirmed rule-tx outcomes, collected exactly like the
-        # retractable events above -- from the ACCEPTED transactions' receipts
-        # only -- and carried on the snapshot so the commit path can persist
-        # them per block (chain_state._record_rule_outcomes).
+        # Issue #42: rule-tx outcomes, carried on the snapshot so the
+        # commit path can persist them per block
+        # (chain_state._record_rule_outcomes). Accepted transactions
+        # always; a transaction REJECTED at apply is collected too
+        # (review point 4): if a proposer put it in a canonical block,
+        # gettxstatus must read confirmed-with-REJECTED-outcome, not a
+        # bare confirmed that looks like the rule installed. A rejected
+        # transaction the proposer dropped instead never reaches a
+        # block, so it keeps reading through the dropped-tx branch.
         rule_outcomes = []
         for i, tx in enumerate(block.transactions):
             record = (exec_result.receipts.get(tx_receipt_key(tx, i)) or {}).get(
                 "rule_outcome"
             )
-            if record and id(tx) in accepted_obj:
+            if record and (id(tx) in accepted_obj or str(
+                    record.get("outcome") or "").startswith("REJECTED")):
                 tx_ids = getattr(block, "tx_ids", None) or []
                 if i < len(tx_ids):
                     tx_hash = tx_ids[i]
@@ -2893,34 +2899,39 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     tx_receipt["logs"].append(
                                         f"Tau(rule) outcome: {receipt.get('outcome')}"
                                     )
-                                    if not tau_failed:
-                                        # Issue #42 point 2: the confirmed-tx
-                                        # rule outcome, captured NOW, while
-                                        # last_receipt() still describes THIS
-                                        # transaction (the manager global is
-                                        # reset by the next Tau call). It
-                                        # reaches the receipts map only if the
-                                        # tx stays accepted, and _apply_block
-                                        # persists it from there. Evidence is
-                                        # the spec-revision pair: this path
-                                        # really did take a revision.
-                                        tx_receipt["rule_outcome"] = {
-                                            "account": (
-                                                sender.lower()
-                                                if isinstance(sender, str)
-                                                else sender
-                                            ),
-                                            "path": "shared_spec",
-                                            "outcome": receipt.get("outcome"),
-                                            "evidence": {
-                                                "spec_revision_before":
-                                                    receipt.get(
-                                                        "spec_revision_before"),
-                                                "spec_revision_after":
-                                                    receipt.get(
-                                                        "spec_revision_after"),
-                                            },
-                                        }
+                                    # Issue #42: the rule outcome,
+                                    # captured NOW, while last_receipt()
+                                    # still describes THIS transaction
+                                    # (the manager global is reset by
+                                    # the next Tau call). Captured for a
+                                    # REJECTED receipt too (review
+                                    # point 4): _apply_block persists it
+                                    # when the tx is in the block, so a
+                                    # canonical block containing a
+                                    # rejected rule tx reads
+                                    # confirmed + REJECTED outcome in
+                                    # gettxstatus, with an unadvanced
+                                    # revision pair as evidence that no
+                                    # revision was taken. Accepted
+                                    # outcomes carry the revision pair
+                                    # this path really took.
+                                    tx_receipt["rule_outcome"] = {
+                                        "account": (
+                                            sender.lower()
+                                            if isinstance(sender, str)
+                                            else sender
+                                        ),
+                                        "path": "shared_spec",
+                                        "outcome": receipt.get("outcome"),
+                                        "evidence": {
+                                            "spec_revision_before":
+                                                receipt.get(
+                                                    "spec_revision_before"),
+                                            "spec_revision_after":
+                                                receipt.get(
+                                                    "spec_revision_after"),
+                                        },
+                                    }
                                 else:
                                     tau_failed = (
                                         isinstance(output, str)
@@ -3352,6 +3363,11 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             else:
                 rejected_txs.append(tx)
                 rejected_receipt = {"status": "failed", "logs": tx_receipt["logs"]}
+                if "rule_outcome" in tx_receipt:
+                    # Review point 4: a rejected rule tx keeps its
+                    # outcome record so _apply_block can persist it
+                    # for the block it sits in.
+                    rejected_receipt["rule_outcome"] = tx_receipt["rule_outcome"]
                 if "reason" in tx_receipt:
                     # Machine-readable fee rejection cause; a rejected tx
                     # never pays anything.

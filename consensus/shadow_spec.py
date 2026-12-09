@@ -45,7 +45,24 @@ recomputed from the canonical blocks' steps by diffing consecutive
 texts at top-level conjunct granularity (`split_spec_fragments`).
 Because only canonical blocks are replayed, a reorg that drops a
 displacing block restores the displaced unit's status with no explicit
-reversal records.
+reversal records. The ledger's `holds` field is defined there
+(db.get_survival_ledger): every fragment a unit determines is present
+verbatim in the normalized text at the served height, where both
+texts come from this driver's feed + get_current_spec at commit --
+there is no read-time engine call.
+
+Cost per block (review point 1): the shadow consumes exactly the
+journal revisions recorded since its cursor -- in steady state, the
+current block's revisions, at most one per rule transaction in the
+block. Each revision costs one driver feed (TauInterface.communicate
+through i0) plus one get_current_spec for the ledger step, and the
+block's snapshot stores the full normalized text once. Nothing is
+replayed per block as rules accumulate: the cursor is monotonic, the
+in-process journal identification counts (does not re-stage) consumed
+entries, and a restarted shadow's catch-up stops at the last RESET
+(chain_state._journal_groups_after), so catch-up is bounded by the
+journal since that reset. The expensive replay is restart/rebuild
+only, never per read and never per block.
 """
 import hashlib
 import logging
@@ -364,8 +381,9 @@ class ShadowSpec:
             if not persist and len(self._last_steps) > before_steps:
                 self._last_steps.pop()
             fed += 1
-        if not fed:
-            return None
+        # Even an empty reset snapshots: the spec after it is the
+        # program baseline, and serving the pre-reset snapshot at
+        # this height would mislabel it as current.
         self._text = self._driver.current_spec() or ""
         return {
             "height": int(height),
