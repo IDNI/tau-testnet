@@ -474,12 +474,12 @@ def test_confirmed_rule_tx_receipt_carries_shadow_revision(
 # --- U7: the rejected side is NOT ours to claim -------------------------------
 
 def test_unsatisfiable_clause_rejected_not_routed(temp_database):
-    # o26 = o26*3+1 has no fixed point: the engine hard-rejects it. The
-    # design's receipt schema covers CONFIRMED rule transactions; the
-    # rejected side is served by the pre-existing dropped-tx branch of
+    # o26 = o26*3+1 has no fixed point: the engine hard-rejects it.
+    # The rejected side has two reads (review point 4): inside a
+    # canonical block it is confirmed + REJECTED rule_outcome; dropped
+    # by the proposer it is the pre-existing dropped-tx branch of
     # gettxstatus (aee9fcc), whose detail carries the engine's outcome.
-    # This pins that division: no rule_outcome record may claim the
-    # rejected transaction.
+    # This pins the dropped read.
     chain = step1.Chain()
     chain.receipt = step1._receipt("REJECTED_NOT_ROUTED", 3, 3)
     tx = step1._rule_tx(UNSAT_UNIT, seq=0)
@@ -487,11 +487,20 @@ def test_unsatisfiable_clause_rejected_not_routed(temp_database):
     tx_hash = block.tx_ids[0]
 
     assert tx["tx_id"] in result.invalid_tx_ids, result.outcomes
-    assert step1._outcomes_of(result) == []
-
-    # The commit path records no rule outcome for it either.
+    # Review point 4: the rejected outcome IS captured and recorded
+    # per block, so if this block were canonical gettxstatus would
+    # read confirmed + REJECTED_NOT_ROUTED (pinned in
+    # test_rule_view_review.py). Here the block never becomes
+    # canonical -- the proposer dropped the tx -- so the dropped
+    # branch below is what serves it, with no rule_outcome attached.
+    records = step1._outcomes_of(result)
+    assert [record["outcome"] for _hash, record in records] == [
+        "REJECTED_NOT_ROUTED"]
     chain_state._record_rule_outcomes(block, result.next_snapshot)
-    assert db.get_rule_outcome(tx_hash, block.block_hash) is None
+    recorded = db.get_rule_outcome(tx_hash, block.block_hash)
+    assert recorded["outcome"] == "REJECTED_NOT_ROUTED"
+    assert recorded["evidence"] == {
+        "spec_revision_before": 3, "spec_revision_after": 3}
 
     # What createblock does with the verdict (its step 6): derive the
     # dropped-tx detail from the apply outcome exactly as

@@ -214,6 +214,7 @@ def _commit(chain, blocks_results, genesis=None):
     head = genesis
     for block, result in blocks_results:
         chain_state._record_rule_outcomes(block, result.next_snapshot)
+        chain_state._record_registry_snapshot(block, result.next_snapshot)
         chain_state._record_shadow_snapshot(block, result.next_snapshot)
         db.add_block(block)
         head = block
@@ -560,28 +561,76 @@ def test_view_lists_authority_chain_levels(temp_database):
     assert registry["rule_change_guard"] == "guard body"
 
 
-def test_view_labels_tip_registry_at_historical_height(temp_database):
-    """A historical shared-spec answer never presents the tip registry
-    as if it were the registry at that height."""
+def test_view_registry_at_historical_height(temp_database):
+    """Review point 2: a historical answer serves the registry state
+    AT that height from the per-block registry snapshots, never
+    today's tip registry; a height no snapshot can serve is
+    not_recorded, not the tip relabelled."""
+    # Canonical chain of linked blocks 0..5, head at 5.
+    blocks = []
+    prev = "00" * 32
+    for number in range(6):
+        block = Block.create(
+            block_number=number, previous_hash=prev, transactions=[],
+            proposer_pubkey=ap.ALICE, timestamp=1_700_000_000 + number)
+        db.add_block(block)
+        blocks.append(block)
+        prev = block.block_hash
+    db.set_chain_state_value("canonical_head_hash", blocks[5].block_hash)
+    db.set_chain_state_value("canonical_head_number", "5")
+    # Tip tables hold a clause that must NOT leak into history.
     with db._db_lock:
         db._db_conn.execute(
             "INSERT OR REPLACE INTO rule_clauses_v1 "
             "(acceptor_pubkey, target_stream, clause_body) VALUES (?, ?, ?)",
-            (ALICE, STREAM, step1.CLAUSE_BODY))
+            (ALICE, STREAM, "tip-only body"))
         db._db_conn.commit()
-    db.set_chain_state_value("canonical_head_number", "5")
+    # Registry at height 3: one clause. At height 5: replaced.
+    db.record_registry_snapshot(blocks[3].block_hash, 3, {
+        "clauses": [{"acceptor_pubkey": ALICE.lower(),
+                     "target_stream": STREAM,
+                     "clause_body": "body at three"}],
+        "rule_change_requests": [],
+        "rule_clauses_root": "aa" * 32,
+    })
+    db.record_registry_snapshot(blocks[5].block_hash, 5, {
+        "clauses": [{"acceptor_pubkey": ALICE.lower(),
+                     "target_stream": STREAM,
+                     "clause_body": "body at five"}],
+        "rule_change_requests": [],
+        "rule_clauses_root": "bb" * 32,
+    })
 
     historical = _view(height=3)["registry"]
-    assert historical["registry_height"] == 5
-    assert historical["registry_at_requested_height"] is False
+    assert historical["registry_status"] == "recorded"
+    assert historical["registry_height"] == 3
+    assert historical["registry_at_requested_height"] is True
+    assert historical["accepted_clauses"] == [
+        {"target_stream": STREAM, "clause_body": "body at three"}]
+    assert historical["rule_clauses_root"] == "aa" * 32
+
+    # Between snapshots the state is unchanged: height 4 reads the
+    # height-3 state, labelled with the snapshot's own height.
+    between = _view(height=4)["registry"]
+    assert between["registry_height"] == 3
+    assert between["registry_at_requested_height"] is True
+    assert between["accepted_clauses"][0]["clause_body"] == "body at three"
+
+    # Before the first snapshot: not_recorded, empty -- not the tip.
+    early = _view(height=2)["registry"]
+    assert early["registry_status"] == "not_recorded"
+    assert early["registry_height"] is None
+    assert early["registry_at_requested_height"] is False
+    assert early["accepted_clauses"] == []
 
     at_tip = _view(height=5)["registry"]
     assert at_tip["registry_height"] == 5
     assert at_tip["registry_at_requested_height"] is True
+    assert at_tip["accepted_clauses"][0]["clause_body"] == "body at five"
 
     current = _view()["registry"]
     assert current["registry_height"] == 5
-    assert current["registry_at_requested_height"] is True
+    assert current["accepted_clauses"][0]["clause_body"] == "body at five"
 
 
 def test_view_lists_open_rule_changes(temp_database):
