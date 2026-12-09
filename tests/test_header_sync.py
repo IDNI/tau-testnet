@@ -151,7 +151,7 @@ async def test_reset_stream_on_error_keeps_stream_on_success():
 
 
 @pytest.fixture
-def service():
+def service(temp_database):
     cfg = MagicMock(spec=NetworkConfig)
     cfg.network_id = "test-net"
     cfg.agent = "test-agent"
@@ -160,6 +160,7 @@ def service():
     cfg.dht_bootstrap_peers = []
     cfg.peer_advertisement_interval = 0
     cfg.MINER_PUBKEY = ""
+    cfg.isolated = False
     with patch("network.service.HostManager") as MockHostManager, \
          patch("network.service.DHTManager"), \
          patch("network.service.DiscoveryManager"), \

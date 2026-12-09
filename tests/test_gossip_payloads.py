@@ -76,7 +76,7 @@ def test_peer_advert_rejects(payload):
 def test_decode_tx_payload_accepts_dict_and_strings():
     d = {"tx_type": "user_tx", "n": 1}
     s = json.dumps(d)
-    assert decode_tx_payload(d) == (s, d)
+    assert decode_tx_payload(d) == ('{"n":1,"tx_type":"user_tx"}', d)
     assert decode_tx_payload(s) == (s, d)
     assert decode_tx_payload("json:" + s) == (s, d)
 

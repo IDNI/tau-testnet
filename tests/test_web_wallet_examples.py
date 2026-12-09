@@ -49,7 +49,7 @@ def get_templates():
         ]),
     ]
 
-@pytest.mark.parametrize("rule_idx, rule_text", enumerate(get_templates()))
+@pytest.mark.parametrize("rule_idx, rule_text", list(enumerate(get_templates())))
 def test_web_wallet_example_syntax(rule_idx, rule_text):
     """Test that the web wallet example can be successfully parsed by Tau engine."""
     with tempfile.NamedTemporaryFile(mode='w', suffix='.tau', delete=False) as f:

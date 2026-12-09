@@ -18,8 +18,12 @@ on net balances)
        then a poll casts the vote): the request executes and the o5 clause is gone.
     4. The thief requests a permissive policy and the owner cancels it with
        rule_change_cancel: CANCELLED, and a later approval cannot execute it.
-    5. Node B ends with the same clause registry, request statuses, roots and
-       state hash as node A.
+    5. Authority chain: with R1 "any change needs X" installed, the thief requests
+       R2 ("Y and Z", kind 6) approved by X, then replaces R1 (kind 4), which R2
+       now judges: X's vote no longer counts, Y alone is not enough, Y and Z
+       together execute it. getapprovalslots follows the judging level.
+    6. Node B ends with the same clause registry, authority rules, request
+       statuses, roots and state hash as node A.
 The 1000-block time escape is covered by the mock tests and not mined here.
 
 USAGE
@@ -52,7 +56,7 @@ os.environ.setdefault(
 import e2e_authority as base  # noqa: E402
 
 base.NETWORK_ID = "tau-e2e-rule-changes"
-ACTORS = ("miner", "alice", "xavier")
+ACTORS = ("miner", "alice", "xavier", "yuri", "zoe")
 FAILED: list[str] = []
 
 SPEND_LIMIT = ("always ( (i1[t]:bv[24] > { #x001388 }:bv[24]) ? "
@@ -122,7 +126,7 @@ def provision(root: str) -> int:
            "--network-id", base.NETWORK_ID, "--approval-slots",
            "--validator-privkey", format(keys["miner"]["sk"], "064x"),
            "--out", "data/genesis.json"]
-    for name in ("alice", "xavier"):
+    for name in ("alice", "xavier", "yuri", "zoe"):
         cmd += ["--account", f"{keys[name]['pk']}:1000000"]
     subprocess.run(cmd, cwd=tree_a, check=True, capture_output=True)
     shutil.copy2(os.path.join(tree_a, "data", "genesis.json"),
@@ -222,8 +226,22 @@ class Rig:
         return any(str(c["target_stream"]) == OWN_POLICY_INDEX
                    for c in self.offers(who, node)["accepted_clauses"])
 
+    def authority_rules(self, who, node=None):
+        rules = self.offers(who, node).get("authority_rules") or []
+        return sorted(({"level": r["level"], "body": r["body"]} for r in rules),
+                      key=lambda r: r["level"])
+
     def guard(self, who, node=None):
-        return self.offers(who, node).get("rule_change_guard")
+        return next((r["body"] for r in self.authority_rules(who, node)
+                     if r["level"] == 1), None)
+
+    def cast_vote(self, who, rid):
+        from tau_testnet_cli import tx as cli_tx
+        vote = cli_tx.build_transfer_vote_tx(
+            sender_pubkey=self.pk[who], sequence_number=0,
+            expiration_time=int(time.time()) + 3600,
+            expire_at_height=self.a.height() + 500, request_id=rid, approve=True)
+        return self.send(who, vote, fee_limit="0")
 
     def rule_change_id(self, payload):
         from consensus.approvals import parse_rule_change_request
@@ -364,8 +382,72 @@ def scenario_cancel(rig):
     check("the permissive policy never lands", not rig.has_policy("alice"))
 
 
+def two_of_two_text(first, second):
+    return ("always ( ((i18[t]:bv[384] = { #x%s }:bv[384]) && "
+            "(i19[t]:bv[384] = { #x%s }:bv[384])) ? "
+            "(o5[t]:bv[24] = { #x000001 }:bv[24]) : "
+            "(o5[t]:bv[24] = { #x000000 }:bv[24]) )." % (first, second))
+
+
+def scenario_authority_chain(rig):
+    say("5. A second authority level judges the changes to the one below it")
+    pk = rig.pk
+    payload = rig.request_payload(6, two_of_two_text(pk["yuri"], pk["zoe"]),
+                                  {"18": pk["xavier"]})
+    res = rig.send("alice", payload)
+    r2_id = rig.rule_change_id(payload)
+    check("the kind-6 request (set R2) is admitted", base.ok(res), res)
+    rig.rids["set R2"] = r2_id
+    rig.settle(lambda: rig.request(r2_id) is not None, "the R2 request to be mined")
+    row = rig.request(r2_id) or {}
+    check("the R2 request parks, judged by R1",
+          row.get("status") == "open" and row.get("judge_level") == 1, row)
+    check("the kind-6 row reports no escape height", row.get("escape_height") is None, row)
+    res = rig.cast_vote("xavier", r2_id)
+    check("X's vote on the R2 request is admitted", base.ok(res), res)
+    rig.settle(lambda: rig.status(r2_id) == "executed", "the R2 request to execute")
+    check("the R2 request executes after X's vote", rig.status(r2_id) == "executed",
+          rig.request(r2_id))
+    levels = [r["level"] for r in rig.authority_rules("alice")]
+    check("authority_rules lists levels 1 and 2", levels == [1, 2], rig.offers("alice"))
+
+    replacement = guard_text(pk["yuri"])
+    payload = rig.request_payload(
+        4, replacement, {"18": pk["yuri"], "19": pk["zoe"], "20": pk["xavier"]})
+    res = rig.send("alice", payload)
+    r1_id = rig.rule_change_id(payload)
+    check("the kind-4 request (replace R1) is admitted", base.ok(res), res)
+    rig.rids["replace R1"] = r1_id
+    rig.settle(lambda: rig.request(r1_id) is not None, "the R1 request to be mined")
+    row = rig.request(r1_id) or {}
+    check("the R1 replacement is judged by R2",
+          row.get("status") == "open" and row.get("judge_level") == 2, row)
+
+    rig.cast_vote("xavier", r1_id)
+    for _ in range(2):
+        rig.mine()
+    check("X's vote does not release a change R2 judges", rig.status(r1_id) == "open",
+          rig.request(r1_id))
+    rig.cast_vote("yuri", r1_id)
+    for _ in range(2):
+        rig.mine()
+    check("Y alone does not release it", rig.status(r1_id) == "open", rig.request(r1_id))
+    rig.cast_vote("zoe", r1_id)
+    rig.settle(lambda: rig.status(r1_id) == "executed", "the R1 replacement to execute")
+    check("Y and Z together execute it", rig.status(r1_id) == "executed", rig.request(r1_id))
+    guard = rig.guard("alice") or ""
+    check("R1 now holds the replacement body",
+          pk["yuri"] in guard and pk["xavier"] not in guard, guard)
+
+    slots = rig.a.rpc(f"getapprovalslots {pk['alice']} --kind 4")["data"]
+    check("getapprovalslots --kind 4 returns R2's slots",
+          slots.get("slots") == {"18": pk["yuri"], "19": pk["zoe"]}, slots)
+    check("getapprovalslots --kind 4 reports judge level 2",
+          slots.get("judge_level") == 2, slots)
+
+
 def scenario_follower(rig):
-    say("5. Node B replays A's blocks and agrees")
+    say("6. Node B replays A's blocks and agrees")
     rig.mine()
     moved = base.relay(rig.a, rig.b)
     check("B ingests A's blocks", rig.b.head()["block_hash"] == rig.a.head()["block_hash"],
@@ -376,6 +458,10 @@ def scenario_follower(rig):
     check("same accepted clauses",
           rig.offers("alice", rig.a)["accepted_clauses"]
           == rig.offers("alice", rig.b)["accepted_clauses"])
+    check("same authority rules",
+          rig.authority_rules("alice", rig.a) == rig.authority_rules("alice", rig.b)
+          and len(rig.authority_rules("alice", rig.b)) == 2,
+          (rig.authority_rules("alice", rig.a), rig.authority_rules("alice", rig.b)))
     check("same guard", rig.guard("alice", rig.a) == rig.guard("alice", rig.b)
           and bool(rig.guard("alice", rig.b)))
     for name, rid in sorted(rig.rids.items()):
@@ -413,6 +499,7 @@ def run(root: str) -> int:
         scenario_direct_doors(rig)
         scenario_revoke_with_cosigner(rig, totp_dir)
         scenario_cancel(rig)
+        scenario_authority_chain(rig)
         scenario_follower(rig)
     except Exception:
         import traceback

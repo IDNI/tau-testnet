@@ -88,7 +88,12 @@ def test_replay_records_the_loaded_consensus_text(monkeypatch):
     assert chain_state._inprocess_consensus_text == "C"
 
 
-def _boot_callback(monkeypatch, *, persisted_spec, plan):
+HEAD_HASH = "ab" * 32
+# The store keeps the block number only under `header`.
+STORED_HEAD = {"block_hash": HEAD_HASH, "header": {"block_number": 5}}
+
+
+def _boot_callback(monkeypatch, *, plan, authority=True):
     import server
     import tau_authority
 
@@ -96,14 +101,13 @@ def _boot_callback(monkeypatch, *, persisted_spec, plan):
     monkeypatch.delenv("TAU_FORCE_FRESH_START", raising=False)
     monkeypatch.delenv("TAU_RESTORE_RULES_ON_STARTUP", raising=False)
     cs = MagicMock()
-    cs.get_persisted_full_tau_spec.return_value = persisted_spec
     cs.advisory_restore_plan.return_value = plan
     cs.get_tau_restore_plan.return_value = PLAN
     cs.replay_advisory_restore_plan.return_value = False
     db_module = MagicMock()
-    db_module.get_canonical_head_block.return_value = {"block_number": 5}
+    db_module.get_canonical_head_block.return_value = STORED_HEAD
     tm = MagicMock()
-    tm.is_force_test_enabled.return_value = False
+    tm.is_force_test_enabled.return_value = not authority
     container = SimpleNamespace(settings=SimpleNamespace(env="test"), tau_manager=tm,
                                 db=db_module, chain_state=cs)
     captured = {}
@@ -116,10 +120,21 @@ def _boot_callback(monkeypatch, *, persisted_spec, plan):
     return captured["cb"], cs, tm
 
 
-def test_boot_callback_under_authority_replays_consensus_only_and_ignores_full_spec(monkeypatch):
-    cb, cs, tm = _boot_callback(monkeypatch, persisted_spec="FULL SPEC", plan=PLAN[:1])
+def test_boot_callback_under_authority_replays_consensus_only(monkeypatch):
+    cb, cs, tm = _boot_callback(monkeypatch, plan=PLAN[:1])
     cb()
     tm.restore_full_tau_spec.assert_not_called()
     cs.get_tau_restore_plan.assert_not_called()
     cs.replay_advisory_restore_plan.assert_called_once_with(PLAN[:1], source_prefix="startup")
     cs.replay_tau_restore_plan.assert_not_called()
+
+
+def test_boot_callback_without_authority_restores_from_stored_rule_rows(monkeypatch):
+    cb, cs, tm = _boot_callback(monkeypatch, plan=PLAN[:1], authority=False)
+    cs.replay_tau_restore_plan.return_value = True
+    cb()
+    tm.restore_full_tau_spec.assert_not_called()
+    cs.advisory_restore_plan.assert_not_called()
+    cs.get_tau_restore_plan.assert_called_once_with(use_persisted_state=True)
+    cs.replay_tau_restore_plan.assert_called_once_with(PLAN, source_prefix="startup")
+    cs.commit_state_to_db.assert_called_once_with(HEAD_HASH, 5)

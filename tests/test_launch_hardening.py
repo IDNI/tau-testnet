@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -767,12 +768,14 @@ class TestPolicyWidthScreen:
             _balance_lock = _Lock()
             _sequence_lock = _Lock()
             _rules_lock = _Lock()
-            _active_consensus_id = None
-            _consensus_rules_state = "rules"
-            _application_rules_state = "apps"
-            _lifecycle_manager = ConsensusLifecycleManager(
-                active_validators=["aa" * 48]
-            )
+
+            def committed_view(self):
+                return SimpleNamespace(
+                    lifecycle=ConsensusLifecycleManager(active_validators=["aa" * 48]),
+                    active_consensus_id=None,
+                    consensus_rules="rules",
+                    application_rules="apps",
+                )
 
         class _DB:
             def get_canonical_head_block(self):
@@ -861,15 +864,17 @@ class TestApplyRuleHonesty:
         assert receipt.get("reason") == "rule_not_applied"
         assert receipt.get("fee_charged") == 0
 
-    def test_replay_keeps_unpersisted_historical_rule(self):
-        """Reconstruction / TAU_FORCE_TEST must not drop a tx already in a block."""
+    def test_replay_rejects_an_unpersisted_rule_as_the_live_apply_does(self):
         rule = "always (o13[t]:bv[16] = { #x0001 }:bv[16])."
         result, comm = self._apply(
             rule, comm_return="ok", app_rules="", replay_mode=True,
         )
         comm.assert_called()
-        assert result.accepted_transactions
-        assert "Rule applied" in " | ".join(result.receipts["r1"]["logs"])
+        assert result.accepted_transactions == []
+        receipt = result.receipts["r1"]
+        assert "Rule applied" not in " | ".join(receipt["logs"])
+        assert receipt.get("reason") == "rule_not_applied"
+        assert receipt.get("fee_charged") == 0
 
     def test_persisted_rule_is_accepted(self):
         rule = "always (o13[t]:bv[16] = { #x0001 }:bv[16])."
