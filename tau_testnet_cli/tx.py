@@ -210,6 +210,61 @@ def get_sequence(
     return get_sequence_and_tip(pubkey, host=host, port=port, timeout=timeout)[0]
 
 
+#: Characters of a node answer in one error line.
+_SHOWN_CHARS = 200
+
+#: A block number is 8 unsigned bytes in the block header.
+MAX_BLOCK_NUMBER = (1 << 64) - 1
+
+
+def _is_u64(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_BLOCK_NUMBER
+
+
+def _printable(value) -> str:
+    """A node value for one error line: control characters escaped, then cut
+    before the first character that does not fit, so no escape is split."""
+    pieces, size = [], 0
+    for ch in str(value):
+        piece = ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        if size + len(piece) > _SHOWN_CHARS:
+            break
+        pieces.append(piece)
+        size += len(piece)
+    return "".join(pieces)
+
+
+def _ok_answer_data(command: str, response: str) -> dict:
+    """The `data` object of an ok answer to `command`, or one RuntimeError line."""
+    try:
+        parsed = json.loads(response)
+    except (ValueError, TypeError):
+        raise RuntimeError(f"unexpected {command} response: {response!r:.{_SHOWN_CHARS}}")
+    except RecursionError:
+        raise RuntimeError(f"unexpected {command} response: the JSON nesting is too deep")
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"unexpected {command} response: {response!r:.{_SHOWN_CHARS}}")
+    if parsed.get("status") == "error":
+        err = parsed.get("error", {}) or {}
+        # `json.loads` accepts lists that are too deep for `repr` and `str`.
+        try:
+            if not isinstance(err, dict):
+                raise RuntimeError(
+                    f"node rejected {command} with an unreadable error: {err!r:.{_SHOWN_CHARS}}"
+                )
+            code = _printable(err.get("code", "ERROR"))
+            message = _printable(err.get("message", ""))
+        except RecursionError:
+            raise RuntimeError(
+                f"node rejected {command} with an unreadable error: the nesting is too deep"
+            )
+        raise RuntimeError(f"node rejected {command}: {code} {message}".strip())
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected {command} response: {response!r:.{_SHOWN_CHARS}}")
+    return data
+
+
 def get_sequence_and_tip(
     pubkey: str,
     *,
@@ -226,24 +281,16 @@ def get_sequence_and_tip(
     response = rpc_mod.send_command(
         f"getsequence {pubkey}", host, port, timeout=timeout
     )
-    try:
-        parsed = json.loads(response)
-    except (ValueError, TypeError):
-        raise RuntimeError(f"unexpected getsequence response: {response!r}")
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"unexpected getsequence response: {response!r}")
-    if parsed.get("status") == "error":
-        err = parsed.get("error", {}) or {}
-        raise RuntimeError(
-            f"node rejected getsequence: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
-        )
-    data = parsed.get("data") or {}
+    data = _ok_answer_data("getsequence", response)
     seq = data.get("sequence_number")
-    if not isinstance(seq, int):
-        raise RuntimeError(f"unexpected getsequence response: {response!r}")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        raise RuntimeError(f"unexpected getsequence response: {response!r:.{_SHOWN_CHARS}}")
     tip = data.get("tip_height")
-    if not isinstance(tip, int) or isinstance(tip, bool):
-        tip = 0
+    if tip is None:
+        return seq, 0
+    # The node always writes `tip_height` as an int: another value is broken.
+    if not _is_u64(tip):
+        raise RuntimeError(f"unexpected getsequence response: {response!r:.{_SHOWN_CHARS}}")
     return seq, tip
 
 
@@ -257,27 +304,26 @@ def get_tip_height(
     `getblocks 1`, because a bare `getblocks` can outgrow the read ceiling.
     A node that ignores the limit sends every block, and the max still finds the tip."""
     response = rpc_mod.send_command("getblocks 1", host=host, port=port, timeout=timeout)
-    try:
-        parsed = json.loads(response)
-    except (ValueError, TypeError):
-        raise RuntimeError(f"unexpected getblocks response: {response!r}")
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"unexpected getblocks response: {response!r}")
-    if parsed.get("status") == "error":
-        err = parsed.get("error", {}) or {}
-        raise RuntimeError(
-            f"node rejected getblocks: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
-        )
-    data = parsed.get("data") or {}
-    if not isinstance(data, dict):
-        raise RuntimeError(f"unexpected getblocks response: {response!r}")
-    blocks = data.get("blocks") or []
+    data = _ok_answer_data("getblocks", response)
+    blocks = data.get("blocks")
+    if not isinstance(blocks, list):
+        raise RuntimeError("unexpected getblocks response: `blocks` is not a list")
+    # A node that ignores the limit sends every row, so one unreadable row
+    # can hide the tip.
     tip = 0
     for block in blocks:
         try:
-            tip = max(tip, int(block["header"]["block_number"]))
-        except (KeyError, TypeError, ValueError):
-            continue
+            number = block["header"]["block_number"]
+        except (KeyError, TypeError):
+            number = None
+        if not _is_u64(number):
+            raise RuntimeError("unexpected getblocks response: a block has no readable block_number")
+        tip = max(tip, number)
+    if not blocks:
+        total = data.get("total")
+        # The node drops rows it cannot decode, so `total` can count more.
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            raise RuntimeError(f"unexpected getblocks response: no blocks, but total is {total}")
     return tip
 
 
