@@ -205,13 +205,47 @@ def test_a_different_execution_is_not_a_retry(temp_database):
     assert db.find_block_commit("exec-2")["tip"] == "tip-2"
 
 
+def _commit_second(timestamp):
+    return _commit(execution_id="exec-0", tip="tip-2", parent="tip-1",
+                   journal_entries=[_entry(3, prev="link2", link="link3")],
+                   expected_journal_seq=2, allocation_delta={},
+                   expected_epoch=db.shrink_mapping_epoch(), journal_head="link3",
+                   plan_id="plan-2", plan_json='{"plan": 2}', timestamp=timestamp)
+
+
+@pytest.mark.parametrize("second_at", [1_000, 2_000, 3_000],
+                         ids=["clock-stepped-back", "same-second", "clock-forward"])
+def test_the_newest_record_is_the_last_one_written(temp_database, second_at):
+    _commit(plan_json='{"plan": 1}', timestamp=2_000)
+    _commit_second(second_at)
+    assert db.latest_block_commit()["execution_id"] == "exec-0"
+
+
+@pytest.mark.parametrize("second_at", [1_000, 2_000, 3_000],
+                         ids=["clock-stepped-back", "same-second", "clock-forward"])
+def test_the_committed_anchor_reads_the_last_plan_written(temp_database, second_at):
+    _commit(plan_json='{"plan": 1}', timestamp=2_000)
+    _commit_second(second_at)
+    anchor = db.committed_anchor(rows=False)
+    assert (anchor["plan_id"], anchor["plan_json"]) == ("plan-2", '{"plan": 2}')
+
+
+def test_a_reset_starts_the_record_order_again(temp_database):
+    _commit(timestamp=2_000)
+    _commit_second(3_000)
+    db.reset_committed_journal()
+    assert db.latest_block_commit() is None
+    _commit(execution_id="exec-3", tip="tip-3", timestamp=1_000)
+    assert db.latest_block_commit()["execution_id"] == "exec-3"
+    _commit_second(500)
+    assert db.latest_block_commit()["execution_id"] == "exec-0"
+
+
 def test_the_commit_record_survives_a_restart(temp_database):
     """The durable answer to "did this cross the boundary". Written in the same
     transaction as the state it describes, so a crash between the two is not
     representable."""
     _commit()
-    db.close_db() if hasattr(db, "close_db") else None
-    db._db_conn = None
     db.init_db()
     record = db.find_block_commit("exec-1")
     assert record is not None and record["tip"] == "tip-1"

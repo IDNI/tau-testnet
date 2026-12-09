@@ -92,12 +92,18 @@ The `tau-testnet` CLI is pure Python and runs under native Windows Python to que
 
 > On Windows, run these inside **WSL2** (see [Windows](#windows)). On Linux/macOS, run them directly.
 
-**Prerequisites:** Python **3.14+**.
+**Prerequisites:** Python **3.15+**, and the tools `pip` needs to build the dependencies that publish no Python 3.15 wheel:
+
+- **A C compiler and the GMP headers.** Debian/Ubuntu: `sudo apt-get install build-essential cmake pkg-config libgmp-dev libffi-dev`. macOS: `xcode-select --install` and `brew install gmp`.
+- **A Rust toolchain** (`cargo`, `rustc`), wherever `py_arkworks_bls12381` has no Python 3.15 wheel. At the pinned version only glibc Linux on x86 (64- and 32-bit) has one.
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
+./scripts/install_coincurve.sh         # coincurve has no Python 3.15 wheel, and pip cannot build its sdist unpatched
 pip install -e .                       # installs deps + the `tau-testnet` CLI
 ```
+
+On macOS, point the build at Homebrew's GMP: `CFLAGS="-I$(brew --prefix)/include" LDFLAGS="-L$(brew --prefix)/lib" pip install -e .`
 
 **Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API without compiling tau-lang.
 
@@ -112,8 +118,8 @@ tau-testnet node run --test
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 6ea436e8d3113a7d90635b9d06113e5bc506176c   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.14 )   # → build-Release/bindings/python/nanobind/tau*.so
-# set -DTAU_PYTHON_VERSION to the major.minor of that python (default 3.14, as in the Docker image)
+  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
+# set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
 
 # only needed if auto-discovery of ../tau-lang fails:
 export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
@@ -161,16 +167,17 @@ RPC is exposed on `localhost:65432`, WebSocket on `65433`.
 For development, or to run without Docker. **On Windows, run these inside [WSL2](#windows)** — the node is Unix-only.
 
 ```bash
-# 1. clone + install the CLI (Python 3.14+)
+# 1. clone + install the CLI (Python 3.15+; build prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-testnet.git && cd tau-testnet
 python3 -m venv venv && source venv/bin/activate
+./scripts/install_coincurve.sh
 pip install -e .
 
 # 2. build the tau-lang native engine once (prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 6ea436e8d3113a7d90635b9d06113e5bc506176c   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.14 )
+  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
 # only if auto-discovery of ../tau-lang fails:
 # export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
 
@@ -199,7 +206,7 @@ tau-testnet --host localhost status      # node started via Docker (CLI installe
 
 > The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no `tau-lang` build needed — the CLI is a thin RPC client), or just read the container's foreground logs.
 
-A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `204421c4…4f9f`). The node logs the exact reason for any mismatch.
+A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `03f96531…7f77`). The node logs the exact reason for any mismatch.
 
 ### Run as a validator
 
@@ -332,6 +339,10 @@ The command below builds `networks/tau-testnet-v2/genesis.json` again, byte for 
 ```bash
 python scripts/gen_genesis.py \
   --validator-key a1fe40d5e4f155a1af7cb5804ec1ecba9ee3fb1f594e8a7b398b7ed69a6b0ccfd5bb6fd6d8ff965f8e1eb98d5abe7d2b \
+  --validator-key 9689f5f8ffe6b73bb549e4058e54a3fc6a96ef2e784c415adeffd83d9488c9b435f075b59a778308f86226074f8b09b0 \
+  --validator-key 916b92be0561ee21d042d033cabdf58d1c2f9ed110b2e173ab9cdd2a585442bec6232ffe0d97b779976a1dfd6a9d38fc \
+  --validator-key b9e4b8fbe06a12f4702617f71ef031206426c4205ca0bc3436d2e0cb047fd18473ad125ceefc7ef18b851a19af2f370b \
+  --validator-key 8df32da800ad4b0657e333774889e6b08f768ab055ffb964d5935bbc8460aa8f91fa60a6a042f64ec144c7ec18ae02a3 \
   --account 838d089401687e4ba5fe844f1241b2f6cf63cf73a7f8fb6aa0e45b3c6b85454f4e7ca19960b71d847655486495b64cb4:100000 \
   --account 93da919aed3b83e517190b8362528b35cbd51beb754289c5d99db12a306ac7f4980fbb96108a9cb812a46aede0c5f9ca:100000 \
   --account 8a39b9d9498535492290c52b44959b5a6e9177dc85ae6a1d97f54462f03c15a38052a85c7ace5cd81858e343a3b789d0:100000 \
@@ -342,6 +353,7 @@ python scripts/gen_genesis.py \
   --account 916b92be0561ee21d042d033cabdf58d1c2f9ed110b2e173ab9cdd2a585442bec6232ffe0d97b779976a1dfd6a9d38fc:100000 \
   --account b9e4b8fbe06a12f4702617f71ef031206426c4205ca0bc3436d2e0cb047fd18473ad125ceefc7ef18b851a19af2f370b:100000 \
   --account 8df32da800ad4b0657e333774889e6b08f768ab055ffb964d5935bbc8460aa8f91fa60a6a042f64ec144c7ec18ae02a3:100000 \
+  --vote-quorum count:2 \
   --approval-slots --base-fee 10 --faucet-amount 100000 \
   --out data/genesis.json
 ```
@@ -378,8 +390,9 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | `TAU_ANNOUNCE_ADDRS` | _(empty)_ | Multiaddrs advertised to peers (set to your public addr behind NAT). When empty, the node advertises only the bound addrs that `TAU_ALLOW_PRIVATE_PEER_ADDRS` accepts. A node on `0.0.0.0` on a public network then advertises no addr. Only libp2p identify then sends the bound addrs, and peers do not store them. |
 | `TAU_BOOTSTRAP_PEERS` | `[]` | JSON `[{"peer_id":…,"addrs":[…]}]` for discovery. |
 | `TAU_ALLOW_PRIVATE_PEER_ADDRS` | `auto` | `true` = store and dial loopback, private and `0.0.0.0` addrs that peers advertise, and send such addrs to peers. `auto` allows them only when the node listens on a loopback or private IP, or a bootstrap peer has such an IP. `auto` resolves each `/dns`, `/dns4` and `/dns6` bootstrap name at start and uses the resolved IPs. The lookups have 5 seconds in total. The node logs the decision and its reason at start, and logs a warning for a name that does not resolve. A configured bootstrap addr is always dialed. On a LAN or Docker chain, set `true` on the bootnode that listens on `0.0.0.0`, and on each node whose bootstrap name does not resolve at start. |
-| `TAU_IDENTITY_KEY_PATH` | `data/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
-| `TAU_PEERSTORE_PATH` | `data/peerstore` | Persisted known-peer store. |
+| `TAU_IDENTITY_KEY_PATH` | `<TAU_DATA_DIR>/identity.key` | Persistent libp2p identity (`--ephemeral-identity` to skip). |
+| `TAU_PEERSTORE_PATH` | `<TAU_DATA_DIR>/peerstore` | Persisted known-peer store. |
+| `TAU_DATA_DIR` | `data` | Node state folder: status file, watchdog log, and the default peerstore and identity key. |
 | `TAU_NETWORK_ISOLATED` | `false` | Dial no peer: ignore the bootstrap lists, the stored peers and the addresses learned from peers. Inbound peers can still connect. When an inbound peer disconnects, the node forgets its addresses. The `peers` table stays unchanged. `--isolated` sets it. |
 
 **Mining / validator**
@@ -659,7 +672,7 @@ Timing caveats:
 - **Selection order** — the fast lane is filled first, then the slow lane up to a quota. Within each lane the order is unchanged: `estimated_fee DESC, fee_limit DESC, received_at ASC`. Inflating `fee_limit` does not outrank a higher estimate. Selection is proposer-local policy — validators replay the stored block body order — so lane ordering cannot fork.
 - **Sequences** — admission checks projected (confirmed + pending) state; a sender may stack contiguous sequences, but a **gap is rejected**. There is **no replacement / RBF** — a stuck low-fee tx must expire or be evicted, not be replaced.
 - **Duplicates** — a repeat `tx_id` is idempotently ignored.
-- **Capacity & eviction** — the cap is `TAU_MAX_MEMPOOL_TXS` (default 5000), enforced on both the soft admission pre-check and the DB-layer eviction, each counting pending rows only. Eviction is **quota-first**: the slow lane may hold at most `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` of the cap (default 0.1) and overflow inside it is evicted from its own rows, so a burst of rule transactions cannot evict queued fee-paying transfers. Otherwise the **oldest pending** tx is evicted (FIFO, fee-blind; reserved txs are never evicted).
+- **Capacity & eviction** — the cap is `TAU_MAX_MEMPOOL_TXS` (default 5000), enforced on both the soft admission pre-check and the DB-layer eviction, each counting pending rows only. Eviction is **quota-first**: the slow lane may hold at most `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` of the cap (default 0.1) and overflow inside it is evicted from its own rows, so a burst of rule transactions cannot evict queued fee-paying transfers. Before any eviction, the rows that a canonical block already holds leave the mempool, and these rows do not count while their sweep is owed. Otherwise the **oldest pending** tx is evicted (FIFO, fee-blind; reserved txs are never evicted).
 - **Per-block rule budget** — a block may carry at most `max_rule_txs_per_block` rule transactions (default 8, governance-patchable, bound into the state hash when non-default): every rule-sharing transaction, and every `user_tx` carrying a rule in `operations["0"]`. This is **block validity**, not policy: without it a proposer could author a block every validator times out on. A proposer may be more conservative via `TAU_BLOCK_MAX_RULE_TXS`, never more permissive.
 - **Sequence contiguity under quotas** — lane quotas can leave a sender's lower-numbered tx behind while including a higher one. The engine hard-rejects such a gap and the tx would be disposed with the block, so the builder defers the whole sender instead and it waits for its predecessor.
 - **Expiry** — expired txs are pruned opportunistically on insert (no background reaper).
@@ -707,11 +720,18 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
 - `status` is `"ok"` or `"error"`; `command` echoes the request; `data` on success, `error.code`/`error.message`(+`details`) on failure.
 - Types: addresses/hashes/IDs and token amounts are **strings** (overflow-safe); counts/heights/sequence numbers are integers; timestamps are ISO 8601 strings.
 - Error codes: `INVALID_PARAMS`, `PARSE_ERROR`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_EXPIRED`, `TX_REJECTED`, `TX_INVALID`, `FEE_LIMIT_TOO_LOW`, `FEE_RULE_ERROR`, `INSUFFICIENT_FUNDS`, `DUPLICATE_UPDATE`, `UNSCOPED_USER_RULE`, `TEMPORAL_REFERENCE`, `RULE_FRAGMENT`, `RULE_BUDGET`, `ADMISSION_TIMEOUT`, `ADMISSION_UNAVAILABLE`, `ESTIMATE_BUSY`, `APPROVAL_NOT_NEEDED`, `MINING_NOT_ELIGIBLE`, `MINING_BUSY`, `MEMPOOL_EMPTY`, `MEMPOOL_FULL`, `MINING_CONFIG_ERROR`, `MINING_FAILED`, `BLOCK_NOT_CREATED`, `GOVERNANCE_ERROR`, `OFFER_UNKNOWN`, `FORBIDDEN`, `COMM_TIMEOUT`, `TIMEOUT`, `UNKNOWN_COMMAND`, `RATE_LIMITED`, `INTERNAL_ERROR`.
+- With isolated admission, `sendtx` checks the funds of a `user_tx` with
+  transfers and of a `retractable_transfer` before it builds the evaluation.
+  `INSUFFICIENT_FUNDS` from this check has no fee in `details.required`. After
+  the evaluation, the same error code covers the transfers and the estimated
+  fee.
 - `DUPLICATE_UPDATE` carries `details.update_id` and `details.lifecycle_state`, so a
   wallet retrying a `consensus_rule_update` can tell "already landed" from a real
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
-  and a retry is reasonable.
+  and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
+  head changes during admission, and the sequence number or the balance of the sender
+  does not fit the new head. This admission adds no row in that case.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.
@@ -869,3 +889,13 @@ RPC (TCP, default `127.0.0.1:65432`) and WebSocket (`+1` → `65433`) bind to `T
 - Validator rotation policies and stronger fork-choice/finality rules.
 - Metrics/observability endpoints and operator runbooks.
 - Broader integration-test coverage.
+
+## Contributors
+
+Thank you to everyone who has improved the Tau testnet through a pull request or through code shared in an issue:
+
+- [jimb000o](https://github.com/jimb000o)
+- [kiranoye94-cmd](https://github.com/kiranoye94-cmd)
+- [mendhowtechnologies-eng](https://github.com/mendhowtechnologies-eng)
+- [TheDarkLightX](https://github.com/TheDarkLightX)
+- [treyfurg](https://github.com/treyfurg)

@@ -37,6 +37,14 @@ import time
 logger = logging.getLogger(__name__)
 
 
+class RequestRefused(RuntimeError):
+    """The precheck of a request refused it. `verdict` is its answer."""
+
+    def __init__(self, verdict: dict):
+        super().__init__(verdict.get("message", ""))
+        self.verdict = verdict
+
+
 class AdmissionUnavailable(RuntimeError):
     """No context could answer. Operational: never a verdict about the request.
 
@@ -348,8 +356,12 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store):
 
 
 def open_context(*, candidate_rules=(), budget=None, label="admission",
-                 cwd=None, env=None, store=None, estimate=False) -> AdmissionContext:
+                 cwd=None, env=None, store=None, estimate=False,
+                 precheck=None) -> AdmissionContext:
     """A fresh context at the committed head, for ONE request.
+
+    `precheck` runs after the request gets its slot and before it takes the
+    standby or builds. It returns None or the verdict that refuses the request.
 
     `candidate_rules` are the revisions the request will offer: the plan has to
     see them before the worker is built, or the replay pins a representation the
@@ -371,6 +383,9 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
             raise AdmissionUnavailable("every admission context is busy")
         release = _slots.release
     try:
+        verdict = precheck() if precheck is not None else None
+        if verdict is not None:
+            raise RequestRefused(verdict)
         standby = None if estimate else _standby.take(
             store=store, candidate_rules=candidate_rules)
         if standby is not None:

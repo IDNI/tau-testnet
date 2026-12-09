@@ -35,7 +35,7 @@ pytestmark = pytest.mark.skipif(not _native_available(),
 RULE = 'always ( o12[t]:bv[24] = { #x000000 }:bv[24] ).'
 
 _CHILD = r'''
-import os, sys, tempfile, json
+import os, pathlib, sys, tempfile, json
 os.environ["TAU_ENV"] = "test"; os.environ["TAU_FORCE_TEST"] = "0"
 import config
 config.set_database_path(os.environ["PROBE_DB"])
@@ -54,7 +54,7 @@ SENDER = pubkey_hex(SK_ALICE)
 PROPOSER = "d4" * 48
 
 boot = tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
-boot.write(open(os.path.join(os.environ["REPO_ROOT"], "genesis.tau")).read()); boot.close()
+boot.write(pathlib.Path(os.environ["REPO_ROOT"], "genesis.tau").read_text()); boot.close()
 iface = tau_native.TauInterface(boot.name)
 tau_manager.tau_direct_interface = iface
 tau_manager.tau_test_mode = False
