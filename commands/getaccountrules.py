@@ -286,8 +286,9 @@ def execute(raw_command: str, container):
         return api_response.success_response(_CMD, data)
 
     # --- survival ledger: this account's submitted units, at the same
-    # height the snapshot serves. The registry half remains tip state and
-    # is labeled as such above when that differs from the snapshot. ---
+    # height the snapshot serves. The registry half above is likewise
+    # served at the asked height from db.registry_snapshots (review
+    # point 2), labelled registry_at_requested_height. ---
     try:
         ledger = database.get_survival_ledger(
             height=snap["height"], account=address)
