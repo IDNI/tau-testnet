@@ -12,6 +12,7 @@ import pytest
 
 import config
 import db
+from tx_labels import by_label
 from bls_keys import SK_ALICE, pubkey_hex, sign_tx
 from errors import DatabaseError
 
@@ -832,7 +833,7 @@ class TestApplyRuleHonesty:
                 # Ambient lifecycle may carry approval slots from other tests.
                 target_lifecycle=ConsensusLifecycleManager(),
             )
-        return result, comm
+        return by_label(result, [tx]), comm
 
     def test_apply_hard_rejects_a_bv16_unit(self):
         rule = "always (o5[t]:bv[16] = { #x000001 }:bv[16])."

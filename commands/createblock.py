@@ -12,10 +12,11 @@ import block
 import chain_state
 import config
 from errors import EvaluatorLost
-from consensus.engine import tx_receipt_key
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.tx_form import known_tx_type
+from consensus.tx_signing import canonical_tx_form
 
 
 import tau_commit
@@ -392,11 +393,12 @@ def _backing_off() -> set:
             if eligible_at > now}
 
 
-def _owner_hashes(key_of, tx_id, execution_transactions, row_ids, reserved_txs) -> list:
+def _owner_hashes(tx_id, execution_transactions, row_ids, reserved_txs) -> list:
     """Mempool hashes of the batch transactions whose key is `tx_id`."""
     hashes = {rtx["id"]: rtx.get("tx_hash") for rtx in reserved_txs}
-    owners = [hashes.get(row_ids[i]) for i, tx in enumerate(execution_transactions)
-              if isinstance(tx, dict) and key_of(tx, i) == tx_id]
+    owners = [hashes.get(row_ids[i])
+              for i, key in enumerate(tau_proposal.branch_ids(execution_transactions))
+              if key == tx_id]
     return [tx_hash for tx_hash in owners if tx_hash]
 
 
@@ -410,8 +412,7 @@ def _defer_local(exc, execution_transactions, row_ids, reserved_txs) -> None:
         logger.warning("createblock: node-local error with no owning transaction "
                        "(%s: %s); nothing deferred", type(exc).__name__, exc)
         return
-    owners = _owner_hashes(tx_receipt_key, tx_id, execution_transactions,
-                           row_ids, reserved_txs)
+    owners = _owner_hashes(tx_id, execution_transactions, row_ids, reserved_txs)
     if not owners:
         logger.warning("createblock: node-local error but no queued transaction "
                        "owns %r; nothing deferred", tx_id)
@@ -427,8 +428,7 @@ def _defer_lost(exc, execution_transactions, row_ids, reserved_txs) -> None:
     it, and retrying it at once would lose the evaluator again."""
     if not isinstance(exc, EvaluatorLost) or (exc.tx_id is None and not exc.timed_out):
         return
-    owners = _owner_hashes(tau_proposal.branch_id, exc.tx_id, execution_transactions,
-                           row_ids, reserved_txs)
+    owners = _owner_hashes(exc.tx_id, execution_transactions, row_ids, reserved_txs)
     if exc.timed_out:
         what = f"a request outran the {config.MINING_BUDGET}s mining budget"
         cause = f"outran the {config.MINING_BUDGET}s mining budget"
@@ -600,11 +600,10 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
                 clean_data = clean_data[5:]
             
             tx = json.loads(clean_data)
-            # Ensure every tx has a stable identifier so the consensus engine can
-            # report acceptance/rejection. Keep this synthetic ID out of the
-            # persisted block body so tx_ids remains the canonical ID surface.
+            # The execution copy carries its mempool row hash, so a verdict is
+            # recorded under that row.
             execution_tx = dict(tx) if isinstance(tx, dict) else tx
-            if isinstance(execution_tx, dict) and not execution_tx.get("tx_id") and tx_hash:
+            if isinstance(execution_tx, dict) and tx_hash:
                 execution_tx["tx_id"] = tx_hash
             transactions.append(tx)
             execution_transactions.append(execution_tx)
@@ -663,7 +662,7 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
     # emit it on o9). Never build a user_tx block on guessed fees.
     if any(
         isinstance(tx, dict)
-        and tx.get("tx_type", "user_tx") in TAU_EVALUATING_TX_TYPES
+        and known_tx_type(tx) in TAU_EVALUATING_TX_TYPES
         for tx in transactions
     ) and not tau_manager.tau_ready.wait(timeout=5):
         msg = "Tau unavailable; aborting block round (cannot evaluate fees for user transactions)."
@@ -838,15 +837,20 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         final_reserved_ids = []
         
         rejected_hashes = []
-        for i, tx in enumerate(execution_transactions):
-             tx_id = tx.get('tx_id')
+        # A verdict is recorded under the mempool row hash of the transaction.
+        row_hash_of = {}
+        for i, tx_id in enumerate(tau_proposal.branch_ids(execution_transactions)):
+             execution_tx = execution_transactions[i]
+             row_hash_of[tx_id] = (
+                 execution_tx.get("tx_id") if isinstance(execution_tx, dict) else None
+             ) or tx_id
              if tx_id in apply_result.accepted_tx_ids or tx_id in apply_result.skipped_tx_ids:
                  final_txs.append(transactions[i])
              # Whether applied, skipped, or structurally invalid, we dispose of them from mempool!
              if tx_id in apply_result.accepted_tx_ids or tx_id in apply_result.skipped_tx_ids or tx_id in apply_result.invalid_tx_ids:
                  final_reserved_ids.append(filtered_reserved_ids[i])
              if tx_id in apply_result.invalid_tx_ids:
-                 rejected_hashes.append(tx_id)
+                 rejected_hashes.append(row_hash_of[tx_id])
 
         # Why each rejected tx failed, for gettxstatus: the receipt's machine
         # reason plus its log trail. The whole trail, not the last line: the
@@ -855,7 +859,7 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         for outcome in getattr(apply_result, "outcomes", None) or []:
              if outcome.tx_id in apply_result.invalid_tx_ids:
                  logs = [str(line) for line in (outcome.receipt_logs or [])]
-                 rejected_details[outcome.tx_id] = (
+                 rejected_details[row_hash_of.get(outcome.tx_id, outcome.tx_id)] = (
                      outcome.reason,
                      " | ".join(logs) or None,
                  )
@@ -867,7 +871,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         print(f"[INFO][createblock] Execution Result: {len(final_txs)}/{len(transactions)} logically valid")
         # Removed check to allow creation of empty block
         # 4. Form Complete Valid Block Header
-        candidate_block.transactions = final_txs
+        # The body holds only what the signature covers.
+        candidate_block.transactions = [canonical_tx_form(tx) for tx in final_txs]
         # Update IDs
         candidate_block.tx_ids = [block.compute_tx_hash(tx) for tx in final_txs]
         candidate_block.header.merkle_root = block.compute_merkle_root(candidate_block.tx_ids)

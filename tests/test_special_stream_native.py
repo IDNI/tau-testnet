@@ -66,6 +66,7 @@ import tau_shrink
 import chain_state
 from block import Block
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_tx
+from tx_labels import by_label
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
@@ -115,7 +116,8 @@ view = ActiveConsensusView(target_height=1,
 
 engine = TauConsensusEngine(state_store=MagicMock())
 engine._state_store.commit.side_effect = lambda snap: snap
-result = engine.apply_block(view, block, parent, replay_mode=REPLAY)
+result = by_label(engine.apply_block(view, block, parent, replay_mode=REPLAY),
+                  block.transactions)
 
 outcomes = {o.tx_id: o for o in result.outcomes}
 balances = result.next_snapshot.metadata["balances"]

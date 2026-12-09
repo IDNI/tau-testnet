@@ -26,6 +26,7 @@ from consensus.engine import TauConsensusEngine
 from consensus.fees import FeeRuleError
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 
 SENDER = pubkey_hex(SK_ALICE)
 RECIPIENT = pubkey_hex(SK_CAROL)
@@ -126,14 +127,14 @@ class EngineFeeBase(unittest.TestCase):
 
     def apply(self, txs, balances, seqs=None, proposer=PROPOSER, height=1,
               replay_mode=False):
-        return self.engine.apply(
+        return by_label(self.engine.apply(
             self.snapshot, txs, 1700000000,
             target_balances=balances,
             target_sequences=seqs if seqs is not None else {},
             replay_mode=replay_mode,
             proposer_pubkey=proposer,
             block_height=height,
-        )
+        ), txs)
 
 
 class TestEngineFeeCharging(EngineFeeBase):
@@ -258,14 +259,14 @@ class TestEngineFeeCharging(EngineFeeBase):
             "update_id": update.update_id_hex,
             "approve": True,
         })
-        result = self.engine.apply(
+        result = by_label(self.engine.apply(
             self.snapshot, [tx], 1700000000,
             target_balances=balances,
             target_sequences={},
             target_lifecycle=lifecycle,
             proposer_pubkey=PROPOSER,
             block_height=1,
-        )
+        ), [tx])
         self.assertEqual(len(result.accepted_transactions), 1)
         self.assertIn(
             "Vote accepted for update " + update.update_id_hex,
@@ -326,13 +327,13 @@ class TestEngineFeeCharging(EngineFeeBase):
             "fee_limit": "10",
             "operations": {"100": "42"},
         })
-        result = self.engine.apply(
+        result = by_label(self.engine.apply(
             self.snapshot, [tx], 1700000000,
             target_balances=balances, target_sequences={},
             target_lifecycle=proposal.lifecycle,
             proposer_pubkey=PROPOSER, block_height=1,
             proposal=proposal, session=session,
-        )
+        ), [tx])
         receipt = result.receipts["tx_fresh"]
         self.assertEqual(receipt.get("reason"), None, receipt)
         self.assertEqual(receipt["fee_charged"], 10)
@@ -910,14 +911,14 @@ class TestFeeBeneficiaryRouting(EngineFeeBase):
         return mgr
 
     def _apply_with(self, lifecycle, txs, balances, seqs=None):
-        return self.engine.apply(
+        return by_label(self.engine.apply(
             self.snapshot, txs, 1700000000,
             target_balances=balances,
             target_sequences=seqs if seqs is not None else {},
             target_lifecycle=lifecycle,
             proposer_pubkey=PROPOSER,
             block_height=1,
-        )
+        ), txs)
 
     def test_levy_lands_on_the_named_beneficiary_not_the_proposer(self):
         self.mock_multi.return_value = {1: "1", 9: "10"}

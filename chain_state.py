@@ -15,6 +15,7 @@ import config
 import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.tx_form import known_tx_type
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
@@ -563,10 +564,9 @@ def _dispose_quietly(proposal) -> None:
 
 
 def _overrun_tx(block, opened_as) -> str:
-    """A block body carries no `tx_id`, so the engine names its transactions by
-    position; this maps that name back to the hash the block lists."""
-    for index, tx in enumerate(block.transactions or []):
-        if isinstance(tx, dict) and tau_proposal.branch_id(tx, index) == opened_as:
+    """Map the branch the engine opened back to the hash the block lists."""
+    for index, branch in enumerate(tau_proposal.branch_ids(block.transactions)):
+        if branch == opened_as:
             ids = getattr(block, "tx_ids", None) or []
             return ids[index] if index < len(ids) else opened_as
     return opened_as or "?"
@@ -871,7 +871,7 @@ def _process_new_block_locked(block: Block) -> bool:
             # later) rather than validate user_tx blocks on guessed fees.
             has_user_tx = any(
                 isinstance(tx, dict)
-            and tx.get("tx_type", "user_tx") in TAU_EVALUATING_TX_TYPES
+            and known_tx_type(tx) in TAU_EVALUATING_TX_TYPES
                 for tx in (block.transactions or [])
             )
             # With worker-backed authority this gate does not apply: a locally
