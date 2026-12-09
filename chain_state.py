@@ -703,6 +703,11 @@ def _shared_rule_submissions(block, next_snapshot):
     for tx_hash, record in outcomes:
         if not isinstance(record, dict) or record.get("path") != "shared_spec":
             continue
+        # Rejected-at-apply outcomes are recorded for gettxstatus too
+        # (review point 4), but a rejected unit was never fed to the
+        # engine's spec, so it must never be attributed a shadow step.
+        if not str(record.get("outcome") or "").startswith("ACCEPTED"):
+            continue
         tx = by_hash.get(tx_hash)
         rule_text = None
         if isinstance(tx, dict):
@@ -790,8 +795,9 @@ def _record_survival_feeds(block, next_snapshot, shadow, first_advance,
                         "shadow_revision": step["revision_after"],
                     },
                 }))
-    db.record_spec_unit_feeds(
-        block.block_hash, block.header.block_number, rows)
+    if not db.record_spec_unit_feeds(
+            block.block_hash, block.header.block_number, rows):
+        raise RuntimeError("could not persist spec unit feeds")
     if enriched:
         db.record_rule_outcomes(
             block.block_hash, block.header.block_number, enriched)
@@ -833,6 +839,7 @@ def _journal_groups_after(cursor):
                 "tip": tip,
                 "height": db.get_block_number(tip) if tip else None,
                 "units": [],
+                "reset": True,
                 "reset_units": [(_stage_rule_unit(text), bool(persist))
                                 for text, persist in (row.get("units") or ())
                                 if _stage_rule_unit(text)],
@@ -847,7 +854,7 @@ def _journal_groups_after(cursor):
         unit = _stage_rule_unit(row["rule_text"])
         if not unit:
             continue
-        if groups and groups[-1]["tip"] == tip and not groups[-1].get("reset_units"):
+        if groups and groups[-1]["tip"] == tip and not groups[-1].get("reset"):
             groups[-1]["units"].append(unit)
             groups[-1]["expected_outcomes"].append(row.get("outcome"))
             groups[-1]["last_seq"] = int(row["seq"])
@@ -860,6 +867,17 @@ def _journal_groups_after(cursor):
                 "expected_outcomes": [row.get("outcome")],
                 "last_seq": int(row["seq"]),
             })
+    # Catch-up bound (review point 1): groups before the last RESET
+    # cannot affect the post-reset spec -- the reset re-initializes
+    # the shadow from the stored units -- so a restarted shadow does
+    # not replay them. Its first commit therefore costs the journal
+    # since the last reset, not the whole journal. Snapshots for
+    # pre-reset heights are the ones persisted when those blocks
+    # originally committed; a node that never recorded them answers
+    # not_recorded there instead of reconstructing them.
+    for index in range(len(groups) - 1, -1, -1):
+        if groups[index].get("reset"):
+            return groups[index:]
     return groups
 
 
@@ -894,12 +912,21 @@ def _memory_journal_units_for_block(block, next_snapshot, shadow):
     if not submissions:
         return []
     wanted = [unit for _hash, _account, unit in submissions]
-    revisions = [
-        _stage_rule_unit(entry.rule_text)
-        for entry in _tau_journal.committed().entries()
-        if entry.kind == _tau_journal.REVISION and entry.accumulate
-        and entry.rule_text
-    ]
+    # Cost bound (review point 1): entries before the consumption
+    # cursor are counted, not re-staged, so a block's identification
+    # work is O(unconsumed journal entries), not O(whole journal)
+    # staged afresh per block.
+    revisions = []
+    seen = 0
+    for entry in _tau_journal.committed().entries():
+        if entry.kind != _tau_journal.REVISION or not entry.accumulate \
+                or not entry.rule_text:
+            continue
+        if seen < shadow.memory_cursor:
+            revisions.append(None)
+        else:
+            revisions.append(_stage_rule_unit(entry.rule_text))
+        seen += 1
     if not revisions:
         # The in-process journal is not the embodiment in use here (the
         # durable journal is); nothing to identify.
@@ -917,9 +944,85 @@ def _memory_journal_units_for_block(block, next_snapshot, shadow):
     return []
 
 
+def _drop_shadow_after_failure() -> None:
+    """Fail closed after a shadow recording failure (review point 1).
+
+    Feeding is not idempotent and a driver that raised mid-group may
+    already have consumed some of the group's units, so the shadow's
+    state no longer provably matches its journal cursor. Retrying the
+    group on the next block would re-feed those units -- a resend the
+    chain never made -- and corrupt every later snapshot. The shadow
+    is therefore dropped and marked unavailable: the view serves the
+    last persisted snapshot (labelled with its height) or
+    not_recorded, never a divergent text, until an explicit
+    rebuild_shadow_from_journal() (the restart path) replays the
+    journal into a fresh driver.
+    """
+    global _shadow_spec, _shadow_unavailable
+    with _shadow_lock:
+        _shadow_spec = None
+        _shadow_unavailable = True
+
+
+def _record_registry_snapshot(block, next_snapshot) -> None:
+    """Best-effort registry-state snapshot for this block (review
+    point 2), mirroring _record_rule_outcomes.
+
+    The state is read from the block's own snapshot lifecycle manager
+    -- the registry as this block's apply left it -- never from the
+    tip tables, so the row describes this block even when recorded
+    during a rebuild. Cost per block is O(registry size) to serialize
+    and hash; storage is one hash row when the state is unchanged
+    (db.record_registry_snapshot). A failure is logged and never
+    reaches block commit: the registry half then answers from the
+    newest earlier snapshot, or not_recorded at heights no snapshot
+    can serve.
+    """
+    try:
+        lm = (getattr(next_snapshot, "metadata", None) or {}).get(
+            "lifecycle_manager")
+        if lm is None:
+            return
+        clauses = [
+            {"acceptor_pubkey": acceptor, "target_stream": int(stream),
+             "clause_body": body}
+            for (acceptor, stream), body in sorted(
+                lm.rule_offers.accepted_clauses.items())
+        ]
+        try:
+            root = lm.rule_offers.clauses_root().hex()
+        except Exception:
+            root = None
+        state = {
+            "clauses": clauses,
+            "rule_change_requests":
+                lm.approval_requests.snapshot_rule_change_requests(),
+            "rule_clauses_root": root,
+        }
+        db.record_registry_snapshot(
+            block.block_hash, block.header.block_number, state)
+    except Exception:
+        logger.exception("could not record registry snapshot")
+
+
 def _record_shadow_snapshot(block, next_snapshot) -> None:
     """Best-effort shadow advance + snapshot write, mirroring
     _record_rule_outcomes.
+
+    Commit order and blocking (review point 1), stated plainly: this
+    runs AFTER the block's durable commit and in-memory publish
+    (_process_new_block_locked / _replay_chain record rule outcomes,
+    then call this), synchronously, still under _chain_lock. Block
+    apply therefore never waits on the shadow to decide or persist
+    the block, and a slow or failed shadow cannot uncommit or corrupt
+    it; what a slow shadow delays is the return of process_new_block
+    and hence the NEXT block, by the cost of feeding this block's
+    journal revisions (one driver feed + one get_current_spec per
+    revision; a restarted shadow's first call additionally replays
+    the journal groups since its cursor, bounded at the last RESET
+    -- see _journal_groups_after). A failure withholds this block's
+    snapshot and drops the shadow (see _drop_shadow_after_failure):
+    fail-closed for the view, never for the chain.
 
     The feed source is the committed journal, never the accumulation:
     the accumulation dedups exact units, so a unit that was displaced
@@ -952,7 +1055,7 @@ def _record_shadow_snapshot(block, next_snapshot) -> None:
         before_text = shadow.normalized_text
         fed_current = False
         for group in _journal_groups_after(shadow.journal_cursor):
-            if group.get("reset_units"):
+            if group.get("reset"):
                 snap = shadow.reset(
                     group["reset_units"],
                     height=group["height"]
@@ -969,13 +1072,12 @@ def _record_shadow_snapshot(block, next_snapshot) -> None:
                     block_hash=group["tip"] or block.block_hash,
                     expected_outcomes=group.get("expected_outcomes"),
                 )
-            shadow.journal_cursor = group["last_seq"]
-            if snap is not None:
-                db.record_spec_snapshot(
+            if snap is not None and not db.record_spec_snapshot(
                     snap["block_hash"], snap["height"],
                     snap["shadow_revision"], snap["normalized_text"],
-                    snap["sha256"],
-                )
+                    snap["sha256"]):
+                raise RuntimeError("could not persist spec snapshot")
+            shadow.journal_cursor = group["last_seq"]
             if group["tip"] == block.block_hash:
                 fed_current = True
                 shadow.journal_fed_blocks.add(block.block_hash)
@@ -995,14 +1097,16 @@ def _record_shadow_snapshot(block, next_snapshot) -> None:
         )
         shadow.journal_fed_blocks.add(block.block_hash)
         if snap is not None:
-            db.record_spec_snapshot(
-                snap["block_hash"], snap["height"], snap["shadow_revision"],
-                snap["normalized_text"], snap["sha256"],
-            )
+            if not db.record_spec_snapshot(
+                    snap["block_hash"], snap["height"],
+                    snap["shadow_revision"], snap["normalized_text"],
+                    snap["sha256"]):
+                raise RuntimeError("could not persist spec snapshot")
             _record_survival_feeds(
                 block, next_snapshot, shadow, first_advance, before_text)
     except Exception:
         logger.exception("could not record spec snapshot")
+        _drop_shadow_after_failure()
 
 
 def rebuild_shadow_from_journal():
@@ -1021,7 +1125,7 @@ def rebuild_shadow_from_journal():
     a restart of such a node the journal is gone by its own design, and
     the rebuilt shadow tracks from the next recorded block.
     """
-    global _shadow_spec
+    global _shadow_spec, _shadow_unavailable
     from consensus.shadow_spec import ShadowSpec
 
     factory = _shadow_driver_factory or _default_shadow_driver
@@ -1032,42 +1136,50 @@ def rebuild_shadow_from_journal():
     groups = _journal_groups_after(0)
     with _shadow_lock:
         _shadow_spec = shadow
-    if groups:
-        for group in groups:
-            if group.get("reset_units"):
-                shadow.reset(
-                    group["reset_units"],
-                    height=group["height"] if group["height"] is not None else 0,
-                    block_hash=group["tip"] or "",
-                )
-            else:
-                shadow.advance_journal(
-                    group["units"],
-                    height=group["height"] if group["height"] is not None else 0,
-                    block_hash=group["tip"] or "",
-                    expected_outcomes=group.get("expected_outcomes"),
-                )
-            shadow.journal_cursor = group["last_seq"]
-    else:
-        import tau_journal as _tau_journal
+        _shadow_unavailable = False
+    try:
+        if groups:
+            for group in groups:
+                if group.get("reset"):
+                    shadow.reset(
+                        group["reset_units"],
+                        height=group["height"] if group["height"] is not None else 0,
+                        block_hash=group["tip"] or "",
+                    )
+                else:
+                    shadow.advance_journal(
+                        group["units"],
+                        height=group["height"] if group["height"] is not None else 0,
+                        block_hash=group["tip"] or "",
+                        expected_outcomes=group.get("expected_outcomes"),
+                    )
+                shadow.journal_cursor = group["last_seq"]
+        else:
+            import tau_journal as _tau_journal
 
-        units = [
-            unit for unit in (
-                _stage_rule_unit(entry.rule_text)
-                for entry in _tau_journal.committed().entries()
-                if entry.kind == _tau_journal.REVISION and entry.accumulate
-                and entry.rule_text
-            ) if unit
-        ]
-        if units:
-            shadow.advance_journal(
-                units,
-                height=int(db.get_chain_state_value(
-                    "canonical_head_number", "0") or 0),
-                block_hash=db.get_chain_state_value(
-                    "canonical_head_hash", ""),
-            )
-            shadow.memory_cursor = len(units)
+            units = [
+                unit for unit in (
+                    _stage_rule_unit(entry.rule_text)
+                    for entry in _tau_journal.committed().entries()
+                    if entry.kind == _tau_journal.REVISION and entry.accumulate
+                    and entry.rule_text
+                ) if unit
+            ]
+            if units:
+                shadow.advance_journal(
+                    units,
+                    height=int(db.get_chain_state_value(
+                        "canonical_head_number", "0") or 0),
+                    block_hash=db.get_chain_state_value(
+                        "canonical_head_hash", ""),
+                )
+                shadow.memory_cursor = len(units)
+    except Exception:
+        # A rebuild that diverges must not leave a half-replayed
+        # shadow installed as the node's: drop it (fail closed) and
+        # let the caller see the divergence.
+        _drop_shadow_after_failure()
+        raise
     return shadow
 
 
@@ -1694,6 +1806,7 @@ def _process_new_block_locked(block: Block) -> bool:
 
             _record_retractable_events(block, next_snapshot)
             _record_rule_outcomes(block, next_snapshot)
+            _record_registry_snapshot(block, next_snapshot)
             _record_shadow_snapshot(block, next_snapshot)
 
             # Governance activation just changed the active consensus rule: rebuild
@@ -1994,6 +2107,7 @@ def _replay_chain(start_block, path_hashes):
 
             _record_retractable_events(block, next_snapshot)
             _record_rule_outcomes(block, next_snapshot)
+            _record_registry_snapshot(block, next_snapshot)
             _record_shadow_snapshot(block, next_snapshot)
 
             if _enabled:

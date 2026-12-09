@@ -601,6 +601,30 @@ def init_db():
                 );
             ''')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_spec_unit_feeds_height ON spec_unit_feeds(block_number);')
+            # registry_snapshots records the clause-registry state after
+            # each committed block (issue #42, review point 2), so the
+            # registry half of getaccountrules can answer at the height
+            # asked instead of labelling today's tip registry as
+            # historical. One small row per block (hash + height); the
+            # full state JSON is stored only on the first block that
+            # produced that exact state (state_hash), later blocks with
+            # the same state store NULL and resolve by hash. Storage is
+            # therefore O(blocks x ~100 bytes + distinct registry states
+            # x registry size): a block that changes no clause and no
+            # rule-change request costs one hash row, never a registry
+            # copy. Keyed per block like spec_snapshots; canonicality is
+            # resolved at query time. Not pruned, like spec_snapshots.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS registry_snapshots (
+                    block_hash   TEXT PRIMARY KEY,
+                    block_number INTEGER NOT NULL,
+                    state_hash   TEXT NOT NULL,
+                    state_json   TEXT,
+                    recorded_at  INTEGER NOT NULL
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_registry_snapshots_height ON registry_snapshots(block_number);')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_registry_snapshots_hash ON registry_snapshots(state_hash);')
 
             # Backfill tx_index for databases created before it existed: if the
             # index is empty but blocks exist, populate it once from stored block
@@ -1830,11 +1854,14 @@ def get_rule_outcome(tx_hash: str, block_hash: str) -> Optional[Dict]:
 
 
 def record_spec_snapshot(block_hash: str, block_number: int, shadow_revision,
-                         normalized_text: str, spec_sha256: str) -> None:
+                         normalized_text: str, spec_sha256: str) -> bool:
     """Persist one shadow-replay snapshot (issue #42, step 2).
 
     Diagnostic/view data only, like record_rule_outcomes: a failure is
-    logged and never reaches block commit.
+    logged and never reaches block commit. Returns False on failure so
+    the commit-path recorder can fail closed (drop the shadow) instead
+    of advancing its journal cursor past a snapshot that was never
+    persisted -- a missing snapshot must not be silently skipped over.
     """
     try:
         if _db_conn is None:
@@ -1851,8 +1878,10 @@ def record_spec_snapshot(block_hash: str, block_number: int, shadow_revision,
                  normalized_text, spec_sha256, now_ms),
             )
             _db_conn.commit()
+        return True
     except Exception:
         logger.exception("could not record spec snapshot")
+        return False
 
 
 def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
@@ -1898,7 +1927,125 @@ def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
     return None
 
 
-def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> None:
+def record_registry_snapshot(block_hash: str, block_number: int,
+                             state: Dict) -> bool:
+    """Persist the clause-registry state after one committed block.
+
+    `state` is {'clauses': [load_rule_clauses-shaped rows],
+    'rule_change_requests': [load_rule_change_requests-shaped rows],
+    'rule_clauses_root': hex or None}. The canonical JSON of the state
+    is hashed; the full JSON is stored only when no earlier row carries
+    that hash, so an unchanged registry costs one hash row per block
+    (see the table comment in init_db for the storage bound). Returns
+    False on failure; the caller is best-effort and never lets this
+    reach block commit.
+    """
+    try:
+        if _db_conn is None:
+            init_db()
+        import time as _time
+        now_ms = int(_time.time() * 1000)
+        state_json = json.dumps(state, sort_keys=True, separators=(",", ":"))
+        state_hash = hashlib.sha256(state_json.encode("utf-8")).hexdigest()
+        with _db_lock:
+            cur = _db_conn.cursor()
+            # Exclude this block's own row: re-recording the same block
+            # (a rebuild) must not replace its full JSON with NULL on
+            # the strength of itself being the known copy.
+            known = cur.execute(
+                "SELECT 1 FROM registry_snapshots "
+                "WHERE state_hash = ? AND state_json IS NOT NULL "
+                "AND block_hash != ? LIMIT 1",
+                (state_hash, block_hash),
+            ).fetchone()
+            cur.execute(
+                "INSERT OR REPLACE INTO registry_snapshots "
+                "(block_hash, block_number, state_hash, state_json, "
+                "recorded_at) VALUES (?, ?, ?, ?, ?)",
+                (block_hash, int(block_number), state_hash,
+                 None if known else state_json, now_ms),
+            )
+            _db_conn.commit()
+        return True
+    except Exception:
+        logger.exception("could not record registry snapshot")
+        return False
+
+
+def get_registry_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
+    """Return the registry state at `height` (the tip when None), or None.
+
+    The newest CANONICAL registry snapshot at or before `height` is the
+    registry state at that height: a snapshot is recorded for every
+    committed block, and a block that changed nothing resolves by
+    state_hash to the full JSON stored when that state first appeared.
+    A snapshot recorded for a fork block is skipped, never served --
+    canonicality is resolved per candidate exactly like
+    get_spec_snapshot_at. None means no snapshot can serve the height
+    (before the first recorded block); the caller answers
+    `not_recorded` for the registry half rather than substituting the
+    tip registry. Returns {'height', 'block_hash', 'state_hash',
+    'clauses', 'rule_change_requests', 'rule_clauses_root'} where
+    `height` is the snapshot's own block height (<= the asked height;
+    the state was unchanged between the two).
+    """
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        if height is None:
+            cur.execute(
+                "SELECT block_hash, block_number, state_hash, state_json "
+                "FROM registry_snapshots "
+                "ORDER BY block_number DESC, recorded_at DESC"
+            )
+        else:
+            cur.execute(
+                "SELECT block_hash, block_number, state_hash, state_json "
+                "FROM registry_snapshots WHERE block_number <= ? "
+                "ORDER BY block_number DESC, recorded_at DESC",
+                (int(height),),
+            )
+        rows = cur.fetchall()
+        full_by_hash = {}
+        for _bh, _bn, state_hash, state_json in rows:
+            if state_json is not None and state_hash not in full_by_hash:
+                full_by_hash[state_hash] = state_json
+        missing = [h for _bh, _bn, h, j in rows
+                   if j is None and h not in full_by_hash]
+        if missing:
+            # The full JSON for a hash may sit on a block above the
+            # asked height (the state first appeared earlier, was
+            # replaced, then returned): resolve it from any row.
+            marks = ",".join("?" for _ in missing)
+            for state_hash, state_json in cur.execute(
+                    "SELECT state_hash, state_json FROM registry_snapshots "
+                    f"WHERE state_json IS NOT NULL AND state_hash IN ({marks})",
+                    missing):
+                full_by_hash.setdefault(state_hash, state_json)
+    for block_hash, block_number, state_hash, state_json in rows:
+        is_canonical, _head = get_canonical_confirmation(block_hash, block_number)
+        if not is_canonical:
+            continue
+        state_json = state_json or full_by_hash.get(state_hash)
+        if state_json is None:
+            return None
+        try:
+            state = json.loads(state_json)
+        except (ValueError, TypeError):
+            return None
+        return {
+            "height": block_number,
+            "block_hash": block_hash,
+            "state_hash": state_hash,
+            "clauses": state.get("clauses") or [],
+            "rule_change_requests": state.get("rule_change_requests") or [],
+            "rule_clauses_root": state.get("rule_clauses_root"),
+        }
+    return None
+
+
+def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> bool:
     """Persist one block's shadow-feed steps (issue #42, step 3).
 
     `steps` is an iterable of {unit_text, tx_hash, account,
@@ -1909,7 +2056,7 @@ def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> None:
     """
     steps = list(steps or [])
     if not steps:
-        return
+        return True
     try:
         if _db_conn is None:
             init_db()
@@ -1929,8 +2076,10 @@ def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> None:
                      now_ms),
                 )
             _db_conn.commit()
+        return True
     except Exception:
         logger.exception("could not record spec unit feeds")
+        return False
 
 
 def get_survival_ledger(height: Optional[int] = None,
@@ -1942,30 +2091,67 @@ def get_survival_ledger(height: Optional[int] = None,
     chain, at or before `height` when given), the ledger answers what a
     current-spec view cannot: is the unit still in force, was part of it
     displaced (and what fragment survives), or was it displaced entirely
-    -- and which transaction did the displacing. A unit's identity is its
-    canonical text; the submitting tx and account recorded at its FIRST
-    feed are attributes of the entry. A unit the journal records again
-    after another unit displaced it (a resend) is fed again, in journal
-    order, and its re-feed is a step like any other: it can displace in
-    turn. Registry-routed units never enter the shadow, so they are
-    never in this ledger.
+    -- and which transaction did the displacing.
 
-    Statuses are derived, never stored: the replay walks the canonical
-    feed steps in order, diffing each step's normalized text against the
-    previous one at top-level conjunct granularity
-    (consensus.shadow_spec.split_spec_fragments). The fragments a step
-    introduced or changed are its unit's contribution; a contribution
-    fragment whose key later carries different text (or vanishes) is
-    displaced, and the step that changed it names the displacer. Because
-    only canonical blocks are replayed, a reorg that drops a displacing
-    block restores the earlier unit's status exactly -- reversal is a
-    consequence of the replay, not a stored record.
+    Identity is (unit text, submitting account), not text alone
+    (review point 5): the same exact text sent by a second account is
+    that account's own entry, attributed to its first feed, so each
+    account's view lists its own submission. A resend by the SAME
+    account keeps the entry's first-feed attribution; only its
+    fragments and displacer move. Steps no transaction submitted -- a
+    journal RESET's stored units, a restarted shadow's catch-up feeds
+    -- carry account None and form their own unattributed entry; they
+    still move every attributed entry's status, which is how a reset
+    collapse (A,B,A -> A,B) reads in each account's ledger.
+    Registry-routed units never enter the shadow, so they are never in
+    this ledger; a rule transaction rejected at apply records no
+    journal revision and no feed step, so it is absent here too -- it
+    reads through gettxstatus's rule_outcome / dropped branch instead.
+
+    Status taxonomy (review point 4), derived per entry from the
+    fragments the unit determines (below) against the spec text at the
+    served height:
+
+    * ``in_force`` -- the unit changed the spec when fed and every
+      fragment it determines is still present verbatim.
+    * ``no_change`` -- the unit never changed the spec when fed (it was
+      already in force, e.g. the same text another account installed,
+      or a fragment of a larger unit) and its fragments are still
+      present. Its apply outcome reads ACCEPTED_NOOP in gettxstatus.
+    * ``partially_displaced`` -- some determined fragments survive
+      (``surviving_fragment``), the rest were displaced.
+    * ``displaced`` -- no determined fragment survives.
+
+    ``holds`` (review point 3) is True exactly for ``in_force`` and
+    ``no_change``: every fragment the unit determines is present
+    verbatim in the normalized spec at the served height. The mechanism
+    is the shadow feed itself, not a read-time engine call: at commit,
+    each journal revision is fed to the shadow driver --
+    ``TauInterface.communicate(rule_text=unit,
+    target_output_stream_index=0, apply_rules_update=False)`` in
+    consensus.shadow_spec.TauInterfaceShadowDriver.feed, on the
+    shadow's state after the previous journal entries -- and
+    ``get_current_spec()`` right after the feed is persisted as the
+    step's ``spec_text_after``. A unit's determined fragments are read
+    off that step: the fragments the step introduced or changed, plus
+    the fragments at the keys the unit itself assigns (so a no-change
+    unit still determines the fragment that was already there, and a
+    later displacement of that fragment displaces the no-change entry
+    too). ``holds`` then compares those fragments against the final
+    step text at the served height. Cost: one communicate + one
+    get_current_spec per journal revision at commit; the read is
+    O(feed steps at or before the height x fragments per step) of
+    plain text diffing, with no engine call.
+
+    Because only canonical blocks are replayed, a reorg that drops a
+    displacing block restores the earlier unit's status exactly --
+    reversal is a consequence of the replay, not a stored record.
 
     Returns entries in first-feed order: {'unit', 'tx_hash', 'account',
-    'block_height', 'status', 'surviving_fragment',
-    'displacer_tx_hash', 'displacer_block_height'}. `account` filters to
-    one submitter (entries whose feed could not be attributed to a
-    transaction carry account None and match no filter).
+    'block_height', 'status', 'effect', 'holds', 'replaced_by',
+    'surviving_fragment', 'displacer_tx_hash',
+    'displacer_block_height'}. `account` filters to one submitter
+    (unattributed entries carry account None and match no filter).
     """
     if _db_conn is None:
         init_db()
@@ -1998,8 +2184,11 @@ def get_survival_ledger(height: Optional[int] = None,
         return canonical_cache[block_hash]
 
     fragments: Dict[str, str] = {}   # fragment key -> current text
-    owners: Dict[str, str] = {}      # fragment key -> owning unit text
-    units: Dict[str, Dict] = {}      # unit text -> entry under construction
+    # fragment key -> entry keys determining it. A set, because two
+    # accounts submitting the same text co-determine its fragments: a
+    # later displacement must mark both entries, not just the first.
+    owners: Dict[str, set] = {}
+    units: Dict[Tuple[str, Optional[str]], Dict] = {}
     started = False
     for block_hash, block_number, _step, unit_text, tx_hash, acct, \
             text_after in rows:
@@ -2016,49 +2205,67 @@ def get_survival_ledger(height: Optional[int] = None,
             continue
         started = True
         # No dedup: the steps are the journal's feeds in order, and a
-        # unit fed again (a resend after displacement) is a real step --
-        # it restores the unit's fragments and displaces the current
-        # owner's in turn. The entry keeps its first-feed attribution
-        # (setdefault below); only its fragments and displacer move.
+        # unit fed again (a resend after displacement, or the same text
+        # from a second account) is a real step -- it restores the
+        # unit's fragments and displaces the current owners in turn.
+        entry_key = (unit_text, acct)
         new_fragments = dict(split_spec_fragments(text_after))
-        entry = units.setdefault(unit_text, {
+        entry = units.setdefault(entry_key, {
             "unit": unit_text,
             "tx_hash": tx_hash,
             "account": acct,
             "block_height": block_number,
             "fragments": {},
+            "changed_spec": False,
             "displacer_tx_hash": None,
             "displacer_block_height": None,
         })
-        # Displacement: a fragment another unit owns whose text this step
-        # changed -- or that vanished from the spec -- is displaced, and
-        # this step's transaction is its displacer.
+        # Displacement: a fragment another entry determines whose text
+        # this step changed -- or that vanished from the spec -- is
+        # displaced, and this step's transaction is its displacer
+        # (tx_hash None for a reset/catch-up step: the height still
+        # names where it happened).
         for key, old_text in fragments.items():
             if key not in new_fragments or new_fragments[key] != old_text:
-                owner = owners.get(key)
-                if owner is not None and owner != unit_text:
-                    units[owner]["displacer_tx_hash"] = tx_hash
-                    units[owner]["displacer_block_height"] = block_number
-        # Contribution: the fragments this step introduced or changed are
-        # what the fed unit put into the spec.
+                for owner in owners.get(key, ()):
+                    if owner != entry_key:
+                        units[owner]["displacer_tx_hash"] = tx_hash
+                        units[owner]["displacer_block_height"] = block_number
+        # Determined fragments: what this step introduced or changed,
+        # plus the fragments at the keys the unit itself assigns --
+        # the second half is what gives a no-change unit fragments to
+        # hold or lose, instead of a vacuous in_force forever.
+        determined = {}
         for key, text in new_fragments.items():
             if key not in fragments or fragments[key] != text:
-                owners[key] = unit_text
-                entry["fragments"][key] = text
+                determined[key] = text
+        if determined:
+            entry["changed_spec"] = True
+        for key, _fragment in split_spec_fragments(unit_text):
+            if key in new_fragments:
+                determined.setdefault(key, new_fragments[key])
+        for key, text in determined.items():
+            if fragments.get(key) == text and key in owners:
+                # Unchanged fragment: this entry co-determines it
+                # alongside whoever installed it.
+                owners[key].add(entry_key)
+            else:
+                owners[key] = {entry_key}
+            entry["fragments"][key] = text
         for key in list(fragments):
             if key not in new_fragments:
                 owners.pop(key, None)
         fragments = new_fragments
 
     entries: List[Dict] = []
-    for unit_text, entry in units.items():
-        contributed = entry["fragments"]
-        surviving = [text for key, text in contributed.items()
+    for entry in units.values():
+        determined = entry["fragments"]
+        surviving = [text for key, text in determined.items()
                      if fragments.get(key) == text]
-        lost = [key for key, text in contributed.items()
+        lost = [key for key, text in determined.items()
                 if fragments.get(key) != text]
         if not lost:
-            status = "in_force"
+            status = "in_force" if entry["changed_spec"] else "no_change"
             surviving_fragment = None
             displacer_tx = displacer_height = None
         elif surviving:
@@ -2072,9 +2279,9 @@ def get_survival_ledger(height: Optional[int] = None,
             displacer_tx = entry["displacer_tx_hash"]
             displacer_height = entry["displacer_block_height"]
         entries.append({
-            "unit": unit_text,
+            "unit": entry["unit"],
             "effect": status,
-            "holds": status != "displaced",
+            "holds": status in ("in_force", "no_change"),
             "replaced_by": ({"tx_hash": displacer_tx, "block_height": displacer_height} if displacer_tx is not None else None),
             "tx_hash": entry["tx_hash"],
             "account": entry["account"],
