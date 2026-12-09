@@ -16,7 +16,7 @@ import re
 
 import api_response
 import tau_defs
-from consensus.approvals import ApprovalShapeError, _normalize_pubkey
+from commands.address import parse_address
 
 _CMD = "getapprovalslots"
 
@@ -80,10 +80,9 @@ def execute(raw_command: str, container):
     usage = f"Usage: {_CMD} <address> [--kind K | --request-id R]"
     if len(parts) < 2:
         return api_response.error_response(_CMD, usage, "INVALID_PARAMS")
-    try:
-        address = _normalize_pubkey(parts[1])
-    except ApprovalShapeError as exc:
-        return api_response.error_response(_CMD, str(exc), "INVALID_PARAMS")
+    address, error = parse_address(_CMD, parts[1])
+    if error:
+        return error
 
     flag = parts[2] if len(parts) > 2 else None
     value = parts[3] if len(parts) > 3 else None

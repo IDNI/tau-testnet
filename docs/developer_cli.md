@@ -182,6 +182,10 @@ The full registry (28 names, `app/container.py`):
 | `getretractables` | `getretractables <address> [in\|out\|all]` (default `all`) |
 | `getretractableid` | `getretractableid <json_payload>` |
 
+Each `<address>` is a public key of 96 lowercase hex digits, the form of a key
+in a transaction. The node answers `INVALID_PARAMS` for another spelling.
+The CLI and `wallet.py` strip and lowercase a typed address before the query.
+
 `gettimestamp` and `getcurrenttimestamp` share one handler, and it hardcodes
 its own name: a `getcurrenttimestamp` request comes back with
 `"command":"gettimestamp"`. Match on `status`, not on the echoed name.
@@ -332,7 +336,7 @@ Exits `1` if the JSON envelope has `"status":"error"` (or if the handshake
 reply starts with `error `).
 
 ```bash
-tau-testnet rpc "getbalance 0xabc..."
+tau-testnet rpc "getbalance <96 lowercase hex public key>"
 tau-testnet rpc gettimestamp
 ```
 

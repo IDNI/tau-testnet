@@ -110,7 +110,7 @@ def get_address(args):
         # Convert bytes to integer (the actual private key)
         private_key_int = int.from_bytes(raw_bytes, 'big')
         return G2Basic.SkToPk(private_key_int).hex()
-    return args.address
+    return normalize_typed_pubkey(args.address, "--address")
 
 
 def cmd_balance(args):
