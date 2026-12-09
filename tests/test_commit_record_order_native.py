@@ -96,7 +96,7 @@ def test_the_running_node_anchors_agree_after_a_clock_step_back(stepped_chain):
 
 
 def test_a_rebuild_after_a_clock_step_back_ends_at_the_head(stepped_chain):
-    db.reset_committed_journal()
+    jm._forget_journal()
     owner = jm._owner()
     auth.reset(owner)
     owner.initialize(cwd=jm.REPO, env=jm._env(), rebuild=auth.REBUILD_MISSING)
