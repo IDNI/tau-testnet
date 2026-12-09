@@ -33,10 +33,60 @@ the GHCR release workflow are documented in [packaging.md](packaging.md).
 | Code | Meaning |
 |---|---|
 | `0` | Success — node returned `{"status":"ok",...}` JSON envelope. |
-| `1` | Application error — node returned `{"status":"error",...}` envelope, or `error …` plain-text from the handshake. |
+| `1` | Application error — node returned `{"status":"error",...}` envelope, or `error …` plain-text from the handshake. A command that sends a transaction also exits with `1` when the `sendtx` answer is empty or is not an `ok` or `error` envelope: the outcome of the transaction is unknown. A query command also exits with `1`, and writes one stderr line, when a node answer that its result needs is empty or is not an `ok` or `error` envelope. `ping`, `status` and `rpc` do not check this. |
 | `2` | argparse misuse |
 | `3` | Connection / timeout / response too large |
 | `4` | Local file, key, or config error |
+
+Here, an answer is unreadable when it is no JSON object, or when it is an `ok`
+envelope whose `data` is neither empty nor an object. An automatic approver
+answer is also unreadable with no status, or with a status that is neither `ok`
+nor `error`.
+
+An unreadable sequence, fee estimate, or automatic approver answer gives one
+stderr line and exit code `1`. No final signature or `sendtx` follows it.
+Fee estimation still needs a signed draft. A plain policy preview also gives
+one stderr line and `1` for an unreadable answer. An unreadable offer gives one
+stderr line, with `1` for `rule accept` and `4` for
+`policy change request --kind accept`, including with `--preview`.
+
+One stderr line and exit code `1` also follow a wrong type in one of the fields
+below. An empty value is `null`, `false`, zero, or an empty text, list or object.
+
+- The sequence number must be an integer. The fee estimate must be a text of ASCII
+  digits.
+- In the automatic approver answer, `required_approvers` must be empty or an object.
+  An empty value gives exit code `4`.
+- In a plain policy preview, `screen` and `required_approvers` must be empty or an
+  object. `allowing_subsets` must not be `true` or a number other than zero. The
+  preview checks only the fields that it prints.
+- In a rule-change request of a plain `approval show` or `approval list`, `approvers`
+  must be empty or an object. `body` must not be `true` or a number other than zero.
+- In `blocks` with no limit or a limit above 100, `blocks` must not be `true` or a
+  number other than zero. With a limit, `blocks` of a lower page must be empty or a
+  list. `total` must not be a list or an object with content. `next_start` must not
+  be a list or an object. Neither may be `Infinity` or `-Infinity`. A `next_start`
+  that is a text must lead to the last page.
+- In an error envelope for a sequence, a fee estimate or a block page, `error` must
+  be empty or an object.
+- In the approval slots answer of `approval request --auto` and `approval preview`,
+  `slots` must be empty or an object.
+
+A JSON text that is nested too deep to decode also gives one stderr line that names
+the node command, and exit code `1`. This applies to `rpc`, `blocks`, the offer of
+`rule accept` and `policy change request --kind accept`, and the sequence and fee reads.
+
+The conflict report of `rule accept` is advisory. The command writes one stderr line
+and continues without a verdict in each of these cases:
+
+- The answer is empty, or it is no JSON text and does not start with `error `.
+- The answer is JSON that is nested too deep to decode.
+- The answer is JSON, but no object with an object in `data`. An error envelope gives
+  no line.
+
+In plain mode, the command also writes one stderr line when it cannot print `layers`,
+for example a number or a row with no `status`. A `warn` or `conflict` verdict then
+still needs `--yes`, as in JSON mode.
 
 ## Response envelope
 

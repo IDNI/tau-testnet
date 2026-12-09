@@ -135,3 +135,37 @@ def test_is_error_response():
     assert not rpc_mod.is_error_response("ok version=1 env=test")
     # Garbage / non-JSON / non-handshake bodies are not classified as errors.
     assert not rpc_mod.is_error_response("nonsense")
+
+
+@pytest.mark.parametrize(
+    "answer, outcome",
+    [
+        ('{"status":"ok","command":"sendtx","data":{"tx_hash":"ab"}}', rpc_mod.TX_ACCEPTED),
+        ('{"status":"error","command":"sendtx","error":{"code":"X","message":"m"}}', rpc_mod.TX_REFUSED),
+        ("", rpc_mod.TX_UNKNOWN),
+        ("Transaction queued.", rpc_mod.TX_UNKNOWN),
+        ("error malformed_handshake", rpc_mod.TX_UNKNOWN),
+        ('["ok"]', rpc_mod.TX_UNKNOWN),
+        ('{"command":"sendtx"}', rpc_mod.TX_UNKNOWN),
+    ],
+    ids=["ok", "error", "empty", "text", "handshake-error", "json-array", "no-status"],
+)
+def test_tx_outcome(answer, outcome):
+    assert rpc_mod.tx_outcome(answer) == outcome
+
+
+@pytest.mark.parametrize(
+    "answer, status",
+    [
+        ('{"status":"ok","command":"getbalance","data":{"balance":"1"}}', "ok"),
+        ('{"status":"error","command":"history","error":{"code":"X","message":"m"}}', "error"),
+        ("", None),
+        ("ERROR: no state", None),
+        ('["ok"]', None),
+        ('{"status":"pending"}', None),
+        ('{"command":"gettaustate"}', None),
+    ],
+    ids=["ok", "error", "empty", "text", "json-array", "other-status", "no-status"],
+)
+def test_answer_status(answer, status):
+    assert rpc_mod.answer_status(answer) == status

@@ -226,18 +226,24 @@ def get_sequence_and_tip(
     )
     try:
         parsed = json.loads(response)
+    except RecursionError:
+        raise RuntimeError("the node gave no readable answer to getsequence") from None
     except (ValueError, TypeError):
         raise RuntimeError(f"unexpected getsequence response: {response!r}")
     if not isinstance(parsed, dict):
         raise RuntimeError(f"unexpected getsequence response: {response!r}")
     if parsed.get("status") == "error":
         err = parsed.get("error", {}) or {}
+        if not isinstance(err, dict):
+            raise RuntimeError(f"unexpected getsequence response: {response!r}")
         raise RuntimeError(
             f"node rejected getsequence: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
         )
     data = parsed.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected getsequence response: {response!r}")
     seq = data.get("sequence_number")
-    if not isinstance(seq, int):
+    if not isinstance(seq, int) or isinstance(seq, bool):
         raise RuntimeError(f"unexpected getsequence response: {response!r}")
     tip = data.get("tip_height")
     if not isinstance(tip, int) or isinstance(tip, bool):
@@ -245,16 +251,8 @@ def get_sequence_and_tip(
     return seq, tip
 
 
-def get_tip_height(
-    *,
-    host: str,
-    port: int,
-    timeout: float = rpc_mod.DEFAULT_TIMEOUT,
-) -> int:
-    """The node's tip, for a node whose `getsequence` gives no `tip_height`.
-    `getblocks 1`, because a bare `getblocks` can outgrow the read ceiling.
-    A node that ignores the limit sends every block, and the max still finds the tip."""
-    response = rpc_mod.send_command("getblocks 1", host=host, port=port, timeout=timeout)
+def getblocks_data(response: str) -> dict:
+    """The `data` object of a `getblocks` answer. A failed read raises RuntimeError."""
     try:
         parsed = json.loads(response)
     except (ValueError, TypeError):
@@ -269,7 +267,20 @@ def get_tip_height(
     data = parsed.get("data") or {}
     if not isinstance(data, dict):
         raise RuntimeError(f"unexpected getblocks response: {response!r}")
-    blocks = data.get("blocks") or []
+    return data
+
+
+def get_tip_height(
+    *,
+    host: str,
+    port: int,
+    timeout: float = rpc_mod.DEFAULT_TIMEOUT,
+) -> int:
+    """The node's tip, for a node whose `getsequence` gives no `tip_height`.
+    `getblocks 1`, because a bare `getblocks` can outgrow the read ceiling.
+    A node that ignores the limit sends every block, and the max still finds the tip."""
+    response = rpc_mod.send_command("getblocks 1", host=host, port=port, timeout=timeout)
+    blocks = getblocks_data(response).get("blocks") or []
     tip = 0
     for block in blocks:
         try:
@@ -328,12 +339,18 @@ def estimate_fee(
         )
         try:
             parsed = json.loads(response)
+        except RecursionError:
+            raise RuntimeError("no readable checktx response") from None
         except (ValueError, TypeError):
             raise RuntimeError(f"unexpected checktx response: {response!r}")
         if not isinstance(parsed, dict):
             raise RuntimeError(f"unexpected checktx response: {response!r}")
+        if parsed.get("status") != "error" and not isinstance(parsed.get("data") or {}, dict):
+            raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         if parsed.get("status") == "error":
             err = parsed.get("error", {}) or {}
+            if not isinstance(err, dict):
+                raise RuntimeError(f"unexpected checktx response: {response!r}")
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
                 time.sleep(delay)
                 continue
@@ -342,7 +359,7 @@ def estimate_fee(
                 raise RuntimeError(text)
             raise EstimateRefused(text)
         fee = (parsed.get("data") or {}).get("estimated_fee")
-        if not isinstance(fee, str) or not fee.isdigit():
+        if not isinstance(fee, str) or not (fee.isascii() and fee.isdigit()):
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
         return fee
 
