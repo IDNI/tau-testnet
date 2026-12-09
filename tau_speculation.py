@@ -243,6 +243,7 @@ class SpeculationSession:
         except subprocess.TimeoutExpired:
             return self.kill()
         finally:
+            self._close_request()
             self._release_result()
 
     def kill(self) -> int | None:
@@ -258,7 +259,15 @@ class SpeculationSession:
         except Exception:
             return None
         finally:
+            self._close_request()
             self._release_result()
+
+    def _close_request(self) -> None:
+        # A dead worker or a parallel close (ValueError) fails the flush.
+        try:
+            self._proc.stdin.close()
+        except (OSError, ValueError):
+            pass
 
     def _release_result(self) -> None:
         """Close the result channel unless a request is in flight. Its reader may

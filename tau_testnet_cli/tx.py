@@ -247,6 +247,40 @@ def get_sequence_and_tip(
     return seq, tip
 
 
+def get_tip_height(
+    *,
+    host: str,
+    port: int,
+    timeout: float = rpc_mod.DEFAULT_TIMEOUT,
+) -> int:
+    """The node's tip, for a node whose `getsequence` gives no `tip_height`.
+    `getblocks 1`, because a bare `getblocks` can outgrow the read ceiling.
+    A node that ignores the limit sends every block, and the max still finds the tip."""
+    response = rpc_mod.send_command("getblocks 1", host=host, port=port, timeout=timeout)
+    try:
+        parsed = json.loads(response)
+    except (ValueError, TypeError):
+        raise RuntimeError(f"unexpected getblocks response: {response!r}")
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"unexpected getblocks response: {response!r}")
+    if parsed.get("status") == "error":
+        err = parsed.get("error", {}) or {}
+        raise RuntimeError(
+            f"node rejected getblocks: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
+        )
+    data = parsed.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected getblocks response: {response!r}")
+    blocks = data.get("blocks") or []
+    tip = 0
+    for block in blocks:
+        try:
+            tip = max(tip, int(block["header"]["block_number"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return tip
+
+
 def submit_tx(
     payload: dict,
     *,

@@ -192,6 +192,9 @@ from dataclasses import asdict
 _lifecycle_manager = ConsensusLifecycleManager()
 
 _canonical_head_hash = ""
+# The mempool can hold settled rows: a sweep failed, or the node just started.
+# Guarded by _admission_lock.
+_sweep_owed = False
 _tau_engine_state_hash = ""  # last known Tau engine snapshot hash (best-effort)
 
 # DHT Client for storing formulas
@@ -1787,7 +1790,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         rebuild = rebuild_state_from_blockchain(start_block=0)
         latest = db.get_canonical_head_block()
         if rebuild.ok and latest:
-            commit_state_to_db(latest["block_hash"], latest["block_number"])
+            commit_state_to_db(latest["block_hash"], latest["header"]["block_number"])
         elif not rebuild.ok:
             # Preserve "advertised head == applied-state head": commit only the
             # head we actually replayed (_canonical_head_hash), never the DB tip.
@@ -1872,6 +1875,7 @@ class _CommittedState:
     application_rules: str
     consensus_rules: str
     active_consensus_id: str
+    head_hash: str
 
 
 def committed_view() -> _CommittedState:
@@ -1883,7 +1887,14 @@ def committed_view() -> _CommittedState:
     return _CommittedState(
         _balances, _sequence_numbers, _lifecycle_manager,
         _application_rules_state, _consensus_rules_state, _active_consensus_id,
+        _canonical_head_hash,
     )
+
+
+def get_committed_head_hash() -> str:
+    """The hash of the last committed head, also while a rebuild runs."""
+    with _balance_lock, _sequence_lock, _rules_lock:
+        return committed_view().head_hash
 
 
 def get_committed_sequence_number(address_hex: str) -> int:
@@ -1944,12 +1955,14 @@ def get_committed_spendable_balance(address_hex: str) -> int:
 def _committed_state_held():
     """Keep the committed state for admission and RPC reads while a rebuild rewrites it."""
     global _committed_state, _rebuild_depth
-    with _balance_lock, _sequence_lock, _rules_lock:
+    # The window keeps the start of a rebuild out of a sweep that runs.
+    with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
         if _rebuild_depth == 0:
             # A copy: a legacy governance tick changes the live manager.
             _committed_state = _CommittedState(
                 dict(_balances), dict(_sequence_numbers), copy.deepcopy(_lifecycle_manager),
                 _application_rules_state, _consensus_rules_state, _active_consensus_id,
+                _canonical_head_hash,
             )
         _rebuild_depth += 1
     try:
@@ -1959,16 +1972,6 @@ def _committed_state_held():
             _rebuild_depth -= 1
             if _rebuild_depth == 0:
                 _committed_state = None
-
-
-def increment_sequence_number(address_hex: str):
-    """Increments the sequence number for the given address."""
-    grant = faucet.amount(_lifecycle_manager)
-    with _balance_lock, _sequence_lock:
-        # A record made by the nonce alone still gets the grant.
-        if grant and not faucet.has_account(_balances, _sequence_numbers, address_hex):
-            _balances[address_hex] = grant
-        _sequence_numbers[address_hex] = _sequence_numbers.get(address_hex, 0) + 1
 
 
 def fetch_formula_from_dht(formula_hash: str) -> Optional[str]:
@@ -2048,14 +2051,6 @@ def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
 def get_rules_state() -> str:
     with _rules_lock:
         return _restoreable_spec(_application_rules_state, _consensus_rules_state)
-
-
-def get_persisted_full_tau_spec() -> str:
-    try:
-        return db.get_chain_state_value("full_tau_spec", "")
-    except Exception:
-        logger.exception("Failed to load persisted full Tau spec from DB")
-        return ""
 
 
 def get_tau_restore_plan(use_persisted_state: bool = True) -> List[Dict[str, object]]:
@@ -2225,10 +2220,6 @@ def reload_consensus_interpreter_from_state(*, source_prefix: str = "activation"
 def get_application_rules_state() -> str:
     with _rules_lock:
         return _application_rules_state
-
-def get_consensus_rules_state() -> str:
-    with _rules_lock:
-        return _consensus_rules_state
 
 def save_application_rules_state(rules_content: str):
     global _application_rules_state
@@ -2501,10 +2492,14 @@ def load_state_from_db() -> bool:
     for v in votes:
         votes_map.setdefault(_update_id_bytes(v['update_id']), []).append(v['voter_pubkey'])
     
+    global _sweep_owed
     if not balances and not last_processed_block_hash:
+        with admission_window():
+            _sweep_owed = True
         return False
-        
+
     with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
+        _sweep_owed = True
         _balances.clear()
         _sequence_numbers.clear()
         _balances.update(balances)
@@ -3010,11 +3005,34 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
 def _evict_settled_from_mempool(tx_hashes) -> None:
     """Remove the mempool rows that the applied chain settles: the transactions
     it holds, and each row whose sequence number its sender already used."""
+    global _sweep_owed
     import db
-    db.remove_mempool_by_hashes(list(tx_hashes))
+    hashes = set(tx_hashes)
+    owed, _sweep_owed = _sweep_owed, True
+    if owed:
+        hashes.update(db.get_settled_mempool_hashes())
+    db.remove_mempool_by_hashes(list(hashes))
     with _sequence_lock:
         sequences = dict(_sequence_numbers)
     db.remove_mempool_stale_sequences(sequences)
+    _sweep_owed = False
+
+
+def settle_owed_sweep() -> bool:
+    """Repeat an owed sweep. Returns False while the sweep stays owed. Call
+    inside `admission_window`."""
+    if not _sweep_owed:
+        return True
+    with _sequence_lock:
+        # The sequences and the stored chain can name different heads.
+        if _committed_state is not None:
+            return False
+    try:
+        _evict_settled_from_mempool(())
+    except Exception:
+        logger.warning("Sweep of the settled mempool rows failed again", exc_info=True)
+        return False
+    return True
 
 
 def _restore_prior_head(old_path, old_head_hash) -> None:
@@ -3129,7 +3147,13 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         if not committed:
             return False
 
-        _evict_settled_from_mempool(new_txs)
+        sweep_error = None
+        try:
+            _evict_settled_from_mempool(new_txs)
+        except Exception as exc:
+            # The owed mark repeats the sweep. The orphaned rows have
+            # no other restore.
+            sweep_error = exc
 
     # Phase 5: Mempool Restore
     orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
@@ -3140,6 +3164,8 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         except Exception as e:
             logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
 
+    if sweep_error is not None:
+        raise sweep_error
     return True
 
 
