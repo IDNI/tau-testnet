@@ -29,8 +29,8 @@ from consensus.fees import FeeRuleError
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
 from errors import (
-    BlockchainBug,
     DatabaseError,
+    MempoolSweepFailed,
     TauCommunicationError,
     TauEngineCrash,
     TauSpecIntegrationError,
@@ -432,7 +432,7 @@ def test_an_eviction_error_replaces_the_evaluator_then_reaches_the_caller(
     with patch.object(chain_state, "_evict_settled_from_mempool", evict), \
             patch.object(enabled_owner, "mark_unavailable", step("unavailable")), \
             patch.object(enabled_owner, "promote", step("promote")), \
-            pytest.raises(BlockchainBug, match="disk I/O error") as info:
+            pytest.raises(MempoolSweepFailed, match="disk I/O error") as info:
         chain_state.process_new_block(block)
 
     assert info.value.__cause__ is failure
@@ -455,7 +455,7 @@ def test_an_eviction_error_of_a_block_without_a_proposal_reaches_the_caller(
 
     with patch.object(chain_state, "_evict_settled_from_mempool", side_effect=failure), \
             patch.object(chain_state, "_record_retractable_events", record), \
-            pytest.raises(BlockchainBug, match="disk I/O error") as info:
+            pytest.raises(MempoolSweepFailed, match="disk I/O error") as info:
         chain_state.process_new_block(block)
 
     assert info.value.__cause__ is failure
