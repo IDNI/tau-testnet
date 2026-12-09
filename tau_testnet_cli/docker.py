@@ -95,8 +95,9 @@ def docker_run(
 
     Always publishes ports ``65432``, ``65433``, ``4001`` and mounts
     ``data_dir`` at ``/data``. ``--miner`` toggles ``TAU_MINING_ENABLED=true``.
-    ``--isolated`` toggles ``TAU_BOOTSTRAP_PEERS=[]`` (empty bootstrap list
-    so the container does not try to join the public testnet).
+    ``--isolated`` toggles ``TAU_BOOTSTRAP_PEERS=[]`` and
+    ``TAU_NETWORK_ISOLATED=true``: the container does not join the public
+    testnet and does not dial the peers stored in its database.
     """
     data_path = Path(data_dir).expanduser().resolve()
     data_path.mkdir(parents=True, exist_ok=True)
@@ -117,7 +118,7 @@ def docker_run(
     if miner:
         argv += ["-e", "TAU_MINING_ENABLED=true"]
     if isolated:
-        argv += ["-e", "TAU_BOOTSTRAP_PEERS=[]"]
+        argv += ["-e", "TAU_BOOTSTRAP_PEERS=[]", "-e", "TAU_NETWORK_ISOLATED=true"]
     for kv in extra_env:
         if "=" not in kv:
             raise ValueError(f"--env value must be KEY=VALUE, got {kv!r}")

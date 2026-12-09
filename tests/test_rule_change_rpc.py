@@ -24,6 +24,7 @@ from consensus.approvals import (
     MAX_PREVIEW_SLOTS,
     STATUS_CANCELLED,
     STATUS_EXECUTED,
+    STATUS_FAILED,
     ApprovalRequest,
     ApprovalRequestLifecycleManager,
     RuleChangeRequest,
@@ -304,7 +305,7 @@ def test_preview_with_no_guard_executes_immediately():
     _persist(guard=False)
     data = _data(_preview(_draft(KIND_SET)))
     assert data["request_type"] == "rule_change"
-    assert data["has_guard"] is False
+    assert data["judge_status"] == "none" and data["judge_level"] is None
     assert data["executes_immediately"] is True
     assert data["escape_delay_blocks"] == tau_defs.RULE_CHANGE_DELAY_BLOCKS
     assert data["screen"] == {"ok": True, "error": None}
@@ -321,7 +322,7 @@ def test_preview_with_a_permissive_guard_executes_immediately(evaluator):
     _persist()
     _set_verdict(evaluator, lambda inputs: "1")
     data = _data(_preview(_draft(KIND_SET, approvers={"18": BOB})))
-    assert data["has_guard"] is True
+    assert data["judge_status"] == "judge" and data["judge_level"] == 1
     assert data["executes_immediately"] is True
     assert data["required_slots"] == []
 
@@ -330,7 +331,7 @@ def test_preview_names_the_slot_subsets_that_satisfy_the_guard(evaluator):
     _persist()
     _set_verdict(evaluator, _needs(BOB))
     data = _data(_preview(_draft(KIND_SET, approvers={"18": BOB, "19": CAROL})))
-    assert data["has_guard"] is True
+    assert data["judge_level"] == 1
     assert data["executes_immediately"] is False
     assert data["satisfiable"] is True
     assert data["required_slots"] == [18]
@@ -404,7 +405,7 @@ def test_preview_revoke_policy_passes_the_screen_with_a_policy():
 
 
 @pytest.mark.parametrize("draft", [
-    _draft(9),
+    _draft(12),
     _draft(KIND_SET, rule_text=""),
     _draft(KIND_REVOKE, rule_text=SET_TEXT),
     _draft(KIND_ACCEPT, offer_id="nothex"),
@@ -444,8 +445,7 @@ def test_a_transfer_draft_takes_the_transfer_path():
 def test_slots_report_the_guard_beside_the_unchanged_fields():
     _persist(guard=True, policy=True)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["has_rule_change_guard"] is True
-    assert data["rule_change_guard"] == GUARD_BODY
+    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
     assert data["has_clause"] is True
     assert {"advisory", "slots", "unreadable", "note", "address"} <= set(data)
 
@@ -453,14 +453,14 @@ def test_slots_report_the_guard_beside_the_unchanged_fields():
 def test_slots_report_no_guard():
     _persist(guard=False, policy=True)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["has_rule_change_guard"] is False
-    assert data["rule_change_guard"] is None
+    assert data["authority_rules"] == []
 
 
 def test_the_guard_is_not_mistaken_for_the_policy_clause():
     _persist(guard=True, policy=False)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["has_clause"] is False and data["has_rule_change_guard"] is True
+    assert data["has_clause"] is False
+    assert [r["level"] for r in data["authority_rules"]] == [1]
 
 
 # --- getruleoffers / getruleconflict ---------------------------
@@ -468,7 +468,7 @@ def test_the_guard_is_not_mistaken_for_the_policy_clause():
 def test_getruleoffers_returns_the_guard_separately(container):
     _persist(guard=True, policy=True)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
-    assert data["rule_change_guard"] == GUARD_BODY
+    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
     assert data["accepted_clauses"] == [{"target_stream": 5, "clause_body": _OFF}]
     assert GUARD_INDEX not in data["supported_target_streams"]
     assert GUARD_INDEX not in [c["target_stream"] for c in data["accepted_clauses"]]
@@ -477,7 +477,7 @@ def test_getruleoffers_returns_the_guard_separately(container):
 def test_getruleoffers_without_a_guard(container):
     _persist(guard=False, policy=True)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
-    assert data["rule_change_guard"] is None
+    assert data["authority_rules"] == []
     assert len(data["accepted_clauses"]) == 1
 
 
@@ -485,7 +485,7 @@ def test_getruleoffers_guard_only_account_has_no_accepted_clauses(container):
     _persist(guard=True, policy=False)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
     assert data["accepted_clauses"] == []
-    assert data["rule_change_guard"] == GUARD_BODY
+    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
 
 
 def test_getruleconflict_never_reports_the_guard(container):
@@ -640,3 +640,86 @@ def test_sendtx_forwards_request_expired_on_cancel(evaluator):
     mgr.submit_rule_change(req, 0)
     _persist(mgr)
     _assert_code(_send(_cancel_tx(req.request_id_hex)), "REQUEST_EXPIRED")
+
+
+def test_a_failed_request_carries_its_reason_and_an_open_one_has_none():
+    failed = _req(KIND_SET, seq=1)
+    still_open = _req(KIND_SET, seq=2, text=SET_TEXT.replace("000000", "000002"))
+    mgr = ApprovalRequestLifecycleManager()
+    for r in (failed, still_open):
+        mgr.submit_rule_change(r, 12)
+    mgr.resolve_rule_change(failed.request_id, STATUS_FAILED, "superseded at height 14")
+    _persist(mgr)
+
+    out = _data(getapprovalrequests.execute(
+        "getapprovalrequests " + ALICE + " out", None))["outgoing"]
+    reason = {r["request_id"]: r["failure_reason"] for r in out}
+    assert reason == {failed.request_id_hex: "superseded at height 14",
+                      still_open.request_id_hex: None}
+    one = _data(getapprovalrequest.execute(
+        "getapprovalrequest " + failed.request_id_hex, None))
+    assert one["status"] == "failed"
+    assert one["failure_reason"] == "superseded at height 14"
+
+
+def test_the_failure_reason_does_not_change_the_state_root():
+    roots = []
+    for why in ("one reason", "another", ""):
+        mgr = ApprovalRequestLifecycleManager()
+        req = _req(KIND_SET, seq=1)
+        mgr.submit_rule_change(req, 12)
+        mgr.resolve_rule_change(req.request_id, STATUS_FAILED, why)
+        roots.append(mgr.requests_root())
+    assert len(set(roots)) == 1
+
+
+def test_a_database_from_before_the_failure_reason_column_is_upgraded(tmp_path):
+    import sqlite3
+
+    import config
+
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.execute('''
+        CREATE TABLE rule_change_requests_v1 (
+            request_id TEXT PRIMARY KEY, sender_pubkey TEXT NOT NULL,
+            kind INTEGER NOT NULL, body TEXT NOT NULL DEFAULT '',
+            offer_id TEXT NOT NULL DEFAULT '', approvers_json TEXT NOT NULL DEFAULT '{}',
+            voted_json TEXT NOT NULL DEFAULT '{}', declined_json TEXT NOT NULL DEFAULT '[]',
+            ready INTEGER NOT NULL DEFAULT 0, created_height INTEGER NOT NULL DEFAULT 0,
+            expire_at_height INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0
+        )''')
+    old.execute(
+        "INSERT INTO rule_change_requests_v1 (request_id, sender_pubkey, kind, "
+        "expire_at_height, status) VALUES (?, ?, 1, 50, 3)", ("11" * 32, ALICE))
+    old.commit()
+    old.close()
+
+    original = config.STRING_DB_PATH
+    if getattr(db, "_db_conn", None) is not None:
+        db._db_conn.close()
+        db._db_conn = None
+    config.set_database_path(str(path))
+    try:
+        db.init_db()
+        cols = {r[1] for r in db._db_conn.execute(
+            "PRAGMA table_info(rule_change_requests_v1)").fetchall()}
+        assert "failure_reason" in cols
+        rows = db.load_rule_change_requests()
+        assert [r["failure_reason"] for r in rows] == [""]
+        assert rows[0]["status"] == 3
+
+        mgr = ApprovalRequestLifecycleManager()
+        req = _req(KIND_SET, seq=1)
+        mgr.submit_rule_change(req, 12)
+        mgr.resolve_rule_change(req.request_id, STATUS_FAILED, "why not")
+        with db._db_lock:
+            db._write_canonical_state_rows(
+                "0" * 64, 0, {}, {}, "", "", "", [], [], [], [],
+                rule_change_requests=mgr.snapshot_rule_change_requests())
+        loaded = db.load_rule_change_requests()
+        assert [r["failure_reason"] for r in loaded] == ["why not"]
+    finally:
+        db._db_conn.close()
+        db._db_conn = None
+        config.set_database_path(original)

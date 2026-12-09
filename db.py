@@ -122,7 +122,7 @@ def normalize_genesis_hash(old_hash: str, canonical_hash: str, block_payload: di
     """Rewrite a legacy block-0 hash and local references to the canonical artifact hash."""
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         changed = _rewrite_genesis_hash(_db_conn, old_hash, canonical_hash, block_payload)
         if changed:
             _db_conn.commit()
@@ -173,6 +173,7 @@ def init_db():
     """Initializes the SQLite database, creating necessary tables."""
     global _db_conn
     data_dir = os.path.dirname(config.STRING_DB_PATH)
+    conn = None
     try:
         if data_dir and not os.path.exists(data_dir):
             os.makedirs(str(data_dir), exist_ok=True)
@@ -434,13 +435,23 @@ def init_db():
                     ready            INTEGER NOT NULL DEFAULT 0,
                     created_height   INTEGER NOT NULL DEFAULT 0,
                     expire_at_height INTEGER NOT NULL,
-                    status           INTEGER NOT NULL DEFAULT 0
+                    status           INTEGER NOT NULL DEFAULT 0,
+                    failure_reason   TEXT NOT NULL DEFAULT ''
                 );
             ''')
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_rule_change_requests_sender_status "
                 "ON rule_change_requests_v1(sender_pubkey, status);"
             )
+            rule_change_cols = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(rule_change_requests_v1);").fetchall()
+            }
+            if "failure_reason" not in rule_change_cols:
+                conn.execute(
+                    "ALTER TABLE rule_change_requests_v1 "
+                    "ADD COLUMN failure_reason TEXT NOT NULL DEFAULT '';"
+                )
             # Retractable transfers: the open escrow book. Bound into
             # consensus_meta_hash, so written in the same transaction as accounts.
             conn.execute('''
@@ -621,9 +632,18 @@ def init_db():
             _normalize_legacy_genesis_row(conn)
 
     except (sqlite3.Error, OSError) as exc:
+        if conn is not None:
+            conn.close()
         raise DatabaseError(f"Failed to initialize database at {config.STRING_DB_PATH}: {exc}") from exc
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
 
-    _db_conn = conn
+    with _db_lock:
+        old_conn, _db_conn = _db_conn, conn
+    if old_conn is not None:
+        old_conn.close()
     logger.info("Database initialized at %s", config.STRING_DB_PATH)
 
 @contextmanager
@@ -636,12 +656,29 @@ def get_db_connection():
     with _db_lock:
         yield _db_conn
 
+@contextmanager
+def _locked_write():
+    """Hold the db lock for a writer that commits itself.
+
+    An error rolls the open transaction back, so a later commit on the shared
+    connection cannot store a change that its caller saw fail.
+    """
+    with _db_lock:
+        try:
+            yield
+        except BaseException:
+            try:
+                _db_conn.rollback()
+            except Exception:
+                logger.warning("Rollback of a failed write failed", exc_info=True)
+            raise
+
 def reset_mempool_reservations():
     """Unreserves all mempool transactions, returning them to the pending pool."""
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         assert _db_conn is not None
         cur = _db_conn.cursor()
         cur.execute("UPDATE mempool SET status = 'pending', reserved_at = 0, batch_id = NULL")
@@ -654,7 +691,7 @@ def get_string_id(text: str) -> str:
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('SELECT id FROM tau_strings WHERE text = ?', (text,))
         row = cur.fetchone()
@@ -678,7 +715,7 @@ def get_shrink_id(key: str) -> int:
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('SELECT id FROM tau_shrink_ids WHERE key = ?', (key,))
         row = cur.fetchone()
@@ -828,7 +865,7 @@ def committed_anchor(rows: bool = True) -> dict:
         row = cur.fetchone()
         high_water = int(row[0]) if row and row[0] is not None else 0
         cur.execute('SELECT plan_id, plan_json FROM block_commits_v1 '
-                    'ORDER BY committed_at DESC, rowid DESC LIMIT 1')
+                    'ORDER BY rowid DESC LIMIT 1')
         row = cur.fetchone()
         plan_id, plan_json = (row[0], row[1]) if row else (None, None)
     return {
@@ -869,6 +906,8 @@ def latest_block_commit():
 
     The durable statement of what the node last committed. Startup checks the
     journal, the allocator and the tip against it before publishing readiness.
+    The rowid gives the write order: `committed_at` is the wall clock and can
+    step back, and records are only appended or all deleted together.
     """
     global _db_conn
     if _db_conn is None:
@@ -878,7 +917,7 @@ def latest_block_commit():
         cur.execute(
             'SELECT execution_id, tip, parent, journal_head, allocator_digest, '
             'plan_id, plan_json, spec_revision, time_point, committed_at '
-            'FROM block_commits_v1 ORDER BY committed_at DESC, rowid DESC LIMIT 1'
+            'FROM block_commits_v1 ORDER BY rowid DESC LIMIT 1'
         )
         row = cur.fetchone()
     if row is None:
@@ -1048,14 +1087,9 @@ def publish_shrink_ids(delta: dict, expected_epoch: str) -> None:
     global _db_conn
     if _db_conn is None:
         init_db()
-    with _db_lock:
-        cur = _db_conn.cursor()
-        try:
-            _publish_shrink_rows(cur, delta, expected_epoch)
-            _db_conn.commit()
-        except Exception:
-            _db_conn.rollback()
-            raise
+    with _locked_write():
+        _publish_shrink_rows(_db_conn.cursor(), delta, expected_epoch)
+        _db_conn.commit()
 
 
 def lookup_shrink_id(key: str):
@@ -1223,7 +1257,7 @@ def add_mempool_tx(tx_data: str, tx_hash: str, received_at: int,
     row_lane = classify_lane_payload(payload) if lane is None else int(lane)
     row_sender = _sender_of_payload(payload)
 
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
 
         # Prune expired pending txs (expiration_time is epoch seconds inside the JSON payload).
@@ -1344,6 +1378,19 @@ def add_mempool_tx(tx_data: str, tx_hash: str, received_at: int,
             "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
             (LANE_SLOW,),
         ).fetchone()[0]
+        pending = cur.execute("SELECT COUNT(*) FROM mempool WHERE status='pending'").fetchone()[0]
+        if pending >= cap or slow_pending > slow_cap or (
+                row_lane == LANE_SLOW and slow_pending >= slow_cap):
+            # A block holds a settled row, so it leaves before any
+            # pending row is evicted.
+            settled = _settled_mempool_hashes_locked(cur)
+            if settled:
+                marks = ",".join("?" for _ in settled)
+                cur.execute(f"DELETE FROM mempool WHERE tx_hash IN ({marks})", tuple(settled))
+                slow_pending = cur.execute(
+                    "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
+                    (LANE_SLOW,),
+                ).fetchone()[0]
         if row_lane == LANE_SLOW and slow_pending >= slow_cap:
             _evict(slow_pending - slow_cap + 1, LANE_SLOW)
         elif slow_pending > slow_cap:
@@ -1382,10 +1429,11 @@ def count_mempool_txs() -> int:
         row = cur.fetchone()
         return row[0] if row else 0
 
-def get_pending_sequence(sender_pubkey: str) -> Optional[int]:
+def get_pending_sequence(sender_pubkey: str, below: Optional[int] = None) -> Optional[int]:
     """
     Returns the highest sequence_number for a given sender currently in the mempool.
-    Returns None if the sender has no pending transactions.
+    With `below`, only sequence numbers under it count.
+    Returns None if the sender has no such pending transactions.
     """
     if _db_conn is None:
         init_db()
@@ -1418,7 +1466,7 @@ def get_pending_sequence(sender_pubkey: str) -> Optional[int]:
                 data = json.loads(payload)
                 if data.get('sender_pubkey') == sender_pubkey:
                     seq = data.get('sequence_number')
-                    if seq is not None and isinstance(seq, int):
+                    if isinstance(seq, int) and (below is None or seq < below):
                         if max_seq is None or seq > max_seq:
                             max_seq = seq
             except Exception:
@@ -1477,17 +1525,29 @@ def mempool_has_room(lane: int) -> bool:
     if _db_conn is None:
         init_db()
     cap = _configured_mempool_max()
+    slow = int(lane) == LANE_SLOW
+    slow_cap = _slow_lane_cap(cap)
     with _db_lock:
         cur = _db_conn.cursor()
         pending = cur.execute("SELECT COUNT(*) FROM mempool WHERE status='pending'").fetchone()[0]
+        slow_pending = cur.execute(
+            "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
+            (LANE_SLOW,),
+        ).fetchone()[0] if slow else 0
+        if pending >= cap or (slow and slow_pending >= slow_cap):
+            # The insert removes the settled rows first, and that evicts nobody.
+            settled = _settled_mempool_hashes_locked(cur)
+            if settled:
+                marks = ",".join("?" for _ in settled)
+                lanes = [row[0] for row in cur.execute(
+                    f"SELECT lane FROM mempool WHERE status='pending' AND tx_hash IN ({marks})",
+                    tuple(settled)).fetchall()]
+                pending -= len(lanes)
+                slow_pending -= lanes.count(LANE_SLOW)
         if pending >= cap:
             return False
-        if int(lane) == LANE_SLOW:
-            slow_pending = cur.execute(
-                "SELECT COUNT(*) FROM mempool WHERE status='pending' AND lane = ?",
-                (LANE_SLOW,),
-            ).fetchone()[0]
-            return slow_pending < _slow_lane_cap(cap)
+        if slow:
+            return slow_pending < slow_cap
     return True
 
 
@@ -1567,7 +1627,7 @@ def record_dropped_txs(tx_hashes, reason: str, details=None) -> None:
         init_db()
     import time as _time
     now_ms = int(_time.time() * 1000)
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         _record_dropped_locked(cur, list(tx_hashes), reason, now_ms, details)
         _db_conn.commit()
@@ -1847,9 +1907,9 @@ def reserve_mempool_txs(limit: int = 1000, max_age_seconds: int = 60,
     now_ms = int(time.time() * 1000)
     stale_threshold = now_ms - (max_age_seconds * 1000)
     
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
-        
+
         # 1. Release stale reservations
         # Ensure we handle NULL reserved_at by checking for > 0 (assuming we only set it to non-null on reservation)
         # But for safety, checking (reserved_at IS NOT NULL AND reserved_at < ?) is better.
@@ -1900,8 +1960,9 @@ def reserve_mempool_txs(limit: int = 1000, max_age_seconds: int = 60,
         rows = list(fast_rows) + list(slow_rows)
 
         if not rows:
+            _db_conn.commit()
             return []
-            
+
         # 3. Mark reserved
         ids = [row[0] for row in rows]
         placeholders = ','.join(['?'] * len(ids))
@@ -1931,8 +1992,8 @@ def unreserve_mempool_txs(tx_ids: list[int]):
     if not tx_ids:
         return
         
-    with _db_lock:
-        try:
+    try:
+        with _locked_write():
             placeholders = ','.join('?' for _ in tx_ids)
             # Set reserved_at=0 to align with NOT NULL schema
             _db_conn.execute(f'''
@@ -1942,8 +2003,8 @@ def unreserve_mempool_txs(tx_ids: list[int]):
             ''', tx_ids)
             _db_conn.commit()
             logger.info("Unreserved %s transactions (returned to pending).", len(tx_ids))
-        except Exception as e:
-            logger.error("Failed to unreserve transactions: %s", e)
+    except Exception as e:
+        logger.error("Failed to unreserve transactions: %s", e)
 
 def remove_transactions(tx_ids: List[int]):
     """
@@ -1954,7 +2015,7 @@ def remove_transactions(tx_ids: List[int]):
     if _db_conn is None:
         init_db()
         
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         placeholders = ','.join(['?'] * len(tx_ids))
         cur.execute(f'DELETE FROM mempool WHERE id IN ({placeholders})', tuple(tx_ids))
@@ -1970,7 +2031,7 @@ def remove_mempool_by_hashes(tx_hashes: List[str]) -> int:
         return 0
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         placeholders = ",".join(["?"] * len(tx_hashes))
         cur.execute(f"DELETE FROM mempool WHERE tx_hash IN ({placeholders})", tuple(tx_hashes))
@@ -1978,6 +2039,65 @@ def remove_mempool_by_hashes(tx_hashes: List[str]) -> int:
         removed = cur.rowcount or 0
         logger.debug("Removed %s transactions from mempool by hash", removed)
         return removed
+
+def get_settled_mempool_hashes() -> List[str]:
+    """The hashes of the mempool rows that a canonical block holds."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        return _settled_mempool_hashes_locked(_db_conn.cursor())
+
+def count_settled_pending_mempool_txs() -> int:
+    """The pending rows of `count_mempool_txs` that a canonical block holds."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        settled = _settled_mempool_hashes_locked(cur)
+        if not settled:
+            return 0
+        marks = ",".join("?" for _ in settled)
+        return cur.execute(
+            f"SELECT COUNT(*) FROM mempool WHERE status='pending' AND tx_hash IN ({marks})",
+            tuple(settled)).fetchone()[0]
+
+def _settled_mempool_hashes_locked(cur) -> List[str]:
+    indexed = cur.execute(
+        "SELECT m.tx_hash, t.block_hash, t.block_number FROM mempool m "
+        "JOIN tx_index t ON t.tx_hash = m.tx_hash"
+    ).fetchall()
+    if not indexed:
+        return []
+    lowest = min(number for _, _, number in indexed)
+    canonical = _canonical_path_locked(cur, lowest)
+    return list({tx_hash for tx_hash, block_hash, number in indexed
+                 if canonical.get(number) == block_hash})
+
+def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
+    """{height: block hash} of the canonical chain, from its head to `lowest`."""
+    state = dict(cur.execute(
+        "SELECT key, value FROM chain_state "
+        "WHERE key IN ('canonical_head_hash', 'canonical_head_number')").fetchall())
+    current = state.get("canonical_head_hash")
+    path: Dict[int, str] = {}
+    try:
+        head_number = int(state["canonical_head_number"])
+    except (KeyError, ValueError, TypeError):
+        return path
+    if not current:
+        return path
+    visited = set()
+    for height in range(head_number, lowest - 1, -1):
+        path[height] = current
+        if not current or current in visited:
+            break
+        visited.add(current)
+        row = cur.execute(
+            "SELECT previous_hash FROM blocks WHERE block_hash = ?", (current,)).fetchone()
+        if row is None:
+            break
+        current = row[0]
+    return path
 
 def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
     """Remove each mempool row whose sequence number is below the chain sequence
@@ -1989,7 +2109,7 @@ def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
         return 0
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         stale = []
         for row_id, tx_hash, sender, payload in cur.execute(
@@ -2021,7 +2141,7 @@ def clear_mempool():
     """Clears all transactions from the mempool."""
     if _db_conn is None:
         init_db()
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('DELETE FROM mempool')
         _db_conn.commit()
@@ -2615,8 +2735,8 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO rule_change_requests_v1 '
                 '(request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
                 'voted_json, declined_json, ready, created_height, '
-                'expire_at_height, status) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'expire_at_height, status, failure_reason) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     req['request_id'],
                     req.get('sender_pubkey', ''),
@@ -2630,6 +2750,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                     int(req.get('created_height', 0)),
                     int(req.get('expire_at_height', 0)),
                     int(req.get('status', 0)),
+                    req.get('failure_reason', '') or '',
                 )
             )
 
@@ -2853,7 +2974,7 @@ def load_rule_change_requests() -> List[Dict]:
         cur = _db_conn.execute(
             'SELECT request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
             'voted_json, declined_json, ready, created_height, '
-            'expire_at_height, status '
+            'expire_at_height, status, failure_reason '
             'FROM rule_change_requests_v1 ORDER BY request_id'
         )
         return [
@@ -2870,6 +2991,7 @@ def load_rule_change_requests() -> List[Dict]:
                 "created_height": int(r[9]),
                 "expire_at_height": int(r[10]),
                 "status": int(r[11]),
+                "failure_reason": r[12] or "",
             }
             for r in cur.fetchall()
         ]
@@ -3187,7 +3309,7 @@ def upsert_peer_basic(peer_id: str,
         "head_hash": head_hash,
         "last_seen": last_seen,
     }
-    with _db_lock:
+    with _locked_write():
         cur = _db_conn.cursor()
         cur.execute('''
             INSERT INTO peers (peer_id, addrs_json, agent, network_id, genesis_hash, head_number, head_hash, last_seen)

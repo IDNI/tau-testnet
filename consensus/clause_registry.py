@@ -9,6 +9,7 @@ import secrets
 from collections.abc import MutableMapping
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+import tau_defs
 from consensus.serialization import (
     clause_entry_vector,
     clause_root_from_state,
@@ -17,6 +18,14 @@ from consensus.serialization import (
 )
 
 ClauseKey = Tuple[str, int]
+
+def clause_corpus_label(acceptor: str, stream: int) -> str:
+    """Name of one registry entry in the activation-audit corpus."""
+    level = tau_defs.authority_level(int(stream))
+    if level is not None:
+        return "authority_R%d_%s" % (level, acceptor[:10])
+    return "clause_%s_o%d" % (acceptor[:10], int(stream))
+
 
 _REMOVED = object()
 _MISSING = object()

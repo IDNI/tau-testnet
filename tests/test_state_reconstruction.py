@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 import unittest.mock
 from unittest.mock import patch
@@ -24,6 +25,10 @@ import config
 import chain_state
 import db
 
+# Above the fee of the genesis fee rule, so the real engine accepts each tx.
+FEE_LIMIT = "1000"
+PROPOSER = "a" * 96
+
 
 class TestStateReconstruction(unittest.TestCase):
     
@@ -32,6 +37,9 @@ class TestStateReconstruction(unittest.TestCase):
         self._prev_tau_force_test = os.environ.get("TAU_FORCE_TEST", "1")
         if force_native:
             os.environ["TAU_FORCE_TEST"] = "0"
+        # The node registers this handler at start, so a rule step lands.
+        self._prev_rules_handler = tau_manager._rules_handler
+        tau_manager.set_rules_handler(chain_state.save_effective_tau_spec)
         tau_manager.tau_ready.clear()
         self.tau_thread = tau_manager.start_manager_thread()
         ready = tau_manager.tau_ready.wait(timeout=60)
@@ -41,16 +49,19 @@ class TestStateReconstruction(unittest.TestCase):
 
     def stop_tau(self):
         """Request Tau shutdown and wait for the background thread to exit."""
-        if hasattr(self, 'tau_thread'):
-            if not stop_tau_manager_thread(self.tau_thread):
-                raise AssertionError("the Tau manager thread did not stop")
-        else:
-            tau_manager.request_shutdown()
-        # start_and_manage_tau_process leaves tau_test_mode=True after a
-        # TAU_FORCE_TEST run; reset it so later tests (e.g. sendtx's isolated
-        # compile path) don't see stale test-mode state.
-        tau_manager.tau_test_mode = False
-        os.environ["TAU_FORCE_TEST"] = getattr(self, "_prev_tau_force_test", "1")
+        try:
+            if hasattr(self, 'tau_thread'):
+                if not stop_tau_manager_thread(self.tau_thread):
+                    raise AssertionError("the Tau manager thread did not stop")
+            else:
+                tau_manager.request_shutdown()
+        finally:
+            # start_and_manage_tau_process leaves tau_test_mode=True after a
+            # TAU_FORCE_TEST run; reset it so later tests (e.g. sendtx's isolated
+            # compile path) don't see stale test-mode state.
+            tau_manager.tau_test_mode = False
+            tau_manager.set_rules_handler(getattr(self, "_prev_rules_handler", None))
+            os.environ["TAU_FORCE_TEST"] = getattr(self, "_prev_tau_force_test", "1")
     def setUp(self):
         """Set up a temporary database for testing state reconstruction."""
         # Rebuilds start from a fresh manager; nine rules need more room than the defaults give.
@@ -134,7 +145,8 @@ class TestStateReconstruction(unittest.TestCase):
             _db_conn.commit()
         chain_state._canonical_head_hash = block.block_hash
     
-    def create_test_transaction(self, sender_pubkey, sequence_number, transfers=None, rules=None):
+    def create_test_transaction(self, sender_pubkey, sequence_number, transfers=None, rules=None,
+                                fee_limit=FEE_LIMIT):
         """Helper to create a test transaction."""
         operations = {}
         if rules:
@@ -147,14 +159,86 @@ class TestStateReconstruction(unittest.TestCase):
             "sequence_number": sequence_number,
             "expiration_time": 9999999999,  # Far in the future
             "operations": operations,
-            "fee_limit": "0",
+            "fee_limit": fee_limit,
         }, self._sk[sender_pubkey])
-    
+
+    def fund(self, address, amount):
+        """Give an extra account a genesis balance, so that it can pay its fees."""
+        chain_state._genesis_accounts_state[address] = amount
+        chain_state._balances[address] = amount
+
+    def rebuild_and_read_receipts(self):
+        """Rebuild the state. Give the fee of each sender and the receipt of each rejected transaction."""
+        from consensus import engine as consensus_engine
+
+        real_apply = consensus_engine.TauConsensusEngine.apply
+        fees = {}
+        rejected = {}
+
+        def apply_and_read_receipts(engine, snapshot, transactions, *args, **kwargs):
+            result = real_apply(engine, snapshot, transactions, *args, **kwargs)
+            for index, tx in enumerate(transactions):
+                receipt = result.receipts.get(consensus_engine.tx_receipt_key(tx, index), {})
+                sender = tx["sender_pubkey"]
+                if any(tx is r for r in result.rejected_transactions):
+                    rejected[(sender, tx["sequence_number"])] = receipt
+                else:
+                    fees[sender] = fees.get(sender, 0) + receipt.get("fee_charged", 0)
+            return result
+
+        # The mock evaluator runs no rules handler, so no rule lands there.
+        landed_patch = (
+            patch("consensus.engine._application_rule_landed", return_value=True)
+            if tau_manager.tau_test_mode else contextlib.nullcontext()
+        )
+        with landed_patch, patch.object(
+            consensus_engine.TauConsensusEngine, "apply", apply_and_read_receipts
+        ):
+            result = rebuild_state_from_blockchain()
+        self.assertTrue(result.ok, result)
+        self.assertEqual(get_balance(PROPOSER), sum(fees.values()))
+        return fees, rejected
+
+    def rebuild_and_read_fees(self):
+        """Rebuild the state, require that each transaction is accepted, and give the fee of each sender."""
+        fees, rejected = self.rebuild_and_read_receipts()
+        self.assertEqual(rejected, {})
+        self.assert_fee_of_each_sender(fees)
+        return fees
+
+    def assert_fee_of_each_sender(self, fees):
+        """The real engine takes a fee from each sender. The mock takes none."""
+        self.assertTrue(fees)
+        for sender, fee in fees.items():
+            if tau_manager.tau_test_mode:
+                self.assertEqual(fee, 0, sender[:10])
+            else:
+                self.assertGreater(fee, 0, sender[:10])
+
     def test_a_failed_start_leaves_no_manager_thread(self):
         with patch.object(tau_manager.tau_ready, "wait", return_value=False):
             with self.assertRaises(self.failureException):
                 self.start_tau()
         self.assertFalse(self.tau_thread.is_alive())
+
+    def test_a_thread_that_does_not_stop_restores_the_handler(self):
+        def known_handler(rule_text):
+            pass
+
+        self.addCleanup(tau_manager.set_rules_handler, tau_manager._rules_handler)
+        tau_manager.set_rules_handler(known_handler)
+        self.start_tau()
+        thread = self.tau_thread
+        try:
+            self.assertIs(tau_manager._rules_handler, chain_state.save_effective_tau_spec)
+            with patch.object(thread, "join"), patch.object(thread, "is_alive", return_value=True):
+                with self.assertRaisesRegex(AssertionError, "did not stop"):
+                    self.stop_tau()
+            self.assertIs(tau_manager._rules_handler, known_handler)
+            self.assertFalse(tau_manager.tau_test_mode)
+        finally:
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
 
     def test_reconstruction_empty_blockchain(self):
         """Test state reconstruction when no blocks exist."""
@@ -214,6 +298,8 @@ class TestStateReconstruction(unittest.TestCase):
         # --- Start Tau once for the whole test ---
         self.start_tau()
         try:
+            self.fund(self.addr2, 100)
+            self.fund(self.addr3, 100)
             BASE_PATTERNS = [
                 "{ 3 }:bv[24]",
                 "{ 7 }:bv[24]",
@@ -321,12 +407,12 @@ class TestStateReconstruction(unittest.TestCase):
                 )
 
             # -------- Rebuild & Assertions --------
-            rebuild_state_from_blockchain()
+            fees = self.rebuild_and_read_fees()
 
-            # Expected balances after all transactions (net change -6 for addr1).
-            self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 6)
-            self.assertEqual(get_balance(self.addr2), 3)
-            self.assertEqual(get_balance(self.addr3), 3)
+            # Net change: -6 for addr1, +3 for the others, minus the fees.
+            self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 6 - fees[self.addr1])
+            self.assertEqual(get_balance(self.addr2), 100 + 3 - fees[self.addr2])
+            self.assertEqual(get_balance(self.addr3), 100 + 3 - fees[self.addr3])
 
             # Each address sent exactly 3 tx, so sequence # should be 3
             self.assertEqual(get_sequence_number(self.addr1), 3)
@@ -357,7 +443,7 @@ class TestStateReconstruction(unittest.TestCase):
         # Transaction with invalid amount format
         invalid_amount_tx = self.create_test_transaction(
             sender_pubkey=self.addr1,
-            sequence_number=2,
+            sequence_number=1,
             transfers=[[self.addr1, self.addr3, "invalid_amount"]]
         )
         
@@ -377,9 +463,8 @@ class TestStateReconstruction(unittest.TestCase):
         self.assertEqual(get_balance(self.addr2), 5)
         self.assertEqual(get_balance(self.addr3), 0)  # Invalid transfers should be ignored
         
-        # The failed transfer uses its sequence number. Apply refuses the
-        # transaction with the malformed amount, so that one uses none.
-        self.assertEqual(get_sequence_number(self.addr1), 2)
+        # A rejected transaction uses no sequence number.
+        self.assertEqual(get_sequence_number(self.addr1), 1)
     
     def test_reconstruction_preserves_state_consistency(self):
         """Test that reconstruction produces the same state as live processing."""
@@ -466,10 +551,10 @@ class TestStateReconstruction(unittest.TestCase):
             )
 
             # --- Rebuild state from blockchain ---
-            rebuild_state_from_blockchain()
+            fees = self.rebuild_and_read_fees()
 
             # Verify balances (transfer must be applied)
-            self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 8)  # 7
+            self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 8 - fees[self.addr1])
             self.assertEqual(get_balance(self.addr2), 8)
 
             # Verify sequence number
@@ -537,15 +622,55 @@ class TestStateReconstruction(unittest.TestCase):
             self.add_block_and_set_head(block_1)
             
             # Rebuild state (should process known operations and skip unknown ones)
-            rebuild_state_from_blockchain()
-            
+            fees = self.rebuild_and_read_fees()
+
             # Verify that known operations (transfers) were still processed
-            self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 3)  # 12
+            self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 3 - fees[self.addr1])
             self.assertEqual(get_balance(self.addr2), 3)
             self.assertEqual(get_sequence_number(self.addr1), 1)
         finally:
             self.stop_tau()
-    
+
+    def test_reconstruction_rejects_fee_over_limit(self):
+        """A transaction whose fee_limit is below the fee is rejected in the replay too."""
+        self.start_tau()
+        try:
+            paid = self.create_test_transaction(
+                sender_pubkey=self.addr1, sequence_number=0,
+                transfers=[[self.addr1, self.addr2, "5"]],
+            )
+            over_limit = self.create_test_transaction(
+                sender_pubkey=self.addr1, sequence_number=1,
+                transfers=[[self.addr1, self.addr2, "4"]], fee_limit="0",
+            )
+            block_1 = Block.create(
+                block_number=1,
+                previous_hash=db.get_genesis_hash(),
+                transactions=[paid, over_limit], proposer_pubkey=PROPOSER
+            )
+            block_1.header.state_hash = ""
+            self.add_block_and_set_head(block_1)
+
+            fees, rejected = self.rebuild_and_read_receipts()
+
+            self.assert_fee_of_each_sender(fees)
+            fee = fees[self.addr1]
+            if not tau_manager.tau_test_mode:
+                self.assertEqual(
+                    [(key, receipt.get("reason")) for key, receipt in rejected.items()],
+                    [((self.addr1, 1), "fee_limit_exceeded")],
+                )
+                self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 5 - fee)
+                self.assertEqual(get_balance(self.addr2), 5)
+                self.assertEqual(get_sequence_number(self.addr1), 1)
+            else:
+                self.assertEqual(rejected, {})
+                self.assertEqual(get_balance(self.addr1), GENESIS_BALANCE - 9)
+                self.assertEqual(get_balance(self.addr2), 9)
+                self.assertEqual(get_sequence_number(self.addr1), 2)
+        finally:
+            self.stop_tau()
+
     def test_reconstruction_empty_operations(self):
         """Test state reconstruction with transactions that have empty operations."""
         print("\n=== Testing state reconstruction with empty operations ===")

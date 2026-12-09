@@ -31,11 +31,13 @@ TAU_GOSSIP_MAX_RAW_TX_BYTES = 262144
 TAU_STREAM_REQUEST_MAX_BYTES = 4 * TAU_GOSSIP_MAX_RAW_TX_BYTES
 # A tx or gossip request is one write of at most 1 MiB, so it arrives in seconds.
 REQUEST_READ_TIMEOUT = 30.0
-TAU_MAX_USER_TX_BYTES = 8192
+# MAX_TRANSFERS_PER_TX (64) transfers with the largest envelope are 13902 bytes.
+TAU_MAX_USER_TX_BYTES = 16384
 TAU_MAX_GOVERNANCE_VOTE_BYTES = 8192
 TAU_MAX_GOVERNANCE_UPDATE_BYTES = 262144
-# Rule offers carry up to MAX_OFFER_RULE_BYTES (8 KiB) of Tau text plus the
-# envelope, and an accept repeats that text; the reject carries only an id.
+# MAX_OFFER_RULE_BYTES (8 KiB) counts UTF-8 bytes. JSON escapes a control or
+# non-ASCII character to 6 bytes, so such a text can exceed the cap.
+# An accept repeats the offered text; a reject carries only an id.
 TAU_MAX_RULE_OFFER_BYTES = 24576
 TAU_MAX_RULE_OFFER_ACCEPT_BYTES = 24576
 TAU_MAX_RULE_OFFER_REJECT_BYTES = 8192
@@ -61,3 +63,20 @@ TAU_MEMPOOL_SNAPSHOT_MAX_APPROVAL_TXS = 32
 TAU_MAX_RETRACTABLE_TRANSFER_BYTES = 4096
 TAU_MAX_RETRACT_TRANSFER_BYTES = 4096
 TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS = 32
+
+# Gossip drops a payload over the cap of its type. Mempool admission refuses
+# it too, except a user_tx: admission does not check its size.
+TAU_MAX_TX_BYTES_BY_TYPE = {
+    "user_tx": TAU_MAX_USER_TX_BYTES,
+    "consensus_rule_update": TAU_MAX_GOVERNANCE_UPDATE_BYTES,
+    "consensus_rule_vote": TAU_MAX_GOVERNANCE_VOTE_BYTES,
+    "rule_offer": TAU_MAX_RULE_OFFER_BYTES,
+    "rule_offer_accept": TAU_MAX_RULE_OFFER_ACCEPT_BYTES,
+    "rule_offer_reject": TAU_MAX_RULE_OFFER_REJECT_BYTES,
+    "approval_request": TAU_MAX_APPROVAL_REQUEST_BYTES,
+    "transfer_vote": TAU_MAX_TRANSFER_VOTE_BYTES,
+    "rule_change_request": TAU_MAX_RULE_CHANGE_REQUEST_BYTES,
+    "rule_change_cancel": TAU_MAX_RULE_CHANGE_CANCEL_BYTES,
+    "retractable_transfer": TAU_MAX_RETRACTABLE_TRANSFER_BYTES,
+    "retract_transfer": TAU_MAX_RETRACT_TRANSFER_BYTES,
+}
