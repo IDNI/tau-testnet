@@ -45,17 +45,21 @@ def _mempool_offers(address: str) -> list:
     except Exception:
         return pending
 
-    for raw in payloads:
-        text = raw[5:] if isinstance(raw, str) and raw.startswith("json:") else raw
+    for raw in payloads or []:
+        text = raw if isinstance(raw, str) else ""
+        if text.startswith("json:"):
+            text = text[5:]
         try:
             tx = json.loads(text)
         except Exception:
             continue
+        if not isinstance(tx, dict):
+            continue
         tx_type = tx.get("tx_type")
         if tx_type not in ("rule_offer", "rule_offer_accept", "rule_offer_reject"):
             continue
-        sender = (tx.get("sender_pubkey") or "").lower()
-        recipient = (tx.get("recipient_pubkey") or "").lower()
+        sender = str(tx.get("sender_pubkey") or "").lower()
+        recipient = str(tx.get("recipient_pubkey") or "").lower()
         if address not in (sender, recipient):
             continue
 

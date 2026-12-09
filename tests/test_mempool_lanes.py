@@ -329,6 +329,8 @@ def test_pending_sequence_uses_the_indexed_column(temp_database):
     _add(_coin(sender=A, seq=7), "a-7", 1001)
     _add(_coin(sender=B, seq=99), "b-99", 1002)
     assert db.get_pending_sequence(A) == 7
+    assert db.get_pending_sequence(A, below=7) == 3
+    assert db.get_pending_sequence(A, below=3) is None
     assert db.get_min_pending_sequence(A) == 3
     assert db.get_pending_sequence(B) == 99
     assert db.get_pending_sequence("cc" * 48) is None

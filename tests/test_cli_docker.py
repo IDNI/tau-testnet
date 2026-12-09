@@ -104,6 +104,7 @@ def test_docker_run_isolated_injects_empty_bootstrap(tmp_path):
     argv = _last_argv(fake_run)
     e_specs = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
     assert "TAU_BOOTSTRAP_PEERS=[]" in e_specs
+    assert "TAU_NETWORK_ISOLATED=true" in e_specs
 
 
 def test_docker_run_extra_env(tmp_path):

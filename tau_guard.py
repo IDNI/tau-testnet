@@ -68,7 +68,6 @@ FORBIDDEN_WRITES = (
     ("chain_state", "save_application_rules_state", "canonical application rules"),
     ("chain_state", "commit_state_to_db", "canonical state"),
     ("chain_state", "save_consensus_rules_state", "canonical consensus rules"),
-    ("chain_state", "increment_sequence_number", "canonical sequence numbers"),
     ("db", "get_shrink_id", "committed allocator (inserts and commits)"),
     ("db", "publish_shrink_ids", "committed allocator publication"),
     ("db", "add_block", "committed chain"),
@@ -85,12 +84,18 @@ FORBIDDEN_WRITES = (
 #: is running.
 FORBIDDEN_READS = (
     ("chain_state", "get_application_rules_state", "application rules"),
-    ("chain_state", "get_consensus_rules_state", "consensus rules"),
     ("chain_state", "get_balance", "balances"),
-    ("chain_state", "get_committed_balance", "balances"),
+    ("chain_state", "get_live_stake_balance", "balances"),
     ("chain_state", "get_sequence_number", "sequence numbers"),
     ("chain_state", "get_rules_state", "rules state"),
-    ("chain_state", "get_persisted_full_tau_spec", "the committed spec"),
+    ("chain_state", "get_committed_balance_view", "committed balances"),
+    ("chain_state", "get_committed_spendable_balance", "committed balances"),
+    ("chain_state", "get_committed_sequence_number", "committed sequence numbers"),
+    ("chain_state", "get_committed_lifecycle_manager", "committed lifecycle"),
+    ("chain_state", "get_committed_application_rules_state", "committed application rules"),
+    ("chain_state", "get_committed_consensus_rules_state", "committed consensus rules"),
+    ("chain_state", "get_committed_rules_state", "committed rules state"),
+    ("chain_state", "committed_view", "committed state"),
     ("tau_manager", "get_canonical_spec", "the authoritative spec"),
 )
 

@@ -31,6 +31,7 @@ RULE = "always ( o5[t]:bv[24] = { #x000000 }:bv[24] )."
 def service():
     cfg = MagicMock(spec=NetworkConfig)
     cfg.listen_addrs = []
+    cfg.isolated = False
     with patch("network.service.HostManager"), \
          patch("network.service.DHTManager"), \
          patch("network.service.DiscoveryManager"), \
@@ -71,6 +72,33 @@ def test_broadcast_publishes_on_the_routed_topic(service):
         TAU_GOSSIP_TOPIC_GOVERNANCE,
         TAU_GOSSIP_TOPIC_RULES,
     ], "the direct-scheduling fallback must honour the routed topic"
+
+
+@pytest.mark.parametrize("token_fails, last_fails, warnings", [
+    (True, True, 1),
+    (False, True, 0),
+    (True, False, 0),
+    (None, True, 1),
+])
+def test_only_a_lost_broadcast_warns(service, caplog, token_fails, last_fails, warnings):
+    service._nursery = MagicMock()
+    service._gossip_manager = MagicMock()
+    service._trio_token = None if token_fails is None else MagicMock()
+    if token_fails:
+        service._trio_token.run_sync_soon.side_effect = RuntimeError("loop gone")
+    if last_fails:
+        service._nursery.start_soon.side_effect = RuntimeError("nursery closed")
+
+    with caplog.at_level("WARNING", logger="network.service"):
+        service.broadcast_transaction(json.dumps({"tx_type": "user_tx", "x": "BODY"}), "mid-1")
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "network.service"]
+    assert len(messages) == warnings
+    for message in messages:
+        assert "mid-1" in message
+        assert "nursery closed" in message
+        assert ("loop gone" in message) is bool(token_fails)
+        assert "BODY" not in message
 
 
 # --- topic isolation --------------------------------------------------------

@@ -16,6 +16,7 @@ disposable database.
 import hashlib
 import json
 import os
+import pathlib
 import threading
 import time
 
@@ -58,7 +59,7 @@ def _env():
 
 
 def _baseline():
-    return "always ( " + open(os.path.join(REPO, "genesis.tau")).read().strip() + " )."
+    return "always ( " + pathlib.Path(REPO, "genesis.tau").read_text().strip() + " )."
 
 
 @pytest.fixture
@@ -173,11 +174,13 @@ def _policy_chain():
 
 def _influence(amount, times=3):
     """Requests that reach the Tau step with i1=`amount`, then are refused
-    AFTER it (insufficient funds), so none of them is ever queued."""
-    u_sk, u_pk = _sender("influencer", balance=1)
+    AFTER it: the balance covers the transfer and not its fee."""
+    u_sk, u_pk = _sender("influencer", balance=amount)
     for _ in range(times):
         out = _submit(u_sk, u_pk, _transfer(u_pk, _recipient("elsewhere"), amount))
         assert not out.get("ok") and out.get("code") == "INSUFFICIENT_FUNDS", out
+        # A fee in `required` shows that the Tau step ran.
+        assert out["details"]["required"] > amount, out
 
 
 # --- one submission cannot become another's history -----------------------------

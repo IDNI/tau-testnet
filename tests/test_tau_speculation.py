@@ -8,6 +8,7 @@ it, and the binding exposes no checkpoint. Rejection is disposal.
 The protocol tests drive a FAKE worker, so they run without the native engine and
 can produce responses a real worker never would.
 """
+import gc
 import inspect
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import textwrap
 import threading
 import time
+import warnings
 
 import pytest
 
@@ -388,6 +390,50 @@ def test_an_idle_session_closes_its_channel_when_disposed(tmp_path, dispose):
     s = _slow_session(tmp_path, 0)
     assert s.state()["ok"]
     getattr(s, dispose)()
+    assert s._result.closed
+
+
+@pytest.mark.parametrize("dispose", ["kill", "close"])
+@pytest.mark.parametrize("worker_alive", [True, False])
+def test_a_disposed_session_leaves_no_file_open(tmp_path, dispose, worker_alive):
+    gc.collect()  # a leak of an earlier test must not land in this record
+    s = _slow_session(tmp_path, 0)
+    assert s.state()["ok"]
+    if not worker_alive:
+        s._proc.kill()
+        s._proc.wait(timeout=10)
+    getattr(s, dispose)()
+    assert s._proc.stdin.closed
+    assert s._result.closed
+    # A warning raised in a finalizer never reaches the caller, so record it.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        del s
+        gc.collect()
+    assert [str(w.message) for w in caught if w.category is ResourceWarning] == []
+
+
+class _ClosedByAnotherThread:
+    """Closes the real pipe, then fails as a flush that lost a close race does."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def close(self):
+        self._real.close()
+        raise ValueError("flush of closed file")
+
+    @property
+    def closed(self):
+        return self._real.closed
+
+
+def test_a_close_that_loses_a_race_does_not_escape_the_dispose(tmp_path):
+    s = _slow_session(tmp_path, 0)
+    assert s.state()["ok"]
+    s._proc.stdin = _ClosedByAnotherThread(s._proc.stdin)
+    s.kill()
+    assert s._proc.stdin.closed
     assert s._result.closed
 
 

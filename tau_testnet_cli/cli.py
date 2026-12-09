@@ -291,6 +291,9 @@ def cmd_blocks(args: argparse.Namespace) -> int:
             blocks = blocks[-args.limit:]
     except _BlockPagingError as exc:
         return _simple_query_response(args, str(exc))
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return EXIT_APP_ERROR
     except _PagingUnsupported:
         # One request: the full list, or exit code 3 over the cap.
         command = "getblocks" if args.limit is None else f"getblocks {args.limit}"
@@ -581,6 +584,7 @@ def cmd_tx_send(args: argparse.Namespace) -> int:
             port=args.port,
             timeout=args.timeout,
         )
+        expire_at_height = _resolve_expire_at_height(args, tip=tip)
     except RuntimeError as exc:
         print_error(str(exc))
         return EXIT_APP_ERROR
@@ -589,7 +593,7 @@ def cmd_tx_send(args: argparse.Namespace) -> int:
         sender_pubkey=sender_pubkey,
         sequence_number=sequence_number,
         expiration_time=int(_now()) + int(args.expiry),
-        expire_at_height=_resolve_expire_at_height(args, tip=tip),
+        expire_at_height=expire_at_height,
         operations=operations,
     )
     try:
@@ -716,6 +720,7 @@ def cmd_gov_propose(args: argparse.Namespace) -> int:
         sequence_number, tip = tx_mod.get_sequence_and_tip(
             sender_pubkey, host=args.host, port=args.port, timeout=args.timeout
         )
+        expire_at_height = _resolve_expire_at_height(args, tip=tip)
     except RuntimeError as exc:
         print_error(str(exc))
         return EXIT_APP_ERROR
@@ -725,7 +730,7 @@ def cmd_gov_propose(args: argparse.Namespace) -> int:
             sender_pubkey=sender_pubkey,
             sequence_number=sequence_number,
             expiration_time=int(_now()) + args.expiry,
-            expire_at_height=_resolve_expire_at_height(args, tip=tip),
+            expire_at_height=expire_at_height,
             rule_revisions=rule_revisions or [],
             activate_at_height=activate_at_height or 0,
             host_contract_patch=host_contract_patch,
@@ -763,6 +768,7 @@ def cmd_gov_vote(args: argparse.Namespace) -> int:
         sequence_number, tip = tx_mod.get_sequence_and_tip(
             sender_pubkey, host=args.host, port=args.port, timeout=args.timeout
         )
+        expire_at_height = _resolve_expire_at_height(args, tip=tip)
     except RuntimeError as exc:
         print_error(str(exc))
         return EXIT_APP_ERROR
@@ -771,7 +777,7 @@ def cmd_gov_vote(args: argparse.Namespace) -> int:
         sender_pubkey=sender_pubkey,
         sequence_number=sequence_number,
         expiration_time=int(_now()) + args.expiry,
-        expire_at_height=_resolve_expire_at_height(args, tip=tip),
+        expire_at_height=expire_at_height,
         update_id=args.update_id,
         approve=True,
     )
@@ -845,6 +851,9 @@ def _submit_rule_tx(args: argparse.Namespace, build, *, pass_tip: bool = False) 
     except (_PayloadError, ValueError) as exc:
         print_error(str(exc))
         return EXIT_LOCAL
+    except RuntimeError as exc:
+        print_error(str(exc))
+        return EXIT_APP_ERROR
 
     try:
         _sign_with_fee(args, payload, sk_int)
@@ -1014,6 +1023,15 @@ def _now() -> float:
 # --------------------------------------------------------------------------- #
 
 
+def _has_bootstrap_list(env: dict) -> bool:
+    try:
+        peers = json.loads(env.get("TAU_BOOTSTRAP_PEERS", "[]"))
+    except ValueError:
+        # config reports the bad value when it loads the settings.
+        return False
+    return isinstance(peers, list) and bool(peers)
+
+
 def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dict:
     """Translate `node run` CLI flags into environment variables.
 
@@ -1023,7 +1041,9 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
     ``--no-isolated``, ``--listen``) override unconditionally.
 
     ``--test`` implies ``--miner --isolated`` unless the user supplies the
-    explicit ``--no-miner`` / ``--no-isolated`` opposites.
+    explicit ``--no-miner`` / ``--no-isolated`` opposites. A non-empty
+    ``TAU_BOOTSTRAP_PEERS`` list in ``env`` turns off the implied
+    ``--isolated``, except with ``--open-governance``.
     """
     import os as _os
 
@@ -1042,17 +1062,24 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
         env.setdefault("TAU_MINING_ENABLED", "true")
 
     isolated_explicit = args.isolated is not None
-    isolated = args.isolated if isolated_explicit else bool(args.test)
+    open_gov_explicit = getattr(args, "open_governance", None) is not None
+    open_gov = getattr(args, "open_governance", None)
+    if isolated_explicit:
+        isolated = args.isolated
+    else:
+        # --open-governance requires an isolated node.
+        isolated = bool(args.test) and (
+            bool(open_gov) or not _has_bootstrap_list(env)
+        )
     if isolated:
         if isolated_explicit:
             env["TAU_BOOTSTRAP_PEERS"] = "[]"
+            env["TAU_NETWORK_ISOLATED"] = "true"
         else:
             env.setdefault("TAU_BOOTSTRAP_PEERS", "[]")
-    # `isolated == False` (explicit --no-isolated or default without --test):
-    # don't touch TAU_BOOTSTRAP_PEERS — let the shell or config default win.
+            env.setdefault("TAU_NETWORK_ISOLATED", "true")
+    # Not isolated: the bootstrap list of the shell or of config applies.
 
-    open_gov_explicit = getattr(args, "open_governance", None) is not None
-    open_gov = getattr(args, "open_governance", None)
     if open_gov_explicit:
         if open_gov and not isolated:
             raise ValueError(
@@ -1368,7 +1395,9 @@ def _add_node_subparsers(sub) -> None:
         "--test",
         action="store_true",
         help="Set TAU_ENV=test and TAU_FORCE_TEST=1, and default --miner / "
-        "--isolated to true (override with --no-miner / --no-isolated).",
+        "--isolated to true (override with --no-miner / --no-isolated). "
+        "A non-empty TAU_BOOTSTRAP_PEERS list in the shell turns off the implied "
+        "--isolated, except with --open-governance.",
     )
     p_run.add_argument(
         "--miner",
@@ -1381,9 +1410,12 @@ def _add_node_subparsers(sub) -> None:
         "--isolated",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Toggle TAU_BOOTSTRAP_PEERS=[] (no peer bootstrap). "
-        "--no-isolated lets the node use the configured bootstrap list. "
-        "Default: implied true by --test, otherwise defer to env/config.",
+        help="Toggle TAU_BOOTSTRAP_PEERS=[] and TAU_NETWORK_ISOLATED=true "
+        "(no peer bootstrap, and the peers stored in the database are not dialed). "
+        "--no-isolated lets the node use the configured bootstrap list, "
+        "but a shell value TAU_NETWORK_ISOLATED=true still wins. "
+        "Default: implied true by --test (see --test for a shell bootstrap list), "
+        "otherwise defer to env/config.",
     )
     p_run.add_argument(
         "--open-governance",
@@ -1459,7 +1491,8 @@ def _add_node_subparsers(sub) -> None:
     p_drun.add_argument(
         "--isolated",
         action="store_true",
-        help="Inject -e TAU_BOOTSTRAP_PEERS=[] (do not join the public testnet)",
+        help="Inject -e TAU_BOOTSTRAP_PEERS=[] and -e TAU_NETWORK_ISOLATED=true "
+        "(do not join the public testnet, do not dial stored peers)",
     )
     p_drun.add_argument(
         "--env",
@@ -1659,25 +1692,7 @@ def _parse_kv_pairs(values, what, sep="="):
 
 
 def _tip_height(args) -> int:
-    """The node's tip, from getblocks. Last resort: `getsequence` carries it.
-
-    Asks for the most recent block only: a bare `getblocks` returns the whole
-    chain, which on a long one outgrows the 4 MiB read ceiling. A node old
-    enough to ignore the limit answers with every block, and the max below
-    still finds the tip.
-    """
-    response = rpc_mod.send_command(
-        "getblocks 1", host=args.host, port=args.port, timeout=args.timeout
-    )
-    parsed = parse_json_response(response)
-    blocks = ((parsed or {}).get("data") or {}).get("blocks") or []
-    tip = 0
-    for block in blocks:
-        try:
-            tip = max(tip, int(block["header"]["block_number"]))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return tip
+    return tx_mod.get_tip_height(host=args.host, port=args.port, timeout=args.timeout)
 
 
 def _block_count(text: str) -> int:

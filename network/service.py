@@ -118,8 +118,16 @@ _SNAPSHOT_TX_TYPES = frozenset({
     "retract_transfer",
 })
 
+# Threads for transactions that can wait for an admission slot, twice the
+# number of slots. Other work in threads does not wait for them.
+TX_ADMISSION_THREADS = 8
+_NO_SLOT_TX_TYPES = sendtx.KNOWN_TX_TYPES - sendtx.FEE_BEARING_TX_TYPES
+
 
 class NetworkService:
+    # Built on first use.
+    _tx_limiter: Optional[trio.CapacityLimiter] = None
+
     def __init__(
         self,
         config: NetworkConfig,
@@ -189,7 +197,8 @@ class NetworkService:
             # Try get_remote_address
             # It likely returns a Multiaddr object or tuple
             addr = secured_conn.get_remote_address()
-            if addr:
+            # The libp2p auto connector dials peerstore addresses.
+            if addr and not self._config.isolated:
                 import multiaddr
                 # If it's already Multiaddr, use it
                 if isinstance(addr, multiaddr.Multiaddr):
@@ -243,6 +252,10 @@ class NetworkService:
         conns.discard(conn)
         if not conns:
             del self._peer_connections[peer_key]
+            # libp2p identify and KadDHT store the addresses of an inbound peer.
+            # The auto connector dials them when the peer is not connected.
+            if self._config.isolated:
+                self.host.get_peerstore().clear_addrs(conn.muxed_conn.peer_id)
 
     def _peer_has_open_connection(self, peer_id: Any) -> bool:
         conns = self._peer_connections.get(str(peer_id), ())
@@ -287,6 +300,31 @@ class NetworkService:
 
     def _clear_genesis_rejected(self, peer_id: Any) -> None:
         self._genesis_rejected_peers.pop(str(peer_id), None)
+
+    def _persist_handshake_peer(self, peer_id: Any, resp: Dict[str, Any]) -> None:
+        """Persist basic peer metadata so later routing/sync has context."""
+        try:
+            import time
+            import db
+
+            try:
+                known = self.host.get_peerstore().addrs(peer_id) or []
+                addrs = [str(a) for a in self._addr_policy.filter(peer_id, known)]
+            except Exception:
+                addrs = []
+
+            db.upsert_peer_basic(
+                peer_id=str(peer_id),
+                addrs=addrs,
+                agent=resp.get("agent"),
+                network_id=resp.get("network_id"),
+                genesis_hash=resp.get("genesis_hash"),
+                head_number=resp.get("head_number"),
+                head_hash=resp.get("head_hash"),
+                last_seen=int(time.time()),
+            )
+        except Exception:
+            logger.debug("Failed to persist handshake peer metadata", exc_info=True)
 
     async def _handshake_once(self, peer_id: Any) -> None:
         from .protocols import TAU_PROTOCOL_HANDSHAKE
@@ -338,29 +376,8 @@ class NetworkService:
 
                 self._clear_genesis_rejected(peer_id)
 
-                # Persist basic peer metadata so later routing/sync has context.
-                try:
-                    import time
-                    import db
-
-                    try:
-                        known = self.host.get_peerstore().addrs(peer_id) or []
-                        addrs = [str(a) for a in self._addr_policy.filter(peer_id, known)]
-                    except Exception:
-                        addrs = []
-
-                    db.upsert_peer_basic(
-                        peer_id=str(peer_id),
-                        addrs=addrs,
-                        agent=resp.get("agent"),
-                        network_id=resp.get("network_id"),
-                        genesis_hash=resp.get("genesis_hash"),
-                        head_number=resp.get("head_number"),
-                        head_hash=resp.get("head_hash"),
-                        last_seen=int(time.time()),
-                    )
-                except Exception:
-                    logger.debug("Failed to persist handshake peer metadata", exc_info=True)
+                if not self._config.isolated:
+                    self._persist_handshake_peer(peer_id, resp)
 
                 # Best-effort bootstrap sync: if peer advertises a head we don't have yet,
                 # request headers/blocks up to that head.
@@ -886,10 +903,7 @@ class NetworkService:
         )
 
     async def _on_approval_gossip(self, envelope: Dict[str, Any]) -> None:
-        # Rule-change requests and cancels travel with the other co-signature
-        # traffic. Before they were listed here they fell through to the
-        # transactions topic, whose handler accepts user_tx alone, so a request
-        # reached only the node it was submitted to.
+        # Rule-change requests and cancels are co-signature traffic too.
         await self._process_gossip_payload(
             envelope,
             allowed_types={"approval_request", "transfer_vote",
@@ -994,9 +1008,7 @@ class NetworkService:
             # only by COMM_TIMEOUT. Running that inline would park this trio
             # event loop -- and with it block gossip, tx gossip, sync and peer
             # discovery -- for as long as admission takes.
-            await trio.to_thread.run_sync(
-                functools.partial(self._queue_tx, payload_str, propagate=False)
-            )
+            await self._queue_tx_in_thread(payload_str, tx_type, propagate=False)
         except Exception:
             logger.warning("Failed to process gossip tx_type %s", tx_type, exc_info=True)
 
@@ -1109,6 +1121,8 @@ class NetworkService:
                     
                     # Process dht_peers (truncated)
                     dht_peers = payload.get("dht_peers", []) or []
+                    if self._config.isolated:
+                        dht_peers = []
                     if len(dht_peers) > 100:
                         dht_peers = dht_peers[:100]
 
@@ -1451,9 +1465,9 @@ class NetworkService:
             req = json.loads(data.decode())
             # Submit tx off the event loop -- see the note in
             # _process_gossip_payload; admission can block for seconds.
-            res = await trio.to_thread.run_sync(
-                functools.partial(self._queue_tx, req.get("tx"))
-            )
+            tx = req.get("tx")
+            decoded = decode_tx_gossip(tx)
+            res = await self._queue_tx_in_thread(tx, decoded[2] if decoded else None)
             resp = {"ok": True, "result": sendtx.public_result(res)}
             await stream.write(json.dumps(resp).encode())
         except Exception:
@@ -1639,6 +1653,7 @@ class NetworkService:
             pass
 
         token = getattr(self, "_trio_token", None)
+        token_error = None
         if token is not None:
             try:
                 token.run_sync_soon(
@@ -1649,9 +1664,9 @@ class NetworkService:
                     message_id,
                 )
                 return
-            except Exception:
+            except Exception as exc:
                 # Fall back to direct scheduling (works if called on the Trio thread).
-                pass
+                token_error = exc
 
         try:
             # `topic`, not the transactions topic: this fallback used to publish
@@ -1659,8 +1674,9 @@ class NetworkService:
             # above, so any non-user_tx taking this path was dropped by every
             # peer's handler.
             self._nursery.start_soon(self._gossip_manager.publish, topic, payload, message_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Broadcast of transaction %s is lost: %r (first try: %r)",
+                           message_id, exc, token_error)
 
     def broadcast_block(self, block_data: Dict[str, Any],
                         message_id: Optional[str] = None) -> None:
@@ -1740,6 +1756,21 @@ class NetworkService:
         except TypeError:
             return submitter(payload)
 
+    async def _queue_tx_in_thread(self, payload: Any, tx_type: Optional[str], **kwargs) -> Any:
+        """Run _queue_tx in a worker thread.
+
+        A fee-bearing transaction can wait for an admission slot, so it uses
+        the own threads, as does a payload of no known type.
+        """
+        limiter = None
+        if tx_type not in _NO_SLOT_TX_TYPES:
+            if self._tx_limiter is None:
+                self._tx_limiter = trio.CapacityLimiter(TX_ADMISSION_THREADS)
+            limiter = self._tx_limiter
+        return await trio.to_thread.run_sync(
+            functools.partial(self._queue_tx, payload, **kwargs), limiter=limiter
+        )
+
     # Proxy methods for properties accessed by other parts of the system
     @property
     def host(self):
@@ -1793,6 +1824,8 @@ class NetworkService:
 
     async def _ensure_peer_route(self, peer_id: Any) -> None:
         """Resolve peer addrs via peerstore or DHT and opportunistically seed."""
+        if self._config.isolated:
+            return
         try:
             pid_obj = self._ensure_peer_id(peer_id)
         except Exception:
@@ -1878,7 +1911,7 @@ class NetworkService:
                             dht.provider_store.add_provider(key.encode(), pi)
                         except Exception:
                             pass
-                        if self._nursery:
+                        if self._nursery and not self._config.isolated:
                             self._nursery.start_soon(
                                 run_contained,
                                 f"find peer {pid_obj}",
