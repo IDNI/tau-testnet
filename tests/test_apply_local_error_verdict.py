@@ -1133,6 +1133,7 @@ def test_an_ordinary_error_in_the_header_check_of_the_rebuild_is_not_named_local
 
     assert not local_errors.is_local_apply_error(RuntimeError("bad row"))
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     with patch.object(TauConsensusEngine, "verify_block_header",
                       side_effect=RuntimeError("bad row")):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
