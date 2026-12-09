@@ -20,6 +20,7 @@ from tau_manager import DEFAULT_RULE_BV_WIDTH
 from wallet import _parse_privkey
 
 from tau_testnet_cli import rpc as rpc_mod
+from tau_testnet_cli.pubkey import normalize_typed_pubkey
 
 
 MAX_TAU_TRANSFER_AMOUNT = (1 << DEFAULT_RULE_BV_WIDTH) - 1
@@ -60,7 +61,6 @@ def parse_transfer_flag(flag_value: str) -> tuple[str, int]:
             f"--transfer expects 'pubkey:amount', got {flag_value!r}"
         )
     addr, amount_str = flag_value.split(":", 1)
-    addr = addr.strip()
     amount_str = amount_str.strip()
     try:
         amount = int(amount_str)
@@ -68,9 +68,7 @@ def parse_transfer_flag(flag_value: str) -> tuple[str, int]:
         raise ValueError(
             f"--transfer amount must be an integer, got {amount_str!r}"
         ) from exc
-    if not addr:
-        raise ValueError("--transfer 'pubkey' part is empty")
-    return addr, amount
+    return normalize_typed_pubkey(addr, "--transfer pubkey"), amount
 
 
 # --------------------------------------------------------------------------- #
@@ -360,9 +358,8 @@ def build_rule_offer_tx(
     fee_limit: str | int = "0",
 ) -> dict:
     """Construct a ``tx_type='rule_offer'`` payload (without signature)."""
-    if not isinstance(recipient_pubkey, str) or len(recipient_pubkey) != 96:
-        raise ValueError("recipient_pubkey must be a 96-character hex public key")
-    if recipient_pubkey.lower() == (sender_pubkey or "").lower():
+    recipient_pubkey = normalize_typed_pubkey(recipient_pubkey, "recipient_pubkey")
+    if recipient_pubkey == (sender_pubkey or "").lower():
         raise ValueError("recipient_pubkey must differ from the sender")
     if not isinstance(rule_text, str) or not rule_text.strip():
         raise ValueError("rule_text must be a non-empty string")
@@ -375,7 +372,7 @@ def build_rule_offer_tx(
         "sequence_number": sequence_number,
         "expiration_time": expiration_time,
         "fee_limit": str(fee_limit),
-        "recipient_pubkey": recipient_pubkey.lower(),
+        "recipient_pubkey": recipient_pubkey,
         "rule_text": rule_text,
         "expire_at_height": expire_at_height,
     }
@@ -482,7 +479,9 @@ def assemble_operations(
         if to is None or amount is None:
             raise ValueError("--to and --amount must be supplied together")
         validate_transfer_amount(amount)
-        transfer_list.append([sender_pubkey, to.strip(), str(amount)])
+        transfer_list.append(
+            [sender_pubkey, normalize_typed_pubkey(to, "--to"), str(amount)]
+        )
 
     if transfers:
         for raw in transfers:
@@ -521,6 +520,22 @@ def build_and_sign_user_tx(
     return sign_tx(payload, private_key)
 
 
+def _normalize_approvers(approvers: Mapping, sender_pubkey: str) -> dict[str, str]:
+    """``{slot: typed key}`` -> ``{"slot": lowercase key}``, distinct and not the sender."""
+    normalized = {}
+    for slot, pubkey in approvers.items():
+        try:
+            idx = int(slot)
+        except (TypeError, ValueError):
+            raise ValueError(f"approver slot {slot!r} is not a stream index")
+        normalized[str(idx)] = normalize_typed_pubkey(pubkey, f"approver for slot {idx}")
+    if len(set(normalized.values())) != len(normalized):
+        raise ValueError("approvers must be distinct accounts")
+    if (sender_pubkey or "").lower() in set(normalized.values()):
+        raise ValueError("the sender may not be their own approver")
+    return normalized
+
+
 def build_approval_request_tx(
     *,
     sender_pubkey: str,
@@ -543,28 +558,14 @@ def build_approval_request_tx(
     `custom_inputs` (streams >= 26) is sender data the approvers can read -- a
     comment to a partner, or a 2FA code. Anything here is PUBLIC and permanent.
     """
-    if not isinstance(recipient_pubkey, str) or len(recipient_pubkey) != 96:
-        raise ValueError("recipient_pubkey must be a 96-character hex public key")
+    recipient_pubkey = normalize_typed_pubkey(recipient_pubkey, "recipient_pubkey")
     if not isinstance(amount, int) or amount < 1:
         raise ValueError("amount must be a positive integer")
     if not isinstance(expire_at_height, int) or expire_at_height < 1:
         raise ValueError("expire_at_height must be a positive integer")
     if not isinstance(approvers, dict) or not approvers:
         raise ValueError("at least one approver must be declared")
-
-    normalized = {}
-    for slot, pubkey in approvers.items():
-        try:
-            idx = int(slot)
-        except (TypeError, ValueError):
-            raise ValueError(f"approver slot {slot!r} is not a stream index")
-        if not isinstance(pubkey, str) or len(pubkey) != 96:
-            raise ValueError(f"approver for slot {idx} must be a 96-hex public key")
-        normalized[str(idx)] = pubkey.lower()
-    if len(set(normalized.values())) != len(normalized):
-        raise ValueError("approvers must be distinct accounts")
-    if (sender_pubkey or "").lower() in set(normalized.values()):
-        raise ValueError("the sender may not be their own approver")
+    normalized = _normalize_approvers(approvers, sender_pubkey)
 
     customs = {}
     for stream, value in (custom_inputs or {}).items():
@@ -580,7 +581,7 @@ def build_approval_request_tx(
         "sequence_number": sequence_number,
         "expiration_time": expiration_time,
         "fee_limit": str(fee_limit),
-        "recipient_pubkey": recipient_pubkey.lower(),
+        "recipient_pubkey": recipient_pubkey,
         "amount": amount,
         "expire_at_height": expire_at_height,
         "approvers": normalized,
@@ -623,19 +624,7 @@ def build_rule_change_request_tx(
     elif offer_id:
         raise ValueError("this kind carries no offer id")
 
-    normalized = {}
-    for slot, pubkey in (approvers or {}).items():
-        try:
-            idx = int(slot)
-        except (TypeError, ValueError):
-            raise ValueError(f"approver slot {slot!r} is not a stream index")
-        if not isinstance(pubkey, str) or len(pubkey) != 96:
-            raise ValueError(f"approver for slot {idx} must be a 96-hex public key")
-        normalized[str(idx)] = pubkey.lower()
-    if len(set(normalized.values())) != len(normalized):
-        raise ValueError("approvers must be distinct accounts")
-    if (sender_pubkey or "").lower() in set(normalized.values()):
-        raise ValueError("the sender may not be their own approver")
+    normalized = _normalize_approvers(approvers or {}, sender_pubkey)
 
     tx = {
         "tx_type": "rule_change_request",
@@ -734,8 +723,7 @@ def build_retractable_transfer_tx(
     after its own release, so the deadline is clamped to it: ``expire_at_height``
     to ``release_at_height``, or ``expiration_time`` below ``release_at_time``.
     """
-    if not isinstance(recipient_pubkey, str) or len(recipient_pubkey) != 96:
-        raise ValueError("recipient_pubkey must be a 96-character hex public key")
+    recipient_pubkey = normalize_typed_pubkey(recipient_pubkey, "recipient_pubkey")
     if not isinstance(amount, int) or isinstance(amount, bool) or amount < 1:
         raise ValueError("amount must be a positive integer")
     if (release_at_height is None) == (release_at_time is None):
@@ -747,7 +735,7 @@ def build_retractable_transfer_tx(
         "sender_pubkey": sender_pubkey,
         "sequence_number": sequence_number,
         "fee_limit": str(fee_limit),
-        "recipient_pubkey": recipient_pubkey.lower(),
+        "recipient_pubkey": recipient_pubkey,
         "amount": amount,
     }
     if release_at_height is not None:
