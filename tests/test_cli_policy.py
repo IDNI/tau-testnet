@@ -192,7 +192,8 @@ def test_preview_asks_the_node_and_prints_a_summary(alice):
          "--approver", f"18={APPROVER}"],
         [_ok({
             "request_type": "rule_change", "kind_name": "revoke_guard",
-            "has_guard": True, "executes_immediately": False, "satisfiable": True,
+            "judge_status": "judge", "judge_level": 1, "escape_eligible": True,
+            "executes_immediately": False, "satisfiable": True,
             "required_approvers": {"18": APPROVER},
             "allowing_subsets": [[18]], "screen": {"ok": True, "error": None},
             "escape_delay_blocks": 1000, "available": True,
@@ -213,7 +214,8 @@ def test_preview_asks_the_node_and_prints_a_summary(alice):
 def test_preview_reports_immediate_execution(alice):
     rc, out, _ = _run(
         ["policy", "guard", "revoke", "--key", "alice", "--preview"],
-        [_ok({"kind_name": "revoke_guard", "has_guard": False,
+        [_ok({"kind_name": "revoke_guard", "judge_status": "none",
+              "judge_level": None, "escape_eligible": True,
               "executes_immediately": True, "available": True,
               "escape_delay_blocks": 1000})],
     )
@@ -225,7 +227,7 @@ def test_guard_show_reads_getruleoffers(alice):
     recorded = []
     rc, out, _ = _run(
         ["policy", "guard", "show", APPROVER],
-        [_ok({"rule_change_guard": GUARD})], recorded,
+        [_ok({"authority_rules": [{"level": 1, "body": GUARD}]})], recorded,
     )
     assert rc == 0
     assert recorded == [f"getruleoffers {APPROVER} all"]
@@ -234,10 +236,10 @@ def test_guard_show_reads_getruleoffers(alice):
 
 def test_guard_show_without_a_guard(alice):
     rc, out, _ = _run(
-        ["policy", "guard", "show", APPROVER], [_ok({"rule_change_guard": None})]
+        ["policy", "guard", "show", APPROVER], [_ok({"authority_rules": []})]
     )
     assert rc == 0
-    assert "no rule-change guard" in out
+    assert "no authority rules" in out
 
 
 def test_cancel_builds_a_feeless_cancel(alice):
@@ -318,3 +320,13 @@ def test_approve_on_a_rule_change_id_builds_a_plain_vote(alice):
     assert tx["tx_type"] == "transfer_vote"
     assert tx["request_id"] == REQ_ID
     assert tx["approve"] is True
+
+
+def test_a_failed_rule_change_row_shows_why():
+    row = _rc_row()
+    row["status"] = "failed"
+    row["failure_reason"] = "another authority change for this account was written at height 9"
+    assert any("why it failed: another authority change" in line
+               for line in cli.render_rule_change_row(row))
+    assert not any("why it failed" in line
+                   for line in cli.render_rule_change_row(_rc_row()))

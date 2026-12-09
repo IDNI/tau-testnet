@@ -12,7 +12,17 @@ from typing import Any, Dict, List, Optional
 from errors import ConfigurationError
 
 
-DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+# Input files of the checkout, for example genesis.json and test_miner.key.
+CHECKOUT_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+
+
+def _data_dir_from_env() -> str:
+    return os.environ.get("TAU_DATA_DIR") or CHECKOUT_DATA_DIR
+
+
+# Node state: status file, watchdog log, peerstore and identity key.
+# TAU_DATA_DIR gives each node of one checkout its own folder.
+DATA_DIR = _data_dir_from_env()
 # Local-only (gitignored) directory holding throwaway test-miner keys
 # (test_miner.key/.pub) and a matching local genesis. The "test" environment
 # sources its miner identity from here so the mining/governance E2E suites can
@@ -104,10 +114,14 @@ class NetworkSettings:
     # Multiaddrs advertised to peers instead of the bound listeners; set this
     # to your public address when behind NAT/port-forwarding.
     announce_addrs: List[str] = field(default_factory=list)
+    # None: allow loopback/private peer addrs only on a local network.
+    allow_private_peer_addrs: Optional[bool] = None
     peerstore_path: Optional[str] = None
+    # Dial no peer: no bootstrap list, no stored peer, no learned address.
+    isolated: bool = False
     # Optional path to a private key file for persistent libp2p identity
     identity_key_path: Optional[str] = None
-    
+
     # Connection Limits
     conn_low_water: int = 50
     conn_high_water: int = 100
@@ -171,7 +185,7 @@ class AuthoritySettings:
     miner_pubkey_path: Optional[str] = None
     miner_privkey: Optional[str] = None
     miner_privkey_path: Optional[str] = field(
-        default_factory=lambda: os.path.join(DATA_DIR, "test_miner.key")
+        default_factory=lambda: os.path.join(CHECKOUT_DATA_DIR, "test_miner.key")
     )
     block_signature_scheme: str = "bls_g2"
     state_locator_namespace: str = "state"
@@ -286,9 +300,8 @@ BASE_DEFAULTS: Dict[str, Any] = {
         "listen": ["/ip4/0.0.0.0/tcp/0"],
         "bootstrap_peers": [],
         "announce_addrs": [],
-        "peerstore_path": os.path.join(DATA_DIR, "peerstore"),
-        # Persist the libp2p identity here unless --ephemeral-identity is set.
-        "identity_key_path": os.path.join(DATA_DIR, "identity.key"),
+        "allow_private_peer_addrs": None,
+        "isolated": False,
         "conn_low_water": 50,
         "conn_high_water": 100,
         "conn_grace_period": 20.0,
@@ -350,7 +363,13 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_NETWORK_LISTEN": ("network", "listen", lambda value: [addr.strip() for addr in value.split(',') if addr.strip()]),
     "TAU_ANNOUNCE_ADDRS": ("network", "announce_addrs", lambda value: [addr.strip() for addr in value.split(',') if addr.strip()]),
     "TAU_BOOTSTRAP_PEERS": ("network", "bootstrap_peers", lambda value: json.loads(value)),
+    "TAU_ALLOW_PRIVATE_PEER_ADDRS": (
+        "network",
+        "allow_private_peer_addrs",
+        lambda v: None if v.strip().lower() in ("", "auto") else v.strip().lower() in ("true", "1", "yes"),
+    ),
     "TAU_PEERSTORE_PATH": ("network", "peerstore_path", str),
+    "TAU_NETWORK_ISOLATED": ("network", "isolated", lambda v: v.lower() in ("true", "1", "yes")),
     "TAU_IDENTITY_KEY_PATH": ("network", "identity_key_path", str),
     "TAU_CONN_LOW_WATER": ("network", "conn_low_water", int),
     "TAU_CONN_HIGH_WATER": ("network", "conn_high_water", int),
@@ -526,6 +545,9 @@ def _settings_from_dict(env: str, payload: Dict[str, Any]) -> Settings:
 def load_settings(env: Optional[str] = None, overrides: Optional[Dict[str, Any]] = None) -> Settings:
     env_name = (env or os.environ.get("TAU_ENV", "development")).lower()
     base = copy.deepcopy(BASE_DEFAULTS)
+    base["network"]["peerstore_path"] = os.path.join(DATA_DIR, "peerstore")
+    # Persist the libp2p identity here unless --ephemeral-identity is set.
+    base["network"]["identity_key_path"] = os.path.join(DATA_DIR, "identity.key")
     env_specific = ENVIRONMENT_OVERRIDES.get(env_name, {})
     base = _deep_merge(base, copy.deepcopy(env_specific))
     base = _deep_merge(base, _overrides_from_env())
@@ -607,7 +629,8 @@ def _sync_legacy_exports(current: Settings) -> None:
 
 
 def reload_settings(env: Optional[str] = None, overrides: Optional[Dict[str, Any]] = None) -> Settings:
-    global settings
+    global settings, DATA_DIR
+    DATA_DIR = _data_dir_from_env()
     settings = load_settings(env=env or settings.env, overrides=overrides)
     _sync_legacy_exports(settings)
     return settings
@@ -638,6 +661,7 @@ __all__ = [
     "LoggingSettings",
     "AuthoritySettings",
     "DATA_DIR",
+    "CHECKOUT_DATA_DIR",
     "DEFAULT_PROD_DB_PATH",
     "HOST",
     "PORT",

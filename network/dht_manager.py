@@ -8,6 +8,7 @@ from libp2p.kad_dht.kad_dht import KadDHT, DHTMode
 from libp2p.peer.peerinfo import PeerInfo
 
 from .config import NetworkConfig
+from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +54,9 @@ class DHTManager:
 
         return None
 
-    def __init__(self, config: NetworkConfig) -> None:
+    def __init__(self, config: NetworkConfig, addr_policy: Optional[PeerAddrPolicy] = None) -> None:
         self._config = config
+        self._addr_policy = addr_policy or PeerAddrPolicy.from_config(config)
         self._dht: Optional[KadDHT] = None
         self._host: Optional[Any] = None
         self._dht_manager: Optional[Any] = None
@@ -91,7 +93,8 @@ class DHTManager:
                 if val:
                     return getattr(val, "value", val)
 
-        if not (self._dht and self._trio_token):
+        # A network lookup dials the closer peers that the queried peers return.
+        if not (self._dht and self._trio_token) or self._config.isolated:
             return None
 
         key_to_use = encoded_key.decode("utf-8") if isinstance(encoded_key, bytes) else encoded_key
@@ -321,7 +324,7 @@ class DHTManager:
             except Exception:
                 return False
 
-        if self._dht and self._trio_token:
+        if self._dht and self._trio_token and not self._config.isolated:
             from .libp2p_compat import run_trio_from_thread
             key_to_use = encoded_key.decode("utf-8") if isinstance(encoded_key, bytes) else encoded_key
             try:
@@ -342,13 +345,8 @@ class DHTManager:
                 if ns in ("state", "tau_state"):
                      from libp2p.peer.peerinfo import PeerInfo
                      
-                     # Add self as provider (prefer configured announce addrs)
                      if self._host:
-                         announce = getattr(self._config, "announce_addrs", None)
-                         if isinstance(announce, (list, tuple)) and announce:
-                             addrs = list(announce)
-                         else:
-                             addrs = self._host.get_addrs()
+                         addrs = self_advertised_addrs(self._config, self._addr_policy, self._host)
                          # Use self._dht.peer_id if available, else host's
                          pid = getattr(self._dht, "peer_id", None) or self._host.get_id()
                          pi = PeerInfo(pid, addrs)

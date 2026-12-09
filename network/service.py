@@ -16,11 +16,12 @@ from .host import HostManager, NetworkListenError
 from .dht_manager import DHTManager
 from .discovery import DiscoveryManager
 from .gossip import GossipManager
-from .gossip_payloads import block_announce, decode_tx_payload, peer_advert
+from .gossip_payloads import block_announce, decode_tx_gossip, decode_tx_payload, peer_advert
+from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 from .tasks import run_contained
-from .protocols import REQUEST_READ_TIMEOUT
+from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_TX_BYTES_BY_TYPE
 from commands import sendtx
-from consensus.tx_form import known_tx_type, tx_field, tx_type_of
+from consensus.tx_form import known_tx_type, tx_field
 
 logger = logging.getLogger(__name__)
 
@@ -117,8 +118,16 @@ _SNAPSHOT_TX_TYPES = frozenset({
     "retract_transfer",
 })
 
+# Threads for transactions that can wait for an admission slot, twice the
+# number of slots. Other work in threads does not wait for them.
+TX_ADMISSION_THREADS = 8
+_NO_SLOT_TX_TYPES = sendtx.KNOWN_TX_TYPES - sendtx.FEE_BEARING_TX_TYPES
+
 
 class NetworkService:
+    # Built on first use.
+    _tx_limiter: Optional[trio.CapacityLimiter] = None
+
     def __init__(
         self,
         config: NetworkConfig,
@@ -128,6 +137,7 @@ class NetworkService:
         gossip_handler: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         self._config = config
+        self._addr_policy = PeerAddrPolicy.from_config(config)
         # Store both the raw submitter and a compatibility alias used by tests that monkeypatch _submit_tx.
         self._tx_submitter = tx_submitter
         # Default to None so we don't cache the module function; tests monkeypatch either
@@ -135,8 +145,8 @@ class NetworkService:
         self._submit_tx: Optional[Callable[..., Any]] = tx_submitter
         
         # Initialize Managers
-        self._host_manager = HostManager(config, self._on_host_event)
-        self._dht_manager = DHTManager(config)
+        self._host_manager = HostManager(config, self._on_host_event, addr_policy=self._addr_policy)
+        self._dht_manager = DHTManager(config, addr_policy=self._addr_policy)
         self._discovery_manager = DiscoveryManager(config, self._host_manager, self._dht_manager)
         self._gossip_manager = GossipManager(self._host_manager, self._dht_manager)
         self._gossip_manager.set_route_observer(self._record_route)
@@ -187,7 +197,8 @@ class NetworkService:
             # Try get_remote_address
             # It likely returns a Multiaddr object or tuple
             addr = secured_conn.get_remote_address()
-            if addr:
+            # The libp2p auto connector dials peerstore addresses.
+            if addr and not self._config.isolated:
                 import multiaddr
                 # If it's already Multiaddr, use it
                 if isinstance(addr, multiaddr.Multiaddr):
@@ -241,6 +252,10 @@ class NetworkService:
         conns.discard(conn)
         if not conns:
             del self._peer_connections[peer_key]
+            # libp2p identify and KadDHT store the addresses of an inbound peer.
+            # The auto connector dials them when the peer is not connected.
+            if self._config.isolated:
+                self.host.get_peerstore().clear_addrs(conn.muxed_conn.peer_id)
 
     def _peer_has_open_connection(self, peer_id: Any) -> bool:
         conns = self._peer_connections.get(str(peer_id), ())
@@ -285,6 +300,31 @@ class NetworkService:
 
     def _clear_genesis_rejected(self, peer_id: Any) -> None:
         self._genesis_rejected_peers.pop(str(peer_id), None)
+
+    def _persist_handshake_peer(self, peer_id: Any, resp: Dict[str, Any]) -> None:
+        """Persist basic peer metadata so later routing/sync has context."""
+        try:
+            import time
+            import db
+
+            try:
+                known = self.host.get_peerstore().addrs(peer_id) or []
+                addrs = [str(a) for a in self._addr_policy.filter(peer_id, known)]
+            except Exception:
+                addrs = []
+
+            db.upsert_peer_basic(
+                peer_id=str(peer_id),
+                addrs=addrs,
+                agent=resp.get("agent"),
+                network_id=resp.get("network_id"),
+                genesis_hash=resp.get("genesis_hash"),
+                head_number=resp.get("head_number"),
+                head_hash=resp.get("head_hash"),
+                last_seen=int(time.time()),
+            )
+        except Exception:
+            logger.debug("Failed to persist handshake peer metadata", exc_info=True)
 
     async def _handshake_once(self, peer_id: Any) -> None:
         from .protocols import TAU_PROTOCOL_HANDSHAKE
@@ -336,28 +376,8 @@ class NetworkService:
 
                 self._clear_genesis_rejected(peer_id)
 
-                # Persist basic peer metadata so later routing/sync has context.
-                try:
-                    import time
-                    import db
-
-                    try:
-                        addrs = [str(a) for a in (self.host.get_peerstore().addrs(peer_id) or [])]
-                    except Exception:
-                        addrs = []
-
-                    db.upsert_peer_basic(
-                        peer_id=str(peer_id),
-                        addrs=addrs,
-                        agent=resp.get("agent"),
-                        network_id=resp.get("network_id"),
-                        genesis_hash=resp.get("genesis_hash"),
-                        head_number=resp.get("head_number"),
-                        head_hash=resp.get("head_hash"),
-                        last_seen=int(time.time()),
-                    )
-                except Exception:
-                    logger.debug("Failed to persist handshake peer metadata", exc_info=True)
+                if not self._config.isolated:
+                    self._persist_handshake_peer(peer_id, resp)
 
                 # Best-effort bootstrap sync: if peer advertises a head we don't have yet,
                 # request headers/blocks up to that head.
@@ -426,15 +446,11 @@ class NetworkService:
                 await close_stream_safely(stream)
 
     def _self_advertised_addrs(self) -> List[str]:
-        """Addrs we tell peers to dial: configured announce addrs (NAT/public)
-        or the bound listeners as fallback."""
-        announce = getattr(self._config, "announce_addrs", None)
-        if isinstance(announce, (list, tuple)) and announce:
-            return [str(a) for a in announce]
         try:
-            return [str(a) for a in self.host.get_addrs()]
+            host = self.host
         except Exception:
-            return []
+            host = None
+        return [str(a) for a in self_advertised_addrs(self._config, self._addr_policy, host)]
 
     def _build_handshake_payload(self) -> Dict[str, Any]:
         # Basic payload
@@ -486,9 +502,14 @@ class NetworkService:
                                     addrs = self.host.get_peerstore().addrs(pid)
                                 except Exception:
                                     addrs = []
+                            # The routing table keeps its own unfiltered copy of
+                            # the addrs that the KadDHT learns from FIND_NODE.
+                            usable = self._addr_policy.filter(pid, addrs)
+                            if not usable:
+                                continue
                             peers.append({
                                 "peer_id": str(pid),
-                                "addrs": [str(a) for a in addrs]
+                                "addrs": [str(a) for a in usable]
                             })
                 
                 # Cap peers list (outbound cap) to avoid sending too many (e.g. 100)
@@ -585,9 +606,8 @@ class NetworkService:
 
     async def _send_mempool_snapshot(self, peer_id: Any) -> None:
         import db
-        import json
         from .protocols import (
-            TAU_GOSSIP_TOPIC_TRANSACTIONS, 
+            TAU_GOSSIP_TOPIC_TRANSACTIONS,
             TAU_GOSSIP_TOPIC_GOVERNANCE,
             TAU_MEMPOOL_SNAPSHOT_MAX_TOTAL,
             TAU_MEMPOOL_SNAPSHOT_MAX_UPDATES,
@@ -595,7 +615,6 @@ class NetworkService:
             TAU_MEMPOOL_SNAPSHOT_MAX_RULE_TXS,
             TAU_MEMPOOL_SNAPSHOT_MAX_APPROVAL_TXS,
             TAU_MEMPOOL_SNAPSHOT_MAX_RETRACTABLE_TXS,
-            TAU_GOSSIP_MAX_RAW_TX_BYTES
         )
         try:
             txs = db.get_mempool_txs()
@@ -612,19 +631,10 @@ class NetworkService:
                 if total_count >= TAU_MEMPOOL_SNAPSHOT_MAX_TOTAL:
                     break
                     
-                if tx.startswith("json:"):
-                    tx = tx[5:]
-                    
-                # 1. Size constraint
-                if len(tx.encode('utf-8')) > TAU_GOSSIP_MAX_RAW_TX_BYTES:
+                decoded = decode_tx_gossip(tx)
+                if decoded is None:
                     continue
-                
-                # 2. Extract tx_type bounds first
-                try:
-                    parsed = json.loads(tx)
-                except ValueError:
-                    continue
-                tx_type = known_tx_type(parsed) if isinstance(parsed, dict) else None
+                tx, _, tx_type = decoded
 
                 # Legacy / Invalid drops
                 if tx_type not in _SNAPSHOT_TX_TYPES:
@@ -660,8 +670,9 @@ class NetworkService:
                 topic = self.topic_for_tx_type(tx_type)
                 total_count += 1
 
-                # Dispatch explicitly over correct topic path
-                await self.publish_gossip(topic, parsed, target_peers=[peer_id])
+                # A peer measures the payload string as it comes. The stored
+                # canonical blob is the string that admission measured.
+                await self.publish_gossip(topic, tx, target_peers=[peer_id])
                 
         except Exception:
             logger.warning("Failed to send mempool snapshot to %s", peer_id, exc_info=True)
@@ -850,13 +861,14 @@ class NetworkService:
             if not maddrs:
                 return
 
-            try:
-                self.host.get_peerstore().add_addrs(pid, maddrs, 86400)
-            except Exception:
-                pass
-
             import random
             for attempt in range(5):
+                # FilteringPeerStore puts the configured addrs first again, also
+                # after identify replaced the addrs of this peer.
+                try:
+                    self.host.get_peerstore().add_addrs(pid, maddrs, 86400)
+                except Exception:
+                    pass
                 try:
                     await self.host.connect(PeerInfo(pid, maddrs))
                     logger.info("Connected to bootstrap peer: %s (attempt %d)", pid, attempt + 1)
@@ -870,92 +882,53 @@ class NetworkService:
             logger.debug("Failed to connect to bootstrap peer", exc_info=True)
         
     async def _on_transaction_gossip(self, envelope: Dict[str, Any]) -> None:
-        from .protocols import TAU_MAX_USER_TX_BYTES
         await self._process_gossip_payload(
-            envelope, 
+            envelope,
             allowed_types={"user_tx"},
-            type_limits={
-                "user_tx": TAU_MAX_USER_TX_BYTES
-            }
+            type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
     async def _on_governance_gossip(self, envelope: Dict[str, Any]) -> None:
-        from .protocols import TAU_MAX_GOVERNANCE_UPDATE_BYTES, TAU_MAX_GOVERNANCE_VOTE_BYTES
         await self._process_gossip_payload(
-            envelope, 
+            envelope,
             allowed_types={"consensus_rule_update", "consensus_rule_vote"},
-            type_limits={
-                "consensus_rule_update": TAU_MAX_GOVERNANCE_UPDATE_BYTES,
-                "consensus_rule_vote": TAU_MAX_GOVERNANCE_VOTE_BYTES
-            }
+            type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
     async def _on_rule_gossip(self, envelope: Dict[str, Any]) -> None:
-        from .protocols import (
-            TAU_MAX_RULE_OFFER_ACCEPT_BYTES,
-            TAU_MAX_RULE_OFFER_BYTES,
-            TAU_MAX_RULE_OFFER_REJECT_BYTES,
-        )
         await self._process_gossip_payload(
             envelope,
             allowed_types={"rule_offer", "rule_offer_accept", "rule_offer_reject"},
-            type_limits={
-                "rule_offer": TAU_MAX_RULE_OFFER_BYTES,
-                "rule_offer_accept": TAU_MAX_RULE_OFFER_ACCEPT_BYTES,
-                "rule_offer_reject": TAU_MAX_RULE_OFFER_REJECT_BYTES,
-            },
+            type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
     async def _on_approval_gossip(self, envelope: Dict[str, Any]) -> None:
-        from .protocols import (
-            TAU_MAX_APPROVAL_REQUEST_BYTES,
-            TAU_MAX_RULE_CHANGE_CANCEL_BYTES,
-            TAU_MAX_RULE_CHANGE_REQUEST_BYTES,
-            TAU_MAX_TRANSFER_VOTE_BYTES,
-        )
-        # Rule-change requests and cancels travel with the other co-signature
-        # traffic. Before they were listed here they fell through to the
-        # transactions topic, whose handler accepts user_tx alone, so a request
-        # reached only the node it was submitted to.
+        # Rule-change requests and cancels are co-signature traffic too.
         await self._process_gossip_payload(
             envelope,
             allowed_types={"approval_request", "transfer_vote",
                            "rule_change_request", "rule_change_cancel"},
-            type_limits={
-                "approval_request": TAU_MAX_APPROVAL_REQUEST_BYTES,
-                "transfer_vote": TAU_MAX_TRANSFER_VOTE_BYTES,
-                "rule_change_request": TAU_MAX_RULE_CHANGE_REQUEST_BYTES,
-                "rule_change_cancel": TAU_MAX_RULE_CHANGE_CANCEL_BYTES,
-            },
+            type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
     async def _on_retractable_gossip(self, envelope: Dict[str, Any]) -> None:
-        from .protocols import (
-            TAU_MAX_RETRACT_TRANSFER_BYTES,
-            TAU_MAX_RETRACTABLE_TRANSFER_BYTES,
-        )
         await self._process_gossip_payload(
             envelope,
             allowed_types={"retractable_transfer", "retract_transfer"},
-            type_limits={
-                "retractable_transfer": TAU_MAX_RETRACTABLE_TRANSFER_BYTES,
-                "retract_transfer": TAU_MAX_RETRACT_TRANSFER_BYTES,
-            },
+            type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
     async def _process_gossip_payload(self, envelope: Dict[str, Any], allowed_types: set, type_limits: dict) -> None:
-        decoded = decode_tx_payload(envelope.get("payload"))
+        decoded = decode_tx_gossip(envelope.get("payload"))
         if decoded is None:
-            logger.debug("Gossip payload rejected: undecodable, oversized or not an object")
+            logger.debug("Gossip payload rejected: undecodable, oversized, not an object or bad tx_type")
             return
-        payload_str, p_dict = decoded
+        payload_str, p_dict, tx_type = decoded
         payload_bytes = payload_str.encode("utf-8")
-
-        tx_type = known_tx_type(p_dict)
 
         # Network Edge: explicit drop of legacy/unknown objects globally
         if tx_type not in _SNAPSHOT_TX_TYPES:
-            logger.debug("Gossip payload rejected: legacy or unknown tx_type %r", tx_type_of(p_dict))
+            logger.debug("Gossip payload rejected: legacy or unknown tx_type %r", tx_type)
             return
             
         # Topic Mismatch Isolation
@@ -1035,9 +1008,7 @@ class NetworkService:
             # only by COMM_TIMEOUT. Running that inline would park this trio
             # event loop -- and with it block gossip, tx gossip, sync and peer
             # discovery -- for as long as admission takes.
-            await trio.to_thread.run_sync(
-                functools.partial(self._queue_tx, payload_str, propagate=False)
-            )
+            await self._queue_tx_in_thread(payload_str, tx_type, propagate=False)
         except Exception:
             logger.warning("Failed to process gossip tx_type %s", tx_type, exc_info=True)
 
@@ -1150,6 +1121,8 @@ class NetworkService:
                     
                     # Process dht_peers (truncated)
                     dht_peers = payload.get("dht_peers", []) or []
+                    if self._config.isolated:
+                        dht_peers = []
                     if len(dht_peers) > 100:
                         dht_peers = dht_peers[:100]
 
@@ -1168,7 +1141,9 @@ class NetworkService:
                         try:
                             from libp2p.peer.peerinfo import PeerInfo
                             from .libp2p_compat import ensure_peer_id, seed_peerstore
-                            maddrs = seed_peerstore(self.host, pid_str, addrs_str, ttl=600)
+                            maddrs = seed_peerstore(
+                                self.host, pid_str, self._addr_policy.filter(pid_str, addrs_str), ttl=600
+                            )
                             if not maddrs:
                                 continue
                             pid = ensure_peer_id(pid_str)
@@ -1235,6 +1210,7 @@ class NetworkService:
                                             except Exception:
                                                 pass
                                         
+                                        maddrs = self._addr_policy.filter(pid_str, maddrs)
                                         pi = PeerInfo(pid, maddrs)
                                         self._dht_manager.dht.provider_store.add_provider(key, pi)
                             except Exception:
@@ -1489,9 +1465,9 @@ class NetworkService:
             req = json.loads(data.decode())
             # Submit tx off the event loop -- see the note in
             # _process_gossip_payload; admission can block for seconds.
-            res = await trio.to_thread.run_sync(
-                functools.partial(self._queue_tx, req.get("tx"))
-            )
+            tx = req.get("tx")
+            decoded = decode_tx_gossip(tx)
+            res = await self._queue_tx_in_thread(tx, decoded[2] if decoded else None)
             resp = {"ok": True, "result": sendtx.public_result(res)}
             await stream.write(json.dumps(resp).encode())
         except Exception:
@@ -1677,6 +1653,7 @@ class NetworkService:
             pass
 
         token = getattr(self, "_trio_token", None)
+        token_error = None
         if token is not None:
             try:
                 token.run_sync_soon(
@@ -1687,9 +1664,9 @@ class NetworkService:
                     message_id,
                 )
                 return
-            except Exception:
+            except Exception as exc:
                 # Fall back to direct scheduling (works if called on the Trio thread).
-                pass
+                token_error = exc
 
         try:
             # `topic`, not the transactions topic: this fallback used to publish
@@ -1697,8 +1674,9 @@ class NetworkService:
             # above, so any non-user_tx taking this path was dropped by every
             # peer's handler.
             self._nursery.start_soon(self._gossip_manager.publish, topic, payload, message_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Broadcast of transaction %s is lost: %r (first try: %r)",
+                           message_id, exc, token_error)
 
     def broadcast_block(self, block_data: Dict[str, Any],
                         message_id: Optional[str] = None) -> None:
@@ -1778,6 +1756,21 @@ class NetworkService:
         except TypeError:
             return submitter(payload)
 
+    async def _queue_tx_in_thread(self, payload: Any, tx_type: Optional[str], **kwargs) -> Any:
+        """Run _queue_tx in a worker thread.
+
+        A fee-bearing transaction can wait for an admission slot, so it uses
+        the own threads, as does a payload of no known type.
+        """
+        limiter = None
+        if tx_type not in _NO_SLOT_TX_TYPES:
+            if self._tx_limiter is None:
+                self._tx_limiter = trio.CapacityLimiter(TX_ADMISSION_THREADS)
+            limiter = self._tx_limiter
+        return await trio.to_thread.run_sync(
+            functools.partial(self._queue_tx, payload, **kwargs), limiter=limiter
+        )
+
     # Proxy methods for properties accessed by other parts of the system
     @property
     def host(self):
@@ -1831,6 +1824,8 @@ class NetworkService:
 
     async def _ensure_peer_route(self, peer_id: Any) -> None:
         """Resolve peer addrs via peerstore or DHT and opportunistically seed."""
+        if self._config.isolated:
+            return
         try:
             pid_obj = self._ensure_peer_id(peer_id)
         except Exception:
@@ -1866,6 +1861,7 @@ class NetworkService:
                         maddrs.append(multiaddr.Multiaddr(str(a)))
                 except Exception:
                     pass
+        maddrs = self._addr_policy.filter(pid_obj, maddrs)
 
         if maddrs:
             try:
@@ -1909,13 +1905,13 @@ class NetworkService:
                     addrs = prov.get("addrs", [])
                     try:
                         pid_obj = self._ensure_peer_id(pid)
-                        maddrs = [multiaddr.Multiaddr(a) for a in addrs] if addrs else []
+                        maddrs = self._addr_policy.filter(pid_obj, addrs) if addrs else []
                         pi = PeerInfo(pid_obj, maddrs)
                         try:
                             dht.provider_store.add_provider(key.encode(), pi)
                         except Exception:
                             pass
-                        if self._nursery:
+                        if self._nursery and not self._config.isolated:
                             self._nursery.start_soon(
                                 run_contained,
                                 f"find peer {pid_obj}",
@@ -2292,6 +2288,7 @@ class NetworkService:
                         pass
                 else:
                     maddrs.append(a)
+            maddrs = self._addr_policy.filter(pid, maddrs)
             
             if maddrs:
                 self.host.get_peerstore().add_addrs(pid, maddrs, 600)

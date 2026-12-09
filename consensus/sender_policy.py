@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import atexit
 import threading
+from typing import NamedTuple
 
 import tau_defs
 import tau_manager
@@ -76,16 +77,82 @@ def slot_literals(voted: dict) -> dict:
     }
 
 
+class JudgeChoice(NamedTuple):
+    """Who judges a rule change: no judge (allow), a judge (level, body), or an
+    invalid change (reason)."""
+
+    status: str                       # "none" | "judge" | "invalid"
+    level: int = 0
+    body: str = ""
+    reason: str = ""
+
+
+JUDGE_NONE = "none"
+JUDGE_PRESENT = "judge"
+JUDGE_INVALID = "invalid"
+
+
+def authority_top(clause_for, sender: str) -> int:
+    """Highest present authority level; levels are contiguous, so the scan
+    stops at the first missing one."""
+    top = 0
+    for level in range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1):
+        body = clause_for(sender, tau_defs.authority_index(level))
+        if not isinstance(body, str) or not body:
+            break
+        top = level
+    return top
+
+
+def rule_change_judge(clause_for, sender: str, kind: int) -> JudgeChoice:
+    """Select the authority rule that judges `kind`, after checking the
+    change is valid against the present chain. Never evaluates a body."""
+    try:
+        target, op = tau_defs.kind_target(kind)
+    except ValueError as exc:
+        return JudgeChoice(JUDGE_INVALID, reason=str(exc))
+    top = authority_top(clause_for, sender)
+    if target > 0:
+        if op == "set" and target > top + 1:
+            return JudgeChoice(
+                JUDGE_INVALID, reason=f"R{target} needs R{target - 1} first")
+        if op == "revoke" and target != top:
+            return JudgeChoice(
+                JUDGE_INVALID, reason=f"only the top rule R{top} can be revoked")
+    if top == 0:
+        return JudgeChoice(JUDGE_NONE)
+    level = min(target + 1, top)
+    return JudgeChoice(
+        JUDGE_PRESENT, level, clause_for(sender, tau_defs.authority_index(level)))
+
+
+def rule_change_state_error(clause_for, sender: str, kind: int):
+    """Why the sender's present rules cannot take this change, or None. Offer
+    acceptance (kind 3) has its own checks against the offer book."""
+    target, op = tau_defs.kind_target(kind)
+    if target == 0:
+        if op == "revoke" and not clause_for(sender, tau_defs.USER_POLICY_STREAM_INDEX):
+            return "there is no registered o5 policy to revoke"
+        return None
+    if op == "revoke" and not clause_for(sender, tau_defs.authority_index(target)):
+        name = "rule-change guard" if target == 1 else f"R{target} authority rule"
+        return f"there is no registered {name} to revoke"
+    choice = rule_change_judge(clause_for, sender, kind)
+    return choice.reason if choice.status == JUDGE_INVALID else None
+
+
 def rule_change_blocked(clause_for, sender: str, kind: int, timestamp: int, *,
                         pool: str, timeout=_SESSION_DEFAULT,
                         voted: dict = None) -> tuple[bool, str]:
-    """(blocked, detail) from the sender's rule-change guard; (False, "") when
-    none is registered. `voted` is slot -> approver pubkey for filled slots."""
-    guard = clause_for(sender, tau_defs.RULE_CHANGE_GUARD_INDEX)
-    if not isinstance(guard, str) or not guard:
+    """(blocked, detail) from the authority rule judging the change; (False, "")
+    when none applies. `voted` is slot -> approver pubkey for filled slots."""
+    choice = rule_change_judge(clause_for, sender, kind)
+    if choice.status == JUDGE_NONE:
         return False, ""
+    if choice.status == JUDGE_INVALID:
+        return True, choice.reason
     return clause_blocks(
-        guard, change_inputs(kind, timestamp, slot_literals(voted)),
+        choice.body, change_inputs(kind, timestamp, slot_literals(voted)),
         pool=pool, timeout=timeout,
     )
 

@@ -1,6 +1,8 @@
 import pytest
 import json
+import threading
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from consensus.governance import ConsensusRuleUpdate, ConsensusLifecycleManager
 
@@ -26,6 +28,14 @@ class MockChainState:
     class DummyLock:
         def __enter__(self): pass
         def __exit__(self, exc_type, exc_val, exc_tb): pass
+
+    def committed_view(self):
+        return SimpleNamespace(
+            lifecycle=self._lifecycle_manager,
+            active_consensus_id=self._active_consensus_id,
+            consensus_rules=self._consensus_rules_state,
+            application_rules=self._application_rules_state,
+        )
 
 class MockDB:
     def get_canonical_head_block(self):
@@ -360,3 +370,37 @@ def test_precheck_does_not_unschedule_anything():
 
     assert (500, bad.update_id) in mgr.scheduled_updates
     assert bad.update_id in mgr.update_payloads
+
+
+def test_approval_slots_precheck_does_not_deadlock_on_the_rules_lock(monkeypatch):
+    """The approval_slots_active precheck reads the committed rules through
+    chain_state, which takes _sequence_lock and _rules_lock. The real locks are
+    not reentrant."""
+    import chain_state as real_chain_state
+
+    container = MockContainer()
+    # Own locks, so that a stuck thread does not block the later tests.
+    for name in ("_balance_lock", "_sequence_lock", "_rules_lock"):
+        lock = threading.Lock()
+        monkeypatch.setattr(real_chain_state, name, lock)
+        setattr(container.chain_state, name, lock)
+    # The verdict then shows that the precheck reached the committed read.
+    monkeypatch.setattr(real_chain_state, "_committed_state", None)
+    monkeypatch.setattr(real_chain_state, "_consensus_rules_state",
+                        "always ( o6[t] = i18[t] ).")
+    mgr = container.chain_state._lifecycle_manager
+    _schedule(mgr, ConsensusRuleUpdate(["always (o6[t] = 1)."], 500,
+                                       host_contract_patch={"approval_slots_active": True}))
+
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(raw=getgov_execute("getgovernance", container)),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive(), "getgovernance blocked on a state lock it holds"
+    entry = json.loads(result["raw"])["data"]["scheduled_updates"][0]
+    assert entry["precheck"] == "fail"
+    assert "consensus_rules already references approval slot(s) i18" in entry["precheck_error"]
