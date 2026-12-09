@@ -446,3 +446,40 @@ def test_second_account_same_text_before_and_after_reset(
     _data, bob_before = _unit_status(BOB, height=h3)
     assert bob_before[step2.PROBE_UNIT_1]["status"] == "in_force"
     assert bob_before[step2.PROBE_UNIT_1]["holds"] is True
+
+
+# --- alternative / disjunction boundary (round-4) ------------------------
+
+def test_alternative_form_boundary_is_verbatim(temp_database, shadow_driver):
+    """`holds` is verbatim fragment presence in the normalized spec,
+    not semantic equivalence. A unit whose effect the engine keeps as
+    an alternative in another form determines the fragments of that
+    normalized form. Scripted driver: the alternative unit is
+    scripted to normalize to a spec text carrying the o26 fragment as
+    its own conjunct; a later plain assignment to o26 does not remove
+    that conjunct from the scripted spec text, so the entry still
+    reads in_force / holds=true -- the ledger reports verbatim
+    presence of the normalized fragment, it does not decide whether
+    the alternative still protects the account semantically. The
+    converse also holds by construction: if the engine rewrites the
+    alternative into another form, the determined fragment is absent
+    verbatim and the entry reads displaced / holds=false. What is
+    pinned is the ledger boundary, not Tau semantics; a native run
+    of a guard-over-unit / disjunction case is listed as not run in
+    the design text."""
+    alt_unit = ("always ( o26[t]:bv[24] = { 7 }:bv[24] || "
+                "o26[t]:bv[24] = { 8 }:bv[24] ).")
+    shadow_driver.script_as(
+        alt_unit, "always ( o26[t]:bv[24] = { 7 }:bv[24] ).")
+    chain = step2.Chain()
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
+    b1 = chain.apply([step1._rule_tx(alt_unit, seq=0)])
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 2, 3)
+    b2 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_2, seq=1)])
+    step2._commit(chain, [b1, b2])
+    _data, status = _unit_status()
+    # Verbatim boundary: the normalized alternative fragment is
+    # still present in the served spec text, so holds stays true
+    # even though o26's assignment fragment was displaced to { 3 }.
+    assert status[alt_unit]["status"] == "in_force"
+    assert status[alt_unit]["holds"] is True
