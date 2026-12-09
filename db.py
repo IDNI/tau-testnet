@@ -609,7 +609,7 @@ def init_db():
             # full state JSON is stored only on the first block that
             # produced that exact state (state_hash), later blocks with
             # the same state store NULL and resolve by hash. Storage is
-            # therefore O(blocks x ~100 bytes + distinct registry states
+            # therefore O(blocks x ~150 bytes + distinct registry states
             # x registry size): a block that changes no clause and no
             # rule-change request costs one hash row, never a registry
             # copy. Keyed per block like spec_snapshots; canonicality is
