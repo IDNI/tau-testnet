@@ -5,6 +5,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+from conftest import needs_worker_fork
 
 
 def _native_available():
@@ -180,6 +181,7 @@ def _fresh(proposal, branch):
         return _answers(proposal, branch)
 
 
+@needs_worker_fork
 def test_the_warm_path_answers_as_the_fresh_path(owner):
     _commit(owner, 20, rules=RULES)
     proposal, branch = _block(owner)
@@ -225,6 +227,7 @@ def test_a_warm_worker_of_another_width_or_anchor_is_not_used(owner):
         old.dispose()
 
 
+@needs_worker_fork
 def test_the_warm_worker_follows_a_commit_and_is_rebuilt_after_a_reset(owner):
     import tau_admission
 
@@ -339,6 +342,7 @@ def test_a_recheck_during_a_follow_that_hangs_takes_the_fresh_path(owner):
         proposal.dispose()
 
 
+@needs_worker_fork
 def test_a_warm_recheck_that_runs_out_of_time_stops_the_step(owner):
     import tau_session
     import test_apply_local_error_verdict as le
@@ -654,6 +658,7 @@ def _gone(pid):
         return True
 
 
+@needs_worker_fork
 def test_the_recheck_at_admission_forks_the_warm_worker(owner):
     import tau_admission
 
@@ -672,6 +677,7 @@ def test_the_recheck_at_admission_forks_the_warm_worker(owner):
     assert parent._spec._proc.poll() is None
 
 
+@needs_worker_fork
 def test_a_recheck_at_admission_past_its_deadline_kills_only_the_fork(owner):
     import tau_admission
 
@@ -752,6 +758,7 @@ def _recording_fork(on_first_step=None):
 CANDIDATE = "always ( o9[t]:bv[24] = { #x000002 }:bv[24] )."
 
 
+@needs_worker_fork
 def test_the_recheck_at_admission_feeds_a_revision_to_the_fork(owner):
     import tau_admission
 
@@ -772,6 +779,7 @@ def test_the_recheck_at_admission_feeds_a_revision_to_the_fork(owner):
     assert fed == [("rule", CANDIDATE), ("step", _step(0)), ("step", REFUSED)]
 
 
+@needs_worker_fork
 def test_a_block_that_commits_during_a_fork_recheck_changes_no_answer(owner):
     import tau_admission
 

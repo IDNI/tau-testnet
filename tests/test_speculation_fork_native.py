@@ -3,6 +3,7 @@ import os
 import threading
 
 import pytest
+from conftest import needs_worker_fork
 
 
 def _native_available():
@@ -97,6 +98,7 @@ def warm(temp_database):
 
 
 @native
+@needs_worker_fork
 def test_a_fork_answers_as_a_fresh_worker_with_the_same_replay(warm):
     fresh = _warm()
     try:
@@ -114,6 +116,7 @@ def test_a_fork_answers_as_a_fresh_worker_with_the_same_replay(warm):
 
 
 @native
+@needs_worker_fork
 def test_the_parent_stays_at_its_head_and_forks_again(warm):
     import tau_speculation
 
@@ -136,6 +139,7 @@ def test_the_parent_stays_at_its_head_and_forks_again(warm):
 
 
 @native
+@needs_worker_fork
 def test_dispose_of_a_child_kills_only_the_child(warm):
     import tau_speculation
 
@@ -161,6 +165,7 @@ def test_dispose_of_a_child_kills_only_the_child(warm):
 
 
 @native
+@needs_worker_fork
 def test_a_child_that_dies_is_lost_and_the_parent_still_serves(warm):
     import signal
 
@@ -181,6 +186,7 @@ def test_a_child_that_dies_is_lost_and_the_parent_still_serves(warm):
 
 
 @native
+@needs_worker_fork
 def test_a_fork_child_holds_no_channel_of_its_parent(warm):
     parent = warm._spec
     pipes = {f"pipe:[{os.fstat(f.fileno()).st_ino}]"
@@ -196,6 +202,7 @@ def test_a_fork_child_holds_no_channel_of_its_parent(warm):
 
 
 @native
+@needs_worker_fork
 def test_a_worker_refuses_a_fork_over_its_child_limit(warm):
     import tau_speculation
     import tau_speculation_worker
@@ -224,6 +231,7 @@ def test_a_worker_with_no_interpreter_refuses_to_fork():
 
 
 @native
+@needs_worker_fork
 def test_a_fork_that_cannot_open_its_socket_is_refused(temp_database, tmp_path):
     import tau_speculation
 
@@ -239,6 +247,7 @@ def test_a_fork_that_cannot_open_its_socket_is_refused(temp_database, tmp_path):
         session.dispose()
 
 
+@needs_worker_fork
 def test_a_child_session_for_a_gone_process_is_lost(tmp_path):
     import subprocess
 
@@ -251,6 +260,7 @@ def test_a_child_session_for_a_gone_process_is_lost(tmp_path):
                                                  address=str(tmp_path / "none"))
 
 
+@needs_worker_fork
 def test_a_child_session_that_cannot_connect_kills_the_child(tmp_path):
     import subprocess
 
@@ -267,6 +277,7 @@ def test_a_child_session_that_cannot_connect_kills_the_child(tmp_path):
         proc.wait()
 
 
+@needs_worker_fork
 def test_a_failed_connect_removes_the_socket_folder(tmp_path):
     import subprocess
 
@@ -285,6 +296,7 @@ def test_a_failed_connect_removes_the_socket_folder(tmp_path):
         proc.wait()
 
 
+@needs_worker_fork
 def test_a_worker_with_a_second_thread_refuses_to_fork():
     import tau_speculation_worker
 
