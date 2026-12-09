@@ -628,6 +628,35 @@ def test_admission_and_apply_agree_on_retract_timing():
         assert admitted == retracted, f"height {height}: admission={admitted} apply={retracted}"
 
 
+@pytest.mark.parametrize("suffix, valid", [("", True), ("\n", False)])
+def test_a_retractable_id_has_one_spelling_at_admission_and_apply(suffix, valid):
+    from test_retractable_apply import (
+        BOB, CAROL, Chain, HEIGHT, TS, _balances, _logs, retract_tx, rid_of, spend_tx)
+
+    chain = Chain({**_balances(), CAROL: 100})
+    parked = _apply_park(amount=70, seq=0, at_height=HEIGHT + 3)
+    chain.block([parked], height=HEIGHT, ts=TS)
+    tx = retract_tx(rid_of(parked) + suffix, seq=1)
+    control = spend_tx(CAROL, BOB, 1, 0)
+
+    view = MagicMock(spec=TipAdmissionView)
+    view.next_block_height = HEIGHT + 1
+    view.tip_timestamp = TS
+    view.next_block_timestamp = TS
+    view.get_retractable.return_value = row_for(parse_retractable_transfer(parked))
+    admitted = validate_retract_transfer_payload(tx, view)
+
+    applied = chain.block([tx, control], height=HEIGHT + 1, ts=TS + 30)
+    assert control["tx_id"] in applied.accepted_tx_ids
+    assert admitted.is_valid is valid, admitted.error
+    assert (tx["tx_id"] in applied.accepted_tx_ids) is valid
+    assert (not chain.book.open) is valid
+    if not valid:
+        reason = "retractable_id must be 64 lowercase hex characters"
+        assert reason in admitted.error
+        assert f"Retract ignored: invalid retract ({reason})" in _logs(applied)
+
+
 # --- registration parity -----------------------------------------------------
 
 def test_both_types_are_known_to_sendtx():
