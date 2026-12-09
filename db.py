@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import config
 import block as block_module
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
+from consensus.state import GENESIS_CONSENSUS_ID
 from errors import DatabaseError
 
 
@@ -2350,7 +2351,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
     sequences: Dict[str, int] = {}
     application_rules = ""
     consensus_rules = ""
-    active_consensus_id = ""
+    active_consensus_id = GENESIS_CONSENSUS_ID
     canonical_head_hash = ""
     pending_updates: List[Dict] = []
     votes: List[Dict] = []
@@ -2370,7 +2371,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
         entries = dict(cur.fetchall())
         application_rules = entries.get('application_rules', entries.get('current_rules', ''))
         consensus_rules = entries.get('consensus_rules', '')
-        active_consensus_id = entries.get('active_consensus_id', 'tau_poa_v1')
+        active_consensus_id = entries.get('active_consensus_id', GENESIS_CONSENSUS_ID)
         canonical_head_hash = entries.get('canonical_head_hash', '')
         
         try:
