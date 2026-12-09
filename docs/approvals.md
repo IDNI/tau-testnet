@@ -870,7 +870,10 @@ mutation. The check is not gated on approval-slot activation and it runs in repl
 too, because the state hash binds a transaction as rejected. A signature must be
 exactly 192 lowercase hex digits, so a relayer cannot change the tx hash of a
 signed transaction. The `sender_pubkey` must be exactly 96 lowercase hex digits,
-so one account has one spelling at admission and at apply.
+so one account has one spelling at admission and at apply. The same rule applies
+to `recipient_pubkey` and to each approver key. Admission and apply check the raw
+field with one function, not the lowercase value of the parser. Apply refuses
+another spelling with the receipt reason `invalid_recipient_key`.
 
 A failure sets `hard_reject`: the transaction lands in `rejected_transactions`
 with the receipt reason `invalid_signature`, its effects are discarded (no fee, no

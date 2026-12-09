@@ -69,7 +69,7 @@ from consensus.retractable import (
     parse_retractable_transfer,
     validate_park_shape,
 )
-from consensus.tx_checks import check_transfer, validate_bls_pubkey
+from consensus.tx_checks import check_transfer, recipient_key_error
 from consensus.tx_form import known_tx_type, tx_field, tx_type_of
 from consensus.governance import (
     normalize_validator_delta,
@@ -967,7 +967,7 @@ def validate_rule_offer_payload(tx: Dict, tip_view: TipAdmissionView) -> Admissi
     if offer.offerer_pubkey == offer.recipient_pubkey:
         return format_error("rule_offer recipient must differ from the offerer.")
 
-    err = validate_bls_pubkey(offer.recipient_pubkey, "recipient_pubkey")
+    err = recipient_key_error(tx)
     if err:
         return format_error(err)
 
@@ -1350,13 +1350,9 @@ def validate_approval_request_payload(
     if not isinstance(sender, str) or sender.strip().lower() != request.sender_pubkey:
         return format_error("approval_request sender_pubkey must match the signer.")
 
-    err = validate_bls_pubkey(request.recipient_pubkey, "recipient_pubkey")
+    err = recipient_key_error(tx)
     if err:
         return format_error(f"approval_request rejected: {err}")
-    for approver in request.approvers.values():
-        err = validate_bls_pubkey(approver, "approver")
-        if err:
-            return format_error(f"approval_request rejected: {err}")
 
     # Stateless shape, byte-identical to what block apply applies.
     shape_error = validate_request_shape(request, tip_view.next_block_height)
@@ -1516,10 +1512,9 @@ def validate_rule_change_request_payload(
     if request.approvers and not approval_slots_active(tip_view):
         return _approvals_inactive_error()
 
-    for approver in request.approvers.values():
-        err = validate_bls_pubkey(approver, "approver")
-        if err:
-            return _invalid_rule_change(err)
+    err = recipient_key_error(tx)
+    if err:
+        return _invalid_rule_change(err)
 
     shape_error = validate_rule_change_shape(request, tip_view.next_block_height)
     if shape_error:
@@ -1628,7 +1623,7 @@ def validate_retractable_transfer_payload(
     if not isinstance(sender, str) or sender != park.sender_pubkey:
         return format_error("retractable_transfer sender_pubkey must match the signer.")
 
-    err = validate_bls_pubkey(park.recipient_pubkey, "recipient_pubkey")
+    err = recipient_key_error(tx)
     if err:
         return format_error(f"retractable_transfer rejected: {err}")
 

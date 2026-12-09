@@ -46,7 +46,7 @@ from consensus.rule_offers import (
 from consensus.tx_form import tx_field, tx_type_of
 
 _SIGNATURE_HEX = re.compile(r"[0-9a-f]{192}")
-_PUBKEY_HEX = re.compile(r"[0-9a-f]{96}")
+PUBKEY_HEX = re.compile(r"[0-9a-f]{96}")
 
 
 def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
@@ -170,7 +170,7 @@ def verify_tx_signature(payload: Dict[str, Any]) -> Tuple[bool, str]:
     # spelling gives another tx hash, and another key spelling another account.
     if not _SIGNATURE_HEX.fullmatch(signature):
         return False, "signature is not 192 lowercase hex digits"
-    if not _PUBKEY_HEX.fullmatch(sender_pubkey):
+    if not PUBKEY_HEX.fullmatch(sender_pubkey):
         return False, "sender_pubkey is not 96 lowercase hex digits"
 
     sig_bytes = bytes.fromhex(signature)
