@@ -345,7 +345,7 @@ tau-testnet rpc gettimestamp
 ```bash
 tau-testnet balance <pubkey-hex>
 tau-testnet sequence <pubkey-hex>
-tau-testnet history <pubkey-hex>
+tau-testnet history <pubkey-hex>      # queued (mempool) transactions only
 tau-testnet accounts
 ```
 

@@ -1329,7 +1329,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # history
     p_history = sub.add_parser(
-        "history", parents=common, help="Query account transaction history"
+        "history", parents=common, help="List the queued (mempool) transactions of an account"
     )
     p_history.add_argument("address", help="Account public key (hex)")
     p_history.set_defaults(func=cmd_history)

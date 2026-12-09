@@ -6,7 +6,7 @@ Features:
 - Generate a new BLS keypair
 - Send signed transactions
 - Query account balance
-- List transaction history
+- List the queued transactions of an account
 """
 
 import argparse
@@ -287,7 +287,7 @@ def main():
     gb.add_argument("--privkey", "-k", help="Private key (hex or decimal)")
     gb.add_argument("--address", "-a", help="Public key hex")
     p_bal.set_defaults(func=cmd_balance)
-    p_hist = sub.add_parser("history", help="List transaction history", parents=[common])
+    p_hist = sub.add_parser("history", help="List the queued (mempool) transactions of an account", parents=[common])
     gh = p_hist.add_mutually_exclusive_group(required=True)
     gh.add_argument("--privkey", "-k", help="Private key (hex or decimal)")
     gh.add_argument("--address", "-a", help="Public key hex")
