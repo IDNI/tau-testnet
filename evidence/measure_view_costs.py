@@ -19,9 +19,11 @@ reader can rerun them instead of trusting the thread:
    in the design text.
 
 Scripted/synthetic data only: this measures the recording and serving
-machinery, not Tau semantics. Run from the repo root:
+machinery, not Tau semantics. Run from the repo root through the repo
+venv (AGENTS.md: Python 3.15+ in ./venv; the system python3 lacks the
+repo dependencies such as blake3 and crashes on import):
 
-    python3 evidence/measure_view_costs.py
+    ./venv/bin/python3 evidence/measure_view_costs.py
 """
 import hashlib
 import json

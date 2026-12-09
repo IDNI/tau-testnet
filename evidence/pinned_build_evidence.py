@@ -13,7 +13,7 @@ Run it against a tau-lang build of the commit main pins
 (TAU_LANG_REF=6ea436e8d3113a7d90635b9d06113e5bc506176c, no TAU_BAS set, so
 the default full pack sbf,tau,qint,qlt,nlang,bv,hsb applies):
 
-    python3 evidence/pinned_build_evidence.py \
+    ./venv/bin/python3 evidence/pinned_build_evidence.py \
         --tau-module-dir <dir containing the built tau python module> \
         --repo <tau-testnet checkout> \
         --workdir <scratch dir> \
@@ -23,6 +23,16 @@ The committed pinned-build-results.json next to this script is the output
 of the run reported on #42 (local absolute paths in it were reduced to
 basenames; every check value, spec text, and sha256 is as produced).
 Toolchain deviations of that run are stated in the design text.
+
+The output records the engine profile the run actually loaded: the
+module's option names, the profile manifest's option names and size,
+whether the two sets are equal, and tau_engine_profile.manifest_digest()
+(sha256 of the canonical-JSON manifest; recomputable from the repo alone,
+without the native module). The pack string is recorded as the expected
+tau-lang default at the pinned commit (no TAU_BAS passed at build time);
+it is a build-time fact, not read back from the module -- the runtime
+evidence for the full pack is that the module's option set equals the
+99-entry manifest, which includes the hsb/nlang/qlt options.
 """
 import argparse
 import hashlib
@@ -33,6 +43,9 @@ import subprocess
 import sys
 
 SENTINEL = "PINNED_NATIVE_RESULT "
+# tau-lang's default BA pack at the pinned commit when no TAU_BAS is
+# passed at build time (build-time fact; see module docstring).
+EXPECTED_PACK = "sbf,tau,qint,qlt,nlang,bv,hsb"
 ROUTER = "((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)"
 U1 = "always ( o26[t]:bv[24] = { 7 }:bv[24] && o27[t]:bv[24] = { 9 }:bv[24] )."
 U2 = "always ( o26[t]:bv[24] = { 3 }:bv[24] )."
@@ -93,15 +106,27 @@ def setup(args):
 
     # Full BA pack build: use the node's real engine profile apply/verify
     # (tau_engine_profile.apply) with no option filtering. load_tau_module
-    # applies it; record the manifest size and option names for evidence.
+    # applies it and raises if the module's option set differs from the
+    # manifest; record both sets and the manifest digest for evidence.
     module = tau_native.load_tau_module()
+    option_names = sorted(module.option_names())
+    manifest_names = sorted(tau_engine_profile.MANIFEST)
+    profile = {
+        "expected_pack": EXPECTED_PACK,
+        "option_names": option_names,
+        "option_count": len(option_names),
+        "manifest_option_names": manifest_names,
+        "manifest_size": len(manifest_names),
+        "options_match_manifest": option_names == manifest_names,
+        "manifest_digest": tau_engine_profile.manifest_digest(),
+    }
     # One interpreter per child process; GC floor raised as in PR #137's shadow
     # driver so interpreter coexistence/teardown does not collect rooted nodes.
     if hasattr(module, "set_gc_min_size"):
         module.set_gc_min_size(100000000)
     if hasattr(module, "set_tref_budget"):
         module.set_tref_budget(0)
-    return tau_native, module
+    return tau_native, module, profile
 
 
 def feed(tau_native, iface, unit):
@@ -120,7 +145,7 @@ def feed(tau_native, iface, unit):
 
 
 def child_b02(args, units, label):
-    tau_native, module = setup(args)
+    tau_native, module, profile = setup(args)
     router = os.path.join(args.workdir, f"router-{label}.tau")
     with open(router, "w", encoding="utf-8") as f:
         f.write(ROUTER + "\n")
@@ -130,13 +155,14 @@ def child_b02(args, units, label):
         "case": label,
         "python": sys.version,
         "tau_module_file": getattr(module, "__file__", None),
+        "engine_profile": profile,
         "units": units,
         "steps": steps,
     }
 
 
 def child_b01(args):
-    tau_native, module = setup(args)
+    tau_native, module, profile = setup(args)
     spec_file = os.path.join(args.workdir, "allowance.tau")
     with open(spec_file, "w", encoding="utf-8") as f:
         f.write(ALLOWANCE_SPEC + "\n")
@@ -172,6 +198,7 @@ def child_b01(args):
         "case": "b01_allowance",
         "python": sys.version,
         "tau_module_file": getattr(module, "__file__", None),
+        "engine_profile": profile,
         "spec": ALLOWANCE_SPEC,
         "spec_sha256": sha(ALLOWANCE_SPEC),
         "steps": steps,
@@ -244,11 +271,16 @@ def main():
             "b02_reset_differs_from_aba": reset_steps[1]["current_spec_sha256"] != aba_steps[2]["current_spec_sha256"],
         }
     checks["b01_all_checks_pass"] = bool(b01.get("all_checks_pass"))
+    profiles = [c.get("engine_profile") for c in children.values()]
+    profile = profiles[0] if profiles and all(
+        p == profiles[0] for p in profiles) else None
     summary = {
         "children": children,
         "child_logs": logs,
+        "engine_profile": profile,
         "checks": checks,
-        "all_checks_pass": bool(checks) and all(checks.values()),
+        "all_checks_pass": bool(checks) and all(checks.values())
+        and bool(profile) and profile["options_match_manifest"],
     }
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, sort_keys=True)

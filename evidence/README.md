@@ -12,12 +12,20 @@ directory, so a reader does not have to trust the thread:
   checkout. Exit code 0 iff every check passes.
 - `pinned-build-results.json` — output of the run reported on #42
   (child logs omitted, local absolute paths reduced to basenames;
-  checks, spec texts, and sha256 values as produced). Toolchain
-  deviations of that run are stated in the design text.
+  checks, spec texts, and sha256 values as produced). It records the
+  loaded engine profile: module option names, manifest option names
+  and size (99), whether the sets are equal, and
+  `tau_engine_profile.manifest_digest()` — recomputable from the repo
+  alone. The pack string in it is the expected tau-lang default at
+  the pinned commit (build-time fact, not read back from the
+  module). Toolchain deviations of that run are stated in the
+  design text.
 - `measure_view_costs.py` — the registry serialize+hash cost per
   block and the survival-ledger read recompute at scale, on
-  synthetic data. Run from the repo root:
-  `python3 evidence/measure_view_costs.py`. Scripted/synthetic
+  synthetic data. Run from the repo root through the repo venv
+  (AGENTS.md; system python3 lacks repo deps such as blake3):
+  `./venv/bin/python3 evidence/measure_view_costs.py`.
+  Scripted/synthetic
   only: it measures the recording and serving machinery, not Tau
   semantics.
 
