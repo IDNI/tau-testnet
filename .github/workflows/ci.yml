@@ -112,5 +112,7 @@ jobs:
           tests/test_tau_engine_concurrency.py
           tests/test_tau_speculation.py
           tests/test_tau_preflight.py
+          tests/test_staged_reorg.py
+          tests/test_replay_state_isolation.py
           -p no:asyncio -v
           "

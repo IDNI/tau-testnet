@@ -16,6 +16,8 @@ import pytest
 from unittest.mock import patch
 
 import db
+from tau_staging import StagedStore
+from tests.test_staged_store import _canonical
 
 
 def _entry(seq, prev=None, rule="always ( o5[t]:bv[24] = { #x000001 }:bv[24] ).",
@@ -230,15 +232,20 @@ def test_the_committed_anchor_reads_the_last_plan_written(temp_database, second_
     assert (anchor["plan_id"], anchor["plan_json"]) == ("plan-2", '{"plan": 2}')
 
 
-def test_a_reset_starts_the_record_order_again(temp_database):
+def test_a_swap_starts_the_record_order_again(temp_database):
     _commit(timestamp=2_000)
     _commit_second(3_000)
-    db.reset_committed_journal()
-    assert db.latest_block_commit() is None
-    _commit(execution_id="exec-3", tip="tip-3", timestamp=1_000)
-    assert db.latest_block_commit()["execution_id"] == "exec-3"
-    _commit_second(500)
-    assert db.latest_block_commit()["execution_id"] == "exec-0"
+    store = StagedStore()
+    for seq, at in ((1, 1_000), (2, 500)):
+        store.commit_prepared_block(
+            execution_id=f"exec-{seq + 2}", tip=f"tip-{seq + 2}", parent=f"tip-{seq + 1}",
+            journal_entries=[_entry(seq, prev=f"link{seq - 1}" if seq > 1 else None)],
+            expected_journal_seq=seq - 1, allocation_delta={},
+            expected_epoch=store.shrink_mapping_epoch(), journal_head=f"link{seq}",
+            allocator_digest="digest-1", plan_id=f"plan-{seq + 2}", timestamp=at)
+    store.swap(_canonical("tip-4"))
+    assert db.latest_block_commit()["execution_id"] == "exec-4"
+    assert db.committed_journal_head() == ("link2", 2)
 
 
 def test_the_commit_record_survives_a_restart(temp_database):

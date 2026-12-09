@@ -197,9 +197,9 @@ class TestFailedSweep(SealedEvictionTestCase):
         head = self.head()
         repeats = []
 
-        def abort(_new_head, _new_path, old_path, old_head):
+        def abort(_new_head, _new_path, _old_head):
             repeats.append(self.repeat())
-            chain_state._restore_prior_head(old_path, old_head)
+            chain_state._abort_reorg(None)
             repeats.append(self.repeat())
             return False
 
