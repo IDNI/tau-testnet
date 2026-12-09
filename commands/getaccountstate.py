@@ -52,7 +52,7 @@ def execute(raw_command: str, container):
         return error
 
     try:
-        chain_balance, faucet_pending = container.chain_state.get_balance_view(address)
+        chain_balance, faucet_pending = container.chain_state.get_committed_balance_view(address)
         chain_balance = int(chain_balance)
         pending = container.db.get_mempool_txs_for_address(address)
     except Exception as exc:

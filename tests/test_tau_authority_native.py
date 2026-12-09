@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(not _native_available(),
                                 reason="native tau module not built")
 
 _PRELUDE = r'''
-import os, sys, json, threading
+import os, pathlib, sys, json, threading
 os.environ["TAU_ENV"] = "test"; os.environ["TAU_FORCE_TEST"] = "0"
 import config
 config.set_database_path(os.environ["PROBE_DB"])
@@ -36,7 +36,7 @@ chain_state.load_genesis("data/genesis.json")
 import tau_authority as auth
 REPO = os.environ["REPO_ROOT"]
 ENV = dict(os.environ); ENV["PYTHONPATH"] = REPO + os.pathsep + ENV.get("PYTHONPATH", "")
-BASELINE = "always ( " + open(os.path.join(REPO, "genesis.tau")).read().strip() + " )."
+BASELINE = "always ( " + pathlib.Path(REPO, "genesis.tau").read_text().strip() + " )."
 
 def owner():
     ready = threading.Event()

@@ -59,7 +59,7 @@ class DiscoveryManager:
     def ingest_peer_entries(self, entries: Iterable[Dict[str, Any]], source: str) -> List[str]:
         ingested = []
         host = self._host_manager.host
-        if host is None:
+        if host is None or self._config.isolated:
             return ingested
 
         for entry in entries:

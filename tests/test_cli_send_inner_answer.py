@@ -112,8 +112,10 @@ def test_inner_answer_stops_submission(read, kind, json_mode, monkeypatch):
             f"unexpected getsequence response: {answer!r}"
         )
         assert err == f"error: {detail}\n"
+    elif read == "fee" and kind == "error":
+        assert err == "error: the node refused this transaction: BUSY no\n"
     elif read == "fee":
-        detail = "BUSY no" if kind == "error" else (
+        detail = (
             f"no estimated_fee in the checktx response: {answer!r}"
             if kind.startswith("data-") else f"unexpected checktx response: {answer!r}"
         )
@@ -130,8 +132,7 @@ def test_fee_error_envelope_keeps_its_line_with_other_data(data, monkeypatch):
                          "error": {"code": "BUSY", "message": "no"}})
     rc, _out, err, sent, _signed = run_send(argv, command, answer, monkeypatch)
     assert rc == 1
-    assert err == ("error: the node gave no fee estimate (BUSY no); "
-                   "give the fee limit with --fee\n")
+    assert err == "error: the node refused this transaction: BUSY no\n"
     assert "sendtx" not in sent
 
 
@@ -282,8 +283,8 @@ def test_empty_body_of_a_rule_change_is_not_printed(body, monkeypatch):
         ["approval", "show", ADDRESS], "getapprovalrequest", answer, monkeypatch)
     assert (rc, err) == (0, "")
     assert out == ("rule change ?\n  kind: ? (?)\n  requester: ?\n  status: ?\n"
-                   "  created at height ?, time escape at height ?, expires at height ?\n"
-                   "  approvers: none (releases at the time escape)\n")
+                   "  created at height ?, no time escape, expires at height ?\n"
+                   "  approvers: none (only the judge's approvals can release it)\n")
 
 
 def test_blocks_false_is_an_empty_page(monkeypatch):
@@ -367,7 +368,7 @@ def test_verdict_before_unreadable_layers_needs_yes(layers, verdict, json_mode, 
     ({**PARKS, "executes_immediately": True},
      "result: executes in the block that carries the request\n"),
     ({"available": True},
-     "result: no declared approvers would let the guard allow this\n"),
+     "result: no declared approvers would let the judging rule allow this\n"),
 ], ids=["unavailable", "immediate", "unsatisfiable"])
 def test_policy_preview_ignores_fields_that_it_does_not_print(fields, tail, monkeypatch):
     argv, command = READS["policy-preview"]

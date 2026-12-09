@@ -13,7 +13,7 @@ def execute(raw_command: str, container):
     address, error = parse_address("getsequence", parts[1])
     if error:
         return error
-    seq = container.chain_state.get_sequence_number(address)
+    seq = container.chain_state.get_committed_sequence_number(address)
 
     pending_seq = db.get_pending_sequence(address)
     if pending_seq is not None and pending_seq >= seq:

@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -91,10 +92,27 @@ def _echo_multi(**kw):
     return {1: str(vals.get(1, "0")), 5: "1", 8: "0", 9: "0"}
 
 
+MINER_PRIVKEY = "11cebd90117355080b392cb7ef2fbdeff1150a124d29058ae48b19bebecd4f09"
+
+
 class ReorgRestoreTestCase(unittest.TestCase):
     """Block 1 funds ALICE and BOB from the genesis account (shared prefix).
     Block 2 is the one that gets orphaned; the winning branch is two blocks
     long, so the node ends up at #3 and the next block is #4."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.genesis_dir = tempfile.TemporaryDirectory()
+        cls.genesis_path = os.path.join(cls.genesis_dir.name, "genesis.json")
+        subprocess.run(
+            [sys.executable, os.path.join(project_root, "scripts", "gen_genesis.py"),
+             "--validator-privkey", MINER_PRIVKEY, "--out", cls.genesis_path],
+            check=True, capture_output=True, cwd=project_root,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.genesis_dir.cleanup()
 
     def setUp(self):
         fd, self.db_path = tempfile.mkstemp(suffix='.sqlite')
@@ -107,12 +125,12 @@ class ReorgRestoreTestCase(unittest.TestCase):
         db._db_conn = None
         db.init_db()
         db.clear_mempool()
-        chain_state.load_genesis("data/genesis.json")
+        chain_state.load_genesis(self.genesis_path)
         chain_state._genesis_accounts_state = {FUNDER: chain_state.GENESIS_BALANCE}
         chain_state._balances[FUNDER] = chain_state.GENESIS_BALANCE
 
         self.original_miner = config.MINER_PRIVKEY
-        config.MINER_PRIVKEY = "11cebd90117355080b392cb7ef2fbdeff1150a124d29058ae48b19bebecd4f09"
+        config.MINER_PRIVKEY = MINER_PRIVKEY
 
         self.patches = [
             patch('consensus.engine.TauConsensusEngine.verify_block_header', return_value=True),

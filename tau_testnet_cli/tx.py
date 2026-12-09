@@ -251,6 +251,45 @@ def get_sequence_and_tip(
     return seq, tip
 
 
+def getblocks_data(response: str) -> dict:
+    """The `data` object of a `getblocks` answer. A failed read raises RuntimeError."""
+    try:
+        parsed = json.loads(response)
+    except (ValueError, TypeError):
+        raise RuntimeError(f"unexpected getblocks response: {response!r}")
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"unexpected getblocks response: {response!r}")
+    if parsed.get("status") == "error":
+        err = parsed.get("error", {}) or {}
+        raise RuntimeError(
+            f"node rejected getblocks: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
+        )
+    data = parsed.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected getblocks response: {response!r}")
+    return data
+
+
+def get_tip_height(
+    *,
+    host: str,
+    port: int,
+    timeout: float = rpc_mod.DEFAULT_TIMEOUT,
+) -> int:
+    """The node's tip, for a node whose `getsequence` gives no `tip_height`.
+    `getblocks 1`, because a bare `getblocks` can outgrow the read ceiling.
+    A node that ignores the limit sends every block, and the max still finds the tip."""
+    response = rpc_mod.send_command("getblocks 1", host=host, port=port, timeout=timeout)
+    blocks = getblocks_data(response).get("blocks") or []
+    tip = 0
+    for block in blocks:
+        try:
+            tip = max(tip, int(block["header"]["block_number"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return tip
+
+
 def submit_tx(
     payload: dict,
     *,
@@ -268,6 +307,16 @@ def submit_tx(
 #: Waits in seconds before each retry after ESTIMATE_BUSY: the node runs one
 #: estimate at a time, so the slot is often free again soon.
 ESTIMATE_BUSY_BACKOFF = (0.5, 1.0, 2.0)
+
+
+#: Codes that mean the node could not estimate, as opposed to refusing the tx.
+ESTIMATE_UNAVAILABLE_CODES = frozenset(
+    {"ESTIMATE_BUSY", "ADMISSION_UNAVAILABLE", "ADMISSION_TIMEOUT"}
+)
+
+
+class EstimateRefused(RuntimeError):
+    """The node refused the transaction at admission, so it has no fee for it."""
 
 
 def estimate_fee(
@@ -305,9 +354,10 @@ def estimate_fee(
             if err.get("code") == "ESTIMATE_BUSY" and delay is not None:
                 time.sleep(delay)
                 continue
-            raise RuntimeError(
-                f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
-            )
+            text = f"{err.get('code', 'ERROR')} {err.get('message', '')}".strip()
+            if not err.get("code") or err.get("code") in ESTIMATE_UNAVAILABLE_CODES:
+                raise RuntimeError(text)
+            raise EstimateRefused(text)
         fee = (parsed.get("data") or {}).get("estimated_fee")
         if not isinstance(fee, str) or not (fee.isascii() and fee.isdigit()):
             raise RuntimeError(f"no estimated_fee in the checktx response: {response!r}")
@@ -570,13 +620,17 @@ def build_rule_change_request_tx(
 ) -> dict:
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
-    Kinds 1 and 4 carry the clause in ``rule_text``; kind 3 carries the exact
-    offered text and the offer id; kinds 2 and 5 carry neither. Zero approvers is
-    valid: the time escape alone can release the request.
+    Kinds 1, 4, 6, 8 and 10 carry the clause in ``rule_text``; kind 3 carries the
+    exact offered text and the offer id; the revoke kinds carry neither. Zero
+    approvers is valid: a request that targets R1 or below may release at the
+    time escape.
     """
-    if isinstance(kind, bool) or kind not in (1, 2, 3, 4, 5):
-        raise ValueError("kind must be 1..5")
-    has_body = kind in (1, 3, 4)
+    import tau_defs
+
+    if isinstance(kind, bool) or not isinstance(kind, int) \
+            or not 1 <= kind <= tau_defs.RULE_CHANGE_KIND_MAX:
+        raise ValueError(f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}")
+    has_body = kind in (1, 3) or tau_defs.is_authority_set_kind(kind)
     if has_body and not (isinstance(rule_text, str) and rule_text.strip()):
         raise ValueError("this kind needs a non-empty rule text")
     if not has_body and rule_text:

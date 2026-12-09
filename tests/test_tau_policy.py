@@ -250,6 +250,19 @@ def test_recycle_on_rss(make):
     assert ev.stats()["recycles"] == 1
 
 
+@pytest.mark.parametrize("worker_alive", [True, False])
+def test_a_disposed_worker_leaves_no_file_open(fake_worker, worker_alive):
+    worker = tau_policy._Worker(worker=fake_worker, timeout=10)
+    assert worker.call({"op": "stats"}, 10)["ok"]
+    if not worker_alive:
+        worker._proc.kill()
+        worker._proc.wait(timeout=10)
+    worker.dispose()
+    assert worker._proc.stdin.closed
+    assert worker._result.closed
+    assert worker._proc.returncode is not None
+
+
 def test_no_recycle_below_limits(make):
     ev = make(rss_probe=lambda: 1)
     for _ in range(4):

@@ -411,6 +411,7 @@ RETRIES = len(tx_mod.ESTIMATE_BUSY_BACKOFF)
     [BUSY] * (RETRIES + 1),
     ['{"status":"error","command":"checktx","error":{"code":"ADMISSION_UNAVAILABLE","message":"This node has no isolated admission context, so it cannot estimate a fee."}}'],
     ['{"status":"ok","command":"checktx","data":{"admissible":true,"tau_evaluated":false}}'],
+    ['{"status":"error","command":"checktx","error":{"message":"no code at all"}}'],
 ])
 def test_tx_send_stops_before_the_final_signature_without_an_estimate(
         tmp_path, monkeypatch, answers):
@@ -449,12 +450,30 @@ def test_tx_send_retries_a_busy_estimate_with_a_backoff(tmp_path, monkeypatch):
     assert json.loads(recorded[-1][len("sendtx '") : -1])["fee_limit"] == "12"
 
 
+REFUSED = '{"status":"error","command":"checktx","error":{"code":"RULE_CHANGE_NEEDS_APPROVAL","message":"Your rule-change guard requires approval for this change."}}'
+
+
+def test_an_admission_refusal_is_not_framed_as_a_fee_problem(tmp_path, monkeypatch):
+    monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
+    keys_mod.save_key("alice", tmp_path)
+    recorded = []
+    rc, out, err = _run_cli(
+        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"],
+        send_responses=[SEQ, REFUSED],
+        recorded=recorded,
+    )
+    assert rc == 1
+    assert "the node refused this transaction: RULE_CHANGE_NEEDS_APPROVAL" in err
+    assert "--fee" not in err
+    assert not any(c.startswith("sendtx") for c in recorded)
+
+
 # --------------------------------------------------------------------------- #
 # The exit code of each CLI command that sends a transaction
 # --------------------------------------------------------------------------- #
 
 
-REFUSED = '{"status":"error","command":"sendtx","error":{"code":"TX_REJECTED","message":"nope"}}'
+SENDTX_REFUSED = '{"status":"error","command":"sendtx","error":{"code":"TX_REJECTED","message":"nope"}}'
 
 
 def _sending_command(kind, tmp_path):
@@ -517,7 +536,7 @@ def test_json_send_with_an_empty_sendtx_answer_exits_1(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("kind", SENDING_KINDS, ids=KIND_IDS)
 @pytest.mark.parametrize(
-    "answer, expected_rc", [(QUEUED, 0), (REFUSED, 1)], ids=["accepted", "refused"],
+    "answer, expected_rc", [(QUEUED, 0), (SENDTX_REFUSED, 1)], ids=["accepted", "refused"],
 )
 def test_send_exit_code_follows_the_sendtx_envelope(kind, answer, expected_rc, tmp_path, monkeypatch):
     monkeypatch.setattr(keys_mod, "KEY_DIR_DEFAULT", tmp_path)
