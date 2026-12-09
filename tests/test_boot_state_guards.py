@@ -22,6 +22,17 @@ def _rows():
         }, sort_keys=True, default=str)
 
 
+def test_a_head_row_with_no_stored_state_refuses_instead_of_rebuilding(node_state):
+    before = _rows()
+    with patch.object(chain_state, "load_state_from_db", return_value=False), \
+         patch.object(chain_state, "rebuild_state_from_blockchain") as rebuild, \
+         patch.object(chain_state, "commit_state_to_db") as commit:
+        with pytest.raises(ValueError, match="head row and stored chain state disagree"):
+            chain_state.load_genesis(GENESIS)
+    assert not rebuild.called and not commit.called
+    assert _rows() == before
+
+
 @pytest.mark.parametrize("keep_accounts", [True, False])
 def test_a_missing_head_key_does_not_reprovision_genesis(node_state, keep_accounts):
     with db._db_lock:
