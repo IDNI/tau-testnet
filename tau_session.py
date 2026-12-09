@@ -59,6 +59,11 @@ class StepRefused(RuntimeError):
         self.diagnostics = diagnostics
 
 
+class StepRefusedLocally(StepRefused):
+    """A refusal that a fresh full-width evaluator does not confirm, or could
+    not check. It depends on this node, so it is never a verdict."""
+
+
 def _first_error(text: str) -> str:
     for line in (text or "").splitlines():
         if "rror" in line:
@@ -346,6 +351,13 @@ class WorkerSession(EvaluatorSession):
         self.journal = tau_journal.Journal(authoritative=False)
         return self
 
+    def fork(self, *, allocation):
+        """A session on a fork of this worker, at its current state. This session
+        does not change. The fork gets its own `allocation`: with this session's,
+        it would intern into an overlay that it does not own."""
+        return WorkerSession(self._spec.fork(), normalize=self._normalize,
+                             allocation=allocation, plan=self.plan)
+
     def dispose(self):
         try:
             self._spec.kill()
@@ -397,13 +409,14 @@ class WorkerSession(EvaluatorSession):
     def _encode(self, inputs):
         """Canonical values in, runtime values out, under THIS session's plan."""
         import tau_shrink
+        declared = self.plan.declared_widths()
         encoded = {}
         for key, value in (inputs or {}).items():
             index = key
             if isinstance(key, str):
                 index = int(key[1:]) if key.startswith("i") else int(key)
             encoded[key] = tau_shrink.shrink_stream_value(
-                value, index, self.plan.interned
+                value, index, self.plan.interned, declared
             )
         return encoded
 
