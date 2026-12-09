@@ -3,15 +3,20 @@
 Answers the wallet's question -- "what is actually protecting me right
 now?" -- from engine-produced state only, per apply path:
 
-* Registry half: the account's accepted clauses from the persisted
-  rule-clause tables (the same source `getruleoffers` reads), its open
-  rule-change requests from the persisted request table, plus the
-  clause-registry root at the tip. The persisted registry tables are
-  tip-only state, so this half is labeled with `registry_height` (the
-  canonical head it describes) and `registry_at_requested_height`;
-  the latter is false when a requested historical height is below that
-  tip, rather than silently mixing today's registry with a historical
-  shared spec.
+* Registry half: the account's accepted clauses, its open
+  rule-change requests, and the clause-registry root -- at the height
+  asked, served from the per-block registry snapshots the commit path
+  records (db.registry_snapshots, chain_state.
+  _record_registry_snapshot). `registry_height` is the snapshot's own
+  height (at or before the asked height; the registry was unchanged
+  between the two) and `registry_at_requested_height` says whether
+  the half describes the asked height. A historical height no
+  snapshot can serve (recorded before this feature) answers
+  `registry_status: not_recorded` with empty lists rather than
+  substituting today's tip registry. Only a tip read (no height, or
+  the tip height) may fall back to the persisted tip tables -- the
+  same source `getruleoffers` reads -- when no snapshot exists yet,
+  and it is labelled with the tip height it describes.
 * Shared-spec half: the normalized spec from the node's shadow replay
   (consensus/shadow_spec.py), served from the persisted per-block
   snapshots (db.spec_snapshots) -- NEVER from the append-only accumulation
@@ -23,10 +28,9 @@ now?" -- from engine-produced state only, per apply path:
 Every answer carries the snapshot it was derived from -- height, block
 hash, shadow revision and sha256 of the normalized text -- so two nodes'
 answers can be compared byte-for-byte. An optional height serves the
-newest shared-spec snapshot at or before it; a height the node has no
-snapshot for is answered `not_recorded`, never reconstructed from
-submitted text. That height does not rewind the registry half: its
-`registry_height` label says which tip the registry rows describe.
+newest shared-spec snapshot at or before it and the registry snapshot
+at or before it; a height the node has no snapshot for is answered
+`not_recorded`, never reconstructed from submitted text.
 
 The shared-spec half also carries `unit_status`: this account's
 per-submitted-unit survival ledger (db.get_survival_ledger, recomputed
@@ -60,17 +64,20 @@ def _registry_height(database):
         return None
 
 
-def _open_rule_changes(database, clauses, address):
-    """The account's open rule-change requests at the registry tip.
+def _open_rule_changes(database, clauses, address, request_rows=None):
+    """The account's open rule-change requests in one registry state.
 
-    Rows come from the same persisted request table `getapprovalrequests`
-    reads. The judge is selected with upstream's `rule_change_judge`, fed
-    by the clause rows already loaded for this answer so the judge and
-    the registry half describe the same tip.
+    Rows come from the registry snapshot serving this answer (or, on a
+    tip fallback, the same persisted request table `getapprovalrequests`
+    reads). The judge is selected with upstream's `rule_change_judge`,
+    fed by the clause rows of the same registry state, so the judge
+    and the registry half describe the same height.
     """
-    loader = getattr(database, "load_rule_change_requests", None)
-    if loader is None:
-        return []
+    if request_rows is None:
+        loader = getattr(database, "load_rule_change_requests", None)
+        if loader is None:
+            return []
+        request_rows = loader() or []
 
     from commands.getapprovalrequests import KIND_NAMES
     from consensus import sender_policy
@@ -86,7 +93,7 @@ def _open_rule_changes(database, clauses, address):
         return clause_map.get((sender.lower(), int(target_stream)))
 
     entries = []
-    for row in loader() or []:
+    for row in request_rows:
         if str(row.get("sender_pubkey", "")).lower() != address:
             continue
         status = int(row.get("status", 0))
@@ -154,13 +161,59 @@ def execute(raw_command: str, container):
     database = getattr(container, "db", db) or db
     chain_state = getattr(container, "chain_state", None)
 
-    # --- registry half: persisted clause tables, as in getruleoffers ---
-    try:
-        clauses = database.load_rule_clauses()
-    except Exception as exc:
-        return api_response.error_response(
-            _CMD, f"Failed to read rule clauses: {exc}", "INTERNAL_ERROR"
-        )
+    # --- registry half: the registry state at the height asked -------
+    # Served from the per-block registry snapshots (review point 2).
+    # A historical height with no snapshot is not_recorded -- never
+    # today's tip registry relabelled. Only a tip read may fall back
+    # to the persisted tip tables when no snapshot exists yet.
+    tip_height = _registry_height(database)
+    historical = height is not None and (
+        tip_height is None or height < tip_height)
+    registry_status = "recorded"
+    registry_height = None
+    registry_at_requested_height = False
+    clauses_root = None
+    request_rows = None
+    clauses = []
+    snap_registry = None
+    getter = getattr(database, "get_registry_snapshot_at", None)
+    if getter is not None:
+        try:
+            snap_registry = getter(height)
+        except Exception as exc:
+            return api_response.error_response(
+                _CMD, f"Failed to read registry snapshot: {exc}",
+                "INTERNAL_ERROR")
+    if snap_registry is not None:
+        clauses = snap_registry["clauses"]
+        request_rows = snap_registry["rule_change_requests"]
+        clauses_root = snap_registry["rule_clauses_root"]
+        registry_height = snap_registry["height"]
+        # The snapshot is the newest at or before the asked height and
+        # the registry was unchanged since: it IS the state at the
+        # asked height (for a tip read, at the tip). A height above
+        # the tip asks about a block that does not exist yet, so the
+        # tip state is labelled as not-at-requested-height.
+        registry_at_requested_height = height is None or (
+            tip_height is not None and height <= tip_height)
+    elif historical:
+        registry_status = "not_recorded"
+        request_rows = []
+    else:
+        try:
+            clauses = database.load_rule_clauses()
+        except Exception as exc:
+            return api_response.error_response(
+                _CMD, f"Failed to read rule clauses: {exc}", "INTERNAL_ERROR"
+            )
+        registry_height = tip_height
+        registry_at_requested_height = height is None or (
+            tip_height is not None and height == tip_height)
+        if chain_state is not None and hasattr(chain_state, "get_clauses_root"):
+            try:
+                clauses_root = chain_state.get_clauses_root()
+            except Exception:
+                clauses_root = None
     own = [
         clause for clause in clauses
         if (clause.get("acceptor_pubkey") or "").lower() == address
@@ -194,21 +247,12 @@ def execute(raw_command: str, container):
         None,
     )
     try:
-        open_rule_changes = _open_rule_changes(database, clauses, address)
+        open_rule_changes = _open_rule_changes(
+            database, clauses, address, request_rows)
     except Exception as exc:
         return api_response.error_response(
             _CMD, f"Failed to read rule changes: {exc}", "INTERNAL_ERROR"
         )
-    registry_height = _registry_height(database)
-    registry_at_requested_height = height is None or (
-        registry_height is not None and height >= registry_height
-    )
-    clauses_root = None
-    if chain_state is not None and hasattr(chain_state, "get_clauses_root"):
-        try:
-            clauses_root = chain_state.get_clauses_root()
-        except Exception:
-            clauses_root = None
 
     # --- shared-spec half: the shadow snapshot --------------------------
     try:
@@ -225,6 +269,7 @@ def execute(raw_command: str, container):
             "authority_rules": authority_rules,
             "rule_change_guard": guard,
             "open_rule_changes": open_rule_changes,
+            "registry_status": registry_status,
             "registry_height": registry_height,
             "registry_at_requested_height": registry_at_requested_height,
             "rule_clauses_root": clauses_root,
@@ -258,12 +303,13 @@ def execute(raw_command: str, container):
             "block_height": entry["block_height"],
             "status": entry["status"],
             "effect": entry.get("effect", entry["status"]),
-            "holds": bool(entry.get("holds", entry["status"] != "displaced")),
+            "holds": bool(entry.get(
+                "holds", entry["status"] in ("in_force", "no_change"))),
             "replaced_by": entry.get("replaced_by"),
         }
         if entry["surviving_fragment"] is not None:
             item["surviving_fragment"] = entry["surviving_fragment"]
-        if entry["status"] != "in_force":
+        if entry["status"] not in ("in_force", "no_change"):
             item["displacer"] = {
                 "tx_hash": entry["displacer_tx_hash"],
                 "block_height": entry["displacer_block_height"],

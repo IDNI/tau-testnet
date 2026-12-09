@@ -23,6 +23,19 @@ A "confirmed" answer for a rule transaction additionally carries
 and the path's evidence (clause-registry root pair, or spec-revision pair).
 The field is absent when no outcome was recorded -- for non-rule
 transactions, and for rule transactions applied before this record existed.
+
+Rule-outcome taxonomy (review point 4): ACCEPTED_CHANGED (the unit
+changed the shared spec; the revision pair advances), ACCEPTED_NOOP
+(the unit changed nothing -- already in force; the revision pair does
+not advance, and the unit reads `no_change` in getaccountrules'
+unit_status while its fragments survive), CLAUSE_REGISTERED /
+CLAUSE_REPLACED / CLAUSE_REVOKED (registry path; root-pair evidence,
+never a revision), and REJECTED_* for a rule transaction rejected at
+apply. A rejected transaction inside a canonical block reads
+"confirmed" with its REJECTED_* rule_outcome and an unadvanced
+revision pair, and it never appears in unit_status (it recorded no
+journal revision). A rejected transaction the proposer dropped reads
+through branch 3 above ("rejected" + reason/detail) instead.
 """
 import json
 import logging
