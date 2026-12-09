@@ -25,9 +25,11 @@ from test_replay_state_isolation import (  # noqa: F401 - the engine fixture
 # The engine fixture replaces the header check, so take the real one at import.
 REAL_VERIFY = TauConsensusEngine.verify_block_header
 
-# Some runners have no procfs, and _workers counts the workers there.
+# _workers reads the children file of each thread. Some runners have no procfs,
+# and some kernels have no children files.
+_CHILDREN = f"/proc/self/task/{threading.get_native_id()}/children"
 needs_proc_tasks = pytest.mark.skipif(
-    not os.path.isdir("/proc/self/task"), reason="/proc/self/task is missing: the workers cannot be counted")
+    not os.path.exists(_CHILDREN), reason=f"{_CHILDREN} is missing: the workers cannot be counted")
 
 
 def _workers():
