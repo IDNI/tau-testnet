@@ -523,10 +523,12 @@ def _linked_blocks(count):
 
 def test_ledger_read_deadline_withholds_labelled(
         temp_database, shadow_driver, monkeypatch):
-    """The read is deadline-bounded: past the deadline db raises
-    and getaccountrules withholds the affected half, labelled
-    deadline_exceeded -- never an unbounded read, never a partial
-    answer presented as complete."""
+    """The read runs under one shared wall-clock budget: past it
+    db raises and getaccountrules withholds the affected half,
+    labelled deadline_exceeded -- the history-scaling phases are
+    deadline-checked (an overrun is bounded by one uninterruptible
+    query or loop interval, not by the history length), and no
+    partial answer is presented as complete."""
     chain = step2.Chain()
     chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
     b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
