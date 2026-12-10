@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from typing import Dict, List, Optional, Tuple
 from contextlib import contextmanager
 
@@ -1780,6 +1781,73 @@ def get_dropped_tx(tx_hash: str) -> Optional[Dict]:
 _RULE_OUTCOME_TTL_MS = 7 * 24 * 60 * 60 * 1000  # keep outcome records ~7 days
 _RULE_OUTCOME_MAX_ROWS = 20000
 
+# Read deadline for the survival-ledger recompute (issue #42): the
+# recompute is O(feed steps x fragments) over rows loaded whole, so
+# without a bound a long history makes getaccountrules arbitrarily
+# slow. The deadline bounds the wall clock of one read; on expiry
+# the caller withholds unit_status and labels it, instead of the
+# read running unbounded or answering a partial ledger as complete.
+# 5 s is ~2x the measured synthetic worst case in
+# evidence/measure_view_costs.py (1,000 steps, spec growing to
+# ~1,000 fragments, ~2.6 s on the reporting machine -- far beyond
+# the default shared-rule budget's fragment count).
+LEDGER_READ_DEADLINE_SECONDS = 5.0
+
+
+class LedgerDeadlineExceeded(Exception):
+    """The survival-ledger recompute exceeded its read deadline."""
+
+
+def _canonical_hashes_at_heights(cur, heights) -> Dict[int, str]:
+    """{height: canonical block_hash} for the given heights, in ONE
+    walk back from the canonical head.
+
+    The per-candidate alternative (get_canonical_confirmation per
+    block) walks head->height once per candidate, so a ledger read
+    over n blocks costs O(n x average distance) block lookups. This
+    walk is O(head - min height) lookups total, however many heights
+    are asked about. Heights above the head, or unreachable because
+    a block row is missing, are simply absent from the result.
+    Caller must hold _db_lock.
+    """
+    wanted = {int(h) for h in heights}
+    if not wanted:
+        return {}
+    head_hash_row = cur.execute(
+        "SELECT value FROM chain_state WHERE key = 'canonical_head_hash'"
+    ).fetchone()
+    head_num_row = cur.execute(
+        "SELECT value FROM chain_state WHERE key = 'canonical_head_number'"
+    ).fetchone()
+    if not head_hash_row or not head_hash_row[0]:
+        return {}
+    try:
+        head_number = int(head_num_row[0]) if head_num_row else -1
+    except (TypeError, ValueError):
+        return {}
+    found: Dict[int, str] = {}
+    current = head_hash_row[0]
+    number = head_number
+    floor = min(wanted)
+    visited = set()
+    while number >= floor and current and current not in visited:
+        visited.add(current)
+        if number in wanted:
+            found[number] = current
+            if len(found) == len(wanted):
+                break
+        if number == floor:
+            break
+        row = cur.execute(
+            "SELECT previous_hash FROM blocks WHERE block_hash = ? LIMIT 1",
+            (current,),
+        ).fetchone()
+        if not row:
+            break
+        current = row[0]
+        number -= 1
+    return found
+
 
 def record_rule_outcomes(block_hash: str, block_number: int, records) -> None:
     """Record the rule outcomes a block's apply produced, then self-prune.
@@ -1822,6 +1890,14 @@ def record_rule_outcomes(block_hash: str, block_number: int, records) -> None:
             )
             _db_conn.commit()
     except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
         logger.exception("could not record rule outcomes")
 
 
@@ -1880,6 +1956,14 @@ def record_spec_snapshot(block_hash: str, block_number: int, shadow_revision,
             _db_conn.commit()
         return True
     except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
         logger.exception("could not record spec snapshot")
         return False
 
@@ -1890,10 +1974,14 @@ def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
 
     A snapshot is recorded only for blocks that changed the accumulation,
     so the newest snapshot at or before a height IS the shared-spec state
-    at that height. Canonicality is resolved per candidate exactly like
-    tx_index / rule_outcomes: a snapshot recorded for a fork block is
-    skipped, never served. Returns {'height', 'block_hash',
-    'shadow_revision', 'normalized_text', 'sha256'}.
+    at that height. A snapshot recorded for a fork block is skipped,
+    never served. Returns {'height', 'block_hash', 'shadow_revision',
+    'normalized_text', 'sha256'}.
+
+    Read bound: candidate metadata (hash, height) is scanned newest
+    first, canonicality is resolved in one walk back from the head
+    (_canonical_hashes_at_heights), and only the served row's
+    normalized_text is loaded -- not every snapshot's text.
     """
     if _db_conn is None:
         init_db()
@@ -1901,28 +1989,35 @@ def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
         cur = _db_conn.cursor()
         if height is None:
             cur.execute(
-                "SELECT block_hash, block_number, shadow_revision, "
-                "normalized_text, spec_sha256 FROM spec_snapshots "
+                "SELECT block_hash, block_number FROM spec_snapshots "
                 "ORDER BY block_number DESC, recorded_at DESC"
             )
         else:
             cur.execute(
-                "SELECT block_hash, block_number, shadow_revision, "
-                "normalized_text, spec_sha256 FROM spec_snapshots "
+                "SELECT block_hash, block_number FROM spec_snapshots "
                 "WHERE block_number <= ? "
                 "ORDER BY block_number DESC, recorded_at DESC",
                 (int(height),),
             )
-        rows = cur.fetchall()
-    for block_hash, block_number, shadow_revision, text, sha in rows:
-        is_canonical, _head = get_canonical_confirmation(block_hash, block_number)
-        if is_canonical:
+        candidates = cur.fetchall()
+        canonical = _canonical_hashes_at_heights(
+            cur, [number for _hash, number in candidates])
+        for block_hash, block_number in candidates:
+            if canonical.get(block_number) != block_hash:
+                continue
+            row = cur.execute(
+                "SELECT shadow_revision, normalized_text, spec_sha256 "
+                "FROM spec_snapshots WHERE block_hash = ? LIMIT 1",
+                (block_hash,),
+            ).fetchone()
+            if row is None:
+                return None
             return {
                 "height": block_number,
                 "block_hash": block_hash,
-                "shadow_revision": shadow_revision,
-                "normalized_text": text,
-                "sha256": sha,
+                "shadow_revision": row[0],
+                "normalized_text": row[1],
+                "sha256": row[2],
             }
     return None
 
@@ -1968,6 +2063,14 @@ def record_registry_snapshot(block_hash: str, block_number: int,
             _db_conn.commit()
         return True
     except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
         logger.exception("could not record registry snapshot")
         return False
 
@@ -1975,19 +2078,23 @@ def record_registry_snapshot(block_hash: str, block_number: int,
 def get_registry_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
     """Return the registry state at `height` (the tip when None), or None.
 
-    The newest CANONICAL registry snapshot at or before `height` is the
-    registry state at that height: a snapshot is recorded for every
-    committed block, and a block that changed nothing resolves by
-    state_hash to the full JSON stored when that state first appeared.
-    A snapshot recorded for a fork block is skipped, never served --
-    canonicality is resolved per candidate exactly like
-    get_spec_snapshot_at. None means no snapshot can serve the height
-    (before the first recorded block); the caller answers
-    `not_recorded` for the registry half rather than substituting the
-    tip registry. Returns {'height', 'block_hash', 'state_hash',
-    'clauses', 'rule_change_requests', 'rule_clauses_root'} where
-    `height` is the snapshot's own block height (<= the asked height;
-    the state was unchanged between the two).
+    The newest CANONICAL registry snapshot at or before `height` is
+    returned, labelled with its own height: a snapshot is recorded
+    for every committed block, so when recording is intact the
+    returned height IS the asked height. A returned height below
+    the asked height therefore means that block's snapshot write
+    failed (or predates the feature) -- the caller must not present
+    the older state as the asked height's; getaccountrules answers
+    not_recorded for such a gap instead of serving it relabelled.
+    A snapshot recorded for a fork block is skipped, never served.
+    None means no snapshot can serve the height (before the first
+    recorded block). Returns {'height', 'block_hash', 'state_hash',
+    'clauses', 'rule_change_requests', 'rule_clauses_root'}.
+
+    Read bound: candidate metadata is scanned newest first,
+    canonicality is resolved in one walk back from the head, and
+    only the served state's JSON is loaded (by state_hash) -- not
+    every distinct registry state ever recorded.
     """
     if _db_conn is None:
         init_db()
@@ -1995,53 +2102,43 @@ def get_registry_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
         cur = _db_conn.cursor()
         if height is None:
             cur.execute(
-                "SELECT block_hash, block_number, state_hash, state_json "
+                "SELECT block_hash, block_number, state_hash "
                 "FROM registry_snapshots "
                 "ORDER BY block_number DESC, recorded_at DESC"
             )
         else:
             cur.execute(
-                "SELECT block_hash, block_number, state_hash, state_json "
+                "SELECT block_hash, block_number, state_hash "
                 "FROM registry_snapshots WHERE block_number <= ? "
                 "ORDER BY block_number DESC, recorded_at DESC",
                 (int(height),),
             )
-        rows = cur.fetchall()
-        full_by_hash = {}
-        for _bh, _bn, state_hash, state_json in rows:
-            if state_json is not None and state_hash not in full_by_hash:
-                full_by_hash[state_hash] = state_json
-        missing = [h for _bh, _bn, h, j in rows
-                   if j is None and h not in full_by_hash]
-        if missing:
-            # The full JSON for a hash may sit on a block above the
-            # asked height (the state first appeared earlier, was
-            # replaced, then returned): resolve it from any row.
-            marks = ",".join("?" for _ in missing)
-            for state_hash, state_json in cur.execute(
-                    "SELECT state_hash, state_json FROM registry_snapshots "
-                    f"WHERE state_json IS NOT NULL AND state_hash IN ({marks})",
-                    missing):
-                full_by_hash.setdefault(state_hash, state_json)
-    for block_hash, block_number, state_hash, state_json in rows:
-        is_canonical, _head = get_canonical_confirmation(block_hash, block_number)
-        if not is_canonical:
-            continue
-        state_json = state_json or full_by_hash.get(state_hash)
-        if state_json is None:
-            return None
-        try:
-            state = json.loads(state_json)
-        except (ValueError, TypeError):
-            return None
-        return {
-            "height": block_number,
-            "block_hash": block_hash,
-            "state_hash": state_hash,
-            "clauses": state.get("clauses") or [],
-            "rule_change_requests": state.get("rule_change_requests") or [],
-            "rule_clauses_root": state.get("rule_clauses_root"),
-        }
+        candidates = cur.fetchall()
+        canonical = _canonical_hashes_at_heights(
+            cur, [number for _hash, number, _state in candidates])
+        for block_hash, block_number, state_hash in candidates:
+            if canonical.get(block_number) != block_hash:
+                continue
+            row = cur.execute(
+                "SELECT state_json FROM registry_snapshots "
+                "WHERE state_hash = ? AND state_json IS NOT NULL "
+                "LIMIT 1",
+                (state_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                state = json.loads(row[0])
+            except (ValueError, TypeError):
+                return None
+            return {
+                "height": block_number,
+                "block_hash": block_hash,
+                "state_hash": state_hash,
+                "clauses": state.get("clauses") or [],
+                "rule_change_requests": state.get("rule_change_requests") or [],
+                "rule_clauses_root": state.get("rule_clauses_root"),
+            }
     return None
 
 
@@ -2078,12 +2175,22 @@ def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> bool:
             _db_conn.commit()
         return True
     except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
         logger.exception("could not record spec unit feeds")
         return False
 
 
 def get_survival_ledger(height: Optional[int] = None,
-                        account: Optional[str] = None) -> List[Dict]:
+                        account: Optional[str] = None,
+                        deadline_seconds: Optional[float] = None
+                        ) -> List[Dict]:
     """The per-unit survival ledger (issue #42, step 3), recomputed by
     replaying the canonical blocks' recorded shadow feeds.
 
@@ -2152,7 +2259,26 @@ def get_survival_ledger(height: Optional[int] = None,
     'surviving_fragment', 'displacer_tx_hash',
     'displacer_block_height'}. `account` filters to one submitter
     (unattributed entries carry account None and match no filter).
+
+    Read bound: the recompute runs under a wall-clock deadline
+    (`deadline_seconds`, default LEDGER_READ_DEADLINE_SECONDS;
+    checked every 32 feed steps, so one step's diff can overrun it
+    by that step's cost). On expiry LedgerDeadlineExceeded is
+    raised and NO partial ledger is returned -- a partial ledger
+    presented as complete would read missing units as displaced.
+    Canonicality is resolved in one walk back from the head, not
+    one walk per block. There is no cache and no pagination: a
+    read that cannot finish inside the deadline is withheld and
+    labelled by the caller, and materializing the ledger at commit
+    (or a pruning horizon) remains the open design question.
     """
+    if deadline_seconds is None:
+        deadline_seconds = LEDGER_READ_DEADLINE_SECONDS
+    # The deadline starts before the row load: the load is one
+    # fetchall and cannot be interrupted mid-query, but if it eats
+    # the budget the recompute raises before diffing instead of
+    # adding a full replay on top of a slow load.
+    deadline = time.monotonic() + deadline_seconds
     if _db_conn is None:
         init_db()
     with _db_lock:
@@ -2175,13 +2301,17 @@ def get_survival_ledger(height: Optional[int] = None,
 
     from consensus.shadow_spec import split_spec_fragments
 
-    canonical_cache: Dict[str, bool] = {}
+    if time.monotonic() > deadline:
+        raise LedgerDeadlineExceeded(
+            f"survival ledger row load exceeded "
+            f"{deadline_seconds}s deadline ({len(rows)} feed steps)")
+    with _db_lock:
+        canonical = _canonical_hashes_at_heights(
+            _db_conn.cursor(),
+            [row[1] for row in rows])
 
     def _is_canonical(block_hash: str, block_number: int) -> bool:
-        if block_hash not in canonical_cache:
-            canonical_cache[block_hash] = get_canonical_confirmation(
-                block_hash, block_number)[0]
-        return canonical_cache[block_hash]
+        return canonical.get(block_number) == block_hash
 
     fragments: Dict[str, str] = {}   # fragment key -> current text
     # fragment key -> entry keys determining it. A set, because two
@@ -2190,8 +2320,13 @@ def get_survival_ledger(height: Optional[int] = None,
     owners: Dict[str, set] = {}
     units: Dict[Tuple[str, Optional[str]], Dict] = {}
     started = False
-    for block_hash, block_number, _step, unit_text, tx_hash, acct, \
-            text_after in rows:
+    for index, (block_hash, block_number, _step, unit_text, tx_hash,
+                acct, text_after) in enumerate(rows):
+        if index % 32 == 0 and time.monotonic() > deadline:
+            raise LedgerDeadlineExceeded(
+                f"survival ledger recompute exceeded "
+                f"{deadline_seconds}s deadline at feed step {index} "
+                f"of {len(rows)}")
         if not _is_canonical(block_hash, block_number):
             continue
         if unit_text is None:
@@ -2294,6 +2429,51 @@ def get_survival_ledger(height: Optional[int] = None,
     if account is not None:
         entries = [e for e in entries if (e["account"] or "") == account]
     return entries
+
+
+def ledger_feed_gaps(height: Optional[int] = None) -> List[int]:
+    """Heights at or before `height` whose canonical spec snapshot
+    has NO recorded survival-feed rows -- the ledger over those
+    heights is incomplete and must be labelled, not served as
+    complete.
+
+    Every block the shadow snapshots also records its feed steps
+    (chain_state._record_survival_feeds writes at least a marker
+    row, including for an empty reset), so a canonical snapshot
+    block with zero feed rows means the feed write failed, or the
+    snapshot came from a restarted shadow's catch-up over a block
+    whose feeds this node never recorded. Either way the units
+    that block fed are missing from the ledger while the snapshot
+    text already reflects them: serving the ledger unlabelled
+    would read those units as absent/displaced. Returns the gap
+    heights ascending.
+    """
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        if height is None:
+            cur.execute(
+                "SELECT block_hash, block_number FROM spec_snapshots "
+                "ORDER BY block_number ASC")
+        else:
+            cur.execute(
+                "SELECT block_hash, block_number FROM spec_snapshots "
+                "WHERE block_number <= ? ORDER BY block_number ASC",
+                (int(height),))
+        snapshots = cur.fetchall()
+        canonical = _canonical_hashes_at_heights(
+            cur, [number for _hash, number in snapshots])
+        gaps = []
+        for block_hash, block_number in snapshots:
+            if canonical.get(block_number) != block_hash:
+                continue
+            row = cur.execute(
+                "SELECT 1 FROM spec_unit_feeds WHERE block_hash = ? "
+                "LIMIT 1", (block_hash,)).fetchone()
+            if row is None:
+                gaps.append(block_number)
+        return gaps
 
 
 def get_tx_block_locations(tx_hash: str) -> List[Dict]:

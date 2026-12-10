@@ -756,6 +756,21 @@ def _record_survival_feeds(block, next_snapshot, shadow, first_advance,
     """
     steps = shadow.last_steps
     if not steps:
+        # The block was snapshotted (an empty reset, or a reset whose
+        # units were all consensus units) but fed no persist step.
+        # Record a marker row anyway: db.ledger_feed_gaps treats a
+        # canonical snapshot block with zero feed rows as a failed
+        # or never-recorded feed write and labels the ledger
+        # incomplete, so a legitimately step-less snapshot must be
+        # distinguishable from that fault. The marker is a baseline
+        # row (unit_text NULL); the ledger replay ignores baselines
+        # after its first row.
+        if not db.record_spec_unit_feeds(
+                block.block_hash, block.header.block_number, [{
+                    "unit_text": None, "tx_hash": None, "account": None,
+                    "spec_text_after": shadow.normalized_text,
+                }]):
+            raise RuntimeError("could not persist spec unit feeds")
         return
     submissions = _shared_rule_submissions(block, next_snapshot)
     used = [False] * len(submissions)
