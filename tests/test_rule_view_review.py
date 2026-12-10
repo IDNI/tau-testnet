@@ -502,6 +502,104 @@ def test_alternative_form_boundary_is_verbatim(temp_database, shadow_driver):
     assert status[alt_unit]["holds"] is False
 
 
+def test_two_units_kept_as_alternatives_both_hold(temp_database):
+    """Two units meeting on one output, kept by the engine as
+    alternatives: U1 installs o26={7} (and o27={9}), U2's step
+    normalizes to (o26={7} || o26={3}) && o27={9} -- the engine kept
+    both, it did not overwrite. A last-writer fold over assignment
+    fragments reads U1 partially_displaced / holds=false; the ledger
+    must read both in_force / holds=true, because U1's fragment
+    survives verbatim as a top-level alternative. Converse: a later
+    step rewriting the disjunction to plain o26={3} displaces U1,
+    with that step named as displacer, while U2 stays in force.
+    Scripted spec texts (the feed rows are what the shadow persists
+    from get_current_spec); Tau semantics are not under test."""
+    blocks = _linked_blocks(4)
+    u1, u2 = step2.PROBE_UNIT_1, step2.PROBE_UNIT_2
+    s1 = u1
+    s2 = ("always ( ( o26[t]:bv[24] = { 7 }:bv[24] || "
+          "o26[t]:bv[24] = { 3 }:bv[24] ) && "
+          "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    s3 = ("always ( o26[t]:bv[24] = { 3 }:bv[24] && "
+          "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    db.record_spec_unit_feeds(blocks[1].block_hash, 1, [{
+        "unit_text": u1, "tx_hash": "11" * 32, "account": ALICE,
+        "spec_text_after": s1}])
+    db.record_spec_unit_feeds(blocks[2].block_hash, 2, [{
+        "unit_text": u2, "tx_hash": "22" * 32, "account": ALICE,
+        "spec_text_after": s2}])
+    ledger = {e["unit"]: e for e in
+              db.get_survival_ledger(height=2, account=ALICE)}
+    assert ledger[u1]["status"] == "in_force"
+    assert ledger[u1]["holds"] is True
+    assert ledger[u2]["status"] == "in_force"
+    assert ledger[u2]["holds"] is True
+
+    db.record_spec_unit_feeds(blocks[3].block_hash, 3, [{
+        "unit_text": "always ( o28[t]:bv[24] = { 1 }:bv[24] ).",
+        "tx_hash": "33" * 32, "account": ALICE,
+        "spec_text_after": s3}])
+    ledger = {e["unit"]: e for e in
+              db.get_survival_ledger(height=3, account=ALICE)}
+    assert ledger[u1]["status"] == "partially_displaced"
+    assert ledger[u1]["holds"] is False
+    assert ledger[u1]["displacer_tx_hash"] == "33" * 32
+    assert ledger[u1]["displacer_block_height"] == 3
+    assert ledger[u2]["status"] == "in_force"
+    assert ledger[u2]["holds"] is True
+
+
+def test_view_during_shadow_rebuild_serves_persisted_snapshot(
+        temp_database, shadow_driver, monkeypatch):
+    """During an in-progress shadow rebuild the view answers the
+    persisted snapshot from before the rebuild started -- the
+    rebuilt shadow is installed only after its replay completes, it
+    writes no rows, and getaccountrules never reads the in-memory
+    shadow. Observed from inside the rebuild's own feed."""
+    chain = step2.Chain()
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
+    b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
+    step2._commit(chain, [b1])
+    before = step2._view()
+    assert before["snapshot"]["height"] == b1[0].header.block_number
+
+    observed = {}
+    inner = step2.ScriptedTauDriver()
+
+    class ObservingDriver:
+        def feed(self, unit):
+            observed["during"] = step2._view()
+            observed["installed_during"] = chain_state._shadow_spec
+            return inner.feed(unit)
+
+        def current_spec(self):
+            return inner.current_spec()
+
+        def spec_revision(self):
+            return inner.spec_revision()
+
+    chain_state.set_shadow_driver_factory(lambda: ObservingDriver())
+    monkeypatch.setattr(chain_state, "_journal_groups_after", lambda cursor: [{
+        "tip": b1[0].block_hash,
+        "height": b1[0].header.block_number,
+        "units": [step2.PROBE_UNIT_1],
+        "reset_units": [],
+        "expected_outcomes": [None],
+        "last_seq": 1,
+    }])
+    rebuilt = chain_state.rebuild_shadow_from_journal()
+    assert rebuilt is not None
+    # Mid-rebuild: the same persisted answer, and the half-replayed
+    # shadow was not yet installed as the node's.
+    assert observed["during"]["snapshot"] == before["snapshot"]
+    assert observed["during"]["shared_spec"]["normalized_text"] == \
+        before["shared_spec"]["normalized_text"]
+    assert observed["installed_during"] is not rebuilt
+    # After: installed, and the view still serves the persisted rows.
+    assert chain_state.get_shadow_spec() is rebuilt
+    assert step2._view()["snapshot"] == before["snapshot"]
+
+
 # --- read deadline + records after a fault (overnight standard) ---------
 
 def _linked_blocks(count):
