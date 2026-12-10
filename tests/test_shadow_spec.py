@@ -594,13 +594,17 @@ def test_view_registry_at_historical_height(temp_database):
             (ALICE, STREAM, "tip-only body"))
         db._db_conn.commit()
     # Registry at height 3: one clause. At height 5: replaced.
-    db.record_registry_snapshot(blocks[3].block_hash, 3, {
-        "clauses": [{"acceptor_pubkey": ALICE.lower(),
-                     "target_stream": STREAM,
-                     "clause_body": "body at three"}],
-        "rule_change_requests": [],
-        "rule_clauses_root": "aa" * 32,
-    })
+    # The commit path records a snapshot for EVERY block, so
+    # height 4 (unchanged) has its own hash row resolving to the
+    # height-3 state.
+    for number in (3, 4):
+        db.record_registry_snapshot(blocks[number].block_hash, number, {
+            "clauses": [{"acceptor_pubkey": ALICE.lower(),
+                         "target_stream": STREAM,
+                         "clause_body": "body at three"}],
+            "rule_change_requests": [],
+            "rule_clauses_root": "aa" * 32,
+        })
     db.record_registry_snapshot(blocks[5].block_hash, 5, {
         "clauses": [{"acceptor_pubkey": ALICE.lower(),
                      "target_stream": STREAM,
@@ -617,10 +621,9 @@ def test_view_registry_at_historical_height(temp_database):
         {"target_stream": STREAM, "clause_body": "body at three"}]
     assert historical["rule_clauses_root"] == "aa" * 32
 
-    # Between snapshots the state is unchanged: height 4 reads the
-    # height-3 state, labelled with the snapshot's own height.
+    # Height 4's own snapshot resolves to the unchanged state.
     between = _view(height=4)["registry"]
-    assert between["registry_height"] == 3
+    assert between["registry_height"] == 4
     assert between["registry_at_requested_height"] is True
     assert between["accepted_clauses"][0]["clause_body"] == "body at three"
 

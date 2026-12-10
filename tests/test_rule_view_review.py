@@ -500,3 +500,207 @@ def test_alternative_form_boundary_is_verbatim(temp_database, shadow_driver):
     _data, status = _unit_status()
     assert status[alt_unit]["status"] == "displaced"
     assert status[alt_unit]["holds"] is False
+
+
+# --- read deadline + records after a fault (overnight standard) ---------
+
+def _linked_blocks(count):
+    """Canonical chain of empty blocks 0..count-1, head at the last."""
+    from block import Block as _Block
+    blocks = []
+    prev = "00" * 32
+    for number in range(count):
+        block = _Block.create(
+            block_number=number, previous_hash=prev, transactions=[],
+            proposer_pubkey=ap.ALICE, timestamp=1_700_000_000 + number)
+        db.add_block(block)
+        blocks.append(block)
+        prev = block.block_hash
+    db.set_chain_state_value("canonical_head_hash", blocks[-1].block_hash)
+    db.set_chain_state_value("canonical_head_number", str(count - 1))
+    return blocks
+
+
+def test_ledger_read_deadline_withholds_labelled(
+        temp_database, shadow_driver, monkeypatch):
+    """The ledger recompute is deadline-bounded: past the deadline
+    db raises and getaccountrules withholds unit_status (null,
+    labelled deadline_exceeded) while still serving the snapshot
+    text -- never an unbounded read, never a partial ledger
+    presented as complete."""
+    chain = step2.Chain()
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
+    b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
+    step2._commit(chain, [b1])
+
+    with pytest.raises(db.LedgerDeadlineExceeded):
+        db.get_survival_ledger(deadline_seconds=0)
+    # Inside the deadline the same read answers normally.
+    assert db.get_survival_ledger(deadline_seconds=60)
+
+    monkeypatch.setattr(db, "LEDGER_READ_DEADLINE_SECONDS", 0)
+    data = step2._view()
+    assert data["status"] == "recorded"
+    assert data["shared_spec"]["normalized_text"]
+    assert data["shared_spec"]["unit_status"] is None
+    assert data["shared_spec"]["unit_status_status"] == \
+        "deadline_exceeded"
+
+
+def test_registry_recording_gap_is_not_recorded_not_stale(
+        temp_database):
+    """Records after a fault, registry half: snapshots are recorded
+    per block, so a missing row at the asked height means that
+    block's write failed. The read answers not_recorded with empty
+    lists -- never the older registry relabelled as that height's
+    (the state may have changed in the missing block). Heights
+    with intact rows answer normally."""
+    blocks = _linked_blocks(6)
+    state3 = {"clauses": [{"acceptor_pubkey": ALICE.lower(),
+                           "target_stream": step1.STREAM,
+                           "clause_body": "body at three"}],
+              "rule_change_requests": [], "rule_clauses_root": "aa" * 32}
+    state5 = {"clauses": [{"acceptor_pubkey": ALICE.lower(),
+                           "target_stream": step1.STREAM,
+                           "clause_body": "body at five"}],
+              "rule_change_requests": [], "rule_clauses_root": "bb" * 32}
+    # Height 4's write "failed": rows at 3 and 5 only.
+    assert db.record_registry_snapshot(blocks[3].block_hash, 3, state3)
+    assert db.record_registry_snapshot(blocks[5].block_hash, 5, state5)
+
+    gap = step2._view(height=4)["registry"]
+    assert gap["registry_status"] == "not_recorded"
+    assert gap["registry_at_requested_height"] is False
+    assert gap["registry_height"] == 3  # last recorded, labelled
+    assert gap["accepted_clauses"] == []
+
+    intact = step2._view(height=3)["registry"]
+    assert intact["registry_status"] == "recorded"
+    assert intact["accepted_clauses"][0]["clause_body"] == "body at three"
+    tip = step2._view()["registry"]
+    assert tip["registry_height"] == 5
+    assert tip["accepted_clauses"][0]["clause_body"] == "body at five"
+
+
+def test_feed_recording_gap_withholds_ledger_labelled(
+        temp_database, shadow_driver):
+    """Records after a fault, ledger half: a canonical snapshot
+    block with no recorded feed rows (feed write failed, or
+    catch-up snapshot without local feeds) makes the ledger
+    incomplete. unit_status is withheld (null, labelled
+    incomplete, gap height named); the snapshot text is still
+    served. Without the label the missing block's units would
+    silently read as absent while the text reflects them."""
+    chain = step2.Chain()
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
+    b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
+    step2._commit(chain, [b1])
+    h1 = b1[0].header.block_number
+    data, status = _unit_status()
+    assert data["shared_spec"]["unit_status_status"] == "recorded"
+    assert status[step2.PROBE_UNIT_1]["status"] == "in_force"
+
+    # Next block: snapshot persisted, feed write failed (no rows).
+    from block import Block as _Block
+    b2 = _Block.create(
+        block_number=h1 + 1, previous_hash=b1[0].block_hash,
+        transactions=[], proposer_pubkey=ap.ALICE,
+        timestamp=1234567892)
+    assert db.record_spec_snapshot(
+        b2.block_hash, h1 + 1, 3,
+        "always ( o26[t]:bv[24] = { 3 }:bv[24] ).", "cc" * 32)
+    db.add_block(b2)
+    db.set_chain_state_value("canonical_head_hash", b2.block_hash)
+    db.set_chain_state_value("canonical_head_number", str(h1 + 1))
+
+    assert db.ledger_feed_gaps() == [h1 + 1]
+    data = step2._view()
+    assert "{ 3 }" in data["shared_spec"]["normalized_text"]
+    assert data["shared_spec"]["unit_status"] is None
+    assert data["shared_spec"]["unit_status_status"] == "incomplete"
+    assert data["shared_spec"]["unit_status_gap_heights"] == [h1 + 1]
+    assert data["shared_spec"]["unit_status_gap_count"] == 1
+    # The intact height still answers its complete ledger.
+    data, status = _unit_status(height=h1)
+    assert data["shared_spec"]["unit_status_status"] == "recorded"
+    assert status[step2.PROBE_UNIT_1]["status"] == "in_force"
+
+
+def test_step_less_snapshot_records_marker_not_gap(
+        temp_database):
+    """An empty reset snapshots with no persist steps; the recorder
+    writes a marker feed row so the block is distinguishable from
+    a failed feed write (no false incomplete label), and the
+    ledger replay ignores the marker."""
+    blocks = _linked_blocks(2)
+    fake_shadow = types.SimpleNamespace(
+        last_steps=[], normalized_text="always ( o26[t]:bv[24] ).")
+    chain_state._record_survival_feeds(
+        blocks[1], types.SimpleNamespace(metadata={}), fake_shadow,
+        False, "")
+    assert db.record_spec_snapshot(
+        blocks[1].block_hash, 1, 0, fake_shadow.normalized_text,
+        "dd" * 32)
+    assert db.ledger_feed_gaps() == []
+    assert db.get_survival_ledger() == []
+
+
+def test_outcome_write_fault_absent_then_rebuild_rerecords(
+        temp_database, shadow_driver, monkeypatch):
+    """Records after a fault, outcomes: the outcome is written
+    twice -- once by _record_rule_outcomes, then re-recorded with
+    its shadow_revision by the survival-feed attribution -- so a
+    single failed write is healed by the second. When both writes
+    fail, gettxstatus answers confirmed with NO rule_outcome
+    field -- the same absence as a non-rule or pre-feature
+    transaction, never a fabricated outcome. The state rebuild
+    replay re-runs the same recorder per block, so a rebuild
+    re-records the outcome (INSERT OR REPLACE) and the field
+    returns."""
+    chain = step2.Chain()
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
+    b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
+    # Both outcome writes fail (the fault); everything else commits.
+    real_record = db.record_rule_outcomes
+    monkeypatch.setattr(db, "record_rule_outcomes",
+                        lambda *a, **k: None)
+    genesis = step2._genesis_block()
+    db.add_block(genesis)
+    chain_state._record_rule_outcomes(b1[0], b1[1].next_snapshot)
+    chain_state._record_registry_snapshot(b1[0], b1[1].next_snapshot)
+    chain_state._record_shadow_snapshot(b1[0], b1[1].next_snapshot)
+    monkeypatch.setattr(db, "record_rule_outcomes", real_record)
+    db.add_block(b1[0])
+    db.set_chain_state_value("canonical_head_hash", b1[0].block_hash)
+    db.set_chain_state_value(
+        "canonical_head_number", str(b1[0].header.block_number))
+
+    container = types.SimpleNamespace(db=db)
+    resp = json.loads(gettxstatus.execute(
+        f"gettxstatus {b1[0].tx_ids[0]}", container))
+    assert resp["data"]["status"] == "confirmed"
+    assert "rule_outcome" not in resp["data"]
+
+    # Rebuild replay calls the same recorder for the block.
+    chain_state._record_rule_outcomes(b1[0], b1[1].next_snapshot)
+    resp = json.loads(gettxstatus.execute(
+        f"gettxstatus {b1[0].tx_ids[0]}", container))
+    assert resp["data"]["rule_outcome"]["outcome"] == "ACCEPTED_CHANGED"
+
+
+def test_partial_feed_write_rolls_back(temp_database):
+    """A feed write that fails mid-batch leaves no partial rows:
+    the recorder rolls back, so a later unrelated commit cannot
+    flush half a block's steps as if complete."""
+    good = {"unit_text": step2.PROBE_UNIT_1, "tx_hash": "tx-a",
+            "account": ALICE, "spec_text_after": "always ( )."}
+    bad = {"unit_text": step2.PROBE_UNIT_2, "tx_hash": "tx-b",
+           "account": ALICE, "spec_text_after": {"not": "bindable"}}
+    assert db.record_spec_unit_feeds("hash-x", 7, [good, bad]) is False
+    # An unrelated successful write commits on the same connection.
+    assert db.record_spec_unit_feeds("hash-y", 8, [good]) is True
+    with db._db_lock:
+        rows = db._db_conn.execute(
+            "SELECT block_hash FROM spec_unit_feeds "
+            "ORDER BY block_hash").fetchall()
+    assert rows == [("hash-y",)]
