@@ -125,6 +125,46 @@ def _split_top_level(body: str, separator: str = "&&") -> List[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def _strip_outer_parens(text: str) -> str:
+    text = " ".join((text or "").split())
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth = 0
+        wraps = True
+        for index, ch in enumerate(text):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0 and index != len(text) - 1:
+                    wraps = False
+                    break
+        if not wraps or depth != 0:
+            break
+        text = " ".join(text[1:-1].split())
+    return text
+
+
+def fragment_alternatives(fragment: str) -> List[str]:
+    """The top-level alternatives of a disjunctive fragment, normalized.
+
+    When two units meet on one output the engine may keep both as
+    alternatives -- ``( o26 = { 7 } || o26 = { 3 } )`` -- instead of
+    the later unit overwriting the earlier fragment. The earlier
+    unit's fragment then survives verbatim as one alternative, and a
+    last-writer fold over assignment fragments would wrongly read it
+    as displaced. Only a fragment whose TOP-LEVEL operator is ``||``
+    counts: a fragment buried inside an implication or a conjunction
+    is not an alternative the engine kept, and returns [] here.
+    Alternatives are whitespace-normalized with wrapping parentheses
+    stripped, so they compare equal to the plain fragment text.
+    """
+    body = _strip_outer_parens(fragment)
+    parts = _split_top_level(body, separator="||")
+    if len(parts) < 2:
+        return []
+    return [_strip_outer_parens(part) for part in parts]
+
+
 def split_spec_fragments(text: str) -> List[Tuple[str, str]]:
     """Split a normalized spec text into its top-level conjunct fragments.
 
