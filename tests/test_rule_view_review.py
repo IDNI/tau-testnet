@@ -691,6 +691,142 @@ def test_disjunction_introduced_then_removed_and_third_fragment_removed(
     assert at_collapse[u2]["holds"] is True
 
 
+@pytest.mark.parametrize("third_kind", ["verbatim", "entailed"])
+@pytest.mark.parametrize("collapse_to", [7, 3])
+def test_third_unchanged_unit_over_always_wrapped_disjunction(
+        temp_database, third_kind, collapse_to):
+    """The third-unit readings over the always-wrapped form of
+    the disjunction, ``always ( o26={7} ) || always ( o26={3} )``
+    (scripted spec text; the native form for kept alternatives
+    is not run). Normalized to ``( o26={7} ) || ( o26={3} )``
+    keyed by o26, it reads exactly like the disjunction inside
+    one wrapper: a third unit present verbatim as the {7}
+    alternative determines that alternative (no_change while it
+    stands and after a collapse to plain {7}; displaced, the
+    collapse named, after a collapse to plain {3}); a third unit
+    only entailed by {7} determines the whole disjunction
+    (displaced by a collapse to either plain alternative --
+    `holds` reads the formula text, not evaluator behaviour).
+    Before the normalization the fragment text was mutilated
+    (``o26={7} ) || always ( o26={3}``) with no alternatives, so
+    the first unit read displaced instead of surviving as an
+    alternative and the third unit determined the mutilated
+    text. The first unit also carries o27={9}, which the
+    always-wrapped spec text no longer carries as a conjunct,
+    so it reads partially_displaced while that text stands and
+    in_force again after a collapse back to {7} && o27={9}."""
+    blocks = _linked_blocks(5)
+    u1, u2 = step2.PROBE_UNIT_1, step2.PROBE_UNIT_2
+    s2 = ("always ( o26[t]:bv[24] = { 7 }:bv[24] ) || "
+          "always ( o26[t]:bv[24] = { 3 }:bv[24] ).")
+    if third_kind == "verbatim":
+        u3 = "always ( o26[t]:bv[24] = { 7 }:bv[24] )."
+    else:
+        u3 = "always ( o26[t]:bv[24] = { 7 }:bv[24]+{ 0 }:bv[24] )."
+    s4 = (f"always ( o26[t]:bv[24] = {{ {collapse_to} }}:bv[24] && "
+          "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    feeds = [
+        (1, u1, ALICE, u1),
+        (2, u2, ALICE, s2),
+        # Third unit: spec text unchanged by its step.
+        (3, u3, BOB, s2),
+        (4, "always ( o28[t]:bv[24] = { 1 }:bv[24] ).", ALICE, s4),
+    ]
+    for height, unit, account, text_after in feeds:
+        db.record_spec_unit_feeds(blocks[height].block_hash, height, [{
+            "unit_text": unit,
+            "tx_hash": f"{height:02x}" * 32,
+            "account": account,
+            "spec_text_after": text_after}])
+
+    def ledger_at(height):
+        return {(e["unit"], e["account"]): e for e in
+                db.get_survival_ledger(height=height)}
+
+    at_third = ledger_at(3)
+    assert at_third[(u1, ALICE)]["status"] == "partially_displaced"
+    assert at_third[(u1, ALICE)]["holds"] is False
+    assert at_third[(u2, ALICE)]["status"] == "in_force"
+    assert at_third[(u2, ALICE)]["holds"] is True
+    assert at_third[(u3, BOB)]["status"] == "no_change"
+    assert at_third[(u3, BOB)]["holds"] is True
+
+    at_collapse = ledger_at(4)
+    third = at_collapse[(u3, BOB)]
+    if third_kind == "verbatim" and collapse_to == 7:
+        assert third["status"] == "no_change"
+        assert third["holds"] is True
+    else:
+        assert third["status"] == "displaced"
+        assert third["holds"] is False
+        assert third["displacer_tx_hash"] == "04" * 32
+        assert third["displacer_block_height"] == 4
+    first = at_collapse[(u1, ALICE)]
+    second = at_collapse[(u2, ALICE)]
+    if collapse_to == 7:
+        assert first["status"] == "in_force"
+        assert first["holds"] is True
+        assert second["status"] == "displaced"
+        assert second["displacer_tx_hash"] == "04" * 32
+    else:
+        assert first["status"] == "partially_displaced"
+        assert first["holds"] is False
+        assert first["displacer_tx_hash"] == "04" * 32
+        assert second["status"] == "in_force"
+        assert second["holds"] is True
+
+
+def test_getaccountrules_is_in_the_expensive_rpc_tier():
+    """The request bound on the view: `getaccountrules`
+    recomputes the survival ledger over the recorded feed
+    history, so it sits in server.py's expensive tier -- per
+    connection the expensive bucket (burst 2, refill 0.5/s) on
+    top of the general bucket (burst 10, refill 5/s), and
+    globally at most _EXPENSIVE_RPC_CONCURRENCY (2) expensive
+    calls inside handler.execute() at once, excess refused
+    BUSY without running the handler. The constants are pinned
+    as main ships them; the ledger read's own 5.0 s deadline
+    bounds each admitted request."""
+    import types as _types
+
+    from server import (
+        _EXPENSIVE_BURST, _EXPENSIVE_COMMANDS,
+        _EXPENSIVE_REFILL_PER_SEC, _EXPENSIVE_RPC_CONCURRENCY,
+        _RPC_BURST, _RPC_REFILL_PER_SEC, _RpcLimiter,
+        _expensive_rpc_sema, process_command)
+
+    assert "getaccountrules" in _EXPENSIVE_COMMANDS
+    assert (_RPC_BURST, _RPC_REFILL_PER_SEC) == (10.0, 5.0)
+    assert (_EXPENSIVE_BURST, _EXPENSIVE_REFILL_PER_SEC) == (2.0, 0.5)
+    assert _EXPENSIVE_RPC_CONCURRENCY == 2
+    limiter = _RpcLimiter(now=0.0)
+    verdicts = [limiter.allow("getaccountrules", 0.0)
+                for _ in range(4)]
+    assert verdicts == [True, True, False, False]
+    # One expensive token refills after 2 s at 0.5/s.
+    assert limiter.allow("getaccountrules", 2.0) is True
+    assert limiter.allow("getaccountrules", 2.0) is False
+
+    calls = []
+    handler = _types.SimpleNamespace(
+        execute=lambda raw, container: calls.append(raw) or "{}")
+    container = _types.SimpleNamespace(
+        command_handlers={"getaccountrules": handler})
+    held = 0
+    try:
+        for _ in range(_EXPENSIVE_RPC_CONCURRENCY):
+            assert _expensive_rpc_sema.acquire(blocking=False)
+            held += 1
+        ok, resp = process_command(
+            "getaccountrules someaccount", container, "1.2.3.4:5")
+        assert ok is True
+        assert json.loads(resp)["error"]["code"] == "BUSY"
+        assert calls == []
+    finally:
+        for _ in range(held):
+            _expensive_rpc_sema.release()
+
+
 def test_view_during_shadow_rebuild_serves_persisted_snapshot(
         temp_database, shadow_driver, monkeypatch):
     """During an in-progress shadow rebuild the view answers the

@@ -38,7 +38,8 @@ from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.policy_mock import MockPolicyEvaluator
 from consensus.shadow_spec import (
-    ShadowSpec, _raise_gc_floor, split_spec_fragments)
+    ShadowSpec, _raise_gc_floor, fragment_alternatives,
+    split_spec_fragments)
 from consensus.state import TauStateSnapshot
 
 import test_approval_apply as ap
@@ -304,6 +305,47 @@ def test_split_spec_fragments_keys_disjunction_by_assigned_output():
     condition = split_spec_fragments(
         "always ( { 5 }:bv[24] !< o26[t]:bv[24] ).")
     assert condition[0][0] == condition[0][1]
+
+
+def test_split_spec_fragments_always_wrapped_alternatives():
+    """A disjunction of always-wrapped alternatives --
+    ``always ( a ) || always ( b )`` -- is one fragment keyed by
+    the output both alternatives assign, with a and b as its
+    verbatim alternatives, exactly like the same disjunction
+    written inside one wrapper. The greedy line regex read this
+    form's body as ``a ) || always ( b``: one fragment keyed by
+    a's output with mutilated text and no alternatives, so
+    neither unit's fragment survived verbatim in it. Scripted
+    spec texts; which form the native engine emits for kept
+    alternatives is not run and not claimed here. An alternative
+    body that is a conjunction is kept whole as one alternative,
+    not split into conjuncts."""
+    a = "o26[t]:bv[24] = { 7 }:bv[24]"
+    b = "o26[t]:bv[24] = { 3 }:bv[24]"
+    c = "o27[t]:bv[24] = { 9 }:bv[24]"
+    fragments = split_spec_fragments(
+        f"always ( {a} ) || always ( {b} ).")
+    assert fragments == [("o26[t]:bv[24]", f"( {a} ) || ( {b} )")]
+    assert fragment_alternatives(fragments[0][1]) == [a, b]
+    # The same reading as the parenthesized-inside-one-wrapper form.
+    inside = split_spec_fragments(
+        f"always ( ( {a} ) || ( {b} ) ).")
+    assert fragments == inside
+    # Beside a conjunct, and as a conjunction of wrappers.
+    assert split_spec_fragments(
+        f"( always ( {a} ) || always ( {b} ) ) && {c}.") == [
+            ("o26[t]:bv[24]", f"( {a} ) || ( {b} )"),
+            ("o27[t]:bv[24]", c)]
+    assert split_spec_fragments(
+        f"always ( {a} ) && always ( {c} ).") == [
+            ("o26[t]:bv[24]", a), ("o27[t]:bv[24]", c)]
+    # A conjunction body stays whole as one alternative.
+    conjunction = split_spec_fragments(
+        f"always ( {a} && {c} ) || always ( {b} && {c} ).")
+    assert conjunction == [(
+        "o26[t]:bv[24]", f"( {a} && {c} ) || ( {b} && {c} )")]
+    assert fragment_alternatives(conjunction[0][1]) == [
+        f"{a} && {c}", f"{b} && {c}"]
 
 
 def test_gc_floor_raised_for_second_interpreter():
