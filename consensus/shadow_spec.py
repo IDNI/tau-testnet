@@ -179,17 +179,57 @@ def fragment_alternatives(fragment: str) -> List[str]:
     return [_strip_outer_parens(part) for part in parts]
 
 
+def _fragment_key(fragment: str) -> str:
+    """The ledger key of one top-level conjunct fragment.
+
+    A fragment assigning one output stream (`oN[t]... = ...`) is
+    keyed by its left-hand side. A disjunctive fragment whose
+    top-level alternatives all assign the SAME output -- the form
+    kept alternatives take, ``( o26 = { 7 } || o26 = { 3 } )`` --
+    is keyed by that output too, parenthesized or not: keying the
+    parenthesized form by its own text (it does not start with an
+    assignment) left a later unit assigning that output over the
+    unchanged disjunction determining no fragment at all in the
+    survival ledger, so it read no_change / holds=true vacuously
+    even after the disjunction collapsed to the other alternative.
+    Any other fragment (a condition, an implication, a disjunction
+    whose alternatives assign different outputs, ...) is keyed by
+    its own text: it survives verbatim or not at all.
+    """
+    body = (_strip_outer_parens(fragment)
+            if fragment.startswith("(") else fragment)
+    assign = _ASSIGN_FRAGMENT_RE.match(body)
+    if assign is None and "||" not in fragment:
+        return fragment
+    if assign is not None and "||" not in body:
+        return assign.group(1)
+    alternatives = fragment_alternatives(fragment)
+    if not alternatives:
+        # No top-level disjunction: a plain assignment whose
+        # right-hand side contains a buried `||`, or a wrapped
+        # assignment. Keyed by its left-hand side when it has one.
+        return assign.group(1) if assign else fragment
+    lhs = set()
+    for alternative in alternatives:
+        alt_assign = _ASSIGN_FRAGMENT_RE.match(alternative)
+        if alt_assign is None:
+            return fragment
+        lhs.add(alt_assign.group(1))
+    return lhs.pop() if len(lhs) == 1 else fragment
+
+
 def split_spec_fragments(text: str) -> List[Tuple[str, str]]:
     """Split a normalized spec text into its top-level conjunct fragments.
 
-    Returns [(key, fragment)] in text order. A fragment that assigns one
-    output stream (`oN[t]... = ...`) is keyed by its left-hand side: that
-    stream assignment is the identity pointwise revision overwrites, so a
-    later unit assigning the same stream displaces exactly that fragment.
-    Any other fragment (a condition, an implication, ...) is keyed by its
-    own text: it survives verbatim or not at all. This is the granularity
-    at which the survival ledger (db.get_survival_ledger) decides what of
-    a submitted unit is still in force.
+    Returns [(key, fragment)] in text order, keyed by
+    `_fragment_key`: an assignment fragment -- including a
+    disjunction of assignments to one output, parenthesized or
+    not -- by its left-hand side, because that stream assignment
+    is the identity pointwise revision overwrites, so a later unit
+    assigning the same stream displaces exactly that fragment; any
+    other fragment by its own text. This is the granularity at
+    which the survival ledger (db.get_survival_ledger) decides
+    what of a submitted unit is still in force.
     """
     fragments: List[Tuple[str, str]] = []
     for line in (text or "").split("\n"):
@@ -199,9 +239,15 @@ def split_spec_fragments(text: str) -> List[Tuple[str, str]]:
         match = _ALWAYS_LINE_RE.match(line)
         body = match.group("body") if match else line
         for fragment in _split_top_level(body):
+            # Fast path for the overwhelmingly common plain
+            # assignment fragment: the ledger splits every feed
+            # step's full spec text, so per-fragment overhead here
+            # is the read cost at scale (evidence/measure_view_costs).
             assign = _ASSIGN_FRAGMENT_RE.match(fragment)
-            key = assign.group(1) if assign else fragment
-            fragments.append((key, fragment))
+            if assign is not None and "||" not in fragment:
+                fragments.append((assign.group(1), fragment))
+            else:
+                fragments.append((_fragment_key(fragment), fragment))
     return fragments
 
 
