@@ -12,11 +12,14 @@ reader can rerun them instead of trusting the thread:
 2. Survival-ledger read recompute at scale: db.get_survival_ledger
    loads every canonical feed step's spec_text_after at or before the
    height and replays the fragment diff. Measured over synthetic feed
-   rows (1,000 steps, spec growing to ~1,000 fragments) in a temp DB.
-   This is the read path whose cost is O(feed steps x fragments);
-   there is no engine call and no timeout/null answer, but the rows
-   are loaded whole -- the pruning horizon is still open, as stated
-   in the design text.
+   rows (1,000 steps, spec growing to ~1,000 fragments) in a temp DB,
+   over a real linked canonical chain in the blocks table, so the
+   one-walk canonicality resolution is included. This is the read
+   path whose cost is O(feed steps x fragments); there is no engine
+   call, the rows are loaded whole, and the recompute runs under
+   db.LEDGER_READ_DEADLINE_SECONDS -- on expiry unit_status is
+   withheld and labelled, never a partial ledger. The pruning
+   horizon is still open, as stated in the design text.
 
 Scripted/synthetic data only: this measures the recording and serving
 machinery, not Tau semantics. Run from the repo root through the repo
@@ -77,10 +80,25 @@ def measure_ledger_read(steps=1000):
         db._db_conn.close()
         db._db_conn = None
     db.init_db()
-    # One canonical block per step would need a real chain; instead the
-    # canonicality check is stubbed to True so the measurement isolates
-    # the row load + fragment replay, which is the stated read cost.
-    db.get_canonical_confirmation = lambda h, n: (True, steps)
+    # A real linked canonical chain, one block per step, so the
+    # measurement includes canonicality resolution (one walk back
+    # from the head) instead of stubbing it away.
+    with db._db_lock:
+        prev = "00" * 32
+        for i in range(steps):
+            db._db_conn.execute(
+                "INSERT INTO blocks (block_hash, block_number, "
+                "previous_hash, timestamp, block_data) "
+                "VALUES (?, ?, ?, ?, '{}')",
+                (f"block-{i}", i + 1, prev, 1700000000 + i))
+            prev = f"block-{i}"
+        db._db_conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value) "
+            "VALUES ('canonical_head_hash', ?)", (prev,))
+        db._db_conn.execute(
+            "INSERT OR REPLACE INTO chain_state (key, value) "
+            "VALUES ('canonical_head_number', ?)", (str(steps),))
+        db._db_conn.commit()
     fragments = []
     for i in range(steps):
         fragments.append(f"o{30 + i}[t]:bv[24] = {{ {i % 251} }}:bv[24]")
