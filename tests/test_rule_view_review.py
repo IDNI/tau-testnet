@@ -549,6 +549,148 @@ def test_two_units_kept_as_alternatives_both_hold(temp_database):
     assert ledger[u2]["holds"] is True
 
 
+@pytest.mark.parametrize("parenthesized", [True, False])
+@pytest.mark.parametrize("third_kind", ["verbatim", "entailed"])
+@pytest.mark.parametrize("collapse_to", [7, 3])
+def test_third_unchanged_unit_over_disjunction(
+        temp_database, parenthesized, third_kind, collapse_to):
+    """A third unit fed over an unchanged disjunction determines a
+    fragment in BOTH written forms of that disjunction --
+    parenthesized `( o26={7} || o26={3} ) && o27={9}` and
+    unparenthesized `o26={7} || o26={3} && o27={9}` (scripted spec
+    texts; the ledger splits top-level conjuncts). Keying the
+    parenthesized fragment by its own text instead of its assigned
+    output left the third unit determining nothing: vacuous
+    no_change / holds=true even after a collapse to the other
+    alternative. Readings pinned here, identical in both forms:
+    a third unit present verbatim as the {7} alternative determines
+    that alternative (no_change while the disjunction stands and
+    after a collapse to plain {7}; displaced, collapse named as
+    displacer, after a collapse to plain {3}); a third unit only
+    entailed by the {7} alternative and not verbatim present
+    (`o26 = {7}+{0}`) determines the whole disjunction (no_change
+    while it stands; displaced after a collapse to EITHER plain
+    alternative, including {7}, which still entails it -- `holds`
+    reads the formula text, not evaluator behaviour)."""
+    blocks = _linked_blocks(5)
+    u1, u2 = step2.PROBE_UNIT_1, step2.PROBE_UNIT_2
+    if parenthesized:
+        s2 = ("always ( ( o26[t]:bv[24] = { 7 }:bv[24] || "
+              "o26[t]:bv[24] = { 3 }:bv[24] ) && "
+              "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    else:
+        s2 = ("always ( o26[t]:bv[24] = { 7 }:bv[24] || "
+              "o26[t]:bv[24] = { 3 }:bv[24] && "
+              "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    if third_kind == "verbatim":
+        u3 = "always ( o26[t]:bv[24] = { 7 }:bv[24] )."
+    else:
+        u3 = "always ( o26[t]:bv[24] = { 7 }:bv[24]+{ 0 }:bv[24] )."
+    s4 = (f"always ( o26[t]:bv[24] = {{ {collapse_to} }}:bv[24] && "
+          "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    feeds = [
+        (1, u1, ALICE, u1),
+        (2, u2, ALICE, s2),
+        # Third unit: spec text unchanged by its step.
+        (3, u3, BOB, s2),
+        (4, "always ( o28[t]:bv[24] = { 1 }:bv[24] ).", ALICE, s4),
+    ]
+    for height, unit, account, text_after in feeds:
+        db.record_spec_unit_feeds(blocks[height].block_hash, height, [{
+            "unit_text": unit,
+            "tx_hash": f"{height:02x}" * 32,
+            "account": account,
+            "spec_text_after": text_after}])
+
+    def ledger_at(height):
+        return {(e["unit"], e["account"]): e for e in
+                db.get_survival_ledger(height=height)}
+
+    at_third = ledger_at(3)
+    assert at_third[(u1, ALICE)]["status"] == "in_force"
+    assert at_third[(u2, ALICE)]["status"] == "in_force"
+    assert at_third[(u3, BOB)]["status"] == "no_change"
+    assert at_third[(u3, BOB)]["holds"] is True
+
+    at_collapse = ledger_at(4)
+    third = at_collapse[(u3, BOB)]
+    if third_kind == "verbatim" and collapse_to == 7:
+        assert third["status"] == "no_change"
+        assert third["holds"] is True
+    else:
+        assert third["status"] == "displaced"
+        assert third["holds"] is False
+        assert third["displacer_tx_hash"] == "04" * 32
+        assert third["displacer_block_height"] == 4
+    first = at_collapse[(u1, ALICE)]
+    second = at_collapse[(u2, ALICE)]
+    if collapse_to == 7:
+        assert first["status"] == "in_force"
+        assert first["holds"] is True
+        assert second["status"] == "displaced"
+        assert second["displacer_tx_hash"] == "04" * 32
+    else:
+        assert first["status"] == "partially_displaced"
+        assert first["holds"] is False
+        assert first["displacer_tx_hash"] == "04" * 32
+        assert second["status"] == "in_force"
+        assert second["holds"] is True
+
+
+def test_disjunction_introduced_then_removed_and_third_fragment_removed(
+        temp_database):
+    """Introduced-then-removed, both readings: a third unit that
+    introduces its own fragment over a standing (parenthesized)
+    disjunction reads in_force, then displaced with the removing
+    step named when that fragment is removed while the disjunction
+    still stands; the disjunction itself, introduced at height 2
+    and removed by a later collapse to plain o26={3}, then
+    partially displaces the first unit with the collapse named,
+    while the second unit stays in force."""
+    blocks = _linked_blocks(6)
+    u1, u2 = step2.PROBE_UNIT_1, step2.PROBE_UNIT_2
+    disjunction = ("( o26[t]:bv[24] = { 7 }:bv[24] || "
+                   "o26[t]:bv[24] = { 3 }:bv[24] )")
+    s2 = f"always ( {disjunction} && o27[t]:bv[24] = {{ 9 }}:bv[24] )."
+    u3 = "always ( o28[t]:bv[24] = { 1 }:bv[24] )."
+    s3 = (f"always ( {disjunction} && o27[t]:bv[24] = {{ 9 }}:bv[24] "
+          "&& o28[t]:bv[24] = { 1 }:bv[24] ).")
+    s5 = ("always ( o26[t]:bv[24] = { 3 }:bv[24] && "
+          "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    feeds = [
+        (1, u1, u1),
+        (2, u2, s2),
+        (3, u3, s3),
+        # o28 fragment removed; disjunction still stands.
+        (4, "always ( o29[t]:bv[24] = { 2 }:bv[24] ).", s2),
+        # Disjunction removed (collapse to plain {3}).
+        (5, "always ( o30[t]:bv[24] = { 4 }:bv[24] ).", s5),
+    ]
+    for height, unit, text_after in feeds:
+        db.record_spec_unit_feeds(blocks[height].block_hash, height, [{
+            "unit_text": unit,
+            "tx_hash": f"{height:02x}" * 32,
+            "account": ALICE,
+            "spec_text_after": text_after}])
+
+    def ledger_at(height):
+        return {e["unit"]: e for e in db.get_survival_ledger(height=height)}
+
+    assert ledger_at(3)[u3]["status"] == "in_force"
+    at_removed = ledger_at(4)
+    assert at_removed[u3]["status"] == "displaced"
+    assert at_removed[u3]["holds"] is False
+    assert at_removed[u3]["displacer_tx_hash"] == "04" * 32
+    assert at_removed[u1]["holds"] is True
+    assert at_removed[u2]["holds"] is True
+    at_collapse = ledger_at(5)
+    assert at_collapse[u1]["status"] == "partially_displaced"
+    assert at_collapse[u1]["displacer_tx_hash"] == "05" * 32
+    assert at_collapse[u1]["displacer_block_height"] == 5
+    assert at_collapse[u2]["status"] == "in_force"
+    assert at_collapse[u2]["holds"] is True
+
+
 def test_view_during_shadow_rebuild_serves_persisted_snapshot(
         temp_database, shadow_driver, monkeypatch):
     """During an in-progress shadow rebuild the view answers the

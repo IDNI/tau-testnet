@@ -37,7 +37,8 @@ from consensus import sender_policy
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.policy_mock import MockPolicyEvaluator
-from consensus.shadow_spec import ShadowSpec, _raise_gc_floor
+from consensus.shadow_spec import (
+    ShadowSpec, _raise_gc_floor, split_spec_fragments)
 from consensus.state import TauStateSnapshot
 
 import test_approval_apply as ap
@@ -266,6 +267,44 @@ def _mixed_chain(shadow_driver):
 
 
 # --- the shadow's feed discipline --------------------------------------------
+
+def test_split_spec_fragments_keys_disjunction_by_assigned_output():
+    """A disjunctive assignment fragment is keyed by the output its
+    alternatives assign, parenthesized or not: keying the
+    parenthesized form by its own text made a third unit over that
+    disjunction determine no fragments in the survival ledger. A
+    disjunction whose alternatives do not all assign one output,
+    and any other fragment, stay keyed by their own text."""
+    parenthesized = split_spec_fragments(
+        "always ( ( o26[t]:bv[24] = { 7 }:bv[24] || "
+        "o26[t]:bv[24] = { 3 }:bv[24] ) && "
+        "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    unparenthesized = split_spec_fragments(
+        "always ( o26[t]:bv[24] = { 7 }:bv[24] || "
+        "o26[t]:bv[24] = { 3 }:bv[24] && "
+        "o27[t]:bv[24] = { 9 }:bv[24] ).")
+    assert [key for key, _ in parenthesized] == [
+        "o26[t]:bv[24]", "o27[t]:bv[24]"]
+    assert [key for key, _ in unparenthesized] == [
+        "o26[t]:bv[24]", "o27[t]:bv[24]"]
+    # Wrapped plain assignment: same key as the plain form.
+    assert split_spec_fragments(
+        "always ( ( o26[t]:bv[24] = { 7 }:bv[24] ) ).")[0][0] == \
+        "o26[t]:bv[24]"
+    # Alternatives assigning different outputs: own-text key, both
+    # written forms.
+    for text in (
+            "always ( ( o26[t]:bv[24] = { 7 }:bv[24] || "
+            "o27[t]:bv[24] = { 3 }:bv[24] ) ).",
+            "always ( o26[t]:bv[24] = { 7 }:bv[24] || "
+            "o27[t]:bv[24] = { 3 }:bv[24] )."):
+        fragments = split_spec_fragments(text)
+        assert fragments[0][0] == fragments[0][1]
+    # A condition fragment stays keyed by its own text.
+    condition = split_spec_fragments(
+        "always ( { 5 }:bv[24] !< o26[t]:bv[24] ).")
+    assert condition[0][0] == condition[0][1]
+
 
 def test_gc_floor_raised_for_second_interpreter():
     calls = []
