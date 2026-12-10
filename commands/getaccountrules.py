@@ -77,9 +77,9 @@ reads must not present a missing record as a complete answer:
   expiry lands in the gap scan / recompute. What the deadline
   cannot interrupt, stated precisely: the individual SQLite
   queries (candidate-metadata fetchalls over small hash/height
-  rows, the ledger row load, single-row payload loads, the
-  tip-table fallback loads) and the answer shaping after the
-  reads; the deadline is checked immediately after each query
+  rows, the gap scan's combined query, the ledger row load,
+  single-row payload loads, the tip-table fallback loads) and
+  the answer shaping after the reads; the deadline is checked immediately after each query
   phase and periodically inside every walk/recompute loop, so an
   overrun is bounded by one such query or loop interval, not by
   the history length.
