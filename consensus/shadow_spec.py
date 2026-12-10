@@ -104,23 +104,31 @@ _ALWAYS_LINE_RE = re.compile(r"^always\s*\((?P<body>.*)\)\s*\.\s*$", re.DOTALL)
 
 
 def _split_top_level(body: str, separator: str = "&&") -> List[str]:
-    """Split `body` on `separator` occurrences at bracket depth 0."""
+    """Split `body` on `separator` occurrences at bracket depth 0.
+
+    Separator search and bracket counting run in C (`str.find` /
+    `str.count`) over each segment between separators: a per-character
+    Python scan of the whole spec text at every feed step made the
+    ledger recompute several times slower for no semantic gain. The
+    depth at a separator is the bracket balance of everything before
+    it, exactly as the character scan computed it.
+    """
     parts: List[str] = []
     depth = 0
     start = 0
-    i = 0
-    while i < len(body):
-        ch = body[i]
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        elif depth == 0 and body.startswith(separator, i):
-            parts.append(body[start:i])
-            i += len(separator)
-            start = i
-            continue
-        i += 1
+    pos = 0
+    while True:
+        index = body.find(separator, pos)
+        if index < 0:
+            break
+        segment = body[pos:index]
+        depth += (segment.count("(") + segment.count("[")
+                  + segment.count("{") - segment.count(")")
+                  - segment.count("]") - segment.count("}"))
+        if depth == 0:
+            parts.append(body[start:index])
+            start = index + len(separator)
+        pos = index + len(separator)
     parts.append(body[start:])
     return [p.strip() for p in parts if p.strip()]
 
@@ -158,6 +166,12 @@ def fragment_alternatives(fragment: str) -> List[str]:
     Alternatives are whitespace-normalized with wrapping parentheses
     stripped, so they compare equal to the plain fragment text.
     """
+    if "||" not in fragment:
+        # No disjunction anywhere: the split below could only return
+        # one part. This C-speed check matters -- the ledger calls
+        # this for every fragment of every feed step, and almost all
+        # fragments are plain assignments.
+        return []
     body = _strip_outer_parens(fragment)
     parts = _split_top_level(body, separator="||")
     if len(parts) < 2:
