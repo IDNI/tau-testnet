@@ -2376,6 +2376,21 @@ def get_survival_ledger(height: Optional[int] = None,
     # later displacement must mark both entries, not just the first.
     owners: Dict[str, set] = {}
     units: Dict[Tuple[str, Optional[str]], Dict] = {}
+    # Fragment alternatives repeat across steps (an unchanged
+    # fragment is re-examined at every later step), so parse each
+    # distinct fragment text once per read. Capped: past the cap the
+    # parse simply repeats, so a history of all-distinct fragments
+    # cannot grow this without bound.
+    alternatives_cache: Dict[str, list] = {}
+
+    def _alternatives(text: str) -> list:
+        cached = alternatives_cache.get(text)
+        if cached is None:
+            cached = fragment_alternatives(text)
+            if len(alternatives_cache) < 8192:
+                alternatives_cache[text] = cached
+        return cached
+
     started = False
     for index, (block_hash, block_number, _step, unit_text, tx_hash,
                 acct, text_after) in enumerate(rows):
@@ -2422,7 +2437,7 @@ def get_survival_ledger(height: Optional[int] = None,
         # their displacer.
         kept_as_alternative = {}
         for new_key, new_text in new_fragments.items():
-            for alternative in fragment_alternatives(new_text):
+            for alternative in _alternatives(new_text):
                 kept_as_alternative.setdefault(alternative, new_key)
         # Displacement: a fragment another entry determines whose text
         # this step changed -- or that vanished from the spec -- is
@@ -2447,7 +2462,8 @@ def get_survival_ledger(height: Optional[int] = None,
                 determined[key] = text
         if determined:
             entry["changed_spec"] = True
-        for key, _fragment in split_spec_fragments(unit_text):
+        unit_fragments = dict(split_spec_fragments(unit_text))
+        for key in unit_fragments:
             if key in new_fragments:
                 determined.setdefault(key, new_fragments[key])
         # If this step's determined fragment is a disjunction that
@@ -2456,10 +2472,9 @@ def get_survival_ledger(height: Optional[int] = None,
         # disjunction: a later rewrite to the other alternative in
         # plain form must displace this unit, and a rewrite to its
         # own alternative must keep it in force.
-        unit_fragments = dict(split_spec_fragments(unit_text))
         for key, text in list(determined.items()):
             for unit_key, unit_fragment in unit_fragments.items():
-                if unit_fragment in fragment_alternatives(text):
+                if unit_fragment in _alternatives(text):
                     del determined[key]
                     determined[unit_key] = unit_fragment
                     break
@@ -2493,7 +2508,7 @@ def get_survival_ledger(height: Optional[int] = None,
     # engine kept both units on that output; see above).
     final_alternatives = set()
     for text in fragments.values():
-        final_alternatives.update(fragment_alternatives(text))
+        final_alternatives.update(_alternatives(text))
 
     def _survives(key, text):
         return fragments.get(key) == text or text in final_alternatives
