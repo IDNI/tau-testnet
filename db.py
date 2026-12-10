@@ -2299,7 +2299,18 @@ def get_survival_ledger(height: Optional[int] = None,
     meeting on one output, kept as alternatives instead of the later
     overwriting the earlier) survives verbatim in that form and is
     not displaced; only a later step that rewrites the disjunction
-    away displaces it, and that step is named as the displacer. Cost: one communicate + one
+    away displaces it, and that step is named as the displacer.
+    The disjunctive fragment is keyed by the output its alternatives
+    assign, parenthesized or not (consensus.shadow_spec.
+    split_spec_fragments), so a third unit assigning that output
+    over an unchanged disjunction still determines a fragment: its
+    own alternative when it is present verbatim as one (it then
+    survives a collapse to that alternative in plain form and is
+    displaced by a collapse to the other), or the whole disjunction
+    when it is only entailed by an alternative and not verbatim
+    present (a collapse to either plain alternative then displaces
+    it, including the one that still entails it -- ``holds`` reads
+    the formula text, not evaluator behaviour). Cost: one communicate + one
     get_current_spec per journal revision at commit; the read is
     O(feed steps at or before the height x fragments per step) of
     plain text diffing, with no engine call.
@@ -2488,9 +2499,20 @@ def get_survival_ledger(height: Optional[int] = None,
                 owners.setdefault(new_key, set()).update(
                     owners.get(key, ()))
         for key, text in determined.items():
-            if fragments.get(key) == text and key in owners:
-                # Unchanged fragment: this entry co-determines it
-                # alongside whoever installed it.
+            if key in owners and (
+                    new_fragments.get(key) == fragments.get(key)
+                    or fragments.get(key)
+                    in _alternatives(new_fragments.get(key, ""))):
+                # The fragment at this key is unchanged by this
+                # step, or the previous fragment survives verbatim
+                # as an alternative of the new one: this entry
+                # co-determines the key alongside its existing
+                # owners instead of replacing them. Replacing them
+                # lost the earlier owners' displacer naming when a
+                # disjunction keyed by its assigned output was
+                # introduced over a plain fragment, and when a
+                # third unit determined one alternative (or the
+                # whole disjunction) over an unchanged spec.
                 owners[key].add(entry_key)
             else:
                 owners[key] = {entry_key}
