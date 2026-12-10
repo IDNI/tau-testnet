@@ -523,11 +523,10 @@ def _linked_blocks(count):
 
 def test_ledger_read_deadline_withholds_labelled(
         temp_database, shadow_driver, monkeypatch):
-    """The ledger recompute is deadline-bounded: past the deadline
-    db raises and getaccountrules withholds unit_status (null,
-    labelled deadline_exceeded) while still serving the snapshot
-    text -- never an unbounded read, never a partial ledger
-    presented as complete."""
+    """The read is deadline-bounded: past the deadline db raises
+    and getaccountrules withholds the affected half, labelled
+    deadline_exceeded -- never an unbounded read, never a partial
+    answer presented as complete."""
     chain = step2.Chain()
     chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
     b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
@@ -538,13 +537,16 @@ def test_ledger_read_deadline_withholds_labelled(
     # Inside the deadline the same read answers normally.
     assert db.get_survival_ledger(deadline_seconds=60)
 
+    # A zero shared budget now expires in the first history-scaling
+    # phase (the registry getter's canonicality walk): both halves
+    # are withheld and labelled, nothing partial is served.
     monkeypatch.setattr(db, "LEDGER_READ_DEADLINE_SECONDS", 0)
     data = step2._view()
-    assert data["status"] == "recorded"
-    assert data["shared_spec"]["normalized_text"]
-    assert data["shared_spec"]["unit_status"] is None
-    assert data["shared_spec"]["unit_status_status"] == \
-        "deadline_exceeded"
+    assert data["status"] == "deadline_exceeded"
+    assert data["snapshot"] is None
+    assert data["shared_spec"] is None
+    assert data["registry"]["registry_status"] == "deadline_exceeded"
+    assert data["registry"]["accepted_clauses"] == []
 
 
 def test_registry_recording_gap_is_not_recorded_not_stale(
@@ -704,3 +706,75 @@ def test_partial_feed_write_rolls_back(temp_database):
             "SELECT block_hash FROM spec_unit_feeds "
             "ORDER BY block_hash").fetchall()
     assert rows == [("hash-y",)]
+
+
+def test_gap_scan_inside_deadline_single_query(temp_database):
+    """Pass 6: the feed-gap scan runs inside the same budget (it
+    used to scan every snapshot plus one query per snapshot,
+    outside the deadline, holding _db_lock) and as ONE combined
+    query. Past the deadline it raises instead of scanning on."""
+    blocks = _linked_blocks(4)
+    for block in blocks[1:]:
+        assert db.record_spec_snapshot(
+            block.block_hash, block.header.block_number, 0,
+            "always ( o26[t]:bv[24] ).", "ee" * 32)
+    # Block 2 has feed rows; blocks 1 and 3 are gaps.
+    assert db.record_spec_unit_feeds(
+        blocks[2].block_hash, 2,
+        [{"unit_text": None, "tx_hash": None, "account": None,
+          "spec_text_after": ""}])
+    statements = []
+    db._db_conn.set_trace_callback(statements.append)
+    try:
+        assert db.ledger_feed_gaps() == [1, 3]
+    finally:
+        db._db_conn.set_trace_callback(None)
+    feed_queries = [q for q in statements
+                    if "spec_unit_feeds" in q]
+    assert len(feed_queries) == 1, feed_queries
+    with pytest.raises(db.LedgerDeadlineExceeded):
+        db.ledger_feed_gaps(deadline_seconds=0)
+
+
+def test_canonicality_walk_deadline_checked(temp_database):
+    """Pass 6: the canonicality walk behind both snapshot getters
+    is deadline-checked, not an unbounded lock-holding loop; the
+    candidate-metadata fetchall before it is one query, checked
+    immediately after via the walk's opening check."""
+    blocks = _linked_blocks(3)
+    assert db.record_spec_snapshot(
+        blocks[2].block_hash, 2, 0,
+        "always ( o26[t]:bv[24] ).", "ff" * 32)
+    state = {"clauses": [], "rule_change_requests": [],
+             "rule_clauses_root": None}
+    assert db.record_registry_snapshot(blocks[2].block_hash, 2, state)
+    past = time.monotonic() - 1
+    with pytest.raises(db.LedgerDeadlineExceeded):
+        db.get_spec_snapshot_at(deadline=past)
+    with pytest.raises(db.LedgerDeadlineExceeded):
+        db.get_registry_snapshot_at(deadline=past)
+    # Inside the budget both answer normally.
+    assert db.get_spec_snapshot_at()["height"] == 2
+    assert db.get_registry_snapshot_at()["height"] == 2
+
+
+def test_gap_scan_expiry_serves_snapshot_text(
+        temp_database, shadow_driver, monkeypatch):
+    """Pass 6: when the shared budget expires in the gap scan
+    (after the snapshot was resolved), unit_status is withheld
+    labelled deadline_exceeded and the snapshot text is still
+    served -- the expiry phase decides what is withheld."""
+    chain = step2.Chain()
+    chain.receipt = step1._receipt("ACCEPTED_CHANGED", 1, 2)
+    b1 = chain.apply([step1._rule_tx(step2.PROBE_UNIT_1, seq=0)])
+    step2._commit(chain, [b1])
+
+    def _expired(height=None, deadline=None):
+        raise db.LedgerDeadlineExceeded("gap scan")
+    monkeypatch.setattr(db, "ledger_feed_gaps", _expired)
+    data = step2._view()
+    assert data["status"] == "recorded"
+    assert data["shared_spec"]["normalized_text"]
+    assert data["shared_spec"]["unit_status"] is None
+    assert data["shared_spec"]["unit_status_status"] == \
+        "deadline_exceeded"
