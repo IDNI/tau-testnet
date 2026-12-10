@@ -97,6 +97,13 @@ reads must not present a missing record as a complete answer:
   phase and periodically inside every walk/recompute loop, so an
   overrun is bounded by one such query or loop interval, not by
   the history length.
+* Request rate: the command is in server.py's expensive RPC tier
+  (`_EXPENSIVE_COMMANDS`), so per connection it draws on the
+  expensive bucket (burst 2, refill 0.5/s) as well as the general
+  bucket (burst 10, refill 5/s), and at most 2 expensive calls
+  run inside handler.execute() at once across all connections
+  (`_EXPENSIVE_RPC_CONCURRENCY`); excess is refused
+  RATE_LIMITED / BUSY before the handler runs.
 """
 import hashlib
 import time
