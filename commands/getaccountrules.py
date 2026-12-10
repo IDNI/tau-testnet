@@ -42,6 +42,30 @@ appear here even though they are gone from the in-force text: that
 absence, made explicit, is the answer to "is my rule still protecting
 me?". Registry-routed units are never in the ledger -- they never enter
 the shadow -- and stay reported in the registry half only.
+
+Fault and bound behaviour, stated plainly. The recorders are
+best-effort (a failed write is logged, never blocks commit), so
+reads must not present a missing record as a complete answer:
+
+* Registry: a snapshot is recorded for every committed block, so a
+  historical height whose newest snapshot is older than the height
+  asked is a recording gap (that block's write failed): the half
+  answers `registry_status: not_recorded` with empty lists, never
+  the older state relabelled as the asked height's. A tip read
+  whose snapshot is stale falls back to the persisted tip tables,
+  labelled with the tip height.
+* Ledger: if any canonical snapshot block at or before the served
+  height has no recorded feed rows (db.ledger_feed_gaps -- the
+  feed write failed, or a restarted shadow snapshotted a block
+  whose feeds this node never recorded), `unit_status` is withheld
+  (`null`) with `unit_status_status: incomplete` and the gap
+  heights named; the snapshot text itself is still served. The
+  recompute also runs under a wall-clock deadline
+  (db.LEDGER_READ_DEADLINE_SECONDS): on expiry `unit_status` is
+  withheld with `unit_status_status: deadline_exceeded` rather
+  than the read running unbounded or a partial ledger answering
+  as complete. A complete ledger reads
+  `unit_status_status: recorded`.
 """
 import hashlib
 
@@ -184,6 +208,25 @@ def execute(raw_command: str, container):
             return api_response.error_response(
                 _CMD, f"Failed to read registry snapshot: {exc}",
                 "INTERNAL_ERROR")
+    # A snapshot older than the height asked is a recording gap,
+    # not proof the registry was unchanged: recording is per block,
+    # so intact recording always has a row at the asked height.
+    # Historical gap -> not_recorded below; stale tip snapshot ->
+    # the tip-table fallback (the tables are the current state).
+    registry_gap = (
+        snap_registry is not None
+        and tip_height is not None
+        and snap_registry["height"] < tip_height
+        and (height is None or height <= tip_height)
+        and snap_registry["height"] < (height if height is not None
+                                       else tip_height))
+    if registry_gap and historical:
+        registry_status = "not_recorded"
+        registry_height = snap_registry["height"]
+        request_rows = []
+        snap_registry = None
+    elif registry_gap:
+        snap_registry = None  # tip read: tip-table fallback below
     if snap_registry is not None:
         clauses = snap_registry["clauses"]
         request_rows = snap_registry["rule_change_requests"]
@@ -197,8 +240,9 @@ def execute(raw_command: str, container):
         registry_at_requested_height = height is None or (
             tip_height is not None and height <= tip_height)
     elif historical:
-        registry_status = "not_recorded"
-        request_rows = []
+        if registry_status != "not_recorded":
+            registry_status = "not_recorded"
+            request_rows = []
     else:
         try:
             clauses = database.load_rule_clauses()
@@ -289,13 +333,39 @@ def execute(raw_command: str, container):
     # height the snapshot serves. The registry half above is likewise
     # served at the asked height from db.registry_snapshots (review
     # point 2), labelled registry_at_requested_height. ---
-    try:
-        ledger = database.get_survival_ledger(
-            height=snap["height"], account=address)
-    except Exception as exc:
-        return api_response.error_response(
-            _CMD, f"Failed to read survival ledger: {exc}", "INTERNAL_ERROR"
-        )
+    unit_status_status = "recorded"
+    ledger_gaps = []
+    gaps_getter = getattr(database, "ledger_feed_gaps", None)
+    if gaps_getter is not None:
+        try:
+            ledger_gaps = gaps_getter(height=snap["height"]) or []
+        except Exception as exc:
+            return api_response.error_response(
+                _CMD, f"Failed to check survival ledger completeness: "
+                f"{exc}", "INTERNAL_ERROR")
+    ledger = []
+    if ledger_gaps:
+        # A canonical snapshot block's feeds were never recorded:
+        # the ledger would silently omit that block's units while
+        # the snapshot text already reflects them. Withhold and
+        # label instead of answering an incomplete ledger as
+        # complete.
+        unit_status_status = "incomplete"
+    else:
+        try:
+            ledger = database.get_survival_ledger(
+                height=snap["height"], account=address)
+        except Exception as exc:
+            deadline_exc = getattr(database, "LedgerDeadlineExceeded",
+                                   None)
+            if deadline_exc is not None and isinstance(exc, deadline_exc):
+                unit_status_status = "deadline_exceeded"
+                ledger = []
+            else:
+                return api_response.error_response(
+                    _CMD, f"Failed to read survival ledger: {exc}",
+                    "INTERNAL_ERROR"
+                )
     unit_status = []
     for entry in ledger:
         item = {
@@ -332,7 +402,15 @@ def execute(raw_command: str, container):
         "normalized_text": text,
         "units": [line for line in text.split("\n") if line.strip()],
         # The survival ledger for the units THIS account submitted,
-        # including ones no longer in the text above.
-        "unit_status": unit_status,
+        # including ones no longer in the text above. Withheld
+        # (null) and labelled when incomplete or over deadline --
+        # never a partial ledger presented as complete.
+        "unit_status": unit_status if unit_status_status == "recorded"
+        else None,
+        "unit_status_status": unit_status_status,
     }
+    if ledger_gaps:
+        data["shared_spec"]["unit_status_gap_heights"] = \
+            ledger_gaps[:32]
+        data["shared_spec"]["unit_status_gap_count"] = len(ledger_gaps)
     return api_response.success_response(_CMD, data)
