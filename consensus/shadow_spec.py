@@ -218,18 +218,133 @@ def _fragment_key(fragment: str) -> str:
     return lhs.pop() if len(lhs) == 1 else fragment
 
 
+def _unwrap_always(text: str) -> Optional[str]:
+    """The body of an exact ``always ( ... )`` / ``always ...`` text.
+
+    None when the text is not one always-wrapped whole: in
+    ``always ( a ) || always ( b )`` the first wrapper closes
+    before the end, so this returns None and the caller handles
+    the disjunction of wrappers instead.
+    """
+    match = re.match(r"^always\b\s*", text)
+    if match is None:
+        return None
+    rest = text[match.end():].strip()
+    if not rest.startswith("("):
+        return rest or None
+    depth = 0
+    for index, ch in enumerate(rest):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                if index != len(rest) - 1:
+                    return None
+                return rest[1:-1].strip()
+    return None
+
+
+def _append_fragment(fragments: List[Tuple[str, str]],
+                     fragment: str) -> None:
+    # Fast path for the overwhelmingly common plain assignment
+    # fragment: the ledger splits every feed step's full spec
+    # text, so per-fragment overhead here is the read cost at
+    # scale (evidence/measure_view_costs).
+    assign = _ASSIGN_FRAGMENT_RE.match(fragment)
+    if assign is not None and "||" not in fragment:
+        fragments.append((assign.group(1), fragment))
+    else:
+        fragments.append((_fragment_key(fragment), fragment))
+
+
+def _collect_always_fragments(text: str,
+                              fragments: List[Tuple[str, str]]) -> None:
+    """Fragments of a text carrying ``always`` beyond one wrapper.
+
+    The form this exists for is a disjunction of always-wrapped
+    alternatives, ``always ( a ) || always ( b )``: the plain
+    line regex above is greedy, so it read that line's body as
+    ``a ) || always ( b`` -- one fragment keyed by a's output
+    with mutilated text and no alternatives, so neither unit's
+    fragment survived verbatim in it. Here each alternative's
+    wrapper is stripped and the disjunction is kept as one
+    fragment, ``( a ) || ( b )``, keyed and read exactly like
+    the same disjunction written inside one wrapper: a unit
+    present verbatim as one alternative determines that
+    alternative, a unit only entailed by an alternative
+    determines the whole disjunction. An alternative body that
+    is itself a conjunction is kept whole as one alternative,
+    not split into conjuncts: its conjuncts are not top-level
+    conjuncts of the spec text, so they do not survive verbatim
+    as separate fragments (``holds`` reads the formula text,
+    not entailment). ``always ( a ) && always ( b )`` likewise
+    splits into the two wrappers' fragments.
+    """
+    body = _unwrap_always(text)
+    if body is not None:
+        _collect_always_fragments(body, fragments)
+        return
+    for conjunct in _split_top_level(text):
+        body = _unwrap_always(conjunct)
+        if body is not None:
+            _collect_always_fragments(body, fragments)
+            continue
+        stripped = _strip_outer_parens(conjunct)
+        if stripped != conjunct and "always" in stripped:
+            _collect_always_fragments(stripped, fragments)
+            continue
+        parts = _split_top_level(stripped, separator="||")
+        bodies = [_unwrap_always(_strip_outer_parens(part))
+                  for part in parts]
+        if len(parts) >= 2 and any(b is not None for b in bodies):
+            fragment = " || ".join(
+                f"( {body if body is not None else _strip_outer_parens(part)} )"
+                for part, body in zip(parts, bodies))
+            fragments.append((_fragment_key(fragment), fragment))
+            continue
+        _append_fragment(fragments, conjunct)
+
+
+def _always_wrapper_closes_early(body: str) -> bool:
+    """True when a ``)`` in `body` closes the line's always wrapper.
+
+    `_ALWAYS_LINE_RE` is greedy: on ``always ( a ) || always
+    ( b ).`` it takes ``a ) || always ( b`` as the body. Inside
+    a real wrapper the parenthesis depth relative to the body
+    never goes negative, so a closing paren at depth 0 is the
+    wrapper's own, with more text after it. Segment counting
+    runs in C, like `_split_top_level`.
+    """
+    depth = 0
+    pos = 0
+    while True:
+        index = body.find(")", pos)
+        if index < 0:
+            return False
+        segment = body[pos:index]
+        depth += segment.count("(") - segment.count(")")
+        if depth <= 0:
+            return True
+        depth -= 1
+        pos = index + 1
+
+
 def split_spec_fragments(text: str) -> List[Tuple[str, str]]:
     """Split a normalized spec text into its top-level conjunct fragments.
 
     Returns [(key, fragment)] in text order, keyed by
     `_fragment_key`: an assignment fragment -- including a
     disjunction of assignments to one output, parenthesized or
-    not -- by its left-hand side, because that stream assignment
-    is the identity pointwise revision overwrites, so a later unit
-    assigning the same stream displaces exactly that fragment; any
-    other fragment by its own text. This is the granularity at
-    which the survival ledger (db.get_survival_ledger) decides
-    what of a submitted unit is still in force.
+    not, and a disjunction of always-wrapped alternatives
+    (``always ( a ) || always ( b )``, normalized to
+    ``( a ) || ( b )``) -- by its left-hand side, because that
+    stream assignment is the identity pointwise revision
+    overwrites, so a later unit assigning the same stream
+    displaces exactly that fragment; any other fragment by its
+    own text. This is the granularity at which the survival
+    ledger (db.get_survival_ledger) decides what of a submitted
+    unit is still in force.
     """
     fragments: List[Tuple[str, str]] = []
     for line in (text or "").split("\n"):
@@ -237,17 +352,18 @@ def split_spec_fragments(text: str) -> List[Tuple[str, str]]:
         if not line:
             continue
         match = _ALWAYS_LINE_RE.match(line)
+        if "always" in line and (
+                line.count("always") > 1
+                or not line.startswith("always")
+                or match is None
+                or _always_wrapper_closes_early(match.group("body"))):
+            _collect_always_fragments(
+                line[:-1].strip() if line.endswith(".") else line,
+                fragments)
+            continue
         body = match.group("body") if match else line
         for fragment in _split_top_level(body):
-            # Fast path for the overwhelmingly common plain
-            # assignment fragment: the ledger splits every feed
-            # step's full spec text, so per-fragment overhead here
-            # is the read cost at scale (evidence/measure_view_costs).
-            assign = _ASSIGN_FRAGMENT_RE.match(fragment)
-            if assign is not None and "||" not in fragment:
-                fragments.append((assign.group(1), fragment))
-            else:
-                fragments.append((_fragment_key(fragment), fragment))
+            _append_fragment(fragments, fragment)
     return fragments
 
 
