@@ -2293,7 +2293,12 @@ def get_survival_ledger(height: Optional[int] = None,
     unit still determines the fragment that was already there, and a
     later displacement of that fragment displaces the no-change entry
     too). ``holds`` then compares those fragments against the final
-    step text at the served height. Cost: one communicate + one
+    step text at the served height. A fragment the engine kept as a
+    top-level alternative of a disjunctive fragment (two units
+    meeting on one output, kept as alternatives instead of the later
+    overwriting the earlier) survives verbatim in that form and is
+    not displaced; only a later step that rewrites the disjunction
+    away displaces it, and that step is named as the displacer. Cost: one communicate + one
     get_current_spec per journal revision at commit; the read is
     O(feed steps at or before the height x fragments per step) of
     plain text diffing, with no engine call.
@@ -2348,7 +2353,8 @@ def get_survival_ledger(height: Optional[int] = None,
             )
         rows = cur.fetchall()
 
-    from consensus.shadow_spec import split_spec_fragments
+    from consensus.shadow_spec import (
+        fragment_alternatives, split_spec_fragments)
 
     if time.monotonic() > deadline:
         raise LedgerDeadlineExceeded(
@@ -2405,6 +2411,19 @@ def get_survival_ledger(height: Optional[int] = None,
             "displacer_tx_hash": None,
             "displacer_block_height": None,
         })
+        # Alternatives kept by the engine: when two units meet on one
+        # output, the normalized spec may keep both as a disjunction
+        # instead of the later unit overwriting the earlier fragment.
+        # An earlier fragment present verbatim as a top-level
+        # alternative of a new fragment is NOT displaced by this step
+        # (a last-writer fold would read it as displaced); its owners
+        # co-own the disjunctive fragment, so a later step that
+        # rewrites the disjunction away still names that step as
+        # their displacer.
+        kept_as_alternative = {}
+        for new_key, new_text in new_fragments.items():
+            for alternative in fragment_alternatives(new_text):
+                kept_as_alternative.setdefault(alternative, new_key)
         # Displacement: a fragment another entry determines whose text
         # this step changed -- or that vanished from the spec -- is
         # displaced, and this step's transaction is its displacer
@@ -2412,6 +2431,8 @@ def get_survival_ledger(height: Optional[int] = None,
         # names where it happened).
         for key, old_text in fragments.items():
             if key not in new_fragments or new_fragments[key] != old_text:
+                if old_text in kept_as_alternative:
+                    continue
                 for owner in owners.get(key, ()):
                     if owner != entry_key:
                         units[owner]["displacer_tx_hash"] = tx_hash
@@ -2429,6 +2450,27 @@ def get_survival_ledger(height: Optional[int] = None,
         for key, _fragment in split_spec_fragments(unit_text):
             if key in new_fragments:
                 determined.setdefault(key, new_fragments[key])
+        # If this step's determined fragment is a disjunction that
+        # keeps this unit's own fragment as one alternative, the
+        # unit determines THAT alternative, not the whole
+        # disjunction: a later rewrite to the other alternative in
+        # plain form must displace this unit, and a rewrite to its
+        # own alternative must keep it in force.
+        unit_fragments = dict(split_spec_fragments(unit_text))
+        for key, text in list(determined.items()):
+            for unit_key, unit_fragment in unit_fragments.items():
+                if unit_fragment in fragment_alternatives(text):
+                    del determined[key]
+                    determined[unit_key] = unit_fragment
+                    break
+        # Transfer kept-alternative owners BEFORE the determined
+        # assignment below overwrites owners[unit_key] with this
+        # entry alone.
+        for key, old_text in fragments.items():
+            new_key = kept_as_alternative.get(old_text)
+            if new_key is not None and new_key != key:
+                owners.setdefault(new_key, set()).update(
+                    owners.get(key, ()))
         for key, text in determined.items():
             if fragments.get(key) == text and key in owners:
                 # Unchanged fragment: this entry co-determines it
@@ -2437,18 +2479,32 @@ def get_survival_ledger(height: Optional[int] = None,
             else:
                 owners[key] = {entry_key}
             entry["fragments"][key] = text
+        for _key, text in determined.items():
+            new_key = kept_as_alternative.get(text)
+            if new_key is not None:
+                owners.setdefault(new_key, set()).add(entry_key)
         for key in list(fragments):
             if key not in new_fragments:
                 owners.pop(key, None)
         fragments = new_fragments
 
+    # A determined fragment survives verbatim as a fragment of the
+    # final spec, or as a top-level alternative inside one (the
+    # engine kept both units on that output; see above).
+    final_alternatives = set()
+    for text in fragments.values():
+        final_alternatives.update(fragment_alternatives(text))
+
+    def _survives(key, text):
+        return fragments.get(key) == text or text in final_alternatives
+
     entries: List[Dict] = []
     for entry in units.values():
         determined = entry["fragments"]
         surviving = [text for key, text in determined.items()
-                     if fragments.get(key) == text]
+                     if _survives(key, text)]
         lost = [key for key, text in determined.items()
-                if fragments.get(key) != text]
+                if not _survives(key, text)]
         if not lost:
             status = "in_force" if entry["changed_spec"] else "no_change"
             surviving_fragment = None

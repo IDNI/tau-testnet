@@ -1141,6 +1141,18 @@ def rebuild_shadow_from_journal():
     group instead -- within one process that is the same record. Across
     a restart of such a node the journal is gone by its own design, and
     the rebuilt shadow tracks from the next recorded block.
+
+    While the rebuild runs, the view answers from the persisted
+    snapshots exactly as before it started: the rebuilt shadow is
+    built locally and installed only after the replay completes, it
+    writes no snapshot/feed rows itself, and getaccountrules never
+    reads the in-memory shadow. A concurrent commit therefore still
+    feeds the previously installed shadow (or records no snapshot
+    when that shadow is unavailable); the installed rebuild's journal
+    cursor then catches up over any group committed meanwhile at the
+    next block. On divergence the shadow is dropped (fail closed)
+    rather than leaving either the half-replayed or the previous
+    shadow installed.
     """
     global _shadow_spec, _shadow_unavailable
     from consensus.shadow_spec import ShadowSpec
@@ -1151,9 +1163,6 @@ def rebuild_shadow_from_journal():
         return None
     shadow = ShadowSpec(driver, driver_factory=factory)
     groups = _journal_groups_after(0)
-    with _shadow_lock:
-        _shadow_spec = shadow
-        _shadow_unavailable = False
     try:
         if groups:
             for group in groups:
@@ -1197,15 +1206,23 @@ def rebuild_shadow_from_journal():
         # let the caller see the divergence.
         _drop_shadow_after_failure()
         raise
+    with _shadow_lock:
+        _shadow_spec = shadow
+        _shadow_unavailable = False
     return shadow
 
 
 def get_clauses_root() -> str | None:
     """The clause-registry root at the current tip, hex -- the registry
     half of the state hash, served beside the registry clauses in the
-    getaccountrules view."""
+    getaccountrules view. Read from the COMMITTED lifecycle manager:
+    while a state rebuild replays, that is the last committed head's
+    manager, so the root describes the same head as the persisted
+    tip tables the view's fallback serves -- never the half-replayed
+    live manager."""
     try:
-        return _lifecycle_manager.rule_offers.clauses_root().hex()
+        return get_committed_lifecycle_manager(
+        ).rule_offers.clauses_root().hex()
     except Exception:
         return None
 
