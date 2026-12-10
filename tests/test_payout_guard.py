@@ -11,18 +11,35 @@ import json
 import pytest
 
 import tau_defs
+from bls_keys import FAR_FUTURE, SK_ALICE, sign_tx
 from consensus import sender_policy
+from consensus.admission import validate_mempool_admission
 from consensus.approvals import (
     STATUS_EXECUTED,
     STATUS_FAILED,
     STATUS_OPEN,
     parse_rule_change_request,
 )
+from consensus.network_binding import chain_genesis_hash
 from consensus.payout import payout_rule_body, payout_spec_text
 from consensus.policy_mock import MockPolicyEvaluator
+from consensus.rule_offers import clause_body_v1
 
-from test_rule_change_requests import ALICE, BOB, GUARD_BODY, HEIGHT, _request, _tx
-from test_rule_change_release import D, LATE, Chain, _guarded, _vote
+from test_rule_change_requests import (
+    ALICE,
+    BOB,
+    GUARD_BODY,
+    GUARD_KEY,
+    HEIGHT,
+    POLICY_KEY,
+    SET_TEXT,
+    _lm,
+    _logs,
+    _request,
+    _tx,
+    _view,
+)
+from test_rule_change_release import D, KIND_SET, LATE, SET_BODY, Chain, _guarded, _vote
 
 KIND_SET_PAYOUT = tau_defs.RULE_CHANGE_KIND_SET_PAYOUT
 KIND_REVOKE_PAYOUT = tau_defs.RULE_CHANGE_KIND_REVOKE_PAYOUT
@@ -195,3 +212,143 @@ def test_a_request_outside_the_abi_is_refused_up_front():
     req = _request(KIND_SET_PAYOUT, text=bad, expire=LATE)
     chain.block(_tx(req))
     assert chain.book.get_rule_change(req.request_id) is None
+
+
+# --- §7.2 test 9: one combined guard covers o5 and payout kinds ---------------
+
+def _guard_text(sentinel):
+    """A clause-shaped guard body; the mock reads the kind and slots, not the text."""
+    return (
+        "always ( (i18[t]:bv[384] = { #x" + sentinel * 48 + " }:bv[384]) ? "
+        "(o5[t]:bv[24] = { #x000001 }:bv[24]) "
+        ": (o5[t]:bv[24] = { #x000000 }:bv[24]) )."
+    )
+
+
+PAYOUT_ONLY_BODY = clause_body_v1(_guard_text("cd"))
+O5_ONLY_BODY = clause_body_v1(_guard_text("ef"))
+COMBINED_BODY = clause_body_v1(_guard_text("12"))
+
+# i1 is the kind as a plain string; i18 is "#x<approver>" once a vote fills it.
+_PAYOUT_KINDS = ("12", "13", "14")
+_O5_KINDS = ("1", "2")
+
+
+def _o5_direct_tx(seq=0):
+    """A direct o5 install: a user_tx whose op-0 rule writes o5."""
+    return sign_tx({
+        "tx_id": f"o5-direct-{seq}", "tx_type": "user_tx", "sender_pubkey": ALICE,
+        "sequence_number": seq, "expiration_time": FAR_FUTURE,
+        "expire_at_height": 1000, "fee_limit": "0",
+        "operations": {"0": SET_TEXT},
+    }, SK_ALICE)
+
+
+def _payout_direct_tx(seq=0):
+    """A direct payout install, carrying the network binding a bound type signs."""
+    return sign_tx({
+        "tx_id": f"payout-direct-{seq}", "tx_type": "payout_rule_set",
+        "sender_pubkey": ALICE, "sequence_number": seq,
+        "expiration_time": FAR_FUTURE, "expire_at_height": 1000,
+        "fee_limit": "100", "rule_text": RULE, "slots": [BOB],
+        "cap_per_execution": 100, "cap_per_period": 300,
+        "period_blocks": 10, "expires_at": HEIGHT + 5000,
+        "genesis_hash": chain_genesis_hash(),
+    }, SK_ALICE)
+
+
+def _lm_with_guard(body):
+    lm = _lm()
+    lm.rule_offers.accepted_clauses[GUARD_KEY] = body
+    return lm
+
+
+def _admit_guarded(tx, lm):
+    """Admission against `lm`: the guard needs a timestamp, the payout book
+    needs the lifecycle manager's own book."""
+    view = _view(lm)
+    view.next_block_timestamp = 1234567890
+    view.payout_book = lambda: lm.payout_rules
+    return validate_mempool_admission(tx, view)
+
+
+def _parked_with_guard(body, kind, text=None, seq=0):
+    req = _request(kind, text=text, seq=seq, expire=LATE)
+    chain = Chain(_lm_with_guard(body))
+    chain.block(_tx(req))
+    return chain, req
+
+
+def test_a_combined_guard_covers_o5_and_payout_kinds(evaluators):
+    for pool in ("apply", "admission"):
+        evaluators[pool].set_verdict(
+            PAYOUT_ONLY_BODY,
+            lambda inputs: "1" if inputs.get("i1") in _PAYOUT_KINDS else "0")
+        evaluators[pool].set_verdict(
+            O5_ONLY_BODY,
+            lambda inputs: "1" if inputs.get("i1") in _O5_KINDS else "0")
+        evaluators[pool].set_verdict(
+            COMBINED_BODY,
+            lambda inputs: "1" if inputs.get("i1") in _O5_KINDS + _PAYOUT_KINDS
+            and inputs.get("i18", "0") != "0" else "0")
+
+    # (i) An o5 change with a 12/13/14-only guard is refused at both doors.
+    lm = _lm_with_guard(PAYOUT_ONLY_BODY)
+    o5 = _o5_direct_tx()
+    refused = _admit_guarded(o5, lm)
+    assert not refused.is_valid
+    assert refused.code == "RULE_CHANGE_NEEDS_APPROVAL"
+    chain = Chain(lm)
+    result = chain.block(o5)
+    assert o5["tx_id"] not in result.accepted_tx_ids
+    assert "o5 clause ignored (rule-change guard blocks" in _logs(result)
+    assert chain.clause(POLICY_KEY) is None
+
+    # (ii) A payout change with a 1/2-only guard is refused.
+    lm = _lm_with_guard(O5_ONLY_BODY)
+    payout = _payout_direct_tx()
+    refused = _admit_guarded(payout, lm)
+    assert not refused.is_valid
+    assert refused.code == "RULE_CHANGE_NEEDS_APPROVAL"
+    chain = Chain(lm)
+    result = chain.block(payout)
+    assert payout["tx_id"] not in result.accepted_tx_ids
+    assert "Payout rule ignored: rule-change guard blocks" in _logs(result)
+    assert chain.lm.payout_rules.get(ALICE) is None
+
+    # (iii) A combined 1/2/12/13/14 guard refuses both doors without approval...
+    lm = _lm_with_guard(COMBINED_BODY)
+    o5 = _o5_direct_tx()
+    refused = _admit_guarded(o5, lm)
+    assert not refused.is_valid
+    assert refused.code == "RULE_CHANGE_NEEDS_APPROVAL"
+    chain = Chain(lm)
+    result = chain.block(o5)
+    assert o5["tx_id"] not in result.accepted_tx_ids
+    assert "o5 clause ignored (rule-change guard blocks" in _logs(result)
+    assert chain.clause(POLICY_KEY) is None
+
+    lm = _lm_with_guard(COMBINED_BODY)
+    payout = _payout_direct_tx()
+    refused = _admit_guarded(payout, lm)
+    assert not refused.is_valid
+    assert refused.code == "RULE_CHANGE_NEEDS_APPROVAL"
+    chain = Chain(lm)
+    result = chain.block(payout)
+    assert payout["tx_id"] not in result.accepted_tx_ids
+    assert "Payout rule ignored: rule-change guard blocks" in _logs(result)
+    assert chain.lm.payout_rules.get(ALICE) is None
+
+    # ...and allows both with approval: a co-signature fills slot i18, the
+    # request parks, the vote releases it in that block.
+    chain, req = _parked_with_guard(COMBINED_BODY, KIND_SET)
+    assert chain.entry(req).status == STATUS_OPEN and not chain.entry(req).ready
+    chain.block(_vote(req.request_id))
+    assert chain.entry(req).status == STATUS_EXECUTED
+    assert chain.clause(POLICY_KEY) == SET_BODY
+
+    chain, req = _parked_with_guard(COMBINED_BODY, KIND_SET_PAYOUT, text=spec())
+    assert chain.entry(req).status == STATUS_OPEN and not chain.entry(req).ready
+    chain.block(_vote(req.request_id))
+    assert chain.entry(req).status == STATUS_EXECUTED
+    assert chain.lm.payout_rules.get(ALICE) is not None
