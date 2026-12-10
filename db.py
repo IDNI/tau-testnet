@@ -1794,10 +1794,11 @@ _RULE_OUTCOME_MAX_ROWS = 20000
 # individual SQLite queries and cannot be interrupted mid-query;
 # the deadline is checked immediately after each, and periodically
 # inside every walk/recompute loop.
-# 5 s is ~2x the measured synthetic worst case in
-# evidence/measure_view_costs.py (1,000 steps, spec growing to
-# ~1,000 fragments, ~2.6 s on the reporting machine -- far beyond
-# the default shared-rule budget's fragment count).
+# 5 s is ~3.3x the upper end of the measured synthetic worst case
+# in evidence/measure_view_costs.py (1,000 steps, spec growing to
+# ~1,000 fragments, ~1.2-1.5 s across repeated runs on the
+# reporting machine -- far beyond the default shared-rule
+# budget's fragment count).
 LEDGER_READ_DEADLINE_SECONDS = 5.0
 
 
