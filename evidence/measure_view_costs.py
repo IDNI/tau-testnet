@@ -28,9 +28,11 @@ repo dependencies such as blake3 and crashes on import):
 
     ./venv/bin/python3 evidence/measure_view_costs.py
 """
+import atexit
 import hashlib
 import json
 import os
+import shutil
 import statistics
 import sys
 import tempfile
@@ -75,6 +77,9 @@ def measure_ledger_read(steps=1000):
     import db
 
     tmp = tempfile.mkdtemp(prefix="b02-measure-")
+    # The temp DB is ~18 MB; remove it on exit so repeated reruns
+    # cannot fill a small /tmp and silently truncate the data.
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     config.set_database_path(os.path.join(tmp, "node.sqlite"))
     if getattr(db, "_db_conn", None) is not None:
         db._db_conn.close()
@@ -109,10 +114,16 @@ def measure_ledger_read(steps=1000):
               "tx_hash": f"tx-{i}", "account": "alice",
               "spec_text_after": text_after}])
     times = []
+    entries = []
     for _ in range(5):
         t0 = time.perf_counter()
         entries = db.get_survival_ledger()
         times.append((time.perf_counter() - t0) * 1000)
+    if len(entries) != steps:
+        raise SystemExit(
+            f"ledger read returned {len(entries)} entries, expected "
+            f"{steps}; the measurement data is incomplete, not a "
+            f"faster read")
     return statistics.median(times), len(entries)
 
 
