@@ -989,9 +989,11 @@ def _record_registry_snapshot(block, next_snapshot) -> None:
     during a rebuild. Cost per block is O(registry size) to serialize
     and hash; storage is one hash row when the state is unchanged
     (db.record_registry_snapshot). A failure is logged and never
-    reaches block commit: the registry half then answers from the
-    newest earlier snapshot, or not_recorded at heights no snapshot
-    can serve.
+    reaches block commit: the registry half then answers
+    not_recorded at that height (a newest snapshot older than the
+    asked height is a recording gap, never served relabelled as
+    that height's state); a stale tip snapshot falls back to the
+    tip tables, labelled with the tip height.
     """
     try:
         lm = (getattr(next_snapshot, "metadata", None) or {}).get(

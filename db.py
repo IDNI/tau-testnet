@@ -1781,12 +1781,19 @@ def get_dropped_tx(tx_hash: str) -> Optional[Dict]:
 _RULE_OUTCOME_TTL_MS = 7 * 24 * 60 * 60 * 1000  # keep outcome records ~7 days
 _RULE_OUTCOME_MAX_ROWS = 20000
 
-# Read deadline for the survival-ledger recompute (issue #42): the
-# recompute is O(feed steps x fragments) over rows loaded whole, so
-# without a bound a long history makes getaccountrules arbitrarily
-# slow. The deadline bounds the wall clock of one read; on expiry
-# the caller withholds unit_status and labels it, instead of the
-# read running unbounded or answering a partial ledger as complete.
+# Read deadline for one getaccountrules request (issue #42): the
+# ledger recompute is O(feed steps x fragments) over rows loaded
+# whole, and the gap scan / canonicality walks scale with history
+# too, so without a bound a long history makes the read arbitrarily
+# slow. One absolute deadline is shared by the registry/spec
+# snapshot getters' canonicality walks, the feed-gap scan, the
+# ledger row load and the recompute; on expiry the caller withholds
+# the affected half and labels it deadline_exceeded, instead of
+# answering a partial result as complete. The metadata fetchalls
+# (candidate hash/height rows) and single-row payload loads are
+# individual SQLite queries and cannot be interrupted mid-query;
+# the deadline is checked immediately after each, and periodically
+# inside every walk/recompute loop.
 # 5 s is ~2x the measured synthetic worst case in
 # evidence/measure_view_costs.py (1,000 steps, spec growing to
 # ~1,000 fragments, ~2.6 s on the reporting machine -- far beyond
@@ -1795,10 +1802,27 @@ LEDGER_READ_DEADLINE_SECONDS = 5.0
 
 
 class LedgerDeadlineExceeded(Exception):
-    """The survival-ledger recompute exceeded its read deadline."""
+    """A getaccountrules read phase exceeded the shared deadline."""
 
 
-def _canonical_hashes_at_heights(cur, heights) -> Dict[int, str]:
+def _check_read_deadline(deadline, what: str) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise LedgerDeadlineExceeded(
+            f"{what} exceeded the read deadline")
+
+
+def _resolve_deadline(deadline, deadline_seconds=None):
+    """Absolute monotonic deadline: the caller's shared one if
+    given, else a fresh LEDGER_READ_DEADLINE_SECONDS budget."""
+    if deadline is not None:
+        return deadline
+    if deadline_seconds is None:
+        deadline_seconds = LEDGER_READ_DEADLINE_SECONDS
+    return time.monotonic() + deadline_seconds
+
+
+def _canonical_hashes_at_heights(cur, heights,
+                                 deadline=None) -> Dict[int, str]:
     """{height: canonical block_hash} for the given heights, in ONE
     walk back from the canonical head.
 
@@ -1808,8 +1832,13 @@ def _canonical_hashes_at_heights(cur, heights) -> Dict[int, str]:
     walk is O(head - min height) lookups total, however many heights
     are asked about. Heights above the head, or unreachable because
     a block row is missing, are simply absent from the result.
-    Caller must hold _db_lock.
+    Caller must hold _db_lock. The walk is deadline-checked every
+    256 steps (and before it starts), so holding the lock through
+    the walk is bounded by the deadline plus at most 256 indexed
+    lookups; on expiry LedgerDeadlineExceeded propagates and the
+    caller's lock context releases _db_lock.
     """
+    _check_read_deadline(deadline, "canonicality walk")
     wanted = {int(h) for h in heights}
     if not wanted:
         return {}
@@ -1830,7 +1859,11 @@ def _canonical_hashes_at_heights(cur, heights) -> Dict[int, str]:
     number = head_number
     floor = min(wanted)
     visited = set()
+    steps = 0
     while number >= floor and current and current not in visited:
+        steps += 1
+        if steps % 256 == 0:
+            _check_read_deadline(deadline, "canonicality walk")
         visited.add(current)
         if number in wanted:
             found[number] = current
@@ -1968,7 +2001,8 @@ def record_spec_snapshot(block_hash: str, block_number: int, shadow_revision,
         return False
 
 
-def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
+def get_spec_snapshot_at(height: Optional[int] = None,
+                         deadline=None) -> Optional[Dict]:
     """Return the newest CANONICAL shadow snapshot at or before `height`
     (the newest overall when `height` is None), or None.
 
@@ -1978,11 +2012,16 @@ def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
     never served. Returns {'height', 'block_hash', 'shadow_revision',
     'normalized_text', 'sha256'}.
 
-    Read bound: candidate metadata (hash, height) is scanned newest
-    first, canonicality is resolved in one walk back from the head
-    (_canonical_hashes_at_heights), and only the served row's
-    normalized_text is loaded -- not every snapshot's text.
+    Read bound: candidate metadata (hash, height) for every snapshot
+    at or before the height is fetchall'ed newest first -- one
+    uninterruptible query over small rows, stated as such -- then
+    canonicality is resolved in one deadline-checked walk back from
+    the head (_canonical_hashes_at_heights), and only the served
+    row's normalized_text is loaded, not every snapshot's text.
+    `deadline` is the caller's shared absolute read deadline; when
+    omitted a fresh LEDGER_READ_DEADLINE_SECONDS budget applies.
     """
+    deadline = _resolve_deadline(deadline)
     if _db_conn is None:
         init_db()
     with _db_lock:
@@ -2001,7 +2040,8 @@ def get_spec_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
             )
         candidates = cur.fetchall()
         canonical = _canonical_hashes_at_heights(
-            cur, [number for _hash, number in candidates])
+            cur, [number for _hash, number in candidates],
+            deadline=deadline)
         for block_hash, block_number in candidates:
             if canonical.get(block_number) != block_hash:
                 continue
@@ -2075,7 +2115,8 @@ def record_registry_snapshot(block_hash: str, block_number: int,
         return False
 
 
-def get_registry_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
+def get_registry_snapshot_at(height: Optional[int] = None,
+                             deadline=None) -> Optional[Dict]:
     """Return the registry state at `height` (the tip when None), or None.
 
     The newest CANONICAL registry snapshot at or before `height` is
@@ -2091,11 +2132,16 @@ def get_registry_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
     recorded block). Returns {'height', 'block_hash', 'state_hash',
     'clauses', 'rule_change_requests', 'rule_clauses_root'}.
 
-    Read bound: candidate metadata is scanned newest first,
-    canonicality is resolved in one walk back from the head, and
-    only the served state's JSON is loaded (by state_hash) -- not
-    every distinct registry state ever recorded.
+    Read bound: candidate metadata (hash, height, state_hash) for
+    every snapshot at or before the height is fetchall'ed newest
+    first -- one uninterruptible query over small rows, stated as
+    such -- then canonicality is resolved in one deadline-checked
+    walk back from the head, and only the served state's JSON is
+    loaded (by state_hash), not every distinct registry state ever
+    recorded. `deadline` is the caller's shared absolute read
+    deadline; when omitted a fresh budget applies.
     """
+    deadline = _resolve_deadline(deadline)
     if _db_conn is None:
         init_db()
     with _db_lock:
@@ -2115,7 +2161,8 @@ def get_registry_snapshot_at(height: Optional[int] = None) -> Optional[Dict]:
             )
         candidates = cur.fetchall()
         canonical = _canonical_hashes_at_heights(
-            cur, [number for _hash, number, _state in candidates])
+            cur, [number for _hash, number, _state in candidates],
+            deadline=deadline)
         for block_hash, block_number, state_hash in candidates:
             if canonical.get(block_number) != block_hash:
                 continue
@@ -2189,7 +2236,8 @@ def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> bool:
 
 def get_survival_ledger(height: Optional[int] = None,
                         account: Optional[str] = None,
-                        deadline_seconds: Optional[float] = None
+                        deadline_seconds: Optional[float] = None,
+                        deadline=None
                         ) -> List[Dict]:
     """The per-unit survival ledger (issue #42, step 3), recomputed by
     replaying the canonical blocks' recorded shadow feeds.
@@ -2261,8 +2309,11 @@ def get_survival_ledger(height: Optional[int] = None,
     (unattributed entries carry account None and match no filter).
 
     Read bound: the recompute runs under a wall-clock deadline
-    (`deadline_seconds`, default LEDGER_READ_DEADLINE_SECONDS;
-    checked every 32 feed steps, so one step's diff can overrun it
+    (the caller's shared absolute `deadline`, or `deadline_seconds`
+    from now, default LEDGER_READ_DEADLINE_SECONDS; the row load
+    is one uninterruptible fetchall checked immediately after, the
+    canonicality walk is checked every 256 steps, and the diff
+    loop every 32 feed steps, so one step's diff can overrun it
     by that step's cost). On expiry LedgerDeadlineExceeded is
     raised and NO partial ledger is returned -- a partial ledger
     presented as complete would read missing units as displaced.
@@ -2272,13 +2323,11 @@ def get_survival_ledger(height: Optional[int] = None,
     labelled by the caller, and materializing the ledger at commit
     (or a pruning horizon) remains the open design question.
     """
-    if deadline_seconds is None:
-        deadline_seconds = LEDGER_READ_DEADLINE_SECONDS
     # The deadline starts before the row load: the load is one
     # fetchall and cannot be interrupted mid-query, but if it eats
     # the budget the recompute raises before diffing instead of
     # adding a full replay on top of a slow load.
-    deadline = time.monotonic() + deadline_seconds
+    deadline = _resolve_deadline(deadline, deadline_seconds)
     if _db_conn is None:
         init_db()
     with _db_lock:
@@ -2303,12 +2352,14 @@ def get_survival_ledger(height: Optional[int] = None,
 
     if time.monotonic() > deadline:
         raise LedgerDeadlineExceeded(
-            f"survival ledger row load exceeded "
-            f"{deadline_seconds}s deadline ({len(rows)} feed steps)")
+            f"survival ledger row load exceeded the read deadline "
+            f"({len(rows)} feed steps)")
     with _db_lock:
         canonical = _canonical_hashes_at_heights(
             _db_conn.cursor(),
-            [row[1] for row in rows])
+            [row[1] for row in rows],
+            deadline=deadline)
+    _check_read_deadline(deadline, "survival ledger canonicality")
 
     def _is_canonical(block_hash: str, block_number: int) -> bool:
         return canonical.get(block_number) == block_hash
@@ -2324,9 +2375,8 @@ def get_survival_ledger(height: Optional[int] = None,
                 acct, text_after) in enumerate(rows):
         if index % 32 == 0 and time.monotonic() > deadline:
             raise LedgerDeadlineExceeded(
-                f"survival ledger recompute exceeded "
-                f"{deadline_seconds}s deadline at feed step {index} "
-                f"of {len(rows)}")
+                f"survival ledger recompute exceeded the read "
+                f"deadline at feed step {index} of {len(rows)}")
         if not _is_canonical(block_hash, block_number):
             continue
         if unit_text is None:
@@ -2431,7 +2481,9 @@ def get_survival_ledger(height: Optional[int] = None,
     return entries
 
 
-def ledger_feed_gaps(height: Optional[int] = None) -> List[int]:
+def ledger_feed_gaps(height: Optional[int] = None,
+                     deadline_seconds: Optional[float] = None,
+                     deadline=None) -> List[int]:
     """Heights at or before `height` whose canonical spec snapshot
     has NO recorded survival-feed rows -- the ledger over those
     heights is incomplete and must be labelled, not served as
@@ -2447,34 +2499,42 @@ def ledger_feed_gaps(height: Optional[int] = None) -> List[int]:
     text already reflects them: serving the ledger unlabelled
     would read those units as absent/displaced. Returns the gap
     heights ascending.
+
+    Read bound: ONE combined query fetchall'es every snapshot's
+    (hash, height, has-feed-rows) metadata at or before the height
+    -- no per-snapshot query -- then canonicality is one
+    deadline-checked walk; the gap filtering itself runs after
+    _db_lock is released. The fetchall is one uninterruptible
+    query over small rows, checked immediately after via the
+    walk's opening deadline check. `deadline` is the caller's
+    shared absolute read deadline; when omitted a fresh
+    LEDGER_READ_DEADLINE_SECONDS budget applies, so the scan is
+    never outside a budget.
     """
+    deadline = _resolve_deadline(deadline, deadline_seconds)
     if _db_conn is None:
         init_db()
     with _db_lock:
         cur = _db_conn.cursor()
+        query = (
+            "SELECT s.block_hash, s.block_number, EXISTS ("
+            "SELECT 1 FROM spec_unit_feeds f "
+            "WHERE f.block_hash = s.block_hash) "
+            "FROM spec_snapshots s ")
         if height is None:
-            cur.execute(
-                "SELECT block_hash, block_number FROM spec_snapshots "
-                "ORDER BY block_number ASC")
+            cur.execute(query + "ORDER BY s.block_number ASC")
         else:
             cur.execute(
-                "SELECT block_hash, block_number FROM spec_snapshots "
-                "WHERE block_number <= ? ORDER BY block_number ASC",
+                query + "WHERE s.block_number <= ? "
+                "ORDER BY s.block_number ASC",
                 (int(height),))
         snapshots = cur.fetchall()
         canonical = _canonical_hashes_at_heights(
-            cur, [number for _hash, number in snapshots])
-        gaps = []
-        for block_hash, block_number in snapshots:
-            if canonical.get(block_number) != block_hash:
-                continue
-            row = cur.execute(
-                "SELECT 1 FROM spec_unit_feeds WHERE block_hash = ? "
-                "LIMIT 1", (block_hash,)).fetchone()
-            if row is None:
-                gaps.append(block_number)
-        return gaps
-
+            cur, [number for _hash, number, _has in snapshots],
+            deadline=deadline)
+    _check_read_deadline(deadline, "survival ledger gap scan")
+    return [number for block_hash, number, has_feeds in snapshots
+            if canonical.get(number) == block_hash and not has_feeds]
 
 def get_tx_block_locations(tx_hash: str) -> List[Dict]:
     """Return [{'block_hash', 'block_number'}] for every block containing tx_hash
