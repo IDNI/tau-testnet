@@ -1796,7 +1796,7 @@ _RULE_OUTCOME_MAX_ROWS = 20000
 # inside every walk/recompute loop.
 # 5 s is ~3.3x the upper end of the measured synthetic worst case
 # in evidence/measure_view_costs.py (1,000 steps, spec growing to
-# ~1,000 fragments, ~1.2-1.5 s across repeated runs on the
+# ~1,000 fragments, ~1.0-1.5 s across repeated runs on the
 # reporting machine -- far beyond the default shared-rule
 # budget's fragment count).
 LEDGER_READ_DEADLINE_SECONDS = 5.0
@@ -2301,8 +2301,13 @@ def get_survival_ledger(height: Optional[int] = None,
     not displaced; only a later step that rewrites the disjunction
     away displaces it, and that step is named as the displacer.
     The disjunctive fragment is keyed by the output its alternatives
-    assign, parenthesized or not (consensus.shadow_spec.
-    split_spec_fragments), so a third unit assigning that output
+    assign, parenthesized or not, and a disjunction of
+    always-wrapped alternatives (``always ( a ) || always ( b )``)
+    is normalized to the same fragment with a and b as its
+    alternatives -- an alternative body that is a conjunction is
+    kept whole as one alternative, so its conjuncts do not survive
+    verbatim as separate fragments (consensus.shadow_spec.
+    split_spec_fragments) -- so a third unit assigning that output
     over an unchanged disjunction still determines a fragment: its
     own alternative when it is present verbatim as one (it then
     survives a collapse to that alternative in plain form and is
