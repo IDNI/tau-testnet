@@ -7,10 +7,12 @@ now?" -- from engine-produced state only, per apply path:
   rule-change requests, and the clause-registry root -- at the height
   asked, served from the per-block registry snapshots the commit path
   records (db.registry_snapshots, chain_state.
-  _record_registry_snapshot). `registry_height` is the snapshot's own
-  height (at or before the asked height; the registry was unchanged
-  between the two) and `registry_at_requested_height` says whether
-  the half describes the asked height. A historical height no
+  _record_registry_snapshot). Recording is per block, so
+  `registry_height` is the asked height itself when recording is
+  intact; a newest snapshot older than the asked height is a
+  recording gap, answered not_recorded below, never the older state
+  relabelled. `registry_at_requested_height` says whether the half
+  describes the asked height. A historical height no
   snapshot can serve (recorded before this feature) answers
   `registry_status: not_recorded` with empty lists rather than
   substituting today's tip registry. Only a tip read (no height, or
@@ -28,9 +30,11 @@ now?" -- from engine-produced state only, per apply path:
 Every answer carries the snapshot it was derived from -- height, block
 hash, shadow revision and sha256 of the normalized text -- so two nodes'
 answers can be compared byte-for-byte. An optional height serves the
-newest shared-spec snapshot at or before it and the registry snapshot
-at or before it; a height the node has no snapshot for is answered
-`not_recorded`, never reconstructed from submitted text.
+newest shared-spec snapshot at or before it (snapshots are recorded
+only on change, so that IS the state at the height) and the registry
+snapshot recorded at that height; a height whose registry snapshot
+is missing is answered `not_recorded`, never reconstructed from
+submitted text or relabelled from an older snapshot.
 
 The shared-spec half also carries `unit_status`: this account's
 per-submitted-unit survival ledger (db.get_survival_ledger, recomputed
@@ -59,15 +63,29 @@ reads must not present a missing record as a complete answer:
   feed write failed, or a restarted shadow snapshotted a block
   whose feeds this node never recorded), `unit_status` is withheld
   (`null`) with `unit_status_status: incomplete` and the gap
-  heights named; the snapshot text itself is still served. The
-  recompute also runs under a wall-clock deadline
-  (db.LEDGER_READ_DEADLINE_SECONDS): on expiry `unit_status` is
-  withheld with `unit_status_status: deadline_exceeded` rather
-  than the read running unbounded or a partial ledger answering
-  as complete. A complete ledger reads
-  `unit_status_status: recorded`.
+  heights named; the snapshot text itself is still served. A
+  complete ledger reads `unit_status_status: recorded`.
+
+* Deadline: ONE wall-clock budget (db.LEDGER_READ_DEADLINE_SECONDS,
+  from the start of the request) is shared by every history-scaling
+  phase: the registry/spec getters' canonicality walks, the
+  feed-gap scan (one combined query), the ledger row load and the
+  recompute. On expiry the affected half is withheld and labelled
+  `deadline_exceeded` -- registry half empty, or the whole answer
+  when the spec snapshot itself could not be resolved in budget,
+  or `unit_status` null with the snapshot text still served when
+  expiry lands in the gap scan / recompute. What the deadline
+  cannot interrupt, stated precisely: the individual SQLite
+  queries (candidate-metadata fetchalls over small hash/height
+  rows, the ledger row load, single-row payload loads, the
+  tip-table fallback loads) and the answer shaping after the
+  reads; the deadline is checked immediately after each query
+  phase and periodically inside every walk/recompute loop, so an
+  overrun is bounded by one such query or loop interval, not by
+  the history length.
 """
 import hashlib
+import time
 
 import api_response
 import db
@@ -184,6 +202,12 @@ def execute(raw_command: str, container):
 
     database = getattr(container, "db", db) or db
     chain_state = getattr(container, "chain_state", None)
+    # One shared read budget for the whole request (see the module
+    # docstring's deadline paragraph): every history-scaling phase
+    # below receives this same absolute deadline.
+    deadline = time.monotonic() + getattr(
+        database, "LEDGER_READ_DEADLINE_SECONDS", 5.0)
+    deadline_exc = getattr(database, "LedgerDeadlineExceeded", None)
 
     # --- registry half: the registry state at the height asked -------
     # Served from the per-block registry snapshots (review point 2).
@@ -203,11 +227,17 @@ def execute(raw_command: str, container):
     getter = getattr(database, "get_registry_snapshot_at", None)
     if getter is not None:
         try:
-            snap_registry = getter(height)
+            snap_registry = getter(height, deadline=deadline)
         except Exception as exc:
-            return api_response.error_response(
-                _CMD, f"Failed to read registry snapshot: {exc}",
-                "INTERNAL_ERROR")
+            if deadline_exc is not None and isinstance(exc, deadline_exc):
+                # Withhold the registry half, labelled; the shared-
+                # spec half is still attempted under the same budget.
+                registry_status = "deadline_exceeded"
+                request_rows = []
+            else:
+                return api_response.error_response(
+                    _CMD, f"Failed to read registry snapshot: {exc}",
+                    "INTERNAL_ERROR")
     # A snapshot older than the height asked is a recording gap,
     # not proof the registry was unchanged: recording is per block,
     # so intact recording always has a row at the asked height.
@@ -232,13 +262,15 @@ def execute(raw_command: str, container):
         request_rows = snap_registry["rule_change_requests"]
         clauses_root = snap_registry["rule_clauses_root"]
         registry_height = snap_registry["height"]
-        # The snapshot is the newest at or before the asked height and
-        # the registry was unchanged since: it IS the state at the
-        # asked height (for a tip read, at the tip). A height above
+        # Recording is per block and no gap was detected, so this
+        # snapshot IS the state at the asked height (for a tip read,
+        # at the tip). A height above
         # the tip asks about a block that does not exist yet, so the
         # tip state is labelled as not-at-requested-height.
         registry_at_requested_height = height is None or (
             tip_height is not None and height <= tip_height)
+    elif registry_status == "deadline_exceeded":
+        pass  # withheld above; no tip-table fallback past the budget
     elif historical:
         if registry_status != "not_recorded":
             registry_status = "not_recorded"
@@ -299,12 +331,18 @@ def execute(raw_command: str, container):
         )
 
     # --- shared-spec half: the shadow snapshot --------------------------
+    snap = None
+    spec_deadline_exceeded = False
     try:
-        snap = database.get_spec_snapshot_at(height)
+        snap = database.get_spec_snapshot_at(height, deadline=deadline)
     except Exception as exc:
-        return api_response.error_response(
-            _CMD, f"Failed to read spec snapshot: {exc}", "INTERNAL_ERROR"
-        )
+        if deadline_exc is not None and isinstance(exc, deadline_exc):
+            spec_deadline_exceeded = True
+        else:
+            return api_response.error_response(
+                _CMD, f"Failed to read spec snapshot: {exc}",
+                "INTERNAL_ERROR"
+            )
 
     data = {
         "address": address,
@@ -320,10 +358,12 @@ def execute(raw_command: str, container):
         },
     }
     if snap is None:
-        # No snapshot can serve this height (or any height yet): say so,
-        # in the vocabulary gettxstatus already uses for pre-feature
+        # No snapshot can serve this height (or any height yet), or
+        # resolving it exceeded the read budget: say so, in the
+        # vocabulary gettxstatus already uses for pre-feature
         # transactions, instead of falling back to the submitted text.
-        data["status"] = "not_recorded"
+        data["status"] = ("deadline_exceeded" if spec_deadline_exceeded
+                          else "not_recorded")
         data["height"] = height
         data["snapshot"] = None
         data["shared_spec"] = None
@@ -338,13 +378,19 @@ def execute(raw_command: str, container):
     gaps_getter = getattr(database, "ledger_feed_gaps", None)
     if gaps_getter is not None:
         try:
-            ledger_gaps = gaps_getter(height=snap["height"]) or []
+            ledger_gaps = gaps_getter(
+                height=snap["height"], deadline=deadline) or []
         except Exception as exc:
-            return api_response.error_response(
-                _CMD, f"Failed to check survival ledger completeness: "
-                f"{exc}", "INTERNAL_ERROR")
+            if deadline_exc is not None and isinstance(exc, deadline_exc):
+                unit_status_status = "deadline_exceeded"
+            else:
+                return api_response.error_response(
+                    _CMD, f"Failed to check survival ledger completeness: "
+                    f"{exc}", "INTERNAL_ERROR")
     ledger = []
-    if ledger_gaps:
+    if unit_status_status == "deadline_exceeded":
+        pass  # gap scan ate the budget; withhold, text still served
+    elif ledger_gaps:
         # A canonical snapshot block's feeds were never recorded:
         # the ledger would silently omit that block's units while
         # the snapshot text already reflects them. Withhold and
@@ -354,10 +400,9 @@ def execute(raw_command: str, container):
     else:
         try:
             ledger = database.get_survival_ledger(
-                height=snap["height"], account=address)
+                height=snap["height"], account=address,
+                deadline=deadline)
         except Exception as exc:
-            deadline_exc = getattr(database, "LedgerDeadlineExceeded",
-                                   None)
             if deadline_exc is not None and isinstance(exc, deadline_exc):
                 unit_status_status = "deadline_exceeded"
                 ledger = []
