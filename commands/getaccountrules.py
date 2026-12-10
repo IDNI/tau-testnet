@@ -47,6 +47,20 @@ absence, made explicit, is the answer to "is my rule still protecting
 me?". Registry-routed units are never in the ledger -- they never enter
 the shadow -- and stay reported in the registry half only.
 
+During a rebuild, the view answers the last committed head, the
+same head main serves while a state rebuild replays: canonicality
+is resolved by walking back from the persisted canonical head, so
+snapshot/feed/registry rows a replay is re-recording for blocks
+that are not canonical yet (a fork being rebuilt towards) are
+skipped, rows for the canonical chain are re-recorded with the
+same content under the same block hash, and the registry tip
+fallback reads the persisted tip tables plus the committed
+lifecycle manager's root -- never the half-replayed live state. A
+shadow rebuild (chain_state.rebuild_shadow_from_journal) writes no
+rows and installs its shadow only after the replay completes, so
+the answer during it is the persisted snapshot answer from before
+it started, labelled with its height as usual.
+
 Fault and bound behaviour, stated plainly. The recorders are
 best-effort (a failed write is logged, never blocks commit), so
 reads must not present a missing record as a complete answer:

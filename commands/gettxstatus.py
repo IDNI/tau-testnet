@@ -24,6 +24,21 @@ and the path's evidence (clause-registry root pair, or spec-revision pair).
 The field is absent when no outcome was recorded -- for non-rule
 transactions, and for rule transactions applied before this record existed.
 
+Where the reason class comes from, per node: a rejected transaction
+inside a canonical block carries its REJECTED_* outcome in that
+block's apply snapshot, which EVERY node applying the block records
+(chain_state._record_rule_outcomes) -- builder or not -- and a state
+rebuild re-records it per replayed block, so a fresh node that
+syncs/rebuilds through the block answers it too; a node that joined
+at the tip without applying the block (or whose outcome row was
+pruned) answers "confirmed" with no rule_outcome, never a guessed
+reason. A rejected transaction the proposer DROPPED is different:
+only the builder records the dropped row with reason/detail (main's
+mempool_dropped machinery), so on a non-builder node the reason
+class is unknown -- the transaction reads queued until it expires,
+then expired, with no reason/detail. The view never invents a
+reason it did not record.
+
 Rule-outcome taxonomy (review point 4): ACCEPTED_CHANGED (the unit
 changed the shared spec; the revision pair advances), ACCEPTED_NOOP
 (the unit changed nothing -- already in force; the revision pair does
