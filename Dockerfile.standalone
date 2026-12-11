@@ -5,7 +5,7 @@ FROM python:3.15-trixie@sha256:3d1658e01618252971a86afa386e04d9ec4128d65815a685f
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TAU_LANG_REPO=https://github.com/IDNI/tau-lang.git
-ARG TAU_LANG_REF=6ea436e8d3113a7d90635b9d06113e5bc506176c
+ARG TAU_LANG_REF=0cfd91ba33fe18dea006c3196131216fff1f81e1
 ARG TAU_BUILD_JOBS=4
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
