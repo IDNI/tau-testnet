@@ -143,6 +143,7 @@ class PreparedBlockCommit:
     worker_session_revision: int | None = None
     proposal_time_point: int | None = None
     proposal_spec_revision: int | None = None
+    effective_spec: str | None = None
 
     canonical: MappingProxyType = field(default_factory=lambda: MappingProxyType({}))
     lifecycle: object = None
@@ -188,7 +189,7 @@ class PreparedBlockCommit:
         # Strict: a worker that cannot answer has died, and freezing an artifact
         # that names None for every counter would pass the gate by comparing
         # None to None and then have nothing to promote.
-        state = _worker_state(session, strict=True)
+        state = _worker_state(session, strict=True, include_spec=True)
 
         return cls(
             parent_tip_id=parent_tip_id,
@@ -209,6 +210,7 @@ class PreparedBlockCommit:
             worker_session_revision=state.get("session_revision"),
             proposal_time_point=state.get("time_point"),
             proposal_spec_revision=state.get("spec_revision"),
+            effective_spec=state.get("effective_spec"),
             canonical=MappingProxyType(dict(proposal.state)),
             lifecycle=proposal.lifecycle,
             native_build_id=tau_reconstruction.native_build_id(),
@@ -348,7 +350,7 @@ class WorkerUnavailable(RuntimeError):
     """
 
 
-def _worker_state(session, *, strict=False) -> dict:
+def _worker_state(session, *, strict=False, include_spec=False) -> dict:
     """The evaluator's own counters.
 
     A session with no `_spec` is a type that does not report counters -- the
@@ -361,7 +363,8 @@ def _worker_state(session, *, strict=False) -> dict:
     if spec is None or not hasattr(spec, "state"):
         return {}
     try:
-        state = dict(spec.state() or {})
+        read = getattr(spec, "state_with_spec", spec.state) if include_spec else spec.state
+        state = dict(read() or {})
     except (Exception, tau_speculation.WorkerLost) as exc:
         if strict:
             raise WorkerUnavailable(

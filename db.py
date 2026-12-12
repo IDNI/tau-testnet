@@ -487,6 +487,51 @@ def init_db():
                     PRIMARY KEY (retractable_id, block_hash, outcome)
                 );
             ''')
+            # Local rule observations share immutable registry and specification rows.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_view_registries (
+                    root TEXT PRIMARY KEY
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_view_clauses (
+                    root TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    stream INTEGER NOT NULL,
+                    body TEXT NOT NULL,
+                    PRIMARY KEY (root, address, stream)
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_view_specs (
+                    digest TEXT PRIMARY KEY,
+                    body TEXT NOT NULL
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_views (
+                    block_hash TEXT PRIMARY KEY,
+                    registry_root TEXT NOT NULL,
+                    spec_digest TEXT,
+                    spec_revision INTEGER,
+                    plan_id TEXT,
+                    native_build_id TEXT
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_tx_outcomes (
+                    block_hash TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    tx_hash TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    PRIMARY KEY (block_hash, position)
+                );
+            ''')
+            conn.execute('''
+                CREATE INDEX IF NOT EXISTS idx_rule_tx_outcomes_hash
+                ON rule_tx_outcomes(block_hash, tx_hash, position);
+            ''')
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS peers (
                     peer_id      TEXT PRIMARY KEY,
@@ -2891,6 +2936,143 @@ def record_retractable_events(block_hash: str, block_number: int, events) -> Non
                 )
     except Exception:
         logger.exception("could not record retractable events")
+
+
+def record_rule_view(block, registry, outcomes, *, effective_spec=None,
+                     spec_revision=None, plan_id=None, native_build_id=None) -> None:
+    """Store one block's rule evidence after apply, independently of consensus state."""
+    if _db_conn is None:
+        init_db()
+    root = registry.root().hex()
+    digest = (hashlib.sha256(effective_spec.encode("utf-8")).hexdigest()
+              if effective_spec is not None else None)
+    receipts = []
+    for position, outcome in outcomes.items():
+        sender = block.transactions[position].get("sender_pubkey")
+        address = sender.lower() if outcome.get("sender_verified") and isinstance(sender, str) else ""
+        receipts.append((block.block_hash, position, block.tx_ids[position], address, json.dumps(outcome)))
+    with _db_lock, _db_conn:
+        cur = _db_conn.cursor()
+        if cur.execute("INSERT OR IGNORE INTO rule_view_registries VALUES (?)", (root,)).rowcount:
+            cur.executemany(
+                "INSERT INTO rule_view_clauses VALUES (?, ?, ?, ?)",
+                ((root, address, stream, body) for (address, stream), body in registry.items()),
+            )
+        if digest is not None:
+            cur.execute("INSERT OR IGNORE INTO rule_view_specs VALUES (?, ?)", (digest, effective_spec))
+        # A mock replay or a failed observation must not erase an existing native view.
+        cur.execute('''
+            INSERT INTO rule_views VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(block_hash) DO UPDATE SET
+                registry_root = excluded.registry_root,
+                spec_digest = COALESCE(excluded.spec_digest, rule_views.spec_digest),
+                spec_revision = CASE WHEN excluded.spec_digest IS NULL THEN rule_views.spec_revision
+                                     ELSE excluded.spec_revision END,
+                plan_id = CASE WHEN excluded.spec_digest IS NULL THEN rule_views.plan_id ELSE excluded.plan_id END,
+                native_build_id = CASE WHEN excluded.spec_digest IS NULL THEN rule_views.native_build_id
+                                       ELSE excluded.native_build_id END
+        ''', (block.block_hash, root, digest, spec_revision, plan_id, native_build_id))
+        cur.executemany("INSERT OR REPLACE INTO rule_tx_outcomes VALUES (?, ?, ?, ?, ?)", receipts)
+
+
+def get_rule_tx_outcome(block_hash: str, tx_hash: str) -> Optional[Dict]:
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        row = _db_conn.execute('''
+            SELECT position, outcome FROM rule_tx_outcomes
+            WHERE block_hash = ? AND tx_hash = ? ORDER BY position LIMIT 1
+        ''', (block_hash, tx_hash)).fetchone()
+    return {"position": row[0], **json.loads(row[1])} if row else None
+
+
+def get_account_rule_view(address: str, at_block: Optional[str] = None,
+                          rule_tx: Optional[str] = None) -> Dict:
+    """Read a point-in-time view under the same lock that guards canonical writes."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        head = cur.execute("SELECT value FROM chain_state WHERE key = 'canonical_head_hash'").fetchone()
+        if not head or not head[0]:
+            return {"error": "VIEW_UNAVAILABLE"}
+        block_hash = at_block or head[0]
+        block_row = cur.execute(
+            "SELECT block_number, block_data FROM blocks WHERE block_hash = ?", (block_hash,),
+        ).fetchone()
+        if not block_row:
+            return {"error": "BLOCK_UNKNOWN"}
+        height, block_json = block_row
+        if block_hash != head[0] and not _canonical_confirmation_locked(cur, block_hash, height)[0]:
+            return {"error": "BLOCK_NOT_CANONICAL"}
+
+        view = cur.execute('''
+            SELECT v.registry_root, v.spec_digest, v.spec_revision, v.plan_id, v.native_build_id, s.body
+            FROM rule_views v LEFT JOIN rule_view_specs s ON s.digest = v.spec_digest
+            WHERE v.block_hash = ?
+        ''', (block_hash,)).fetchone()
+        if view:
+            root, digest, revision, plan, build, spec = view
+            clauses = cur.execute('''
+                SELECT stream, body FROM rule_view_clauses WHERE root = ? AND address = ? ORDER BY stream
+            ''', (root, address)).fetchall()
+        elif block_hash == head[0]:
+            root = digest = revision = plan = build = spec = None
+            clauses = cur.execute('''
+                SELECT target_stream, clause_body FROM rule_clauses_v1
+                WHERE acceptor_pubkey = ? ORDER BY target_stream
+            ''', (address,)).fetchall()
+        else:
+            return {"error": "VIEW_UNAVAILABLE"}
+        receipts = cur.execute('''
+            SELECT position, tx_hash, outcome FROM rule_tx_outcomes
+            WHERE block_hash = ? AND address = ? ORDER BY position
+        ''', (block_hash, address)).fetchall()
+        genesis = cur.execute("SELECT block_hash FROM blocks WHERE block_number = 0 LIMIT 1").fetchone()
+        submission = _rule_submission_at(cur, address, rule_tx, height) if rule_tx else None
+
+    return {
+        "address": address,
+        "genesis_hash": genesis[0] if genesis else None,
+        "block_hash": block_hash,
+        "block_number": height,
+        "state_hash": json.loads(block_json).get("header", {}).get("state_hash"),
+        "registry_root": root,
+        "clauses": [{"stream": stream, "body": body} for stream, body in clauses],
+        "shared_spec": {
+            "status": "observed" if spec is not None else "unavailable",
+            "text": spec,
+            "sha256": digest,
+            "spec_revision": revision,
+            "representation_plan": plan,
+            "native_build": build,
+        },
+        "block_rule_outcomes": [
+            {"position": position, "tx_hash": tx_hash, **json.loads(outcome)}
+            for position, tx_hash, outcome in receipts
+        ],
+        "submission": submission,
+    }
+
+
+def _rule_submission_at(cur, address: str, tx_hash: str, height: int) -> Optional[Dict]:
+    loc = _canonical_tx_location_locked(cur, tx_hash)
+    if loc is None or loc["block_number"] > height:
+        return None
+    row = cur.execute('''
+        SELECT r.position, r.outcome, b.block_data, s.body, v.native_build_id, v.plan_id
+        FROM rule_tx_outcomes r JOIN blocks b ON b.block_hash = r.block_hash
+        LEFT JOIN rule_views v ON v.block_hash = r.block_hash
+        LEFT JOIN rule_view_specs s ON s.digest = v.spec_digest
+        WHERE r.block_hash = ? AND r.tx_hash = ? AND r.address = ?
+        ORDER BY r.position LIMIT 1
+    ''', (loc["block_hash"], tx_hash, address)).fetchone()
+    if row is None:
+        return None
+    position, outcome, body, spec, build, plan = row
+    rule = json.loads(body)["transactions"][position]["operations"]["0"]
+    return {"block_hash": loc["block_hash"], "position": position, "outcome": json.loads(outcome),
+            "rule": rule, "effective_spec": spec, "native_build": build, "plan_id": plan}
 
 
 def get_canonical_retractable_events(retractable_id: str) -> List[Dict]:

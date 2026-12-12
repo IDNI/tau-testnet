@@ -267,6 +267,20 @@ class _Session:
                 "capture_complete": cap.complete,
                 **self.observe()}
 
+    def check_formula(self, procedure, formula):
+        # Decision queries use a dedicated process with no interpreter history.
+        if (self.itp is not None or procedure not in ("sat", "valid")
+                or not isinstance(formula, str) or len(formula.encode("utf-8")) > 256 * 1024):
+            return {"ok": False, "verdict": None}
+        with _Capture() as cap:
+            result = getattr(self.tau, procedure)(formula)
+        report = _report_summary(result.report)
+        value = result.value
+        if (not cap.complete or report["has_error"] or report["warnings"]
+                or report["awaiting_input"] or type(value) is not bool):
+            return {"ok": False, "verdict": None}
+        return {"ok": True, "verdict": value}
+
 
 def main(argv=None) -> int:
     fd = int(os.environ.get("TAU_WORKER_RESULT_FD", RESULT_FD))
@@ -305,6 +319,16 @@ def main(argv=None) -> int:
                     body = session.step(req.get("inputs") or {})
             elif op == "state":
                 body = {"ok": True, **session.observe()}
+                if req.get("include_spec") and session.itp is not None:
+                    try:
+                        spec = session.itp.current_spec()
+                        if isinstance(spec, str) and len(spec.encode("utf-8")) <= 128 * 1024:
+                            body["effective_spec"] = spec
+                    except Exception:
+                        # Rule observation is optional. The counters remain usable.
+                        pass
+            elif op == "check_formula":
+                body = session.check_formula(req.get("procedure"), req.get("formula"))
             elif op == "close":
                 _write_frame(fd, {"ok": True, "request_id": rid, "closing": True})
                 return 0
