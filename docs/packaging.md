@@ -40,7 +40,7 @@ Build args:
 | Arg | Default | Purpose |
 |---|---|---|
 | `TAU_LANG_REPO` | `https://github.com/IDNI/tau-lang.git` | tau-lang git remote |
-| `TAU_LANG_REF`  | `0cfd91ba33fe18dea006c3196131216fff1f81e1` | tau-lang git ref to check out |
+| `TAU_LANG_REF`  | `6ea436e8d3113a7d90635b9d06113e5bc506176c` | tau-lang git ref to check out |
 | `TAU_BUILD_JOBS`| `4` | parallel make/cmake jobs for cvc5/boost/tau-lang |
 
 The image carries OCI labels (`org.opencontainers.image.title`,
