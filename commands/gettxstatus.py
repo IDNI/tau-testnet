@@ -16,6 +16,41 @@ Resolution order:
 
 "unknown" is a valid answer, not an error; the envelope stays ok. Only a
 malformed hash / usage yields INVALID_PARAMS.
+
+A "confirmed" answer for a rule transaction additionally carries
+`rule_outcome` when this node recorded the apply outcome at block apply
+(issue #42): the path the rule took (registry vs shared spec), its outcome,
+and the path's evidence (clause-registry root pair, or spec-revision pair).
+The field is absent when no outcome was recorded -- for non-rule
+transactions, and for rule transactions applied before this record existed.
+
+Where the reason class comes from, per node: a rejected transaction
+inside a canonical block carries its REJECTED_* outcome in that
+block's apply snapshot, which EVERY node applying the block records
+(chain_state._record_rule_outcomes) -- builder or not -- and a state
+rebuild re-records it per replayed block, so a fresh node that
+syncs/rebuilds through the block answers it too; a node that joined
+at the tip without applying the block (or whose outcome row was
+pruned) answers "confirmed" with no rule_outcome, never a guessed
+reason. A rejected transaction the proposer DROPPED is different:
+only the builder records the dropped row with reason/detail (main's
+mempool_dropped machinery), so on a non-builder node the reason
+class is unknown -- the transaction reads queued until it expires,
+then expired, with no reason/detail. The view never invents a
+reason it did not record.
+
+Rule-outcome taxonomy (review point 4): ACCEPTED_CHANGED (the unit
+changed the shared spec; the revision pair advances), ACCEPTED_NOOP
+(the unit changed nothing -- already in force; the revision pair does
+not advance, and the unit reads `no_change` in getaccountrules'
+unit_status while its fragments survive), CLAUSE_REGISTERED /
+CLAUSE_REPLACED / CLAUSE_REVOKED (registry path; root-pair evidence,
+never a revision), and REJECTED_* for a rule transaction rejected at
+apply. A rejected transaction inside a canonical block reads
+"confirmed" with its REJECTED_* rule_outcome and an unadvanced
+revision pair, and it never appears in unit_status (it recorded no
+journal revision). A rejected transaction the proposer dropped reads
+through branch 3 above ("rejected" + reason/detail) instead.
 """
 import json
 import logging
@@ -122,6 +157,9 @@ def execute(raw_command: str, container):
                 "block_number": loc["block_number"],
                 "confirmations": max(1, confirmations),
             }
+            rule_outcome = db.get_rule_outcome(tx_hash, loc["block_hash"])
+            if rule_outcome is not None:
+                data["rule_outcome"] = rule_outcome
             data.update(_retractable_fields(db, tx_hash, loc["block_hash"]))
             return api_response.success_response("gettxstatus", data)
 

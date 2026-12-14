@@ -61,7 +61,11 @@ _EXPENSIVE_REFILL_PER_SEC = 0.5
 # and getapprovalslots is unauthenticated text inspection; both are advisory
 # conveniences. getblocks/getallaccounts/gettaustate/getgovernance/history are
 # cheap for the caller and hold the process-wide DB or state lock, so a poller
-# can stall mining and admission.
+# can stall mining and admission. getaccountrules recomputes the survival
+# ledger over the recorded feed history (bounded per request by
+# db.LEDGER_READ_DEADLINE_SECONDS), so it sits in this tier too: the expensive
+# bucket per connection plus the global concurrency cap below bound how many
+# such reads run at once.
 _EXPENSIVE_COMMANDS = frozenset({
     "checktx",
     "getapprovalpreview",
@@ -71,6 +75,7 @@ _EXPENSIVE_COMMANDS = frozenset({
     "gettaustate",
     "getgovernance",
     "history",
+    "getaccountrules",
 })
 
 # Global cap on heavy RPC currently inside handler.execute(). Per-connection

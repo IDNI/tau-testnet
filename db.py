@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from typing import Dict, List, Optional, Tuple
 from contextlib import contextmanager
 
@@ -534,6 +535,97 @@ def init_db():
             for col in ("reject_code", "reject_detail"):
                 if col not in dropped_cols:
                     conn.execute(f"ALTER TABLE mempool_dropped ADD COLUMN {col} TEXT;")
+            # rule_outcomes records what a block's apply did to each CONFIRMED
+            # rule transaction (issue #42), so gettxstatus can serve the apply
+            # outcome next to "confirmed" instead of leaving the wallet to
+            # infer it. Node-local diagnostics, keyed per block like
+            # retractable_events so a reorg needs no cleanup; canonicality is
+            # resolved at query time like tx_index. Self-pruning on insert
+            # (TTL + row cap) in the mempool_dropped style.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS rule_outcomes (
+                    tx_hash      TEXT NOT NULL,
+                    block_hash   TEXT NOT NULL,
+                    block_number INTEGER NOT NULL,
+                    outcome_json TEXT NOT NULL,
+                    recorded_at  INTEGER NOT NULL,
+                    PRIMARY KEY (tx_hash, block_hash)
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_rule_outcomes_hash ON rule_outcomes(tx_hash);')
+            # spec_snapshots records the shadow replay's normalized shared
+            # spec after each block that changed the application-rules
+            # accumulation (issue #42, step 2): the source the getaccountrules
+            # view is served from, so the view is derived from what the
+            # engine runs rather than from the append-only submitted text.
+            # Keyed per block like rule_outcomes (canonicality resolved at
+            # query time). Not pruned: the snapshots ARE the view's history,
+            # and whether a horizon may be pruned is an open design question
+            # for the maintainers.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS spec_snapshots (
+                    block_hash      TEXT PRIMARY KEY,
+                    block_number    INTEGER NOT NULL,
+                    shadow_revision INTEGER,
+                    normalized_text TEXT NOT NULL,
+                    spec_sha256     TEXT NOT NULL,
+                    recorded_at     INTEGER NOT NULL
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_spec_snapshots_height ON spec_snapshots(block_number);')
+            # spec_unit_feeds records, per block, the shadow replay's
+            # per-unit steps (issue #42, step 3): each accumulation unit the
+            # shadow fed in that block, the submitting transaction it was
+            # attributed to (NULL when the block did not submit it -- a
+            # restarted shadow's catch-up feed, or the baseline row below),
+            # and the shadow's normalized spec right after the feed. A row
+            # with unit_text NULL is the baseline: the shadow's spec before
+            # its first recorded feed. The survival ledger is recomputed
+            # from these rows at query time over canonical blocks only
+            # (keyed per block like rule_outcomes / spec_snapshots), so a
+            # reorg needs no reversal records: a displacing block that
+            # leaves the canonical chain simply drops out of the replay.
+            # Not pruned, like spec_snapshots: the rows ARE the ledger's
+            # history, and the pruning horizon is the same open design
+            # question.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS spec_unit_feeds (
+                    block_hash      TEXT NOT NULL,
+                    block_number    INTEGER NOT NULL,
+                    step_index      INTEGER NOT NULL,
+                    unit_text       TEXT,
+                    tx_hash         TEXT,
+                    account         TEXT,
+                    spec_text_after TEXT NOT NULL,
+                    recorded_at     INTEGER NOT NULL,
+                    PRIMARY KEY (block_hash, step_index)
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_spec_unit_feeds_height ON spec_unit_feeds(block_number);')
+            # registry_snapshots records the clause-registry state after
+            # each committed block (issue #42, review point 2), so the
+            # registry half of getaccountrules can answer at the height
+            # asked instead of labelling today's tip registry as
+            # historical. One small row per block (hash + height); the
+            # full state JSON is stored only on the first block that
+            # produced that exact state (state_hash), later blocks with
+            # the same state store NULL and resolve by hash. Storage is
+            # therefore O(blocks x ~150 bytes + distinct registry states
+            # x registry size): a block that changes no clause and no
+            # rule-change request costs one hash row, never a registry
+            # copy. Keyed per block like spec_snapshots; canonicality is
+            # resolved at query time. Not pruned, like spec_snapshots.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS registry_snapshots (
+                    block_hash   TEXT PRIMARY KEY,
+                    block_number INTEGER NOT NULL,
+                    state_hash   TEXT NOT NULL,
+                    state_json   TEXT,
+                    recorded_at  INTEGER NOT NULL
+                );
+            ''')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_registry_snapshots_height ON registry_snapshots(block_number);')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_registry_snapshots_hash ON registry_snapshots(state_hash);')
 
             # Backfill tx_index for databases created before it existed: if the
             # index is empty but blocks exist, populate it once from stored block
@@ -811,11 +903,25 @@ def committed_journal_entries(limit=None):
         return _journal_rows(_db_conn.cursor(), limit=limit)
 
 
-def _journal_rows(cur, limit=None):
+def committed_journal_entries_after(seq):
+    """The committed journal entries with sequence greater than `seq`, in
+    order. The incremental form of committed_journal_entries for a consumer
+    that tracks how far it has replayed (the spec shadow, issue #42)."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        return _journal_rows(_db_conn.cursor(), after_seq=int(seq))
+
+
+def _journal_rows(cur, limit=None, after_seq=None):
     """The committed journal, on a cursor the caller already holds the lock for."""
     sql = ('SELECT seq, kind, phase, rule_text, inputs, target, accumulate, '
-           'units, outcome, result_fp, identity, prev, link FROM tau_journal_v1 '
-           'ORDER BY seq')
+           'units, outcome, result_fp, identity, prev, link, tip '
+           'FROM tau_journal_v1 ')
+    if after_seq is not None:
+        sql += f'WHERE seq > {int(after_seq)} '
+    sql += 'ORDER BY seq'
     if limit is not None:
         sql += f' LIMIT {int(limit)}'
     cur.execute(sql)
@@ -829,9 +935,25 @@ def _journal_rows(cur, limit=None):
             "units": [tuple(u) for u in json.loads(r[7] or "[]")],
             "outcome": r[8], "result_fingerprint": r[9],
             "identity": json.loads(r[10]) if r[10] else None,
-            "prev": r[11], "link": r[12],
+            "prev": r[11], "link": r[12], "tip": r[13],
         })
     return out
+
+
+def get_block_number(block_hash: str):
+    """The height of a stored block, or None. The blocks table's indexed
+    columns only -- no block_data parse."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        cur.execute(
+            'SELECT block_number FROM blocks WHERE block_hash = ? LIMIT 1',
+            (block_hash,),
+        )
+        row = cur.fetchone()
+    return int(row[0]) if row else None
 
 
 def committed_anchor(rows: bool = True) -> dict:
@@ -1654,6 +1776,864 @@ def get_dropped_tx(tx_hash: str) -> Optional[Dict]:
         "reject_detail": row[3],
     }
 
+
+# --- Confirmed rule-tx outcomes (issue #42: gettxstatus) ---
+_RULE_OUTCOME_TTL_MS = 7 * 24 * 60 * 60 * 1000  # keep outcome records ~7 days
+_RULE_OUTCOME_MAX_ROWS = 20000
+
+# Read deadline for one getaccountrules request (issue #42): the
+# ledger recompute is O(feed steps x fragments) over rows loaded
+# whole, and the gap scan / canonicality walks scale with history
+# too, so without a bound a long history makes the read arbitrarily
+# slow. One absolute deadline is shared by the registry/spec
+# snapshot getters' canonicality walks, the feed-gap scan, the
+# ledger row load and the recompute; on expiry the caller withholds
+# the affected half and labels it deadline_exceeded, instead of
+# answering a partial result as complete. The metadata fetchalls
+# (candidate hash/height rows) and single-row payload loads are
+# individual SQLite queries and cannot be interrupted mid-query;
+# the deadline is checked immediately after each, and periodically
+# inside every walk/recompute loop.
+# 5 s is ~3.3x the upper end of the measured synthetic worst case
+# in evidence/measure_view_costs.py (1,000 steps, spec growing to
+# ~1,000 fragments, ~1.0-1.5 s across repeated runs on the
+# reporting machine -- far beyond the default shared-rule
+# budget's fragment count).
+LEDGER_READ_DEADLINE_SECONDS = 5.0
+
+
+class LedgerDeadlineExceeded(Exception):
+    """A getaccountrules read phase exceeded the shared deadline."""
+
+
+def _check_read_deadline(deadline, what: str) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise LedgerDeadlineExceeded(
+            f"{what} exceeded the read deadline")
+
+
+def _resolve_deadline(deadline, deadline_seconds=None):
+    """Absolute monotonic deadline: the caller's shared one if
+    given, else a fresh LEDGER_READ_DEADLINE_SECONDS budget."""
+    if deadline is not None:
+        return deadline
+    if deadline_seconds is None:
+        deadline_seconds = LEDGER_READ_DEADLINE_SECONDS
+    return time.monotonic() + deadline_seconds
+
+
+def _canonical_hashes_at_heights(cur, heights,
+                                 deadline=None) -> Dict[int, str]:
+    """{height: canonical block_hash} for the given heights, in ONE
+    walk back from the canonical head.
+
+    The per-candidate alternative (get_canonical_confirmation per
+    block) walks head->height once per candidate, so a ledger read
+    over n blocks costs O(n x average distance) block lookups. This
+    walk is O(head - min height) lookups total, however many heights
+    are asked about. Heights above the head, or unreachable because
+    a block row is missing, are simply absent from the result.
+    Caller must hold _db_lock. The walk is deadline-checked every
+    256 steps (and before it starts), so holding the lock through
+    the walk is bounded by the deadline plus at most 256 indexed
+    lookups; on expiry LedgerDeadlineExceeded propagates and the
+    caller's lock context releases _db_lock.
+    """
+    _check_read_deadline(deadline, "canonicality walk")
+    wanted = {int(h) for h in heights}
+    if not wanted:
+        return {}
+    head_hash_row = cur.execute(
+        "SELECT value FROM chain_state WHERE key = 'canonical_head_hash'"
+    ).fetchone()
+    head_num_row = cur.execute(
+        "SELECT value FROM chain_state WHERE key = 'canonical_head_number'"
+    ).fetchone()
+    if not head_hash_row or not head_hash_row[0]:
+        return {}
+    try:
+        head_number = int(head_num_row[0]) if head_num_row else -1
+    except (TypeError, ValueError):
+        return {}
+    found: Dict[int, str] = {}
+    current = head_hash_row[0]
+    number = head_number
+    floor = min(wanted)
+    visited = set()
+    steps = 0
+    while number >= floor and current and current not in visited:
+        steps += 1
+        if steps % 256 == 0:
+            _check_read_deadline(deadline, "canonicality walk")
+        visited.add(current)
+        if number in wanted:
+            found[number] = current
+            if len(found) == len(wanted):
+                break
+        if number == floor:
+            break
+        row = cur.execute(
+            "SELECT previous_hash FROM blocks WHERE block_hash = ? LIMIT 1",
+            (current,),
+        ).fetchone()
+        if not row:
+            break
+        current = row[0]
+        number -= 1
+    return found
+
+
+def record_rule_outcomes(block_hash: str, block_number: int, records) -> None:
+    """Record the rule outcomes a block's apply produced, then self-prune.
+
+    `records` is an iterable of (tx_hash, outcome) pairs, outcome being the
+    rule_outcome dict the apply path put on the transaction's receipt
+    (account / path / outcome / evidence). Patterned on the dropped-tx
+    machinery above (TTL prune, then cap to the newest rows), but keyed per
+    block like retractable_events. Diagnostic only: a failure is logged and
+    never reaches block commit.
+    """
+    records = list(records or [])
+    if not records:
+        return
+    try:
+        if _db_conn is None:
+            init_db()
+        import time as _time
+        now_ms = int(_time.time() * 1000)
+        with _db_lock:
+            cur = _db_conn.cursor()
+            for tx_hash, outcome in records:
+                cur.execute(
+                    "INSERT OR REPLACE INTO rule_outcomes "
+                    "(tx_hash, block_hash, block_number, outcome_json, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (tx_hash, block_hash, int(block_number),
+                     json.dumps(outcome, sort_keys=True), now_ms),
+                )
+            cur.execute(
+                "DELETE FROM rule_outcomes WHERE recorded_at < ?",
+                (now_ms - _RULE_OUTCOME_TTL_MS,),
+            )
+            cur.execute(
+                "DELETE FROM rule_outcomes WHERE rowid IN ("
+                "SELECT rowid FROM rule_outcomes "
+                "ORDER BY recorded_at DESC, tx_hash "
+                "LIMIT -1 OFFSET ?)",
+                (_RULE_OUTCOME_MAX_ROWS,),
+            )
+            _db_conn.commit()
+    except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
+        logger.exception("could not record rule outcomes")
+
+
+def get_rule_outcome(tx_hash: str, block_hash: str) -> Optional[Dict]:
+    """Return the recorded rule outcome for a confirmed tx in a specific
+    block -- {'tx_hash', 'block_height', 'account', 'path', 'outcome',
+    'evidence'} -- or None.
+
+    Keyed by block as well as tx: the same tx applied in a fork block can
+    have a different outcome (its evidence is parent-state-relative), and
+    the caller (gettxstatus) has already resolved which block is canonical.
+    """
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        cur.execute(
+            "SELECT block_number, outcome_json FROM rule_outcomes "
+            "WHERE tx_hash = ? AND block_hash = ? LIMIT 1",
+            (tx_hash, block_hash),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    try:
+        outcome = json.loads(row[1])
+    except (ValueError, TypeError):
+        return None
+    return {"tx_hash": tx_hash, "block_height": row[0], **outcome}
+
+
+def record_spec_snapshot(block_hash: str, block_number: int, shadow_revision,
+                         normalized_text: str, spec_sha256: str) -> bool:
+    """Persist one shadow-replay snapshot (issue #42, step 2).
+
+    Diagnostic/view data only, like record_rule_outcomes: a failure is
+    logged and never reaches block commit. Returns False on failure so
+    the commit-path recorder can fail closed (drop the shadow) instead
+    of advancing its journal cursor past a snapshot that was never
+    persisted -- a missing snapshot must not be silently skipped over.
+    """
+    try:
+        if _db_conn is None:
+            init_db()
+        import time as _time
+        now_ms = int(_time.time() * 1000)
+        with _db_lock:
+            _db_conn.execute(
+                "INSERT OR REPLACE INTO spec_snapshots "
+                "(block_hash, block_number, shadow_revision, normalized_text, "
+                "spec_sha256, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (block_hash, int(block_number),
+                 None if shadow_revision is None else int(shadow_revision),
+                 normalized_text, spec_sha256, now_ms),
+            )
+            _db_conn.commit()
+        return True
+    except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
+        logger.exception("could not record spec snapshot")
+        return False
+
+
+def get_spec_snapshot_at(height: Optional[int] = None,
+                         deadline=None) -> Optional[Dict]:
+    """Return the newest CANONICAL shadow snapshot at or before `height`
+    (the newest overall when `height` is None), or None.
+
+    A snapshot is recorded only for blocks that changed the accumulation,
+    so the newest snapshot at or before a height IS the shared-spec state
+    at that height. A snapshot recorded for a fork block is skipped,
+    never served. Returns {'height', 'block_hash', 'shadow_revision',
+    'normalized_text', 'sha256'}.
+
+    Read bound: candidate metadata (hash, height) for every snapshot
+    at or before the height is fetchall'ed newest first -- one
+    uninterruptible query over small rows, stated as such -- then
+    canonicality is resolved in one deadline-checked walk back from
+    the head (_canonical_hashes_at_heights), and only the served
+    row's normalized_text is loaded, not every snapshot's text.
+    `deadline` is the caller's shared absolute read deadline; when
+    omitted a fresh LEDGER_READ_DEADLINE_SECONDS budget applies.
+    """
+    deadline = _resolve_deadline(deadline)
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        if height is None:
+            cur.execute(
+                "SELECT block_hash, block_number FROM spec_snapshots "
+                "ORDER BY block_number DESC, recorded_at DESC"
+            )
+        else:
+            cur.execute(
+                "SELECT block_hash, block_number FROM spec_snapshots "
+                "WHERE block_number <= ? "
+                "ORDER BY block_number DESC, recorded_at DESC",
+                (int(height),),
+            )
+        candidates = cur.fetchall()
+        canonical = _canonical_hashes_at_heights(
+            cur, [number for _hash, number in candidates],
+            deadline=deadline)
+        for block_hash, block_number in candidates:
+            if canonical.get(block_number) != block_hash:
+                continue
+            row = cur.execute(
+                "SELECT shadow_revision, normalized_text, spec_sha256 "
+                "FROM spec_snapshots WHERE block_hash = ? LIMIT 1",
+                (block_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "height": block_number,
+                "block_hash": block_hash,
+                "shadow_revision": row[0],
+                "normalized_text": row[1],
+                "sha256": row[2],
+            }
+    return None
+
+
+def record_registry_snapshot(block_hash: str, block_number: int,
+                             state: Dict) -> bool:
+    """Persist the clause-registry state after one committed block.
+
+    `state` is {'clauses': [load_rule_clauses-shaped rows],
+    'rule_change_requests': [load_rule_change_requests-shaped rows],
+    'rule_clauses_root': hex or None}. The canonical JSON of the state
+    is hashed; the full JSON is stored only when no earlier row carries
+    that hash, so an unchanged registry costs one hash row per block
+    (see the table comment in init_db for the storage bound). Returns
+    False on failure; the caller is best-effort and never lets this
+    reach block commit.
+    """
+    try:
+        if _db_conn is None:
+            init_db()
+        import time as _time
+        now_ms = int(_time.time() * 1000)
+        state_json = json.dumps(state, sort_keys=True, separators=(",", ":"))
+        state_hash = hashlib.sha256(state_json.encode("utf-8")).hexdigest()
+        with _db_lock:
+            cur = _db_conn.cursor()
+            # Exclude this block's own row: re-recording the same block
+            # (a rebuild) must not replace its full JSON with NULL on
+            # the strength of itself being the known copy.
+            known = cur.execute(
+                "SELECT 1 FROM registry_snapshots "
+                "WHERE state_hash = ? AND state_json IS NOT NULL "
+                "AND block_hash != ? LIMIT 1",
+                (state_hash, block_hash),
+            ).fetchone()
+            cur.execute(
+                "INSERT OR REPLACE INTO registry_snapshots "
+                "(block_hash, block_number, state_hash, state_json, "
+                "recorded_at) VALUES (?, ?, ?, ?, ?)",
+                (block_hash, int(block_number), state_hash,
+                 None if known else state_json, now_ms),
+            )
+            _db_conn.commit()
+        return True
+    except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
+        logger.exception("could not record registry snapshot")
+        return False
+
+
+def get_registry_snapshot_at(height: Optional[int] = None,
+                             deadline=None) -> Optional[Dict]:
+    """Return the registry state at `height` (the tip when None), or None.
+
+    The newest CANONICAL registry snapshot at or before `height` is
+    returned, labelled with its own height: a snapshot is recorded
+    for every committed block, so when recording is intact the
+    returned height IS the asked height. A returned height below
+    the asked height therefore means that block's snapshot write
+    failed (or predates the feature) -- the caller must not present
+    the older state as the asked height's; getaccountrules answers
+    not_recorded for such a gap instead of serving it relabelled.
+    A snapshot recorded for a fork block is skipped, never served.
+    None means no snapshot can serve the height (before the first
+    recorded block). Returns {'height', 'block_hash', 'state_hash',
+    'clauses', 'rule_change_requests', 'rule_clauses_root'}.
+
+    Read bound: candidate metadata (hash, height, state_hash) for
+    every snapshot at or before the height is fetchall'ed newest
+    first -- one uninterruptible query over small rows, stated as
+    such -- then canonicality is resolved in one deadline-checked
+    walk back from the head, and only the served state's JSON is
+    loaded (by state_hash), not every distinct registry state ever
+    recorded. `deadline` is the caller's shared absolute read
+    deadline; when omitted a fresh budget applies.
+    """
+    deadline = _resolve_deadline(deadline)
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        if height is None:
+            cur.execute(
+                "SELECT block_hash, block_number, state_hash "
+                "FROM registry_snapshots "
+                "ORDER BY block_number DESC, recorded_at DESC"
+            )
+        else:
+            cur.execute(
+                "SELECT block_hash, block_number, state_hash "
+                "FROM registry_snapshots WHERE block_number <= ? "
+                "ORDER BY block_number DESC, recorded_at DESC",
+                (int(height),),
+            )
+        candidates = cur.fetchall()
+        canonical = _canonical_hashes_at_heights(
+            cur, [number for _hash, number, _state in candidates],
+            deadline=deadline)
+        for block_hash, block_number, state_hash in candidates:
+            if canonical.get(block_number) != block_hash:
+                continue
+            row = cur.execute(
+                "SELECT state_json FROM registry_snapshots "
+                "WHERE state_hash = ? AND state_json IS NOT NULL "
+                "LIMIT 1",
+                (state_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                state = json.loads(row[0])
+            except (ValueError, TypeError):
+                return None
+            return {
+                "height": block_number,
+                "block_hash": block_hash,
+                "state_hash": state_hash,
+                "clauses": state.get("clauses") or [],
+                "rule_change_requests": state.get("rule_change_requests") or [],
+                "rule_clauses_root": state.get("rule_clauses_root"),
+            }
+    return None
+
+
+def record_spec_unit_feeds(block_hash: str, block_number: int, steps) -> bool:
+    """Persist one block's shadow-feed steps (issue #42, step 3).
+
+    `steps` is an iterable of {unit_text, tx_hash, account,
+    spec_text_after} dicts in feed order; a step with unit_text None is
+    the baseline (the shadow's spec before its first recorded feed).
+    Diagnostic/view data only, like record_spec_snapshot: a failure is
+    logged and never reaches block commit.
+    """
+    steps = list(steps or [])
+    if not steps:
+        return True
+    try:
+        if _db_conn is None:
+            init_db()
+        import time as _time
+        now_ms = int(_time.time() * 1000)
+        with _db_lock:
+            cur = _db_conn.cursor()
+            for index, step in enumerate(steps):
+                cur.execute(
+                    "INSERT OR REPLACE INTO spec_unit_feeds "
+                    "(block_hash, block_number, step_index, unit_text, "
+                    "tx_hash, account, spec_text_after, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (block_hash, int(block_number), index,
+                     step.get("unit_text"), step.get("tx_hash"),
+                     step.get("account"), step.get("spec_text_after") or "",
+                     now_ms),
+                )
+            _db_conn.commit()
+        return True
+    except Exception:
+        # Roll back: a partial record must not be flushed by a
+        # later unrelated commit on this connection.
+        try:
+            with _db_lock:
+                if _db_conn is not None:
+                    _db_conn.rollback()
+        except Exception:
+            pass
+        logger.exception("could not record spec unit feeds")
+        return False
+
+
+def get_survival_ledger(height: Optional[int] = None,
+                        account: Optional[str] = None,
+                        deadline_seconds: Optional[float] = None,
+                        deadline=None
+                        ) -> List[Dict]:
+    """The per-unit survival ledger (issue #42, step 3), recomputed by
+    replaying the canonical blocks' recorded shadow feeds.
+
+    For every shared-spec unit the shadow ever fed (on the canonical
+    chain, at or before `height` when given), the ledger answers what a
+    current-spec view cannot: is the unit still in force, was part of it
+    displaced (and what fragment survives), or was it displaced entirely
+    -- and which transaction did the displacing.
+
+    Identity is (unit text, submitting account), not text alone
+    (review point 5): the same exact text sent by a second account is
+    that account's own entry, attributed to its first feed, so each
+    account's view lists its own submission. A resend by the SAME
+    account keeps the entry's first-feed attribution; only its
+    fragments and displacer move. Steps no transaction submitted -- a
+    journal RESET's stored units, a restarted shadow's catch-up feeds
+    -- carry account None and form their own unattributed entry; they
+    still move every attributed entry's status, which is how a reset
+    collapse (A,B,A -> A,B) reads in each account's ledger.
+    Registry-routed units never enter the shadow, so they are never in
+    this ledger; a rule transaction rejected at apply records no
+    journal revision and no feed step, so it is absent here too -- it
+    reads through gettxstatus's rule_outcome / dropped branch instead.
+
+    Status taxonomy (review point 4), derived per entry from the
+    fragments the unit determines (below) against the spec text at the
+    served height:
+
+    * ``in_force`` -- the unit changed the spec when fed and every
+      fragment it determines is still present verbatim.
+    * ``no_change`` -- the unit never changed the spec when fed (it was
+      already in force, e.g. the same text another account installed,
+      or a fragment of a larger unit) and its fragments are still
+      present. Its apply outcome reads ACCEPTED_NOOP in gettxstatus.
+    * ``partially_displaced`` -- some determined fragments survive
+      (``surviving_fragment``), the rest were displaced.
+    * ``displaced`` -- no determined fragment survives.
+
+    ``holds`` (review point 3) is True exactly for ``in_force`` and
+    ``no_change``: every fragment the unit determines is present
+    verbatim in the normalized spec at the served height. The mechanism
+    is the shadow feed itself, not a read-time engine call: at commit,
+    each journal revision is fed to the shadow driver --
+    ``TauInterface.communicate(rule_text=unit,
+    target_output_stream_index=0, apply_rules_update=False)`` in
+    consensus.shadow_spec.TauInterfaceShadowDriver.feed, on the
+    shadow's state after the previous journal entries -- and
+    ``get_current_spec()`` right after the feed is persisted as the
+    step's ``spec_text_after``. A unit's determined fragments are read
+    off that step: the fragments the step introduced or changed, plus
+    the fragments at the keys the unit itself assigns (so a no-change
+    unit still determines the fragment that was already there, and a
+    later displacement of that fragment displaces the no-change entry
+    too). ``holds`` then compares those fragments against the final
+    step text at the served height. A fragment the engine kept as a
+    top-level alternative of a disjunctive fragment (two units
+    meeting on one output, kept as alternatives instead of the later
+    overwriting the earlier) survives verbatim in that form and is
+    not displaced; only a later step that rewrites the disjunction
+    away displaces it, and that step is named as the displacer.
+    The disjunctive fragment is keyed by the output its alternatives
+    assign, parenthesized or not, and a disjunction of
+    always-wrapped alternatives (``always ( a ) || always ( b )``)
+    is normalized to the same fragment with a and b as its
+    alternatives -- an alternative body that is a conjunction is
+    kept whole as one alternative, so its conjuncts do not survive
+    verbatim as separate fragments (consensus.shadow_spec.
+    split_spec_fragments) -- so a third unit assigning that output
+    over an unchanged disjunction still determines a fragment: its
+    own alternative when it is present verbatim as one (it then
+    survives a collapse to that alternative in plain form and is
+    displaced by a collapse to the other), or the whole disjunction
+    when it is only entailed by an alternative and not verbatim
+    present (a collapse to either plain alternative then displaces
+    it, including the one that still entails it -- ``holds`` reads
+    the formula text, not evaluator behaviour). Cost: one communicate + one
+    get_current_spec per journal revision at commit; the read is
+    O(feed steps at or before the height x fragments per step) of
+    plain text diffing, with no engine call.
+
+    Because only canonical blocks are replayed, a reorg that drops a
+    displacing block restores the earlier unit's status exactly --
+    reversal is a consequence of the replay, not a stored record.
+
+    Returns entries in first-feed order: {'unit', 'tx_hash', 'account',
+    'block_height', 'status', 'effect', 'holds', 'replaced_by',
+    'surviving_fragment', 'displacer_tx_hash',
+    'displacer_block_height'}. `account` filters to one submitter
+    (unattributed entries carry account None and match no filter).
+
+    Read bound: the recompute runs under a wall-clock deadline
+    (the caller's shared absolute `deadline`, or `deadline_seconds`
+    from now, default LEDGER_READ_DEADLINE_SECONDS; the row load
+    is one uninterruptible fetchall checked immediately after, the
+    canonicality walk is checked every 256 steps, and the diff
+    loop every 32 feed steps, so one step's diff can overrun it
+    by that step's cost). On expiry LedgerDeadlineExceeded is
+    raised and NO partial ledger is returned -- a partial ledger
+    presented as complete would read missing units as displaced.
+    Canonicality is resolved in one walk back from the head, not
+    one walk per block. There is no cache and no pagination: a
+    read that cannot finish inside the deadline is withheld and
+    labelled by the caller, and materializing the ledger at commit
+    (or a pruning horizon) remains the open design question.
+    """
+    # The deadline starts before the row load: the load is one
+    # fetchall and cannot be interrupted mid-query, but if it eats
+    # the budget the recompute raises before diffing instead of
+    # adding a full replay on top of a slow load.
+    deadline = _resolve_deadline(deadline, deadline_seconds)
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        if height is None:
+            cur.execute(
+                "SELECT block_hash, block_number, step_index, unit_text, "
+                "tx_hash, account, spec_text_after FROM spec_unit_feeds "
+                "ORDER BY block_number ASC, step_index ASC"
+            )
+        else:
+            cur.execute(
+                "SELECT block_hash, block_number, step_index, unit_text, "
+                "tx_hash, account, spec_text_after FROM spec_unit_feeds "
+                "WHERE block_number <= ? "
+                "ORDER BY block_number ASC, step_index ASC",
+                (int(height),),
+            )
+        rows = cur.fetchall()
+
+    from consensus.shadow_spec import (
+        fragment_alternatives, split_spec_fragments)
+
+    if time.monotonic() > deadline:
+        raise LedgerDeadlineExceeded(
+            f"survival ledger row load exceeded the read deadline "
+            f"({len(rows)} feed steps)")
+    with _db_lock:
+        canonical = _canonical_hashes_at_heights(
+            _db_conn.cursor(),
+            [row[1] for row in rows],
+            deadline=deadline)
+    _check_read_deadline(deadline, "survival ledger canonicality")
+
+    def _is_canonical(block_hash: str, block_number: int) -> bool:
+        return canonical.get(block_number) == block_hash
+
+    fragments: Dict[str, str] = {}   # fragment key -> current text
+    # fragment key -> entry keys determining it. A set, because two
+    # accounts submitting the same text co-determine its fragments: a
+    # later displacement must mark both entries, not just the first.
+    owners: Dict[str, set] = {}
+    units: Dict[Tuple[str, Optional[str]], Dict] = {}
+    # Fragment alternatives repeat across steps (an unchanged
+    # fragment is re-examined at every later step), so parse each
+    # distinct fragment text once per read. Capped: past the cap the
+    # parse simply repeats, so a history of all-distinct fragments
+    # cannot grow this without bound.
+    alternatives_cache: Dict[str, list] = {}
+
+    def _alternatives(text: str) -> list:
+        cached = alternatives_cache.get(text)
+        if cached is None:
+            cached = fragment_alternatives(text)
+            if len(alternatives_cache) < 8192:
+                alternatives_cache[text] = cached
+        return cached
+
+    started = False
+    for index, (block_hash, block_number, _step, unit_text, tx_hash,
+                acct, text_after) in enumerate(rows):
+        if index % 32 == 0 and time.monotonic() > deadline:
+            raise LedgerDeadlineExceeded(
+                f"survival ledger recompute exceeded the read "
+                f"deadline at feed step {index} of {len(rows)}")
+        if not _is_canonical(block_hash, block_number):
+            continue
+        if unit_text is None:
+            # Baseline row. Only the replay's first row may set the
+            # initial fragment map: a later baseline belongs to a
+            # restarted shadow's catch-up block, and honouring it would
+            # rewind the replay to genesis mid-chain.
+            if not started:
+                fragments = dict(split_spec_fragments(text_after))
+                started = True
+            continue
+        started = True
+        # No dedup: the steps are the journal's feeds in order, and a
+        # unit fed again (a resend after displacement, or the same text
+        # from a second account) is a real step -- it restores the
+        # unit's fragments and displaces the current owners in turn.
+        entry_key = (unit_text, acct)
+        new_fragments = dict(split_spec_fragments(text_after))
+        entry = units.setdefault(entry_key, {
+            "unit": unit_text,
+            "tx_hash": tx_hash,
+            "account": acct,
+            "block_height": block_number,
+            "fragments": {},
+            "changed_spec": False,
+            "displacer_tx_hash": None,
+            "displacer_block_height": None,
+        })
+        # Alternatives kept by the engine: when two units meet on one
+        # output, the normalized spec may keep both as a disjunction
+        # instead of the later unit overwriting the earlier fragment.
+        # An earlier fragment present verbatim as a top-level
+        # alternative of a new fragment is NOT displaced by this step
+        # (a last-writer fold would read it as displaced); its owners
+        # co-own the disjunctive fragment, so a later step that
+        # rewrites the disjunction away still names that step as
+        # their displacer.
+        kept_as_alternative = {}
+        for new_key, new_text in new_fragments.items():
+            for alternative in _alternatives(new_text):
+                kept_as_alternative.setdefault(alternative, new_key)
+        # Displacement: a fragment another entry determines whose text
+        # this step changed -- or that vanished from the spec -- is
+        # displaced, and this step's transaction is its displacer
+        # (tx_hash None for a reset/catch-up step: the height still
+        # names where it happened).
+        for key, old_text in fragments.items():
+            if key not in new_fragments or new_fragments[key] != old_text:
+                if old_text in kept_as_alternative:
+                    continue
+                for owner in owners.get(key, ()):
+                    if owner != entry_key:
+                        units[owner]["displacer_tx_hash"] = tx_hash
+                        units[owner]["displacer_block_height"] = block_number
+        # Determined fragments: what this step introduced or changed,
+        # plus the fragments at the keys the unit itself assigns --
+        # the second half is what gives a no-change unit fragments to
+        # hold or lose, instead of a vacuous in_force forever.
+        determined = {}
+        for key, text in new_fragments.items():
+            if key not in fragments or fragments[key] != text:
+                determined[key] = text
+        if determined:
+            entry["changed_spec"] = True
+        unit_fragments = dict(split_spec_fragments(unit_text))
+        for key in unit_fragments:
+            if key in new_fragments:
+                determined.setdefault(key, new_fragments[key])
+        # If this step's determined fragment is a disjunction that
+        # keeps this unit's own fragment as one alternative, the
+        # unit determines THAT alternative, not the whole
+        # disjunction: a later rewrite to the other alternative in
+        # plain form must displace this unit, and a rewrite to its
+        # own alternative must keep it in force.
+        for key, text in list(determined.items()):
+            for unit_key, unit_fragment in unit_fragments.items():
+                if unit_fragment in _alternatives(text):
+                    del determined[key]
+                    determined[unit_key] = unit_fragment
+                    break
+        # Transfer kept-alternative owners BEFORE the determined
+        # assignment below overwrites owners[unit_key] with this
+        # entry alone.
+        for key, old_text in fragments.items():
+            new_key = kept_as_alternative.get(old_text)
+            if new_key is not None and new_key != key:
+                owners.setdefault(new_key, set()).update(
+                    owners.get(key, ()))
+        for key, text in determined.items():
+            if key in owners and (
+                    new_fragments.get(key) == fragments.get(key)
+                    or fragments.get(key)
+                    in _alternatives(new_fragments.get(key, ""))):
+                # The fragment at this key is unchanged by this
+                # step, or the previous fragment survives verbatim
+                # as an alternative of the new one: this entry
+                # co-determines the key alongside its existing
+                # owners instead of replacing them. Replacing them
+                # lost the earlier owners' displacer naming when a
+                # disjunction keyed by its assigned output was
+                # introduced over a plain fragment, and when a
+                # third unit determined one alternative (or the
+                # whole disjunction) over an unchanged spec.
+                owners[key].add(entry_key)
+            else:
+                owners[key] = {entry_key}
+            entry["fragments"][key] = text
+        for _key, text in determined.items():
+            new_key = kept_as_alternative.get(text)
+            if new_key is not None:
+                owners.setdefault(new_key, set()).add(entry_key)
+        for key in list(fragments):
+            if key not in new_fragments:
+                owners.pop(key, None)
+        fragments = new_fragments
+
+    # A determined fragment survives verbatim as a fragment of the
+    # final spec, or as a top-level alternative inside one (the
+    # engine kept both units on that output; see above).
+    final_alternatives = set()
+    for text in fragments.values():
+        final_alternatives.update(_alternatives(text))
+
+    def _survives(key, text):
+        return fragments.get(key) == text or text in final_alternatives
+
+    entries: List[Dict] = []
+    for entry in units.values():
+        determined = entry["fragments"]
+        surviving = [text for key, text in determined.items()
+                     if _survives(key, text)]
+        lost = [key for key, text in determined.items()
+                if not _survives(key, text)]
+        if not lost:
+            status = "in_force" if entry["changed_spec"] else "no_change"
+            surviving_fragment = None
+            displacer_tx = displacer_height = None
+        elif surviving:
+            status = "partially_displaced"
+            surviving_fragment = " && ".join(surviving)
+            displacer_tx = entry["displacer_tx_hash"]
+            displacer_height = entry["displacer_block_height"]
+        else:
+            status = "displaced"
+            surviving_fragment = None
+            displacer_tx = entry["displacer_tx_hash"]
+            displacer_height = entry["displacer_block_height"]
+        entries.append({
+            "unit": entry["unit"],
+            "effect": status,
+            "holds": status in ("in_force", "no_change"),
+            "replaced_by": ({"tx_hash": displacer_tx, "block_height": displacer_height} if displacer_tx is not None else None),
+            "tx_hash": entry["tx_hash"],
+            "account": entry["account"],
+            "block_height": entry["block_height"],
+            "status": status,
+            "surviving_fragment": surviving_fragment,
+            "displacer_tx_hash": displacer_tx,
+            "displacer_block_height": displacer_height,
+        })
+    if account is not None:
+        entries = [e for e in entries if (e["account"] or "") == account]
+    return entries
+
+
+def ledger_feed_gaps(height: Optional[int] = None,
+                     deadline_seconds: Optional[float] = None,
+                     deadline=None) -> List[int]:
+    """Heights at or before `height` whose canonical spec snapshot
+    has NO recorded survival-feed rows -- the ledger over those
+    heights is incomplete and must be labelled, not served as
+    complete.
+
+    Every block the shadow snapshots also records its feed steps
+    (chain_state._record_survival_feeds writes at least a marker
+    row, including for an empty reset), so a canonical snapshot
+    block with zero feed rows means the feed write failed, or the
+    snapshot came from a restarted shadow's catch-up over a block
+    whose feeds this node never recorded. Either way the units
+    that block fed are missing from the ledger while the snapshot
+    text already reflects them: serving the ledger unlabelled
+    would read those units as absent/displaced. Returns the gap
+    heights ascending.
+
+    Read bound: ONE combined query fetchall'es every snapshot's
+    (hash, height, has-feed-rows) metadata at or before the height
+    -- no per-snapshot query -- then canonicality is one
+    deadline-checked walk; the gap filtering itself runs after
+    _db_lock is released. The fetchall is one uninterruptible
+    query over small rows, checked immediately after via the
+    walk's opening deadline check. `deadline` is the caller's
+    shared absolute read deadline; when omitted a fresh
+    LEDGER_READ_DEADLINE_SECONDS budget applies, so the scan is
+    never outside a budget.
+    """
+    deadline = _resolve_deadline(deadline, deadline_seconds)
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        query = (
+            "SELECT s.block_hash, s.block_number, EXISTS ("
+            "SELECT 1 FROM spec_unit_feeds f "
+            "WHERE f.block_hash = s.block_hash) "
+            "FROM spec_snapshots s ")
+        if height is None:
+            cur.execute(query + "ORDER BY s.block_number ASC")
+        else:
+            cur.execute(
+                query + "WHERE s.block_number <= ? "
+                "ORDER BY s.block_number ASC",
+                (int(height),))
+        snapshots = cur.fetchall()
+        canonical = _canonical_hashes_at_heights(
+            cur, [number for _hash, number, _has in snapshots],
+            deadline=deadline)
+    _check_read_deadline(deadline, "survival ledger gap scan")
+    return [number for block_hash, number, has_feeds in snapshots
+            if canonical.get(number) == block_hash and not has_feeds]
 
 def get_tx_block_locations(tx_hash: str) -> List[Dict]:
     """Return [{'block_hash', 'block_number'}] for every block containing tx_hash
