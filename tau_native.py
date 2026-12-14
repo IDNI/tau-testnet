@@ -1,4 +1,5 @@
 import ctypes
+import importlib.machinery
 import json
 import logging
 import os
@@ -78,6 +79,26 @@ def _checked_tau_module(module):
     return module
 
 
+def _sibling_tau_lang_dir() -> str:
+    # Assuming we are in <workspace>/tau-testnet and tau-lang is in <workspace>/tau-lang
+    workspace_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(workspace_dir, "tau-lang")
+
+
+def _has_binding_for_this_python(folder: str) -> bool:
+    return any(
+        os.path.isfile(os.path.join(folder, "tau" + suffix))
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES
+    )
+
+
+def _module_dir(module) -> "str | None":
+    mod_file = getattr(module, "__file__", None)
+    if not mod_file:
+        return None
+    return os.path.dirname(os.path.abspath(mod_file))
+
+
 def load_tau_module():
     """
     Attempts to locate and import the native `tau` module.
@@ -88,10 +109,8 @@ def load_tau_module():
         return tau
 
     # Common build patterns in tau-lang
-    # Assuming we are in <workspace>/tau-testnet and tau-lang is in <workspace>/tau-lang
-    workspace_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tau_lang_dir = os.path.join(workspace_dir, "tau-lang")
-    
+    tau_lang_dir = _sibling_tau_lang_dir()
+
     # Candidate build paths relative to tau-lang root
     # Lowercase entries are the CMake preset layout (./dev preset
     # release-binding-python -> build/release); the rest are the legacy
@@ -99,7 +118,6 @@ def load_tau_module():
     candidate_paths = [
         "build/release/bindings/python/nanobind",
         "build/bindings/python/nanobind",
-        "build/release/bindings/python/nanobind",
         "build/Release/bindings/python/nanobind",
         "build-Release/bindings/python/nanobind",
         "build/devel/bindings/python/nanobind",
@@ -110,11 +128,27 @@ def load_tau_module():
     ]
 
     found_path = None
+    # A disk that ignores case, or a symlink, gives one folder two names.
+    seen_folders = set()
     for rel_path in candidate_paths:
         full_path = os.path.join(tau_lang_dir, rel_path)
-        if os.path.exists(full_path):
-            found_path = full_path
-            break
+        try:
+            folder_stat = os.stat(full_path)
+        except OSError:
+            continue
+        folder_id = (folder_stat.st_dev, folder_stat.st_ino)
+        if folder_id in seen_folders:
+            continue
+        seen_folders.add(folder_id)
+        if not _has_binding_for_this_python(full_path):
+            logger.debug(
+                "Skipping %s: no tau extension for this Python (%s)",
+                full_path,
+                sys.implementation.cache_tag,
+            )
+            continue
+        found_path = full_path
+        break
     
     if found_path:
         logger.info(f"Found native tau module at: {found_path}")
@@ -125,7 +159,7 @@ def load_tau_module():
             _checked_tau_module(tau_module)
             tau_engine_profile.apply(tau_module)
             tau = tau_module
-            _native_tau_dir = found_path
+            _native_tau_dir = _module_dir(tau_module)
             return tau
         except ImportError as e:
             import glob
@@ -150,9 +184,7 @@ def load_tau_module():
         _checked_tau_module(tau_module)
         tau_engine_profile.apply(tau_module)
         tau = tau_module
-        mod_file = getattr(tau_module, "__file__", None)
-        if mod_file:
-            _native_tau_dir = os.path.dirname(os.path.abspath(mod_file))
+        _native_tau_dir = _module_dir(tau_module)
         logger.info("Found native tau module in PYTHONPATH")
         return tau
 
