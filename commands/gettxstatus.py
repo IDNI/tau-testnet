@@ -23,6 +23,7 @@ import time
 from datetime import datetime, timezone
 
 import api_response
+from consensus.lanes import user_tx_carries_rule
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +42,8 @@ def _iso_from_seconds(secs) -> str:
         return ""
 
 
-def _retractable_fields(db, tx_hash: str, block_hash: str) -> dict:
-    """`retractable` for a confirmed park, `retracts` for a confirmed retract."""
+def _confirmed_fields(db, tx_hash: str, block_hash: str) -> dict:
+    """Outcome details available for a confirmed transaction."""
     try:
         block = db.get_block_by_hash(block_hash) or {}
         txs = block.get("transactions") or []
@@ -50,6 +51,9 @@ def _retractable_fields(db, tx_hash: str, block_hash: str) -> dict:
         if tx_hash not in ids or len(ids) != len(txs):
             return {}
         tx = txs[ids.index(tx_hash)]
+        if user_tx_carries_rule(tx):
+            outcome = db.get_rule_tx_outcome(block_hash, tx_hash)
+            return {"rule_outcome": outcome or {"status": "unavailable"}}
         tx_type = tx.get("tx_type") if isinstance(tx, dict) else None
         if tx_type == "retract_transfer":
             return {"retracts": tx.get("retractable_id")}
@@ -67,7 +71,7 @@ def _retractable_fields(db, tx_hash: str, block_hash: str) -> dict:
             status = resolved[0] if resolved else "not_recorded"
         return {"retractable": {"id": rid.hex(), "status": status}}
     except Exception:
-        logger.exception("Failed to resolve retractable detail for %s", tx_hash)
+        logger.exception("Failed to resolve confirmed transaction detail for %s", tx_hash)
         return {}
 
 
@@ -122,7 +126,7 @@ def execute(raw_command: str, container):
                 "block_number": loc["block_number"],
                 "confirmations": max(1, confirmations),
             }
-            data.update(_retractable_fields(db, tx_hash, loc["block_hash"]))
+            data.update(_confirmed_fields(db, tx_hash, loc["block_hash"]))
             return api_response.success_response("gettxstatus", data)
 
         # 3. Dropped without being mined?

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import logging
 import os
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -100,6 +101,7 @@ import tau_advisory
 import tau_guard
 import tau_journal
 import tau_session
+from tau_speculation import ACCEPTED_NOOP
 
 from errors import (
     BlockchainBug,
@@ -1140,6 +1142,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "consensus_rules_state": next_cons_rules,
                 "active_consensus_id": next_active_consensus_id,
                 "retractable_events": retractable_events,
+                "rule_outcomes": exec_result.snapshot.metadata.get("rule_outcomes", {}),
             }
         )
         
@@ -1418,6 +1421,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         accepted_txs = []
         rejected_txs = []
         receipts = {}
+        rule_outcomes = {}
 
         # Track the serialized Tau/rules snapshot bytes.
         # In production, `tau_manager` prints the normalized updated specification
@@ -1575,6 +1579,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 _session = proposal.session
             tx_id = tx_receipt_key(tx, i)
             _OPEN_TX.set(tx_id)
+            carries_rule = user_tx_carries_rule(tx)
             # operations is signed only for user_tx.
             operations = tx.get('operations', {}) if tx.get('tx_type', 'user_tx') == 'user_tx' else {}
             sender = tx.get('sender_pubkey')
@@ -1591,6 +1596,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 accepted_in_block = False
                 hard_reject = True
                 execution_success = False
+                if carries_rule:
+                    tx_receipt["reason"] = "expired_at_timestamp"
                 tx_receipt["logs"].append("Transaction expired at block timestamp")
 
             # The same question asked of the height, which the proposer cannot
@@ -1607,6 +1614,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 accepted_in_block = False
                 hard_reject = True
                 execution_success = False
+                if carries_rule:
+                    tx_receipt.setdefault("reason", "expired_at_height")
                 tx_receipt["logs"].append(
                     f"Transaction expired at height {expire_at_height} "
                     f"(block {block_height})"
@@ -1630,6 +1639,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     accepted_in_block = False
                     hard_reject = True
                     execution_success = False
+                    if carries_rule:
+                        tx_receipt.setdefault("reason", "invalid_sequence")
                     tx_receipt["logs"].append(
                         f"Invalid sequence number: expected {current_seq}, got {sequence_number}"
                     )
@@ -1637,8 +1648,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # Every branch and every account-scoped policy below trusts sender_pubkey.
             # Replay rejects too: the state hash binds the tx as rejected.
             precheck_rejected = False
+            sender_verified = False
             if not hard_reject:
                 sig_ok, sig_reason = verify_tx_signature(tx)
+                sender_verified = sig_ok
                 if not sig_ok:
                     logger.error("Tx %s signature rejected at apply: %s", tx_id, sig_reason)
                     accepted_in_block = False
@@ -1759,7 +1772,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                 key = (sender_n, stream)
                 revoking = is_neutral_clause_body(body, stream)
-                registered = key in offers.accepted_clauses
+                prior_body = offers.accepted_clauses.get(key)
+                registered = prior_body is not None
 
                 if revoking and not registered:
                     _did_not_land(
@@ -1805,8 +1819,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                 if revoking:
                     offers.accepted_clauses.pop(key, None)
+                    effect = "revoked"
                 else:
                     offers.accepted_clauses[key] = body
+                    effect = ("unchanged" if body == prior_body else
+                              "replaced" if registered else "registered")
+                tx_receipt["rule_effect"] = {"kind": "account_policy", "effect": effect}
+                if not revoking:
+                    tx_receipt["rule_effect"]["clause_sha256"] = hashlib.sha256(
+                        body.encode("utf-8")
+                    ).hexdigest()
 
                 tx_receipt["logs"].append(
                     "o5 clause %s for %s"
@@ -2837,6 +2859,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 receipt = _session.last_receipt()
                                 if receipt is not None:
                                     tau_failed = not receipt.get("accepted", False)
+                                    tx_receipt["rule_effect"] = {
+                                        "kind": "shared_revision",
+                                        "revision_outcome": receipt.get("outcome"),
+                                    }
+                                    o0 = (receipt.get("outputs") or {}).get("o0")
+                                    if isinstance(o0, str):
+                                        tx_receipt["rule_effect"]["o0"] = o0
+                                    revision = receipt.get("spec_revision")
+                                    if isinstance(revision, int):
+                                        tx_receipt["rule_effect"]["spec_revision"] = revision
                                     tx_receipt["logs"].append(
                                         f"Tau(rule) outcome: {receipt.get('outcome')}"
                                     )
@@ -3264,6 +3296,23 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     and accepted_in_block and not hard_reject):
                 _block_lifecycle.adopt(lifecycle_mgr)
 
+            if carries_rule:
+                if not accepted_in_block or hard_reject:
+                    outcome = {"status": "rejected"}
+                    if tx_receipt.get("reason"):
+                        outcome["reason"] = tx_receipt["reason"]
+                elif execution_success or tx_receipt.get("rule_effect"):
+                    outcome = {"status": "applied", **tx_receipt.get("rule_effect", {})}
+                    if (outcome.get("revision_outcome") == ACCEPTED_NOOP
+                            or outcome.get("effect") == "unchanged"):
+                        outcome["status"] = "unchanged"
+                else:
+                    outcome = {"status": "skipped"}
+                if "fee_charged" in tx_receipt:
+                    outcome["fee_charged"] = tx_receipt["fee_charged"]
+                outcome["sender_verified"] = sender_verified
+                rule_outcomes[i] = outcome
+
             if accepted_in_block and not hard_reject:
                 accepted_txs.append(tx)
                 tx_receipt["status"] = "success" if execution_success else "failed"
@@ -3284,7 +3333,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         new_snapshot = TauStateSnapshot(
             state_hash=compute_state_hash(current_tau_bytes),
             tau_bytes=current_tau_bytes,
-            metadata={**snapshot.metadata, "poa": True, "last_tx_count": len(accepted_txs)},
+            metadata={
+                **snapshot.metadata, "poa": True, "last_tx_count": len(accepted_txs),
+                "rule_outcomes": rule_outcomes,
+            },
         )
         
         return TauExecutionResult(

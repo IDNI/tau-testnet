@@ -598,6 +598,22 @@ def _record_retractable_events(block, next_snapshot) -> None:
         logger.exception("could not record retractable events")
 
 
+def _record_rule_view(block, snapshot, prepared=None) -> None:
+    """Persist read-side evidence from the exact snapshot accepted for this block."""
+    try:
+        metadata = snapshot.metadata
+        db.record_rule_view(
+            block, metadata["lifecycle_manager"].rule_offers.accepted_clauses,
+            metadata.get("rule_outcomes", {}),
+            effective_spec=getattr(prepared, "effective_spec", None),
+            spec_revision=getattr(prepared, "proposal_spec_revision", None),
+            plan_id=getattr(prepared, "representation_plan_id", None),
+            native_build_id=getattr(prepared, "native_build_id", None),
+        )
+    except Exception:
+        logger.exception("could not record rule view for block %s", block.block_hash)
+
+
 def _shared_rule_budget_state(lm) -> dict:
     return {
         "limits": asdict(lm.shared_rule_limits),
@@ -1210,6 +1226,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
+            _record_rule_view(block, next_snapshot, _prepared)
 
             # Governance activation just changed the active consensus rule: rebuild
             # the live interpreter to that single revision (matching a restart)
@@ -1577,6 +1594,7 @@ def _replay_chain(start_block, path_hashes):
             if _enabled:
                 _sync_inprocess_consensus(_prepared)
 
+            _record_rule_view(block, next_snapshot, _prepared if _enabled else None)
             total_transactions_processed += len(apply_result.accepted_tx_ids)
             
             # Log results

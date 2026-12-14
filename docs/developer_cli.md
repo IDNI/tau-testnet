@@ -167,6 +167,7 @@ The full registry (28 names, `app/container.py`):
 | `getblocks` | `getblocks [limit] [start]` — bare form returns the whole chain; with `start`, one page of `limit` heights and `next_start` |
 | `getallaccounts` | `getallaccounts` |
 | `gettaustate` | `gettaustate` |
+| `getaccountrules` | `getaccountrules <address> [--at-block <block_hash>] [--rule-tx <tx_hash>]` |
 | `getgovernance` | `getgovernance` |
 | `getupdateid` | `getupdateid <json_payload>` |
 | `getofferid` | `getofferid <json_payload>` |
@@ -377,6 +378,37 @@ number above the page, or `null` when the page holds the tip. When the node
 does not know this form, the CLI sends one `getblocks` or `getblocks N`
 instead. That gives the full answer, or exit code `3` when the answer exceeds
 the cap.
+
+### Account rules and application outcomes
+
+```sh
+tau-testnet rpc "getaccountrules <address>"
+tau-testnet rpc "getaccountrules <address> --at-block <block_hash> --rule-tx <tx_hash>"
+tau-testnet rpc "gettxstatus <tx_hash>"
+```
+
+`getaccountrules` returns the requested account's registered clauses, outgoing
+policy, and authority rules, with the block hash and height they describe.
+`shared_spec` contains the exact text observed from the native evaluator at that
+block, its digest and representation plan. A mock node or a block without native
+coverage reports `shared_spec.status=unavailable`. Historical lookups require a
+recorded block on the selected chain. Rules are recorded during block application
+and replay, so older databases acquire history as their blocks are rebuilt.
+
+Use `--rule-tx` to inspect a signed rule submission by this account at the named
+block or at the current head. The returned `outcome` describes application at the
+inclusion block. The `effect` describes covered obligations at the requested
+block. The comparison supports simple constant assignments and amount or balance
+guards. `partly_replaced` means the engine's formula still guarantees one part
+and guarantees the negation of another. `unresolved` means the available
+specifications or the bounded proof could not settle the effect. A formula
+guarantee about a stream describes only that stream. The node's use of the
+stream and the inputs for a proposed transfer determine the transfer verdict.
+
+`gettxstatus` includes `rule_outcome` for a confirmed `user_tx` with an op-0
+rule. Inspect `status`, `reason`, and the revision result when present. Block
+inclusion and rule application are distinct events. The rule outcome can also
+be `unavailable` for a block processed before the node began recording it.
 
 ### Governance introspection
 

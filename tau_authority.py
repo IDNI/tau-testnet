@@ -702,7 +702,7 @@ class AuthoritativeTauOwner:
 
         entries = journal.entries()
         delta = dict(allocator.delta())
-        state = tau_commit._worker_state(session)
+        state = tau_commit._worker_state(session, include_spec=True)
         store.commit_prepared_block(
             execution_id=f"genesis:{genesis_hash or ''}",
             tip=genesis_hash or "",
@@ -718,6 +718,21 @@ class AuthoritativeTauOwner:
             spec_revision=state.get("spec_revision"),
             time_point=state.get("time_point"),
         )
+        if genesis_hash and hasattr(store, "record_rule_view"):
+            try:
+                from block import Block
+                from consensus.clause_registry import ClauseRegistry
+
+                genesis = store.get_block_by_hash(genesis_hash)
+                if genesis is not None:
+                    store.record_rule_view(
+                        Block.from_dict(genesis), ClauseRegistry(), {},
+                        effective_spec=state.get("effective_spec"),
+                        spec_revision=state.get("spec_revision"), plan_id=plan.plan_id,
+                        native_build_id=tau_reconstruction.native_build_id(),
+                    )
+            except Exception:
+                logger.exception("could not record rule view at genesis")
         session.journal = tau_journal.Journal(authoritative=False)
         old, self._session = self._session, None
         self._serve(session, descriptor=tau_reconstruction.ReconstructionDescriptor(

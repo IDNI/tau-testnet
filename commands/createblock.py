@@ -836,11 +836,15 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         # Extract accepted/skipped outcomes
         final_txs = []
         final_reserved_ids = []
+        candidate_rule_outcomes = apply_result.next_snapshot.metadata.get("rule_outcomes", {})
+        final_rule_outcomes = {}
         
         rejected_hashes = []
         for i, tx in enumerate(execution_transactions):
              tx_id = tx.get('tx_id')
              if tx_id in apply_result.accepted_tx_ids or tx_id in apply_result.skipped_tx_ids:
+                 if i in candidate_rule_outcomes:
+                     final_rule_outcomes[len(final_txs)] = candidate_rule_outcomes[i]
                  final_txs.append(transactions[i])
              # Whether applied, skipped, or structurally invalid, we dispose of them from mempool!
              if tx_id in apply_result.accepted_tx_ids or tx_id in apply_result.skipped_tx_ids or tx_id in apply_result.invalid_tx_ids:
@@ -868,6 +872,7 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         # Removed check to allow creation of empty block
         # 4. Form Complete Valid Block Header
         candidate_block.transactions = final_txs
+        apply_result.next_snapshot.metadata["rule_outcomes"] = final_rule_outcomes
         # Update IDs
         candidate_block.tx_ids = [block.compute_tx_hash(tx) for tx in final_txs]
         candidate_block.header.merkle_root = block.compute_merkle_root(candidate_block.tx_ids)

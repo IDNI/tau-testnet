@@ -210,6 +210,15 @@ class SpeculationSession:
     def state(self, *, timeout=_SESSION_DEFAULT) -> dict:
         return self._request({"op": "state"}, timeout=timeout)
 
+    def state_with_spec(self) -> dict:
+        return self._request({"op": "state", "include_spec": True})
+
+    def check_formula(self, procedure: str, formula: str, *, timeout: float) -> bool | None:
+        resp = self._request({"op": "check_formula", "procedure": procedure,
+                              "formula": formula}, timeout=timeout)
+        value = resp.get("verdict")
+        return value if type(value) is bool else None
+
     # --- disposal -------------------------------------------------------------
 
     def close(self, *, timeout: float = 5.0) -> int | None:
