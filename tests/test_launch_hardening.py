@@ -774,6 +774,7 @@ class TestPolicyWidthScreen:
                     active_consensus_id=None,
                     consensus_rules="rules",
                     application_rules="apps",
+                    head_hash="abc",
                 )
 
         class _DB:

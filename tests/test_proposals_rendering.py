@@ -20,7 +20,8 @@ class MockChainState:
         self._active_consensus_id = None
         self._consensus_rules_state = "rules"
         self._application_rules_state = "apps"
-        
+        self._canonical_head_hash = "abc"
+
         self._lifecycle_manager = ConsensusLifecycleManager(
             active_validators=[VALIDATOR_1, VALIDATOR_2, VALIDATOR_3]
         )
@@ -35,6 +36,7 @@ class MockChainState:
             active_consensus_id=self._active_consensus_id,
             consensus_rules=self._consensus_rules_state,
             application_rules=self._application_rules_state,
+            head_hash=self._canonical_head_hash,
         )
 
 class MockDB:
@@ -432,6 +434,7 @@ def test_db_reads_run_with_no_state_lock_and_keep_one_head():
         if writer["ran"]:
             chain._lifecycle_manager.submit_update(queued)
             container.db.tip = "next"
+            chain._canonical_head_hash = "next"
         for lock in reversed(held):
             lock.release()
         # A block evicts its rows after the release of the state locks.
@@ -465,3 +468,41 @@ def test_db_reads_run_with_no_state_lock_and_keep_one_head():
     assert writer["ran"], "a block commit waited for the head read of getgovernance"
     assert (resp["head_hash"], resp["head_number"]) == ("abc", 100)
     assert resp["lifecycle"][queued.update_id_hex] == "mempool"
+
+
+def test_head_is_the_head_of_the_copied_lifecycle_not_the_database_tip():
+    """A block commit writes the database before it swaps the memory state.
+    A call in that window names block N beside the lifecycle of block N."""
+    container = MockContainer()
+    block_n_validators = sorted([VALIDATOR_1, VALIDATOR_2, VALIDATOR_3])
+    tip_reads = []
+
+    class CommitWindowDB:
+        numbers = {"abc": 100, "next": 101}
+
+        def current_tip(self):
+            tip_reads.append("next")
+            return "next"
+
+        def get_block_by_hash(self, block_hash):
+            return {"block_hash": block_hash, "header": {"block_number": self.numbers[block_hash]}}
+
+        def get_mempool_txs(self):
+            return []
+
+    container.db = CommitWindowDB()
+    resp = json.loads(getgov_execute("getgovernance", container))["data"]
+
+    assert (resp["head_hash"], resp["head_number"]) == ("abc", 100)
+    assert resp["active_validators"] == block_n_validators
+    assert resp["min_activation_height_for_next_update"] == 101 + len(block_n_validators)
+    assert tip_reads == []
+
+
+def test_a_node_with_no_committed_head_names_no_head():
+    container = MockContainer()
+    container.chain_state._canonical_head_hash = ""
+    resp = json.loads(getgov_execute("getgovernance", container))["data"]
+
+    assert (resp["head_hash"], resp["head_number"]) == ("", 0)
+    assert resp["min_activation_height_for_next_update"] == 1 + 3
