@@ -219,8 +219,9 @@ or the balance surfaces as for an ordinary transfer.
 
 ## Raw transactions
 
-Only **root fields** are read and signed. A nested `payload` or `operations` is
-unsigned data and is ignored.
+Only **root fields** are read and signed. A nested `payload` is unsigned data
+and is ignored. `operations` belongs to a `user_tx`: `sendtx` refuses it on every
+other type with `INVALID_PARAMS`.
 
 | `tx_type` | Fields beyond the envelope |
 |---|---|
