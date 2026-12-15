@@ -14,7 +14,7 @@ import tau_proposal
 import config
 import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
-from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
@@ -958,12 +958,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 # from the committed anchor. For a received block this is THE
                 # verification -- the state hash check below compares the
                 # proposal's result against the block's claim.
-                _candidates = [
-                    (tx.get("operations") or {}).get("0")
-                    for tx in (block.transactions or [])
-                    if isinstance(tx, dict)
-                    and isinstance((tx.get("operations") or {}).get("0"), str)
-                ]
+                _candidates = rule_candidates(block.transactions)
                 _label = f"block-{block.header.block_number}"
                 try:
                     with tau_proposal.boundary(label=_label):
@@ -1455,12 +1450,7 @@ def _replay_chain(start_block, path_hashes):
             _proposal = None
             try:
                 if _enabled:
-                    _candidates = [
-                        (tx.get("operations") or {}).get("0")
-                        for tx in (block.transactions or [])
-                        if isinstance(tx, dict)
-                        and isinstance((tx.get("operations") or {}).get("0"), str)
-                    ]
+                    _candidates = rule_candidates(block.transactions)
                     _label = f"rebuild-{block_number}"
                     with tau_proposal.boundary(label=_label):
                         _proposal = _owner.build_proposal(

@@ -87,7 +87,11 @@ class ChainIndex:
             for tx in block.get("transactions") or []:
                 if not isinstance(tx, dict):
                     continue
-                for transfer in ((tx.get("operations") or {}).get("1") or []):
+                if tx.get("tx_type", "user_tx") != "user_tx":
+                    continue
+                operations = tx.get("operations")
+                transfers = operations.get("1") if isinstance(operations, dict) else None
+                for transfer in transfers or []:
                     if not (isinstance(transfer, (list, tuple)) and len(transfer) == 3):
                         continue
                     sender, recipient, amount = transfer

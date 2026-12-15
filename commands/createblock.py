@@ -15,7 +15,7 @@ from errors import EvaluatorLost
 from consensus.engine import tx_receipt_key
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
-from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 
 
 import tau_commit
@@ -774,11 +774,7 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         # the private overlay and leaves the committed max id and mapping epoch
         # untouched. The proposal extends the same ownership to the canonical
         # deltas, which is what makes the save/restore below unnecessary.
-        candidate_rules = [
-            (tx.get("operations") or {}).get("0")
-            for tx in execution_transactions
-            if isinstance((tx.get("operations") or {}).get("0"), str)
-        ]
+        candidate_rules = rule_candidates(execution_transactions)
         with tau_proposal.boundary(label="createblock"):
             sim_proposal = _speculative_proposal(candidate_rules=candidate_rules)
         if sim_proposal is not None:
