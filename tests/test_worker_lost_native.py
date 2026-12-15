@@ -6,6 +6,7 @@ where it lived.
 import hashlib
 import json
 import os
+import pathlib
 import threading
 import time
 import types
@@ -50,7 +51,7 @@ def _env():
 
 
 def _baseline():
-    return "always ( " + open(os.path.join(REPO, "genesis.tau")).read().strip() + " )."
+    return "always ( " + pathlib.Path(REPO, "genesis.tau").read_text().strip() + " )."
 
 
 @pytest.fixture

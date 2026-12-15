@@ -1356,9 +1356,14 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         """
         import chain_state  # Import here to avoid circular dependency
 
+        # apply never writes the live sequence table, so each call counts the
+        # sequences of its transactions in its own table.
+        if target_sequences is None:
+            raise ValueError("apply requires its own target_sequences table")
+
         if block_timestamp is None:
             block_timestamp = 0
-            
+
         # Proposal mode owns ALL of its state. The `x if x is not None else
         # <global>` conveniences below are exactly how committed state leaks back
         # into a speculative execution, so in proposal mode a missing owned value
@@ -1366,7 +1371,6 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         if proposal is not None:
             missing = [name for name, value in (
                 ("target_balances", target_balances),
-                ("target_sequences", target_sequences),
                 ("target_lifecycle", target_lifecycle),
             ) if value is None]
             if missing:
@@ -1394,6 +1398,29 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             else tau_session.InProcessSession(manager=tau_manager)
         )
 
+        def _step(inputs, **kwargs):
+            """`_session.evaluate`, and a refusal is a verdict only when a fresh
+            full-width evaluator refuses the same step too."""
+            try:
+                return _session.evaluate(inputs, **kwargs)
+            except tau_session.StepRefusedLocally:
+                raise
+            except tau_session.StepRefused as refused:
+                if proposal is None:
+                    raise
+                try:
+                    proposal.recheck_step(inputs, branch=_branch)
+                except tau_session.StepRefused:
+                    raise refused from None
+                except Exception as exc:
+                    raise tau_session.StepRefusedLocally(
+                        f"the full-width recheck of a refused step failed: {exc}"
+                    ) from exc
+                raise tau_session.StepRefusedLocally(
+                    "only the shrunk evaluator refuses the step",
+                    diagnostics=refused.diagnostics,
+                ) from refused
+
         def _rules_state() -> str:
             if proposal is not None:
                 return proposal.state.get("application_rules", "") or ""
@@ -1406,18 +1433,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 return
             chain_state.save_application_rules_state(text)
 
-        def _sequence_of(address) -> int:
-            if proposal is not None:
-                return int(target_sequences.get(address, 0))
-            if target_sequences is not None and address in target_sequences:
-                return int(target_sequences[address])
-            return chain_state.get_sequence_number(address)
-
         faucet_grant = faucet.amount(lifecycle_mgr)
 
         def _balance_of(address) -> int:
             # The overlay already holds the parent state: reading chain_state
             # here would judge a block against the node's live head instead.
+            # Each node caller passes a parent copy, so only tests fall back.
             if target_balances is not None:
                 return faucet.spendable(
                     target_balances, target_sequences, address, faucet_grant
@@ -1605,9 +1626,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # (admission checks wall clock; this is the consensus-side gate).
             expiration_time = tx.get('expiration_time')
             if block_timestamp and isinstance(expiration_time, int) and block_timestamp > expiration_time:
-                if not replay_mode:
-                    accepted_in_block = False
-                    hard_reject = True
+                accepted_in_block = False
+                hard_reject = True
                 execution_success = False
                 tx_receipt["logs"].append("Transaction expired at block timestamp")
 
@@ -1622,9 +1642,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             if (block_height is not None and isinstance(expire_at_height, int)
                     and not isinstance(expire_at_height, bool)
                     and int(block_height) >= expire_at_height):
-                if not replay_mode:
-                    accepted_in_block = False
-                    hard_reject = True
+                accepted_in_block = False
+                hard_reject = True
                 execution_success = False
                 tx_receipt["logs"].append(
                     f"Transaction expired at height {expire_at_height} "
@@ -1635,11 +1654,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             sequence_number = tx.get('sequence_number')
             should_increment_seq = False
             if sequence_number is not None and isinstance(sender, str) and sender:
-                if target_sequences is not None:
-                    current_seq = target_sequences.get(sender, 0)
-                else:
-                    current_seq = _sequence_of(sender)
-                    
+                current_seq = target_sequences.get(sender, 0)
+
                 if sequence_number == current_seq:
                     should_increment_seq = True
                 else:
@@ -1904,7 +1920,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         f"Tau unavailable measuring a parked transfer (tx {tx_id})"
                     )
                 with tau_manager.tau_comm_lock:
-                    outputs = _session.evaluate(
+                    outputs = _step(
                         inputs, multi=True, apply_rules_update=False,
                     )
                 # o5 semantics, identical to the transfer path: absent -> allow,
@@ -1991,7 +2007,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                     else:
                         with tau_manager.tau_comm_lock:
-                            tau_outputs = _session.evaluate(
+                            tau_outputs = _step(
                                 tau_input_stream_values, multi=True,
                                 apply_rules_update=False,
                             )
@@ -2025,9 +2041,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 "Transfer rejected by user policy (o5) for %s->%s (o5=%s)",
                                 str(from_addr)[:10], str(to_addr)[:10], o5_raw,
                             )
-                            if not replay_mode:
-                                accepted_in_block = False
-                                hard_reject = True
+                            accepted_in_block = False
+                            hard_reject = True
                             execution_success = False
                             tx_receipt["reason"] = "user_policy_block"
                             tx_receipt["logs"].append(
@@ -2046,9 +2061,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 "Transfer rejected by the sender's own policy clause for %s->%s (o5=%s)",
                                 str(from_addr)[:10], str(to_addr)[:10], own_o5,
                             )
-                            if not replay_mode:
-                                accepted_in_block = False
-                                hard_reject = True
+                            accepted_in_block = False
+                            hard_reject = True
                             execution_success = False
                             tx_receipt["reason"] = "user_policy_block"
                             tx_receipt["logs"].append(
@@ -2062,9 +2076,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             "Insufficient funds for %s to send %s. Has: %s.",
                             from_addr[:10], amount, current_from,
                         )
-                        if not replay_mode:
-                            accepted_in_block = False
-                            hard_reject = True
+                        accepted_in_block = False
+                        hard_reject = True
                         execution_success = False
                         tx_receipt["logs"].append("Transfer balance state failed (insufficient)")
                         return False
@@ -2077,9 +2090,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     if _stops_apply(e, "transfer step", tx_id):
                         raise
                     logger.error("Error applying transfer: %s", e)
-                    if not replay_mode:
-                        accepted_in_block = False
-                        hard_reject = True
+                    accepted_in_block = False
+                    hard_reject = True
                     execution_success = False
                     return False
                 return True
@@ -2092,22 +2104,13 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 raw_fee_limit = tx.get('fee_limit')
                 fee_limit_int = 0 if raw_fee_limit is None else fees.parse_fee_limit(raw_fee_limit)
                 if fee_limit_int is None:
-                    if replay_mode:
-                        # Stored blocks are canonical; never re-litigate.
-                        logger.error(
-                            "Replay: tx %s has malformed fee_limit %r; fee skipped.",
-                            tx_id, tx.get('fee_limit'),
-                        )
-                        tx_receipt["logs"].append("Replay: malformed fee_limit; fee skipped")
-                        charge_fee = False
-                    else:
-                        accepted_in_block = False
-                        hard_reject = True
-                        execution_success = False
-                        tx_receipt["reason"] = "invalid_fee_limit"
-                        tx_receipt["logs"].append(
-                            f"Invalid fee_limit: {tx.get('fee_limit')!r}"
-                        )
+                    accepted_in_block = False
+                    hard_reject = True
+                    execution_success = False
+                    tx_receipt["reason"] = "invalid_fee_limit"
+                    tx_receipt["logs"].append(
+                        f"Invalid fee_limit: {tx.get('fee_limit')!r}"
+                    )
 
             rule_op_data = None
             transfers_op_data = None
@@ -2439,12 +2442,29 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             else:
                                 # Price it, and confirm the sender's own policy
                                 # really does gate this amount with no votes in.
-                                allows, parked_fee = _measure_parked_transfer(
-                                    request.sender_pubkey, request.recipient_pubkey,
-                                    request.amount, request.custom_inputs,
-                                    _approval_slot_values(),
-                                )
-                                if allows:
+                                refused = None
+                                try:
+                                    allows, parked_fee = _measure_parked_transfer(
+                                        request.sender_pubkey, request.recipient_pubkey,
+                                        request.amount, request.custom_inputs,
+                                        _approval_slot_values(),
+                                    )
+                                except tau_session.StepRefusedLocally:
+                                    raise
+                                except tau_session.StepRefused as exc:
+                                    refused = exc
+                                if refused is not None:
+                                    # As at a refused transfer step.
+                                    logger.error("Engine refused the transfer of approval "
+                                                 "request tx %s: %s", tx_id, refused)
+                                    tx_receipt["logs"].append(
+                                        f"Approval request rejected: the engine refused "
+                                        f"its transfer: {refused}"
+                                    )
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                elif allows:
                                     # Nothing to wait for: parking it would strand
                                     # funds behind approvers the policy never asks
                                     # for. Soft, so the block stays valid.
@@ -2552,10 +2572,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     vote.request_id, vote
                                 )
                                 prospective = _approval_slot_values(prospective_raw)
-                                allows, _released_fee = _measure_parked_transfer(
-                                    entry.sender_pubkey, entry.recipient_pubkey,
-                                    entry.amount, entry.custom_inputs, prospective,
-                                )
+                                refused = None
+                                try:
+                                    allows, _released_fee = _measure_parked_transfer(
+                                        entry.sender_pubkey, entry.recipient_pubkey,
+                                        entry.amount, entry.custom_inputs, prospective,
+                                    )
+                                except tau_session.StepRefusedLocally:
+                                    raise
+                                except tau_session.StepRefused as exc:
+                                    refused = exc
                                 approvals.commit_vote(vote)
                                 tx_receipt["logs"].append(
                                     "Transfer vote recorded: %s %s"
@@ -2563,7 +2589,15 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                        "approve" if vote.approve else "decline")
                                 )
 
-                                if allows:
+                                if refused is not None:
+                                    # The release refuses the same inputs.
+                                    approvals.resolve(vote.request_id, STATUS_FAILED)
+                                    tx_receipt["reason"] = "parked_transfer_failed"
+                                    tx_receipt["logs"].append(
+                                        "Parked transfer could not be executed; "
+                                        "request marked failed: " + vote.request_id_hex
+                                    )
+                                elif allows:
                                     # Release it through the SAME closure an
                                     # ordinary transfer uses, so o5, the balance
                                     # check and the staged-write discipline are
@@ -2887,10 +2921,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     tx_receipt["logs"].append(
                                         f"Error: Tau rejected rule output: {output}"
                                     )
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
-                                        tx_receipt["reason"] = "rule_rejected"
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    tx_receipt["reason"] = "rule_rejected"
                                 elif _session.is_speculative:
                                     # Persistence-as-proof does not survive this
                                     # architecture: a speculative session commits
@@ -2914,23 +2947,15 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     _rule_touched_canonical = True
                                     tx_receipt["logs"].append("Rule applied (staged)")
                                 elif not _application_rule_landed(rule_text):
-                                    # Live apply: the handler did not persist, so
-                                    # this is a no-op that must not sit in the
-                                    # block or charge a fee. Replay: TAU_FORCE_TEST
-                                    # and historical blocks do not re-run the
-                                    # handler; application-rules state is restored
-                                    # from the snapshot, so dropping the tx would
-                                    # diverge reconstruction.
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
-                                        execution_success = False
-                                        tx_receipt["reason"] = "rule_not_applied"
-                                        tx_receipt["logs"].append(
-                                            "Error: rule did not persist to application-rules state"
-                                        )
-                                    else:
-                                        tx_receipt["logs"].append("Rule applied")
+                                    # The handler did not persist, so this is a
+                                    # no-op that must not charge a fee.
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                    tx_receipt["reason"] = "rule_not_applied"
+                                    tx_receipt["logs"].append(
+                                        "Error: rule did not persist to application-rules state"
+                                    )
                                 else:
                                     rules_text = None
                                     try:
@@ -2971,14 +2996,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             logger.error("Error applying rule: %s", e)
                             execution_success = False
                             tx_receipt["logs"].append(f"Error: {e}")
-                            # Live apply: a rule that did not land must not sit
-                            # in the block and pay a fee. Replay keeps the
-                            # historical inclusion (only a deterministic Tau
-                            # rule refusal still hard-rejects).
-                            if not replay_mode or isinstance(e, TauSpecRejected):
-                                accepted_in_block = False
-                                hard_reject = True
-                                tx_receipt["reason"] = "rule_not_applied"
+                            # A rule that did not land must not pay a fee.
+                            accepted_in_block = False
+                            hard_reject = True
+                            tx_receipt["reason"] = "rule_not_applied"
 
                 # --- Step 2 & 3: Unified Custom Inputs & Transfers ---
                 if execution_success and transfers_op_data is not None:
@@ -3003,14 +3024,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 try:
                                     amount = int(amount_val)
                                     
-                                    # Simulate miner unified execution parity
-                                    # We don't need 'remaining' balance or 'IDs' accurately in replay
-                                    # because the transaction was already accepted. But to ensure
-                                    # perfect semantic parity as requested, we construct the input map.
-                                    # Replay strictly mirrors mining execution logic without actually 
-                                    # failing if Tau fails it (as block was already valid), but we run it
-                                    # to ensure identical side-effects (if any) and identical log output.
-                                    
+                                    # The step runs for its side effects and
+                                    # its log. It decides no verdict here.
                                     tau_input_stream_values = {
                                         1: str(amount),
                                         # Same parent-snapshot i2 as the fee-era
@@ -3038,7 +3053,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     tau_input_stream_values[5] = str(block_timestamp)
 
                                     if _session.ready(timeout=0):
-                                        tau_output_transfer = _session.evaluate(
+                                        tau_output_transfer = _step(
                                             tau_input_stream_values, target=1,
                                             apply_rules_update=False,
                                         )
@@ -3050,9 +3065,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                                         if current_from < amount:
                                             logger.error("Insufficient funds for %s to send %s. Has: %s.", from_addr[:10], amount, current_from)
-                                            if not replay_mode:
-                                                accepted_in_block = False
-                                                hard_reject = True
+                                            accepted_in_block = False
+                                            hard_reject = True
                                             execution_success = False
                                             tx_receipt["logs"].append("Transfer balance state failed (insufficient)")
                                             break
@@ -3062,9 +3076,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         target_balances[to_addr] = current_to + amount
                                     else:
                                         if not chain_state.update_balances_after_transfer(from_addr, to_addr, amount):
-                                            if not replay_mode:
-                                                accepted_in_block = False
-                                                hard_reject = True
+                                            accepted_in_block = False
+                                            hard_reject = True
                                             execution_success = False
                                             tx_receipt["logs"].append("Transfer balance state failed")
                                             break
@@ -3072,9 +3085,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     if _stops_apply(e, "transfer step", tx_id):
                                         raise
                                     logger.error("Error applying transfer: %s", e)
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
+                                    accepted_in_block = False
+                                    hard_reject = True
                                     execution_success = False
                                     break
                         # Loop finishes, check if we broke out
@@ -3091,7 +3103,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                          unified_inputs[5] = str(block_timestamp)
                          
                          if _session.ready(timeout=0):
-                             res_eval = _session.evaluate(
+                             res_eval = _step(
                                  unified_inputs, target=0,
                                  apply_rules_update=False,
                              )
@@ -3135,7 +3147,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                     else:
                         with tau_manager.tau_comm_lock:
-                            fee_outputs = _session.evaluate(
+                            fee_outputs = _step(
                                 fee_query_inputs, multi=True,
                                 apply_rules_update=False,
                             )
@@ -3154,9 +3166,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     if _stops_apply(e, "fee-query step", tx_id):
                         raise
                     logger.error("Error during fee-query step for tx %s: %s", tx_id, e)
-                    if not replay_mode:
-                        accepted_in_block = False
-                        hard_reject = True
+                    accepted_in_block = False
+                    hard_reject = True
                     execution_success = False
                     tx_receipt["logs"].append(f"Error (fee query): {e}")
 
@@ -3165,40 +3176,26 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 if total_fee == 0:
                     pass  # fee model inactive (no o9/o8): zero writes, legacy-identical
                 elif total_fee > fee_limit_int:
-                    if replay_mode:
-                        logger.error(
-                            "Replay: tx %s total fee %s exceeds fee_limit %s; fee skipped.",
-                            tx_id, total_fee, fee_limit_int,
-                        )
-                        tx_receipt["logs"].append("Replay: fee exceeds fee_limit; fee skipped")
-                    else:
-                        accepted_in_block = False
-                        hard_reject = True
-                        execution_success = False
-                        tx_receipt["reason"] = "fee_limit_exceeded"
-                        tx_receipt["logs"].append(
-                            f"Fee {total_fee} exceeds fee_limit {fee_limit_int}"
-                        )
+                    accepted_in_block = False
+                    hard_reject = True
+                    execution_success = False
+                    tx_receipt["reason"] = "fee_limit_exceeded"
+                    tx_receipt["logs"].append(
+                        f"Fee {total_fee} exceeds fee_limit {fee_limit_int}"
+                    )
                 else:
                     # _read_bal gives a new sender its pending grant, as
                     # admission's get_balance does, so a rule-only tx from a new
                     # account pays its fee from the grant.
                     sender_bal = _read_bal(sender) if sender else 0
                     if sender is None or sender_bal < total_fee:
-                        if replay_mode:
-                            logger.error(
-                                "Replay: tx %s sender cannot cover fee %s (has %s); fee skipped.",
-                                tx_id, total_fee, sender_bal,
-                            )
-                            tx_receipt["logs"].append("Replay: insufficient balance for fee; fee skipped")
-                        else:
-                            accepted_in_block = False
-                            hard_reject = True
-                            execution_success = False
-                            tx_receipt["reason"] = "insufficient_funds_for_fee"
-                            tx_receipt["logs"].append(
-                                f"Insufficient balance for fee: need {total_fee}, have {sender_bal}"
-                            )
+                        accepted_in_block = False
+                        hard_reject = True
+                        execution_success = False
+                        tx_receipt["reason"] = "insufficient_funds_for_fee"
+                        tx_receipt["logs"].append(
+                            f"Insufficient balance for fee: need {total_fee}, have {sender_bal}"
+                        )
                     else:
                         # Governance may route the levy to a named account
                         # instead of the proposer (issue #25). Absent a patch
@@ -3221,9 +3218,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         )
 
             if parked_request_id is not None and not accepted_in_block:
-                # A request whose tx paid no fee must not stay parked. Replay
-                # keeps accepted_in_block, so a request parked on the mined chain
-                # stays parked.
+                # A request whose tx paid no fee must not stay parked.
                 if _lifecycle_for_write().approval_requests.withdraw_request(parked_request_id):
                     tx_receipt["logs"].append(
                         "Approval request un-parked (its fee was not paid)"
@@ -3251,8 +3246,6 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     book.retract(pending_retract_id)
 
             # Commit staged balance writes only for txs that stay accepted.
-            # (Replay soft-fails intentionally commit partial stages — same
-            # observable behavior as the legacy immediate-write loop.)
             #
             # Gated on `staged_writes` rather than on `charge_fee`: a released
             # parked transfer stages writes from a transfer_vote, which is
@@ -3268,11 +3261,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 target_balances.update(staged_writes)
 
             # W7: same verdict, same moment -- a transaction that does not stay
-            # accepted must not leave its rule in canonical state. Replay is
-            # excluded for the same reason the landed-check is: historical blocks
-            # restore application-rules state from the snapshot, so rewriting it
-            # here would diverge reconstruction.
-            if (_rule_touched_canonical and not replay_mode
+            # accepted must not leave its rule in canonical state.
+            if (_rule_touched_canonical
                     and not (accepted_in_block and not hard_reject)):
                 current_tau_bytes = _rule_prior_tau_bytes
                 if (_rule_prior_rules_state is not None
@@ -3314,17 +3304,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                 if should_increment_seq and sender:
                     try:
-                        if target_sequences is not None:
-                            # A record made by the nonce alone still gets the grant.
-                            if (faucet_grant and target_balances is not None
-                                    and not faucet.has_account(
-                                        target_balances, target_sequences, sender)):
-                                target_balances[sender] = faucet_grant
-                            target_sequences[sender] = target_sequences.get(sender, 0) + 1
-                        else:
-                            if proposal is not None:
-                                raise ValueError("proposal execution owns its sequences")
-                            chain_state.increment_sequence_number(sender)
+                        # A record made by the nonce alone still gets the grant.
+                        if (faucet_grant and target_balances is not None
+                                and not faucet.has_account(
+                                    target_balances, target_sequences, sender)):
+                            target_balances[sender] = faucet_grant
+                        target_sequences[sender] = target_sequences.get(sender, 0) + 1
                     except Exception:
                         logger.error("Failed to increment sequence number for %s", sender, exc_info=True)
                         tx_receipt["logs"].append("Error: failed to increment sequence number")

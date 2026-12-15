@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import pathlib
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -89,7 +90,8 @@ def test_the_copy_leaves_the_source_untouched(node_db, tmp_path):
     audit.scan_history(copy, audit.canonical_chain(copy))
     audit.load_inventory_from_db(copy)
     assert _digest(node_db) == before
-    assert sqlite3.connect(copy).execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == 6
+    with closing(sqlite3.connect(copy)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == 6
 
 
 def test_the_copy_of_a_missing_database_is_refused(tmp_path):

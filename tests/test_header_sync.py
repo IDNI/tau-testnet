@@ -151,7 +151,7 @@ async def test_reset_stream_on_error_keeps_stream_on_success():
 
 
 @pytest.fixture
-def service():
+def service(temp_database):
     cfg = MagicMock(spec=NetworkConfig)
     cfg.network_id = "test-net"
     cfg.agent = "test-agent"

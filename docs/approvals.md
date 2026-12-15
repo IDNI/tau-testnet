@@ -179,6 +179,16 @@ node-local, touch no consensus path, and `getapprovalslots` is the only place
 rule text is inspected. An unreadable clause returns an empty map and the client
 falls back to explicit flags.
 
+`getapprovalslots <address>` also returns `clause_sha256`: the lowercase hex
+SHA-256 of the UTF-8 bytes of the stored `o5` clause body (`clause_body_v1`),
+or `null` when `has_clause` is `false` (including after revocation with the
+neutral clause). Because it hashes the exact stored body without re-parsing
+(comments and `tau ` directives stripped, whitespace collapsed to single
+spaces, outer `always ( ... ).` wrapper and trailing period removed, typing
+annotations and inner tokens preserved verbatim), a wallet can compute the same
+digest from the body it submitted and detect when an accepted offer or another
+client has replaced its policy.
+
 `getapprovalpreview` takes the **complete draft** — recipient, amount, custom
 inputs, candidate slots — not just an amount, because an `o5` rule may
 legitimately depend on `i2`, `i4`, `i5` or a custom input. It enumerates all
@@ -872,6 +882,11 @@ A failure sets `hard_reject`: the transaction lands in `rejected_transactions`
 with the receipt reason `invalid_signature`, its effects are discarded (no fee, no
 sequence bump, no lifecycle change) and the **block stays valid**. Every node
 reaches that verdict from the block bytes alone.
+
+Every other reject of `apply` also gives the same verdict in a replay. Only a replay
+with no evaluator differs: it assumes a fee of 0 and that a parked transfer stays
+blocked, it does not check the transfer policy, and it keeps a rule transaction
+that it cannot check.
 
 ## Not in this release
 

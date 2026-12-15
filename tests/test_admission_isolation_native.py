@@ -16,6 +16,7 @@ disposable database.
 import hashlib
 import json
 import os
+import pathlib
 import threading
 import time
 
@@ -58,7 +59,7 @@ def _env():
 
 
 def _baseline():
-    return "always ( " + open(os.path.join(REPO, "genesis.tau")).read().strip() + " )."
+    return "always ( " + pathlib.Path(REPO, "genesis.tau").read_text().strip() + " )."
 
 
 @pytest.fixture
@@ -173,11 +174,13 @@ def _policy_chain():
 
 def _influence(amount, times=3):
     """Requests that reach the Tau step with i1=`amount`, then are refused
-    AFTER it (insufficient funds), so none of them is ever queued."""
-    u_sk, u_pk = _sender("influencer", balance=1)
+    AFTER it: the balance covers the transfer and not its fee."""
+    u_sk, u_pk = _sender("influencer", balance=amount)
     for _ in range(times):
         out = _submit(u_sk, u_pk, _transfer(u_pk, _recipient("elsewhere"), amount))
         assert not out.get("ok") and out.get("code") == "INSUFFICIENT_FUNDS", out
+        # A fee in `required` shows that the Tau step ran.
+        assert out["details"]["required"] > amount, out
 
 
 # --- one submission cannot become another's history -----------------------------
@@ -428,6 +431,60 @@ def test_a_standby_is_used_once_and_never_after_a_commit(authority):
     assert _refused_by_history(refused), (
         f"a context built before the last commit answered for it: {refused}"
     )
+
+
+def test_a_standby_whose_deadline_ends_with_its_build_keeps_no_worker(authority):
+    import tau_session
+
+    class EndsWithTheBuild:
+        """The timer fires as the build ends, so a cancel comes too late."""
+
+        def __init__(self, seconds):
+            self.expired = False
+            self._victims = []
+
+        def remaining(self):
+            return 60.0
+
+        def watch(self, session):
+            self._victims.append(session)
+
+        def _fire(self):
+            self.expired = True
+            for session in self._victims:
+                session.dispose()
+
+        def cancel(self):
+            threading.Timer(0.5, self._fire).start()
+
+        def stop(self):
+            self._fire()
+            return True
+
+    built = []
+    real = tau_session.WorkerSession.spawn.__func__
+
+    def spawn(cls, *args, **kwargs):
+        built.append(real(cls, *args, **kwargs))
+        return built[-1]
+
+    # A refill of an earlier test can still run, and blocks a new refill.
+    deadline = time.time() + 60
+    while tau_admission._standby._building and time.time() < deadline:
+        time.sleep(0.1)
+    tau_admission._standby.discard()
+    with patch.object(tau_admission, "_Deadline", EndsWithTheBuild), \
+            patch.object(tau_session.WorkerSession, "spawn", classmethod(spawn)):
+        tau_admission.enable_standby(True, cwd=REPO, env=_env())
+        deadline = time.time() + 60
+        while (not built or tau_admission._standby._building) and time.time() < deadline:
+            time.sleep(0.1)
+        assert built and not tau_admission._standby._building, "no standby build ended"
+    assert tau_admission._standby._ready is None, "the standby kept a worker"
+    while (any(s._spec._proc.poll() is None for s in built)
+           and time.time() < deadline):
+        time.sleep(0.1)
+    assert all(s._spec._proc.poll() is not None for s in built)
 
 
 # --- the representation a lent worker runs under ---------------------------------

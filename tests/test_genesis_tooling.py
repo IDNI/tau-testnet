@@ -33,10 +33,10 @@ from consensus.governance import ConsensusLifecycleManager, normalize_validator_
 GENESIS_PATH = os.path.join(project_root, "networks", "tau-testnet-v2", "genesis.json")
 
 # ─── Golden Vectors (computed deterministically from data/genesis.json) ───
-EXPECTED_BLOCK_HASH = "204421c43fbb01342f8ae7f92898b901d4dd50172104cd82d99b802220394f9f"
-EXPECTED_STATE_HASH = "5780ce4e34cf89cda893c99d209f388ab6c8893c138a952cacd171fa9fd7e58d"
+EXPECTED_BLOCK_HASH = "03f9653135d92258f669c20c2f7427562ff693b9b76212e8281dc09060b97f77"
+EXPECTED_STATE_HASH = "acbf0211b23c97139ffee70070cac8e4fb59126c7b5af3918f76cdc286556596"
 EXPECTED_ACCOUNTS_HASH = "fa0b485d4a4cfd4a845226cd965cb996b9d0994764b64daca30459b99dd2b323"
-EXPECTED_META_HASH = "bffa568e935ea8f938eb76b0300ee9cabb870ccc3c652c3ba7a68ce99f1580c8"
+EXPECTED_META_HASH = "b330e495a46cbc37631d99abad9e4a3f52e1c8d2c032a4f0bf70d44052d9fd3b"
 
 
 def _load_genesis():
@@ -64,8 +64,7 @@ class TestGoldenVectors(unittest.TestCase):
     def test_state_hash(self):
         """state_hash derives deterministically from the four committed domains."""
         g = self.genesis
-        validator_key = g["consensus_meta"]["active_validators"][0]
-        validator_bytes = bytes.fromhex(validator_key)
+        validators = sorted(normalize_validator_set(g["consensus_meta"]["active_validators"]))
 
         accts = g["accounts_state"]
         seqs = {addr: 0 for addr in accts}
@@ -78,7 +77,7 @@ class TestGoldenVectors(unittest.TestCase):
         # make block 0 unverifiable on replay.
         meta_hash = cmh_serial(
             host_contract={},
-            active_validators=[validator_bytes],
+            active_validators=validators,
             pending_updates=[],
             vote_records=[],
             activation_schedule=[],
@@ -106,8 +105,7 @@ class TestGoldenVectors(unittest.TestCase):
     def test_consensus_meta_hash(self):
         """consensus_meta_hash matches expected golden vector."""
         g = self.genesis
-        validator_key = g["consensus_meta"]["active_validators"][0]
-        validator_bytes = bytes.fromhex(validator_key)
+        validators = sorted(normalize_validator_set(g["consensus_meta"]["active_validators"]))
 
         # Recipe MUST match the runtime (consensus/governance.py
         # GovernanceManager.consensus_meta_hash): host_contract={} and the
@@ -116,7 +114,7 @@ class TestGoldenVectors(unittest.TestCase):
         # make block 0 unverifiable on replay.
         meta_hash = cmh_serial(
             host_contract={},
-            active_validators=[validator_bytes],
+            active_validators=validators,
             pending_updates=[],
             vote_records=[],
             activation_schedule=[],
@@ -230,7 +228,7 @@ class TestGenesisReplay(unittest.TestCase):
         chain_state.load_genesis(GENESIS_PATH)
 
         self.assertEqual(chain_state.get_application_rules_state(), genesis["application_rules"])
-        self.assertEqual(chain_state.get_consensus_rules_state(), genesis["consensus_rules"])
+        self.assertEqual(chain_state.get_committed_consensus_rules_state(), genesis["consensus_rules"])
 
     def test_canonical_head_is_genesis(self):
         """After genesis load, canonical head hash points to Block 0."""

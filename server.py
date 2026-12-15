@@ -961,9 +961,11 @@ def _run_server(container: ServiceContainer):
         logger.info("Authoritative evaluator ready (%s).", tau_authority.owner().state)
         # One admission context kept pre-built at the committed head, so a
         # request does not wait for a replay of the journal (see tau_admission).
+        import tau_admission
         if os.environ.get("TAU_ADMISSION_STANDBY", "1") != "0":
-            import tau_admission
             tau_admission.enable_standby(True)
+        # A recheck of a refused step forks it, with no replay of the journal.
+        tau_admission.enable_warm_recheck(True)
 
     # Define the State Restore Callback
     # This will be called by the Tau Manager thread whenever the process comes up (fresh or restart)
@@ -971,9 +973,6 @@ def _run_server(container: ServiceContainer):
         restore_flag = os.environ.get("TAU_RESTORE_RULES_ON_STARTUP", "").strip().lower()
         restore_enabled = restore_flag not in {"0", "false", "no", "off"}
         use_persisted_state = restore_enabled
-        latest = db_module.get_canonical_head_block()
-        has_non_genesis_chain = bool(latest and int(latest.get("block_number", 0)) > 0)
-        persisted_full_spec = chain_state_module.get_persisted_full_tau_spec() if has_non_genesis_chain else ""
 
         # Safe Mode Fallback:
         # If TAU_FORCE_FRESH_START is set (e.g. by tau_manager after a crash),
@@ -985,13 +984,6 @@ def _run_server(container: ServiceContainer):
             logger.info("Persisted Tau restore disabled. Replaying only Genesis-derived Tau updates.")
 
         try:
-            if use_persisted_state:
-                if persisted_full_spec and not authority_enabled:
-                    logger.info("Restoring Tau spec from chain state (len=%s)...", len(persisted_full_spec))
-                    tau_module.restore_full_tau_spec(persisted_full_spec)
-                    logger.info("Tau restore completed via chain state snapshot.")
-                    return
-
             if authority_enabled:
                 restore_plan = chain_state_module.advisory_restore_plan(
                     use_persisted_state=use_persisted_state)

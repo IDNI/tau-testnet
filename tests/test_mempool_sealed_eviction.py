@@ -311,7 +311,7 @@ class TestAdmissionRacesTheBlock(SealedEvictionTestCase):
         # The row lands after the sweep of its own block.
         db.add_mempool_tx(json.dumps(tx, sort_keys=True, separators=(",", ":")),
                           compute_tx_hash(tx), 0)
-        self.assertEqual(self.status(tx)["status"], "queued")
+        self.assertEqual(self.status(tx)["status"], "confirmed")
 
         later = self.block(3, blk.block_hash, [transfer(SK_BOB, CAROL, 1, 0)], PROPOSER_A)
         self.ingest([later])

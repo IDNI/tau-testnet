@@ -71,6 +71,15 @@ def test_everything_becomes_durable_together(temp_database):
     assert entries[0]["accumulate"] is True
 
 
+def test_the_journal_read_from_a_sequence_gives_only_later_entries(temp_database):
+    _commit(journal_entries=[_entry(1), _entry(2, prev="link1"), _entry(3, prev="link2")],
+            journal_head="link3")
+    assert [e["seq"] for e in db.committed_journal_entries(after=1)] == [2, 3]
+    assert [e["seq"] for e in db.committed_journal_entries(after=0)] == [1, 2, 3]
+    assert db.committed_journal_entries(after=3) == []
+    assert [e["seq"] for e in db.committed_journal_entries(1, after=1)] == [2]
+
+
 def test_the_canonical_snapshot_goes_in_the_same_transaction(temp_database):
     _commit(canonical=dict(
         head_hash="tip-1", head_num=1, balances={"aa" * 48: 10},
@@ -205,13 +214,47 @@ def test_a_different_execution_is_not_a_retry(temp_database):
     assert db.find_block_commit("exec-2")["tip"] == "tip-2"
 
 
+def _commit_second(timestamp):
+    return _commit(execution_id="exec-0", tip="tip-2", parent="tip-1",
+                   journal_entries=[_entry(3, prev="link2", link="link3")],
+                   expected_journal_seq=2, allocation_delta={},
+                   expected_epoch=db.shrink_mapping_epoch(), journal_head="link3",
+                   plan_id="plan-2", plan_json='{"plan": 2}', timestamp=timestamp)
+
+
+@pytest.mark.parametrize("second_at", [1_000, 2_000, 3_000],
+                         ids=["clock-stepped-back", "same-second", "clock-forward"])
+def test_the_newest_record_is_the_last_one_written(temp_database, second_at):
+    _commit(plan_json='{"plan": 1}', timestamp=2_000)
+    _commit_second(second_at)
+    assert db.latest_block_commit()["execution_id"] == "exec-0"
+
+
+@pytest.mark.parametrize("second_at", [1_000, 2_000, 3_000],
+                         ids=["clock-stepped-back", "same-second", "clock-forward"])
+def test_the_committed_anchor_reads_the_last_plan_written(temp_database, second_at):
+    _commit(plan_json='{"plan": 1}', timestamp=2_000)
+    _commit_second(second_at)
+    anchor = db.committed_anchor(rows=False)
+    assert (anchor["plan_id"], anchor["plan_json"]) == ("plan-2", '{"plan": 2}')
+
+
+def test_a_reset_starts_the_record_order_again(temp_database):
+    _commit(timestamp=2_000)
+    _commit_second(3_000)
+    db.reset_committed_journal()
+    assert db.latest_block_commit() is None
+    _commit(execution_id="exec-3", tip="tip-3", timestamp=1_000)
+    assert db.latest_block_commit()["execution_id"] == "exec-3"
+    _commit_second(500)
+    assert db.latest_block_commit()["execution_id"] == "exec-0"
+
+
 def test_the_commit_record_survives_a_restart(temp_database):
     """The durable answer to "did this cross the boundary". Written in the same
     transaction as the state it describes, so a crash between the two is not
     representable."""
     _commit()
-    db.close_db() if hasattr(db, "close_db") else None
-    db._db_conn = None
     db.init_db()
     record = db.find_block_commit("exec-1")
     assert record is not None and record["tip"] == "tip-1"

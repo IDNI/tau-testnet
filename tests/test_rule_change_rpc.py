@@ -460,6 +460,7 @@ def test_the_guard_is_not_mistaken_for_the_policy_clause():
     _persist(guard=True, policy=False)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
     assert data["has_clause"] is False
+    assert data["clause_sha256"] is None
     assert [r["level"] for r in data["authority_rules"]] == [1]
 
 

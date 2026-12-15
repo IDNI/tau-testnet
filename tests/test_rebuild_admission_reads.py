@@ -20,7 +20,7 @@ import config
 import db
 import tau_manager
 from commands import (
-    checktx, getaccountstate, getapprovalpreview, getbalance, getgovernance,
+    checktx, getaccountstate, getallaccounts, getapprovalpreview, getbalance, getgovernance,
     getruleconflict, getsequence, gettaustate, sendtx,
 )
 from consensus import admission
@@ -197,6 +197,15 @@ class TestWalletReadsDuringRebuild(RebuildReadsTestCase):
         self.assertEqual(balance["balance"], str(FUNDING))
         self.assertEqual(account["chain_balance"], str(FUNDING))
         self.assertEqual(account["available_balance"], str(FUNDING))
+
+    def test_getallaccounts_gives_the_committed_accounts(self):
+        committed = sorted(chain_state._balances)
+        self.assertIn(ALICE, committed)
+        for name in ("_balance_lock", "_sequence_lock", "_rules_lock"):
+            self.patch(chain_state, name, BoundedLock())
+
+        data = self.during_replay(lambda: self.rpc(getallaccounts, "getallaccounts"))
+        self.assertEqual(sorted(data["accounts"]), committed)
 
 
 class TestPreviewDuringRebuild(RebuildReadsTestCase):

@@ -304,7 +304,7 @@ def test_src_eq_dest_rule_full_pubkeys_real_engine(tmp_path):
 # acknowledgement, and tau_manager rebuilds its interpreter after each revision,
 # which resets that counter.
 _CHILD_INCIDENT = r'''
-import os, sys, tempfile
+import os, pathlib, sys, tempfile
 os.environ["TAU_ENV"] = "test"
 os.environ["TAU_FORCE_TEST"] = "0"
 import config
@@ -325,7 +325,7 @@ def cap(fn):
         os.dup2(s1, 1); os.dup2(s2, 2); os.close(s1); os.close(s2)
     return r
 
-router = open(os.path.join(os.environ["REPO_ROOT"], "genesis.tau")).read().strip()
+router = pathlib.Path(os.environ["REPO_ROOT"], "genesis.tau").read_text().strip()
 itp = cap(lambda: tau.get_interpreter("always ( " + router + " ).")).value
 
 def send(rule=None, i12=None):
@@ -386,7 +386,7 @@ def test_unparenthesized_implication_applies_against_a_pinned_stream(tmp_path):
 
 # --- W6: the engine's own verdict, through the live wrapper -------------------
 _CHILD_RECEIPT = r'''
-import os, sys, tempfile
+import os, pathlib, sys, tempfile
 os.environ["TAU_ENV"] = "test"
 os.environ["TAU_FORCE_TEST"] = "0"
 import config
@@ -395,7 +395,7 @@ import db; db.init_db()
 import tau_native, tau_manager
 
 boot = tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
-boot.write(open(os.path.join(os.environ["REPO_ROOT"], "genesis.tau")).read())
+boot.write(pathlib.Path(os.environ["REPO_ROOT"], "genesis.tau").read_text())
 boot.close()
 iface = tau_native.TauInterface(boot.name)
 tau_manager.tau_direct_interface = iface

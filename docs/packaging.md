@@ -40,7 +40,7 @@ Build args:
 | Arg | Default | Purpose |
 |---|---|---|
 | `TAU_LANG_REPO` | `https://github.com/IDNI/tau-lang.git` | tau-lang git remote |
-| `TAU_LANG_REF`  | `6ea436e8d3113a7d90635b9d06113e5bc506176c` | tau-lang git ref to check out |
+| `TAU_LANG_REF`  | `0cfd91ba33fe18dea006c3196131216fff1f81e1` | tau-lang git ref to check out |
 | `TAU_BUILD_JOBS`| `4` | parallel make/cmake jobs for cvc5/boost/tau-lang |
 
 The image carries OCI labels (`org.opencontainers.image.title`,
@@ -69,7 +69,7 @@ parallel jobs run after checkout:
 
 | Job | What it does |
 |---|---|
-| `python-build` | Sets up Python 3.14, installs deps, runs the CLI test suite (six `tests/test_cli_*.py` files), runs `python -m build`, uploads `dist/*` as workflow artifacts, and attaches them to the GitHub Release. |
+| `python-build` | Sets up Python 3.15, installs deps, runs the CLI test suite (six `tests/test_cli_*.py` files), runs `python -m build`, uploads `dist/*` as workflow artifacts, and attaches them to the GitHub Release. |
 | `docker-build` | Logs into GHCR with `GITHUB_TOKEN`, computes image tags, and pushes via `docker/build-push-action`. |
 
 ### Tag conventions

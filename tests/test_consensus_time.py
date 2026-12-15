@@ -231,7 +231,7 @@ class TestConsensusTime(unittest.TestCase):
         chain_state._sequence_numbers[sender] = 0
         
         # Apply replay transaction
-        engine.apply(snap, [tx], timestamp)
+        engine.apply(snap, [tx], timestamp, target_sequences={sender: 0})
         
         # Verify communicate_with_tau was called to validate semantic parity
         mock_tau.assert_called()

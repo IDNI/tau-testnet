@@ -12,6 +12,7 @@ unavailable — run with e.g.:
 """
 import json
 import os
+import pathlib
 import shutil
 import tempfile
 import sys
@@ -93,12 +94,12 @@ class _NativeFeeE2EBase(unittest.TestCase):
         # same way they do in production: as i0 pointwise updates.
         tau_manager.tau_direct_interface = iface
         tau_manager.tau_ready.set()
-        self._seed_rule(open(TRANSFER_RULE_PATH).read(), "transfer-rule")
+        self._seed_rule(pathlib.Path(TRANSFER_RULE_PATH).read_text(), "transfer-rule")
         # The block-production worker replays the hashed genesis consensus
         # rules, so the admission interface must carry the same ones.
         self._seed_rule(
             chain_state._preprocess_tau_spec_text(
-                json.load(open("data/genesis.json"))["consensus_rules"]
+                json.loads(pathlib.Path("data/genesis.json").read_text())["consensus_rules"]
             ),
             "genesis-consensus",
         )
@@ -251,7 +252,7 @@ class TestGovernanceFeeChangeE2E(_NativeFeeE2EBase):
             validator = validator.hex()
         chain_state._balances.setdefault(validator, 0)
 
-        genesis_consensus = json.load(open("data/genesis.json"))["consensus_rules"]
+        genesis_consensus = json.loads(pathlib.Path("data/genesis.json").read_text())["consensus_rules"]
         self.assertIn("o9", chain_state._preprocess_tau_spec_text(genesis_consensus))
 
         start = chain_state.get_balance(self.sender)
@@ -307,7 +308,7 @@ class TestGovernanceFeeChangeE2E(_NativeFeeE2EBase):
         # Block 4: empty block crosses the activation height — the engine
         # pushes the new spec into the LIVE interpreter via i0.
         self._mine(expect_txs=0)
-        self.assertIn("#x000014", chain_state.get_consensus_rules_state())
+        self.assertIn("#x000014", chain_state.get_committed_consensus_rules_state())
 
         # Block 5: user tx now pays the governance-voted fee (20).
         res = sendtx.queue_transaction(self._tx(100, 50), propagate=False)

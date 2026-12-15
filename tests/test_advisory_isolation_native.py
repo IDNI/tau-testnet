@@ -10,6 +10,7 @@ Logging those requests does not fix it: replaying the log reproduces the
 contamination faithfully. Isolation is the fix.
 """
 import os
+import pathlib
 
 import pytest
 
@@ -148,7 +149,7 @@ def test_every_evaluator_call_site_is_classified():
     import ast
     import re
 
-    source = open(os.path.join(REPO, "consensus", "engine.py")).read()
+    source = pathlib.Path(REPO, "consensus", "engine.py").read_text()
     lines = source.split("\n")
     owners = []
     for i, line in enumerate(lines):
@@ -278,7 +279,7 @@ def test_every_in_process_stepping_site_in_the_node_is_classified():
         path = os.path.join(REPO, rel)
         if not os.path.exists(path):
             continue
-        source = open(path).read()
+        source = pathlib.Path(path).read_text()
         visitor = _Sites(rel, source)
         visitor.visit(ast.parse(source))
         found |= visitor.sites
@@ -306,14 +307,14 @@ def test_every_in_process_stepping_site_in_the_node_is_classified():
         )
 
     # the admission module no longer even imports it
-    admission = open(os.path.join(REPO, "consensus/admission.py")).read()
+    admission = pathlib.Path(REPO, "consensus/admission.py").read_text()
     assert "from tau_manager import communicate_with_tau" not in admission
 
 
 # --- what the consensus answers are seeded from ------------------------------------
 
 _CHILD_REVISED = r'''
-import os, sys, tempfile, json
+import os, pathlib, sys, tempfile, json
 sys.path.insert(0, os.environ["REPO_ROOT"])
 import tau_native, chain_state
 tau = tau_native.load_tau_module()
@@ -323,9 +324,9 @@ def cap(fn):
     try: return fn()
     finally:
         os.dup2(s1, 1); os.dup2(s2, 2); os.close(s1); os.close(s2)
-router = "always ( " + open(os.path.join(os.environ["REPO_ROOT"], "genesis.tau")).read().strip() + " )."
+router = "always ( " + pathlib.Path(os.environ["REPO_ROOT"], "genesis.tau").read_text().strip() + " )."
 consensus = chain_state._preprocess_tau_spec_text(
-    open(os.path.join(os.environ["REPO_ROOT"], "genesis_consensus.tau")).read())
+    pathlib.Path(os.environ["REPO_ROOT"], "genesis_consensus.tau").read_text())
 itp = cap(lambda: tau.get_interpreter(router)).value
 def step(i0=None):
     ins = cap(lambda: tau.get_inputs_for_step(itp)).value
@@ -365,7 +366,7 @@ def test_consensus_answers_do_not_come_from_a_revised_spec_text(tmp_path, temp_d
         previous_hash="0" * 64, proof_ok=True, claims={}, proposer_stake=0,
         stake_mode=False, feed_proposer_pubkey=False,
     )
-    consensus = open(os.path.join(REPO, "genesis_consensus.tau")).read()
+    consensus = pathlib.Path(REPO, "genesis_consensus.tau").read_text()
 
     stale = tau_advisory.AdvisoryEvaluator(cwd=REPO, env=_env())
     fixed = tau_advisory.AdvisoryEvaluator(cwd=REPO, env=_env())

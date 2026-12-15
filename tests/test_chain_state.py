@@ -17,12 +17,6 @@
 #
 # 6. test_initial_sequence_number
 #    - Checks that new addresses and GENESIS start with sequence number 0.
-#
-# 7. test_get_and_increment_sequence_number
-#    - Verifies that increment_sequence_number increases the sequence correctly.
-#
-# 8. test_sequence_number_isolation
-#    - Ensures sequence numbers are tracked independently per address.
 
 import pytest
 pytest.skip("Skipping legacy chain_state tests after persistent state refactor", allow_module_level=True)
@@ -102,31 +96,6 @@ class TestChainState(unittest.TestCase):
         addr1 = "addr1_pubkey_hex"
         self.assertEqual(chain_state.get_sequence_number(addr1), 0)
         self.assertEqual(chain_state.get_sequence_number(chain_state.GENESIS_ADDRESS), 0) # Genesis also starts at 0
-
-    def test_get_and_increment_sequence_number(self):
-        print("\n[TEST_CASE] Get and Increment Sequence Number")
-        addr1 = "addr1_pubkey_hex"
-        self.assertEqual(chain_state.get_sequence_number(addr1), 0)
-        
-        chain_state.increment_sequence_number(addr1)
-        self.assertEqual(chain_state.get_sequence_number(addr1), 1)
-        
-        chain_state.increment_sequence_number(addr1)
-        self.assertEqual(chain_state.get_sequence_number(addr1), 2)
-
-    def test_sequence_number_isolation(self):
-        print("\n[TEST_CASE] Sequence Number Isolation")
-        addr1 = "addr1_pubkey_hex"
-        addr2 = "addr2_pubkey_hex"
-
-        chain_state.increment_sequence_number(addr1)
-        self.assertEqual(chain_state.get_sequence_number(addr1), 1)
-        self.assertEqual(chain_state.get_sequence_number(addr2), 0) # addr2 should be unaffected
-
-        chain_state.increment_sequence_number(addr2)
-        chain_state.increment_sequence_number(addr2)
-        self.assertEqual(chain_state.get_sequence_number(addr1), 1)
-        self.assertEqual(chain_state.get_sequence_number(addr2), 2)
 
 if __name__ == '__main__':
     unittest.main() 

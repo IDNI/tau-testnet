@@ -411,29 +411,33 @@ def test_an_offer_that_pays_its_fee_is_recorded(temp_database, mode):
     assert list(offers.offer_payloads.values()) == [OFFER_RULE]
 
 
-# --- replay keeps a transaction whose fee is not paid -------------------------
+# --- replay gives the live verdict on a fee that is not paid ------------------
 
 @pytest.mark.parametrize("mode", MODES)
-def test_replay_keeps_a_parked_request_with_an_unpaid_fee(temp_database, mode):
-    """Replay must rebuild the mined chain, so the request stays parked."""
+def test_replay_withdraws_a_parked_request_with_an_unpaid_fee(temp_database, mode):
     request = _request()
     tx = _request_tx(request)
+    mined = _apply_block([tx], mode, block_o5=True)
     replayed = _apply_block([tx], mode, replay_mode=True, block_o5=True)
     empty = _apply_block([], mode, replay_mode=True, block_o5=True)
 
-    logs = _logs(replayed, tx)
-    assert replayed.invalid_tx_ids == [], logs
-    assert "Replay: fee exceeds fee_limit; fee skipped" in logs
-    assert request.request_id in _lifecycle_of(replayed).approval_requests.open_requests
-    assert replayed.next_snapshot.state_hash != empty.next_snapshot.state_hash
+    _assert_no_trace(replayed, empty, tx)
+    assert "Fee 500 exceeds fee_limit 100" in _logs(replayed, tx)
+    assert "Approval request un-parked (its fee was not paid)" in _logs(replayed, tx)
+    assert request.request_id not in _lifecycle_of(replayed).approval_requests.open_requests
+    assert replayed.next_snapshot.state_hash == mined.next_snapshot.state_hash
 
 
 def test_replay_gives_the_same_state_hash_on_both_paths(temp_database):
-    txs = [_request_tx(_request()), _offer_tx(_offer(), seq=1)]
+    txs = [_request_tx(_request(), fee_limit="1000"),
+           _offer_tx(_offer(), fee_limit="1000", seq=1),
+           _park_tx(fee_limit="1000", seq=2)]
     by_proposal = _apply_block(txs, "proposal", replay_mode=True, block_o5=True)
     direct = _apply_block(txs, "direct", replay_mode=True, block_o5=True)
 
-    assert by_proposal.invalid_tx_ids == direct.invalid_tx_ids == []
+    assert by_proposal.outcomes == direct.outcomes
+    assert direct.invalid_tx_ids == [txs[2]["tx_id"]]
+    assert direct.outcomes[2].reason == "user_policy_block"
     assert by_proposal.next_snapshot.state_hash == direct.next_snapshot.state_hash
 
 

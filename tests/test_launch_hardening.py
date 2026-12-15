@@ -777,8 +777,11 @@ class TestPolicyWidthScreen:
                 )
 
         class _DB:
-            def get_canonical_head_block(self):
-                return {"block_hash": "abc", "header": {"block_number": 1}}
+            def current_tip(self):
+                return "abc"
+
+            def get_block_by_hash(self, block_hash):
+                return {"block_hash": block_hash, "header": {"block_number": 1}}
 
         class _Container:
             chain_state = _Chain()
@@ -863,15 +866,17 @@ class TestApplyRuleHonesty:
         assert receipt.get("reason") == "rule_not_applied"
         assert receipt.get("fee_charged") == 0
 
-    def test_replay_keeps_unpersisted_historical_rule(self):
-        """Reconstruction / TAU_FORCE_TEST must not drop a tx already in a block."""
+    def test_replay_rejects_an_unpersisted_rule_as_the_live_apply_does(self):
         rule = "always (o13[t]:bv[16] = { #x0001 }:bv[16])."
         result, comm = self._apply(
             rule, comm_return="ok", app_rules="", replay_mode=True,
         )
         comm.assert_called()
-        assert result.accepted_transactions
-        assert "Rule applied" in " | ".join(result.receipts["r1"]["logs"])
+        assert result.accepted_transactions == []
+        receipt = result.receipts["r1"]
+        assert "Rule applied" not in " | ".join(receipt["logs"])
+        assert receipt.get("reason") == "rule_not_applied"
+        assert receipt.get("fee_charged") == 0
 
     def test_persisted_rule_is_accepted(self):
         rule = "always (o13[t]:bv[16] = { #x0001 }:bv[16])."

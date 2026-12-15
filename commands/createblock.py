@@ -340,29 +340,33 @@ def _speculative_proposal(candidate_rules=()):
 
     snapshot = tau_allocator.DbMappingSnapshot()
 
-    def _spawn(replay_trace, current_plan):
+    def _spawn(replay_trace, current_plan, allocation=None, on_spawn=None):
         session = tau_session.WorkerSession.spawn(
             baseline, trace=replay_trace, plan=current_plan,
-            allocation=tau_allocator.Allocator(
+            allocation=allocation or tau_allocator.Allocator(
                 snapshot, width=tau_shrink.allocator_width(current_plan), label="proposal"),
         )
+        if on_spawn is not None:
+            on_spawn(session)
         return session
 
-    def rebuild(proposal_journal, current_plan):
+    def rebuild(proposal_journal, current_plan, *, allocation=None, on_spawn=None,
+                extra=()):
         """Re-run the accepted prefix after a rejection stepped the evaluator.
 
         The committed history is replayed first, then the block-local prefix the
         proposal journal holds -- which by construction never contained the
-        rejected transaction.
+        rejected transaction -- then `extra`.
         """
-        session = _spawn(trace, current_plan)
-        for entry in proposal_journal.entries():
-            if entry.kind == tau_journal.REVISION:
-                session.apply_rule(entry.rule_text, record=False,
-                                   accumulate=entry.accumulate)
-            else:
-                session.evaluate(entry.inputs, multi=True, record=False)
-        return session
+        session = _spawn(trace, current_plan, allocation, on_spawn)
+        try:
+            return tau_session.replay_entries(
+                session, list(proposal_journal.entries()) + list(extra),
+                respawn=lambda: _spawn([], current_plan, allocation, on_spawn),
+            )
+        except BaseException:
+            session.dispose()
+            raise
 
     try:
         session = _spawn(trace, plan)
@@ -566,6 +570,15 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         book = getattr(lm, "retractable_transfers", None)
         has_due = getattr(book, "has_due", None)
         empty_ok = bool(has_due is not None and has_due(block_number, block_timestamp) is True)
+
+    # A settled row in the batch is rejected at apply and can seal an empty
+    # block.
+    with chain_state.admission_window():
+        settled = chain_state.settle_owed_sweep()
+    if not settled:
+        msg = "The mempool sweep is still owed; no block produced."
+        print(f"[ERROR][createblock] {msg}")
+        return {"error": msg, "message": msg}
 
     # Get batch of reserved transactions from mempool. The chain-write lock is
     # already held for the whole round, so no second producer can sweep or
@@ -827,6 +840,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             sim_proposal = _speculative_proposal(candidate_rules=candidate_rules)
         if sim_proposal is not None:
             sim_proposal.budget = config.MINING_BUDGET
+            # Only a proposer may give up on a slow recheck: it defers the tx.
+            sim_proposal.recheck_budget = tau_proposal.RECHECK_BUDGET_SECONDS
         sim_session = sim_proposal.session if sim_proposal is not None else None
         # The terminal catch for an isolation breach. Inside apply the leak is a
         # BaseException precisely so no broad handler can turn it into a rejected
@@ -1026,7 +1041,17 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         # 5. Full Final Acceptance Path
         # The node runs standard process_new_block ingestion as if we imported it over network.
         # This guarantees path equivalence.
-        if not chain_state.process_new_block(candidate_block):
+        try:
+            applied = chain_state.process_new_block(candidate_block)
+        except Exception:
+            # A step after the commit can fail. The committed block
+            # still needs its answer and its broadcast.
+            if (db.get_canonical_head() or {}).get("block_hash") != candidate_block.block_hash:
+                raise
+            logger.exception("Block #%s is committed, but a step after the commit failed",
+                             candidate_block.header.block_number)
+            applied = True
+        if not applied:
              tau_commit.registry().discard(block_execution)
              import db as _db
              # No block was persisted, so NOTHING may be disposed of: the batch
@@ -1068,6 +1093,10 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
                 sim_proposal.dispose()
             _defer_lost(e, execution_transactions, filtered_reserved_ids, reserved_txs)
             _defer_local(e, execution_transactions, filtered_reserved_ids, reserved_txs)
+        else:
+            logger.exception("Block #%s is committed, but its mempool disposition failed",
+                             candidate_block.header.block_number)
+            return candidate_block.to_dict()
         msg = str(e)
         return {"error": msg, "message": msg}
         

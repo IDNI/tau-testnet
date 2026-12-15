@@ -3,17 +3,20 @@ lock holds the capacity check, the mempool insert and the sequence check.
 """
 import json
 import threading
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import trio
 
 import chain_state
 import db
+from block import compute_tx_hash
 from commands import sendtx
 from consensus.engine import TauConsensusEngine
+from network.gossip import GossipManager
 from network.service import NetworkService
 from test_reorg_mempool_restore import (
-    ALICE, CAROL, PROPOSER_A, SK_ALICE, SK_BOB, ReorgRestoreTestCase, transfer,
+    ALICE, CAROL, FUNDING, PROPOSER_A, SK_ALICE, SK_BOB, ReorgRestoreTestCase, quiet,
+    transfer,
 )
 
 
@@ -352,6 +355,215 @@ class TestAdmissionWindow(ReorgRestoreTestCase):
         self.assertIn("block_hash", mined, mined)
         self.assertEqual(observations, [("publish", False), ("evict", False), ("history", True)])
         self.assertFalse(self.in_mempool(self.tx))
+
+    def test_a_rival_row_of_the_same_sequence_does_not_refuse_a_head_change(self):
+        rival = transfer(SK_ALICE, CAROL, 2, 0)
+
+        def change():
+            queued = sendtx.queue_transaction(json.dumps(rival), propagate=False)
+            self.assertTrue(queued["ok"], queued)
+            return self.extend([])
+
+        result = self.admit_across(self.tx, change)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(self.in_mempool(rival))
+        self.assertTrue(self.in_mempool(self.tx))
+
+    def admit_across(self, tx, change, submit=None):
+        """Admit `tx`. `change` runs when its evaluation ends and before its admission window."""
+        real_id = sendtx._compute_transaction_message_id
+        expected = compute_tx_hash(tx)
+        pending = [change]
+
+        def message_id(payload):
+            result = real_id(payload)
+            if pending and result[0] == expected:
+                pending.pop()()
+            return result
+
+        with patch.object(sendtx, "_compute_transaction_message_id", message_id):
+            result = (submit or (lambda: sendtx.queue_transaction(
+                json.dumps(tx), propagate=False)))()
+        self.assertEqual(pending, [], "the head change did not run")
+        return result
+
+    def extend(self, txs):
+        """One block on the current head."""
+        number = db.get_canonical_head()["header"]["block_number"] + 1
+        blk = self.block(number, self.head(), txs, PROPOSER_A)
+        self.ingest([blk])
+        with quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), blk.block_hash)
+
+    def assert_head_change_refusal(self, result, tx):
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["code"], "ADMISSION_UNAVAILABLE")
+        self.assertEqual(result["message"],
+                         "The chain head changed during admission; please resubmit.")
+        self.assertFalse(self.in_mempool(tx))
+
+    def test_reorg_to_a_lower_sequence_refuses_the_row(self):
+        self.adopt_orphan_to_be([self.spent])
+        tx = transfer(SK_ALICE, CAROL, 1, 1)
+
+        def reorg_without_restore():
+            with patch.object(sendtx, "readmit_orphaned_transactions"):
+                self.win_with()
+            self.assertEqual(chain_state.get_sequence_number(ALICE), 0)
+
+        self.assert_head_change_refusal(self.admit_across(tx, reorg_without_restore), tx)
+
+    def test_reorg_that_restores_the_earlier_row_keeps_the_row(self):
+        self.adopt_orphan_to_be([self.spent])
+        tx = transfer(SK_ALICE, CAROL, 1, 1)
+
+        result = self.admit_across(tx, self.win_with)
+        self.assertEqual(chain_state.get_sequence_number(ALICE), 0)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(self.in_mempool(self.spent))
+        self.assertTrue(self.in_mempool(tx))
+
+    def test_block_that_spends_the_balance_refuses_the_row(self):
+        queued = sendtx.queue_transaction(
+            json.dumps(transfer(SK_ALICE, CAROL, FUNDING, 0)), propagate=False)
+        self.assertTrue(queued["ok"], queued)
+        spend = transfer(SK_ALICE, CAROL, FUNDING, 0)
+        tx = transfer(SK_ALICE, CAROL, 1, 1)
+
+        result = self.admit_across(tx, lambda: self.extend([spend]))
+        self.assertEqual(chain_state.get_sequence_number(ALICE), 1)
+        self.assert_head_change_refusal(result, tx)
+
+    def test_rival_row_does_not_hide_a_spent_balance(self):
+        spend = transfer(SK_ALICE, CAROL, FUNDING, 0)
+        queued = sendtx.queue_transaction(json.dumps(spend), propagate=False)
+        self.assertTrue(queued["ok"], queued)
+        rival = transfer(SK_ALICE, CAROL, 2, 1)
+        tx = transfer(SK_ALICE, CAROL, 1, 1)
+
+        def change():
+            result = sendtx.queue_transaction(json.dumps(rival), propagate=False)
+            self.assertTrue(result["ok"], result)
+            self.extend([spend])
+
+        result = self.admit_across(tx, change)
+        self.assertTrue(self.in_mempool(rival))
+        self.assert_head_change_refusal(result, tx)
+
+    def test_gossip_across_a_block_is_admitted(self):
+        service = object.__new__(NetworkService)
+        service._submit_tx = None
+        service._tx_submitter = None
+        host_manager = MagicMock()
+        host_manager.host.get_connected_peers.return_value = ["peer"]
+        manager = GossipManager(host_manager, MagicMock())
+        manager._send_gossip = AsyncMock()
+        manager.subscribe("tau/test", service._on_transaction_gossip)
+
+        async def deliver():
+            async with trio.open_nursery() as nursery:
+                manager.set_nursery(nursery)
+                await manager.receive(
+                    {"message_id": "m", "topic": "tau/test", "payload": json.dumps(self.tx)})
+
+        def block():
+            self.queue_block_content()
+            self.block_round()
+
+        before = self.head()
+        self.admit_across(self.tx, block, submit=lambda: trio.run(deliver))
+        self.assertNotEqual(self.head(), before)
+        self.assertTrue(self.in_mempool(self.tx))
+        manager._send_gossip.assert_awaited_once()
+
+    def test_row_across_a_block_is_relayed(self):
+        service = Mock()
+        with patch("commands.sendtx.network_bus.get", return_value=service):
+            result = self.admit_across(
+                self.tx, lambda: self.extend([transfer(SK_BOB, CAROL, 1, 0)]),
+                submit=lambda: sendtx.queue_transaction(json.dumps(self.tx)))
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(self.in_mempool(self.tx))
+        service.broadcast_transaction.assert_called_once()
+
+    def test_block_that_takes_pending_rows_keeps_the_row(self):
+        for taken in (1, 2):
+            with self.subTest(taken=taken):
+                base = chain_state.get_sequence_number(ALICE)
+                rows = [transfer(SK_ALICE, CAROL, 1, base + i) for i in range(3)]
+                for row in rows[:2]:
+                    queued = sendtx.queue_transaction(json.dumps(row), propagate=False)
+                    self.assertTrue(queued["ok"], queued)
+                result = self.admit_across(rows[2], lambda: self.extend(rows[:taken]))
+                self.assertEqual(chain_state.get_sequence_number(ALICE), base + taken)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(self.in_mempool(rows[2]))
+                self.extend(rows[taken:])
+
+    def test_block_that_used_the_sequence_keeps_the_answer(self):
+        result = self.admit_across(self.tx, lambda: self.extend([self.spent]))
+        self.assertEqual(result["code"], "INVALID_SEQUENCE", result)
+        self.assertFalse(self.in_mempool(self.tx))
+
+    def test_block_that_holds_the_row_confirms_it(self):
+        result = self.admit_across(self.tx, lambda: self.extend([self.tx]))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "confirmed")
+        self.assertFalse(self.in_mempool(self.tx))
+
+    def test_block_that_holds_the_row_and_spends_the_balance_confirms_it(self):
+        tx = transfer(SK_ALICE, CAROL, FUNDING, 0)
+        result = self.admit_across(tx, lambda: self.extend([tx]))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "confirmed")
+
+    def test_fee_exempt_row_needs_no_balance_after_a_head_change(self):
+        with patch.object(sendtx, "FEE_BEARING_TX_TYPES", frozenset()):
+            queued = transfer(SK_ALICE, CAROL, FUNDING, 0)
+            tx = transfer(SK_ALICE, CAROL, 1, 1)
+            self.assertTrue(sendtx.queue_transaction(json.dumps(queued), propagate=False)["ok"])
+            result = self.admit_across(tx, lambda: self.extend([queued]))
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(self.in_mempool(tx))
+
+    def reads_of_one_admission(self, change):
+        """(balance reads, pending sequence reads) after the evaluation."""
+        reads = []
+        real_balance = chain_state.get_committed_spendable_balance
+        real_pending = db.get_pending_sequence
+
+        def counted(name, real):
+            def read(*args, **kwargs):
+                reads.append(name)
+                return real(*args, **kwargs)
+            return read
+
+        def start_count():
+            change()
+            reads.clear()
+
+        with patch.object(chain_state, "get_committed_spendable_balance",
+                          counted("balance", real_balance)), \
+                patch.object(db, "get_pending_sequence", counted("pending", real_pending)):
+            result = self.admit_across(self.tx, start_count)
+        self.assertTrue(result["ok"], result)
+        return reads
+
+    def test_no_head_change_reads_nothing_again(self):
+        self.assertEqual(self.reads_of_one_admission(lambda: None), [])
+
+    def test_a_head_change_reads_the_sequence_and_the_balance_again(self):
+        self.assertEqual(self.reads_of_one_admission(lambda: self.extend([])),
+                         ["pending", "balance"])
+
+    def test_committed_head_is_the_old_head_during_a_replay(self):
+        self.adopt_orphan_to_be([])
+        old, results = self.head(), []
+        with run_at_replay_height(1, chain_state.get_committed_head_hash, results):
+            self.win_with()
+        self.assertEqual(results, [old])
+        self.assertEqual(chain_state.get_committed_head_hash(), self.head())
 
     def test_dry_run_takes_no_admission_lock(self):
         with patch.object(chain_state, "admission_window",

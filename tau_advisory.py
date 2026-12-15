@@ -23,12 +23,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 
 import tau_speculation
 
 logger = logging.getLogger(__name__)
 
 _evaluator = None
+# A leaf lock: two first calls must not make two evaluators, each with a worker.
+_evaluator_lock = threading.Lock()
 
 
 def _spec_fingerprint(spec_text: str) -> str:
@@ -43,6 +46,10 @@ class AdvisoryEvaluator:
         self._env = env
         self._session = None
         self._fingerprint = None
+        # The header check and the miner share this evaluator. The check of the
+        # worker, its use and its dispose hold this lock, so no thread kills or
+        # replaces the worker of another. The caller of _ensure* holds it.
+        self._lock = threading.RLock()
 
     # --- lifecycle ------------------------------------------------------------
 
@@ -111,26 +118,28 @@ class AdvisoryEvaluator:
     def evaluate_consensus(self, consensus_rules: str, inputs: dict, targets):
         """o6/o7 (or any consensus output) for one step, or None."""
         self._trace("evaluate_consensus", inputs, targets)
-        try:
-            session = self._ensure_consensus(consensus_rules)
-            result = session.step(self._named(inputs))
-            if self._refused(result):
+        with self._lock:
+            try:
+                session = self._ensure_consensus(consensus_rules)
+                result = session.step(self._named(inputs))
+                if self._refused(result):
+                    return None
+                outputs = result["outputs"]
+                return {t: outputs.get(f"o{t}") for t in targets}
+            except (Exception, tau_speculation.WorkerLost) as exc:
+                logger.warning("advisory consensus evaluation unavailable: %s", exc)
+                self.dispose()
                 return None
-            outputs = result["outputs"]
-            return {t: outputs.get(f"o{t}") for t in targets}
-        except (Exception, tau_speculation.WorkerLost) as exc:
-            logger.warning("advisory consensus evaluation unavailable: %s", exc)
-            self.dispose()
-            return None
 
     def dispose(self) -> None:
-        if self._session is not None:
-            try:
-                self._session.kill()
-            except Exception:
-                pass
-        self._session = None
-        self._fingerprint = None
+        with self._lock:
+            if self._session is not None:
+                try:
+                    self._session.kill()
+                except Exception:
+                    pass
+            self._session = None
+            self._fingerprint = None
 
     # --- queries --------------------------------------------------------------
 
@@ -160,17 +169,18 @@ class AdvisoryEvaluator:
         two answers and they are meant to describe the same moment.
         """
         self._trace("evaluate_many", inputs, targets)
-        try:
-            session = self._ensure(canonical_spec)
-            result = session.step(self._named(inputs))
-            if self._refused(result):
+        with self._lock:
+            try:
+                session = self._ensure(canonical_spec)
+                result = session.step(self._named(inputs))
+                if self._refused(result):
+                    return None
+                outputs = result["outputs"]
+                return {t: outputs.get(f"o{t}") for t in targets}
+            except (Exception, tau_speculation.WorkerLost) as exc:
+                logger.warning("advisory evaluation unavailable: %s", exc)
+                self.dispose()
                 return None
-            outputs = result["outputs"]
-            return {t: outputs.get(f"o{t}") for t in targets}
-        except (Exception, tau_speculation.WorkerLost) as exc:
-            logger.warning("advisory evaluation unavailable: %s", exc)
-            self.dispose()
-            return None
 
     @staticmethod
     def _refused(result: dict) -> bool:
@@ -209,16 +219,17 @@ class AdvisoryEvaluator:
         to take down mining or admission.
         """
         self._trace("evaluate", inputs, (target,))
-        try:
-            session = self._ensure(canonical_spec)
-            result = session.step(self._named(inputs))
-            if self._refused(result):
+        with self._lock:
+            try:
+                session = self._ensure(canonical_spec)
+                result = session.step(self._named(inputs))
+                if self._refused(result):
+                    return None
+                return result["outputs"].get(f"o{target}")
+            except (Exception, tau_speculation.WorkerLost) as exc:
+                logger.warning("advisory evaluation unavailable: %s", exc)
+                self.dispose()
                 return None
-            return result["outputs"].get(f"o{target}")
-        except (Exception, tau_speculation.WorkerLost) as exc:
-            logger.warning("advisory evaluation unavailable: %s", exc)
-            self.dispose()
-            return None
 
 
 def _normalize_consensus(consensus_rules: str) -> str:
@@ -232,13 +243,16 @@ def _normalize_consensus(consensus_rules: str) -> str:
 
 def evaluator(*, cwd=None, env=None) -> AdvisoryEvaluator:
     global _evaluator
-    if _evaluator is None:
-        _evaluator = AdvisoryEvaluator(cwd=cwd, env=env)
-    return _evaluator
+    with _evaluator_lock:
+        if _evaluator is None:
+            _evaluator = AdvisoryEvaluator(cwd=cwd, env=env)
+        return _evaluator
 
 
 def reset() -> None:
     global _evaluator
-    if _evaluator is not None:
-        _evaluator.dispose()
-    _evaluator = None
+    with _evaluator_lock:
+        old, _evaluator = _evaluator, None
+    # Outside the module lock: dispose waits for a worker step in flight.
+    if old is not None:
+        old.dispose()

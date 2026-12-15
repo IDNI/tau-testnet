@@ -556,7 +556,7 @@ function handleServerResponse(msg) {
                     log(`Fee limit too low. Updated fee limit to required ${errDetails.required_fee}. Review and resend.`, 'warn');
                 } else if (errCode === 'INSUFFICIENT_FUNDS' &&
                         errDetails.required !== undefined) {
-                    log(`Insufficient funds: balance ${errDetails.balance}, need ${errDetails.required} (transfers + fee).`, 'warn');
+                    log(`Insufficient funds: balance ${errDetails.balance}, need at least ${errDetails.required}.`, 'warn');
                 }
                 if (errCode === 'FEE_LIMIT_TOO_LOW' && _pendingPolicyTx && policyFee &&
                         Number.isFinite(Number(errDetails.required_fee))) {

@@ -208,12 +208,10 @@ class TestLegacyClientFraming(unittest.TestCase):
     newline-framed server dispatches instead of waiting for a delimiter that
     never arrives (verify_server did not before issue #24's fix).
 
-    wallet and verify_server now reach the wire through
+    wallet, verify_server and demo_governance reach the wire through
     ``tau_testnet_cli.rpc.send_command`` (which uses ``socket.create_connection``)
     so that a response larger than one recv is not truncated; they are patched at
-    that layer. demo_governance still opens its own socket. The assertion is
-    unchanged in all three cases: whatever the transport, the command leaves
-    newline-terminated.
+    that layer. Whatever the transport, the command leaves newline-terminated.
     """
 
     def _last_sent(self):
@@ -239,7 +237,7 @@ class TestLegacyClientFraming(unittest.TestCase):
 
     def test_demo_governance_rpc_command_newline_terminates(self):
         from scripts import demo_governance
-        with patch("socket.socket", _FakeClientSocket):
+        with patch("socket.create_connection", self._fake_connection):
             _FakeClientSocket.instances.clear()
             demo_governance.rpc_command("getgovernance", "127.0.0.1", 65432)
         self.assertTrue(self._last_sent().endswith(b"\n"))

@@ -8,6 +8,7 @@ parent, only the artifact bound to the block that actually commits may commit.
 import hashlib
 import json
 import os
+import pathlib
 import threading
 import time
 
@@ -54,7 +55,7 @@ def _env():
 
 @pytest.fixture
 def authority(node_state):
-    baseline = "always ( " + open(os.path.join(REPO, "genesis.tau")).read().strip() + " )."
+    baseline = "always ( " + pathlib.Path(REPO, "genesis.tau").read_text().strip() + " )."
     owner = auth.AuthoritativeTauOwner(ready=threading.Event(), program_baseline=baseline)
     auth.reset(owner)
     tc.registry().discard()

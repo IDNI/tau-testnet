@@ -148,6 +148,7 @@ class _Node:
         env.update({
             "PYTHONPATH": REPO_ROOT + os.pathsep + env.get("PYTHONPATH", ""),
             "TAU_DB_PATH": str(workdir / "node.db"),
+            "TAU_DATA_DIR": str(workdir / "data"),
             "TAU_HEAD_REANNOUNCE_INTERVAL": "0",
             "NODE_RPC_PORT": str(rpc_port),
             "NODE_LISTEN": listen,
@@ -155,10 +156,14 @@ class _Node:
         })
         self.name = name
         self._stderr = open(workdir / "stderr.log", "w+")
-        self.proc = subprocess.Popen(
-            [sys.executable, str(script)], cwd=REPO_ROOT, env=env,
-            stdout=subprocess.PIPE, stderr=self._stderr, text=True,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, str(script)], cwd=REPO_ROOT, env=env,
+                stdout=subprocess.PIPE, stderr=self._stderr, text=True,
+            )
+        except BaseException:
+            self._stderr.close()
+            raise
         self.events = []
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()

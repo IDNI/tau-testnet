@@ -7,6 +7,7 @@ key and its block row fails closed and leaves every committed row as found.
 import hashlib
 import json
 import os
+import pathlib
 import threading
 import time
 
@@ -53,7 +54,7 @@ def _env():
 
 
 def _baseline():
-    return "always ( " + open(os.path.join(REPO, "genesis.tau")).read().strip() + " )."
+    return "always ( " + pathlib.Path(REPO, "genesis.tau").read_text().strip() + " )."
 
 
 def _owner():
