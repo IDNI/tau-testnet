@@ -82,6 +82,10 @@ class BlockchainBug(TauTestnetError):
     """Raised for internal errors, invalid states, or unhandled exceptions in the Python blockchain routing/logic."""
 
 
+class MempoolSweepFailed(TauTestnetError):
+    """The block is committed, but the mempool sweep after the commit failed."""
+
+
 class TauCommunicationError(TauTestnetError):
     """Raised when communication with the Tau process fails."""
     def __init__(self, message: str, last_state: str | None = None):

@@ -19,7 +19,7 @@ from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
-from errors import DatabaseError
+from errors import DatabaseError, MempoolSweepFailed
 from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
@@ -1219,7 +1219,9 @@ def _process_new_block_locked(block: Block) -> bool:
                 reload_consensus_interpreter_from_state(source_prefix="activation")
 
             if _sweep_error is not None:
-                raise _sweep_error
+                raise MempoolSweepFailed(
+                    f"block #{block.header.block_number} is committed, but the "
+                    f"mempool sweep failed: {_sweep_error}") from _sweep_error
             return True
         else:
             # Reorg or Orphan Path (delegates to legacy ingest and rebuild)
@@ -2980,11 +2982,13 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
 
     Stops at the first block that does not commit; the blocks before it are
     durable, and the head stays at the last of them. Returns True only when the
-    head reached `new_head_hash`.
+    head reached `new_head_hash`. A failed mempool sweep does not stop the
+    extension: its first error is raised after the loop.
     """
     import db
 
     applied = 0
+    sweep_error = None
     for block_hash in new_suffix:
         data = db.get_block_by_hash(block_hash)
         try:
@@ -2992,13 +2996,23 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
         except ValueError as exc:
             logger.error("[chain_state] stored block %s... is not a valid block: %s", block_hash[:16], exc)
             block = None
-        if block is None or not _process_new_block_locked(block):
+        try:
+            committed = block is not None and _process_new_block_locked(block)
+        except MempoolSweepFailed as exc:
+            # The stored blocks after it start no other head check. The owed
+            # mark repeats the sweep.
+            logger.warning("[chain_state] %s; the extension goes on", exc)
+            sweep_error = sweep_error or exc
+            committed = True
+        if not committed:
             logger.error(
                 "[chain_state] extension to %s... stopped at %s...: the block did "
                 "not commit", new_head_hash[:16], block_hash[:16],
             )
             break
         applied += 1
+    if sweep_error is not None:
+        raise sweep_error
     return applied == len(new_suffix)
 
 
