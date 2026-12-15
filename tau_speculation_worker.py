@@ -21,18 +21,30 @@ on a DEDICATED result fd (default 3), never on stdout. Native chatter is capture
 per request and reported with an explicit completeness flag -- a capture that
 could not be read is an operational failure, never evidence that no error
 occurred.
+
+A `fork` request copies the worker: the process is the only checkpoint there
+is. The child serves its own Unix socket and the parent never steps for it.
 """
 from __future__ import annotations
 
 import ctypes
 import json
 import os
+import shutil
+import socket
 import struct
 import sys
 import tempfile
 
 RESULT_FD = 3
 _HDR = struct.Struct("!I")
+
+#: Live fork children of one worker. Admission and the proposer can each
+#: recheck at once, and each child keeps the pages it writes.
+MAX_FORK_CHILDREN = 4
+
+#: A fork child waits this long for its client, then exits.
+FORK_ACCEPT_SECONDS = 30.0
 
 # Outcomes. Derived from measured engine behaviour on the genesis router, where
 # o0 reports whether the revision branch was taken:
@@ -58,9 +70,13 @@ def _read_frame(fh):
     return json.loads(body.decode("utf-8"))
 
 
-def _write_frame(fd: int, payload: dict) -> None:
+def _frame(payload: dict) -> bytes:
     blob = json.dumps(payload).encode("utf-8")
-    os.write(fd, _HDR.pack(len(blob)) + blob)
+    return _HDR.pack(len(blob)) + blob
+
+
+def _write_frame(fd: int, payload: dict) -> None:
+    os.write(fd, _frame(payload))
 
 
 def _flush_native_streams() -> bool:
@@ -280,11 +296,98 @@ def main(argv=None) -> int:
         return 0
 
     session = _Session(tau_module, binding_id)
-    stdin = sys.stdin.buffer
+    return _serve(session, sys.stdin.buffer, lambda body: _write_frame(fd, body),
+                  children=_Children(), channels=(0, fd))
+
+
+class _Children:
+    """The fork children of this worker that have not been reaped."""
+
+    def __init__(self):
+        self.folders = {}
+
+    def reap(self) -> int:
+        for pid in list(self.folders):
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                done = pid
+            if done:
+                shutil.rmtree(self.folders.pop(pid), ignore_errors=True)
+        return len(self.folders)
+
+
+def _thread_count() -> int:
+    try:
+        return len(os.listdir("/proc/self/task"))
+    except OSError:
+        return 0
+
+
+def _fork(session, children, channels) -> dict:
+    """Fork this worker. The parent answers. The child serves its client."""
+    threads = _thread_count()
+    if threads != 1:
+        # A fork copies only the calling thread, but also each held lock.
+        return {"ok": False, "phase": "fork",
+                "error": f"the worker runs {threads or 'an unknown number of'} threads"}
+    if children.reap() >= MAX_FORK_CHILDREN:
+        return {"ok": False, "phase": "fork",
+                "error": f"{MAX_FORK_CHILDREN} fork children still run"}
+    folder = ""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        folder = tempfile.mkdtemp(prefix="tau-fork-")
+        address = os.path.join(folder, "child")
+        listener.bind(address)
+        listener.listen(1)
+        pid = os.fork()
+    except OSError as exc:
+        listener.close()
+        shutil.rmtree(folder, ignore_errors=True)
+        return {"ok": False, "phase": "fork", "error": f"no fork: {exc}"}
+    if pid == 0:
+        code = 1
+        try:
+            code = _child(session, listener, folder, channels)
+        finally:
+            os._exit(code)
+    listener.close()
+    children.folders[pid] = folder
+    return {"ok": True, "phase": "fork", "pid": pid, "address": address,
+            **session.observe()}
+
+
+def _child(session, listener, folder, channels) -> int:
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    # A write end of the parent held here would hide the death of the parent.
+    for fd in channels:
+        if fd != 0:
+            os.close(fd)
+    listener.settimeout(FORK_ACCEPT_SECONDS)
+    try:
+        conn, _ = listener.accept()
+    except OSError:
+        return 1
+    finally:
+        listener.close()
+        shutil.rmtree(folder, ignore_errors=True)
+    conn.settimeout(None)
+    with conn, conn.makefile("rb") as reader:
+        return _serve(session, reader, lambda body: conn.sendall(_frame(body)))
+
+
+def _serve(session, reader, write, *, children=None, channels=()) -> int:
+    """Answer requests until `close` or the end of the channel. Without
+    `children` the worker is a fork child, which does not fork again."""
     while True:
-        req = _read_frame(stdin)
+        req = _read_frame(reader)
         if req is None:
             return 0
+        if children is not None:
+            children.reap()
         op = req.get("op")
         rid = req.get("request_id")
         try:
@@ -305,8 +408,15 @@ def main(argv=None) -> int:
                     body = session.step(req.get("inputs") or {})
             elif op == "state":
                 body = {"ok": True, **session.observe()}
+            elif op == "fork":
+                if children is None:
+                    body = {"ok": False, "phase": "fork", "error": "a fork child does not fork"}
+                elif not session.healthy or session.itp is None:
+                    body = {"ok": False, "phase": "session", "error": "session unusable"}
+                else:
+                    body = _fork(session, children, channels)
             elif op == "close":
-                _write_frame(fd, {"ok": True, "request_id": rid, "closing": True})
+                write({"ok": True, "request_id": rid, "closing": True})
                 return 0
             else:
                 body = {"ok": False, "phase": "protocol", "error": f"unknown op {op!r}"}
@@ -316,7 +426,7 @@ def main(argv=None) -> int:
         body["request_id"] = rid
         body["state_revision"] = session.state_revision
         body["session_healthy"] = session.healthy
-        _write_frame(fd, body)
+        write(body)
 
 
 if __name__ == "__main__":

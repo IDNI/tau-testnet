@@ -141,6 +141,7 @@ class _Deadline:
     def __init__(self, seconds: float):
         self.deadline = time.monotonic() + max(0.0, float(seconds))
         self.expired = False
+        self._stopped = False
         self._victims = []
         self._lock = threading.Lock()
         self._timer = threading.Timer(max(0.0, float(seconds)), self._fire)
@@ -160,6 +161,8 @@ class _Deadline:
 
     def _fire(self) -> None:
         with self._lock:
+            if self._stopped:
+                return
             self.expired = True
             victims = list(self._victims)
         for session in victims:
@@ -171,13 +174,24 @@ class _Deadline:
     def cancel(self) -> None:
         self._timer.cancel()
 
+    def stop(self) -> bool:
+        """Stop the timer, and answer whether the deadline expired before.
+
+        A fire that the timer thread already started kills nothing after this.
+        """
+        self._timer.cancel()
+        with self._lock:
+            self._stopped = True
+            return self.expired
+
 
 # --- a context --------------------------------------------------------------------
 
 class AdmissionContext:
     """One request's evaluator. Used once, then disposed."""
 
-    def __init__(self, session, *, anchor, plan, label, deadline, release):
+    def __init__(self, session, *, anchor, plan, label, deadline, release,
+                 rebuild=None):
         self._session = session
         self.anchor = dict(anchor)
         self.plan = plan
@@ -185,6 +199,10 @@ class AdmissionContext:
         self._deadline = deadline
         self._release = release
         self._closed = False
+        #: plan -> (session, anchor, plan) at the committed head, for a recheck.
+        self._rebuild = rebuild
+        #: What this context fed, in order, so a recheck can feed it again.
+        self._feed = []
 
     # --- evaluation ---------------------------------------------------------------
 
@@ -217,18 +235,68 @@ class AdmissionContext:
             # Preparation that cannot represent the rule, a capacity overflow, a
             # dead worker: all node-local, none of them the author's fault.
             raise self._operational(exc) from exc
+        self._feed.append(("rule", rule_text))
         return self._session.last_receipt() or {}
 
-    def step(self, inputs: dict) -> dict:
-        """One evaluation step; the indexed outputs, or StepRefused."""
+    def step(self, inputs: dict, *, recheck=False) -> dict:
+        """One evaluation step; the indexed outputs, or StepRefused.
+
+        With `recheck`, a refusal is StepRefused only when a fresh full-width
+        evaluator refuses the step too. Else it is AdmissionUnavailable.
+        """
         self._check()
         try:
             with _width_step():
-                return self._session.evaluate(inputs, multi=True, record=False)
-        except (StepRefused, WidthStep):
+                outputs = self._session.evaluate(inputs, multi=True, record=False)
+        except StepRefused as refused:
+            if recheck:
+                self._recheck(inputs, refused)
+            raise
+        except WidthStep:
             raise
         except (Exception, WorkerLost) as exc:
             raise self._operational(exc) from exc
+        self._feed.append(("step", dict(inputs or {})))
+        return outputs
+
+    def _recheck(self, inputs, refused) -> None:
+        """Return when the full-width evaluator refuses `inputs` too."""
+        session = None
+        try:
+            plan, scratch = recheck_representation(self.plan.width,
+                                                   label="admission-recheck")
+            session = warm_recheck_fork(
+                width=plan.width, head=self.anchor.get("journal_head"),
+                seq=self.anchor.get("journal_sequence"), allocation=scratch)
+            if session is not None:
+                if self._deadline is not None:
+                    self._deadline.watch(session)
+            elif self._rebuild is None:
+                raise AdmissionUnavailable(
+                    f"{self.label}: a refused step cannot be checked again")
+            else:
+                session, anchor, _ = self._rebuild(plan)
+                if _anchor_key(anchor) != _anchor_key(self.anchor):
+                    raise AdmissionUnavailable("a block committed during the recheck")
+            for kind, item in self._feed:
+                if kind == "rule":
+                    session.apply_rule(item, target=0, record=False)
+                else:
+                    session.evaluate(item, multi=True, record=False)
+            try:
+                session.evaluate(inputs, multi=True, record=False)
+            except StepRefused:
+                return
+        except (Exception, WorkerLost) as exc:
+            # A timeout too: admission waits for no slow recheck.
+            raise AdmissionUnavailable(
+                f"{self.label}: the full-width recheck of a refused step failed: {exc}"
+            ) from exc
+        finally:
+            if session is not None:
+                session.dispose()
+        raise AdmissionUnavailable(
+            f"{self.label}: only the shrunk evaluator refuses the step") from refused
 
     # --- disposal -----------------------------------------------------------------
 
@@ -258,8 +326,9 @@ class AdmissionContext:
 # --- construction -----------------------------------------------------------------
 
 def _anchor_key(anchor) -> tuple:
+    # A block with no journal entry can store a new plan.
     return (anchor.get("journal_head"), anchor.get("journal_sequence"),
-            anchor.get("epoch"))
+            anchor.get("epoch"), anchor.get("plan_id"))
 
 
 def _conflicts(plan, candidate_rules) -> bool:
@@ -285,23 +354,30 @@ def _plan_for(anchor, entries, candidate_rules):
     import tau_journal
     import tau_reconstruction
 
+    history = [e.rule_text for e in entries
+               if e.kind == tau_journal.REVISION and e.rule_text]
     if anchor.get("plan_json"):
         committed = tau_reconstruction.RepresentationPlan.from_json(anchor["plan_json"])
         if anchor.get("plan_id") and committed.plan_id != anchor["plan_id"]:
             raise AdmissionUnavailable(
                 "the stored representation plan does not hash to its recorded id")
+        if committed.widths is None:
+            committed = committed.with_declared_widths(history)
         if not _conflicts(committed, candidate_rules):
             return committed
-    history = [e.rule_text for e in entries
-               if e.kind == tau_journal.REVISION and e.rule_text]
     with _width_step():
         return tau_reconstruction.plan_representation(
             history_rules=history, candidate_rules=list(candidate_rules or ()),
         )
 
 
-def _build(*, candidate_rules, label, deadline, cwd, env, store):
-    """A session at the committed head: (session, anchor, plan)."""
+def _build(*, candidate_rules, label, deadline, cwd, env, store, plan=None,
+           allocator=None):
+    """A session at the committed head: (session, anchor, plan).
+
+    `plan` replaces the plan that a block built now would use, and `allocator`
+    the allocator over the committed mapping.
+    """
     import tau_allocator
     import tau_authority
     import tau_journal
@@ -321,14 +397,16 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store):
     except Exception as exc:
         raise AdmissionUnavailable(f"the committed journal does not verify: {exc}") from exc
     entries = journal.entries()
-    plan = _plan_for(anchor, entries, candidate_rules)
-    # Pinned to the anchor it was read with: a block committing while this
-    # context evaluates must not hand it bindings from a later state.
-    snapshot = tau_allocator.PinnedDbMappingSnapshot(
-        epoch=anchor["epoch"], high_water=anchor["high_water"], store=store,
-    )
-    allocator = tau_allocator.Allocator(snapshot, width=tau_shrink.allocator_width(plan),
-                                        label=label)
+    if plan is None:
+        plan = _plan_for(anchor, entries, candidate_rules)
+    if allocator is None:
+        # Pinned to the anchor it was read with: a block committing while this
+        # context evaluates must not hand it bindings from a later state.
+        snapshot = tau_allocator.PinnedDbMappingSnapshot(
+            epoch=anchor["epoch"], high_water=anchor["high_water"], store=store,
+        )
+        allocator = tau_allocator.Allocator(
+            snapshot, width=tau_shrink.allocator_width(plan), label=label)
 
     def respawn():
         session = tau_session.WorkerSession.spawn(
@@ -352,7 +430,7 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store):
             f"the committed journal could not be replayed: {exc}") from exc
     _count("replayed", len(entries))
     return session, {k: anchor[k] for k in ("journal_head", "journal_sequence",
-                                            "epoch", "high_water")}, plan
+                                            "epoch", "high_water", "plan_id")}, plan
 
 
 def open_context(*, candidate_rules=(), budget=None, label="admission",
@@ -401,8 +479,14 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
                 cwd=cwd, env=env, store=store,
             )
         _count("opened")
+
+        def rebuild(recheck_plan):
+            return _build(candidate_rules=candidate_rules, label=f"{label}-recheck",
+                          deadline=deadline, cwd=cwd, env=env, store=store,
+                          plan=recheck_plan)
+
         context = AdmissionContext(session, anchor=anchor, plan=plan, label=label,
-                                   deadline=deadline, release=release)
+                                   deadline=deadline, release=release, rebuild=rebuild)
         release = None
         return context
     except BaseException:
@@ -432,6 +516,8 @@ class _Standby:
         self._lock = threading.Lock()
         self._ready = None          # (anchor_key, session, anchor, plan)
         self._building = False
+        # A reset starts a new generation. An older build keeps nothing.
+        self._generation = 0
         self.enabled = False
 
     def take(self, *, store=None, candidate_rules=()):
@@ -464,12 +550,12 @@ class _Standby:
         return session, anchor, plan
 
     def refill(self, *, store=None, cwd=None, env=None) -> None:
-        if not self.enabled:
-            return
         with self._lock:
-            if self._building or self._ready is not None:
+            # Under the lock, so a refill beside a reset starts no build.
+            if not self.enabled or self._building or self._ready is not None:
                 return
             self._building = True
+            generation = self._generation
 
         def _run():
             deadline = _Deadline(STANDBY_BUDGET_FACTOR * default_budget())
@@ -492,12 +578,18 @@ class _Standby:
                 else:
                     logger.info("admission standby not built: %s", exc)
                 with self._lock:
-                    self._building = False
+                    if generation == self._generation:
+                        self._building = False
                 return
             with self._lock:
-                self._building = False
-                stale, self._ready = self._ready, (_anchor_key(anchor), session,
-                                                   anchor, plan)
+                current = generation == self._generation
+                if current:
+                    self._building = False
+                if current and self.enabled:
+                    stale, self._ready = self._ready, (_anchor_key(anchor), session,
+                                                       anchor, plan)
+                else:
+                    stale = (None, session)
             if stale is not None:
                 try:
                     stale[1].dispose()
@@ -526,8 +618,230 @@ class _Standby:
             except Exception:
                 pass
 
+    def reset(self) -> None:
+        """Off, and no build that runs now stores its worker."""
+        with self._lock:
+            self.enabled = False
+            self._generation += 1
+            self._building = False
+        self.discard()
+
 
 _standby = _Standby()
+
+
+# --- a warm worker for the recheck of a refused step --------------------------
+
+#: The deadline of a warm build: a fixed part for the worker start, and a part
+#: for each committed entry, about 4 times the measured replay rate of 5.7 ms.
+WARM_BUILD_BASE_SECONDS = 60.0
+WARM_BUILD_SECONDS_PER_ENTRY = 0.025
+#: The fixed part of the deadline of a follow. It adds the same rate per entry.
+WARM_FOLLOW_BASE_SECONDS = 60.0
+
+
+def recheck_representation(width, *, label):
+    """The plan and the allocator of a full-width recheck: (plan, allocator).
+
+    The warm worker runs under them, so each fork of it must get the same."""
+    import tau_allocator
+    import tau_reconstruction
+
+    plan = tau_reconstruction.RepresentationPlan.no_shrink(width)
+    scratch = tau_allocator.Allocator(
+        tau_allocator.MappingSnapshot(epoch="recheck"), width=plan.width, label=label)
+    return plan, scratch
+
+
+def _warm_build_seconds() -> float:
+    import tau_authority
+
+    _, entries = tau_authority.owner().store.committed_journal_head()
+    return WARM_BUILD_BASE_SECONDS + WARM_BUILD_SECONDS_PER_ENTRY * entries
+
+
+def _no_respawn():
+    raise RuntimeError("a warm worker does not replay a RESET")
+
+
+def _entries_after(store, head, seq):
+    """The committed entries after (`head`, `seq`), checked as a run of the chain.
+
+    DivergenceError when the entry at `seq` is no longer `head`."""
+    import tau_journal
+
+    rows = store.committed_journal_entries(after=max(seq - 1, 0))
+    entries = tau_journal.journal_from_rows(rows).entries()
+    if seq:
+        if not entries or entries[0].seq != seq or entries[0].link != head:
+            raise tau_journal.DivergenceError(
+                f"the committed entry {seq} is not the head of the warm worker")
+        entries = entries[1:]
+    tau_journal.verify_entries(entries, start_prev=head, start_seq=seq)
+    return entries
+
+
+class _WarmRecheck:
+    """One worker for each width at the committed head, under a plan that
+    interns nothing. A recheck forks it and replays only its own proposal.
+
+    Unlike the standby, it is never handed out: it follows each commit, and a
+    RESET, a mismatch or an error replaces it with a new build.
+    """
+
+    def __init__(self):
+        # Held for a fork and for a follow, so no child starts between two
+        # entries of one block.
+        self._lock = threading.Lock()
+        self._ready = {}            # width -> [session, journal head, sequence]
+        self._building = set()
+        self.enabled = False
+        self._cwd = self._env = None
+
+    def enable(self, on: bool, *, cwd=None, env=None) -> None:
+        self.enabled = bool(on)
+        self._cwd, self._env = cwd, env
+        if not on:
+            self.discard()
+
+    def fork(self, *, width, head, seq, allocation):
+        """A session on a fork at the committed (`head`, `seq`), or None.
+
+        None also starts a build when no worker of `width` exists.
+        """
+        import tau_speculation
+
+        if not self.enabled:
+            return None
+        # A follow can hold the lock for long. The recheck then takes the
+        # fresh path, under its own timer.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            warm = self._ready.get(width)
+            if warm is None:
+                self._start(width)
+                return None
+            if (warm[1], warm[2]) != (head, seq):
+                return None
+            try:
+                child = warm[0].fork(allocation=allocation)
+            except tau_speculation.SpeculationError as exc:
+                logger.info("warm recheck worker did not fork: %s", exc)
+                return None
+            except (Exception, tau_speculation.WorkerLost) as exc:
+                logger.warning("warm recheck worker lost: %s", exc)
+                self._drop(width)
+                self._start(width)
+                return None
+        finally:
+            self._lock.release()
+        _count("warm_forks")
+        return child
+
+    def ready(self, width) -> bool:
+        with self._lock:
+            return width in self._ready
+
+    def _start(self, width) -> None:
+        """Under `_lock`."""
+        if width in self._building:
+            return
+        self._building.add(width)
+        threading.Thread(target=self._build_one, args=(width,),
+                         name=f"warm-recheck-{width}", daemon=True).start()
+
+    def _build_one(self, width) -> None:
+        import tau_speculation
+
+        plan, scratch = recheck_representation(width, label="warm-recheck")
+        try:
+            deadline = _Deadline(_warm_build_seconds())
+            try:
+                session, anchor, _ = _build(
+                    candidate_rules=(), label="warm-recheck", deadline=deadline,
+                    cwd=self._cwd, env=self._env, store=None, plan=plan,
+                    allocator=scratch)
+            finally:
+                # Before the worker is kept: a live timer would later kill it.
+                expired = deadline.stop()
+            if expired:
+                session.dispose()
+                raise AdmissionTimeout("the warm build ran out as it finished")
+        except (Exception, tau_speculation.WorkerLost) as exc:
+            logger.info("warm recheck worker not built: %s", exc)
+            with self._lock:
+                self._building.discard(width)
+            return
+        with self._lock:
+            self._building.discard(width)
+            if not self.enabled:
+                session.dispose()
+                return
+            self._drop(width)
+            self._ready[width] = [session, anchor["journal_head"],
+                                  anchor["journal_sequence"]]
+        _count("warm_builds")
+        # A block that committed during the build.
+        self.follow()
+
+    def _drop(self, width) -> None:
+        """Under `_lock`."""
+        warm = self._ready.pop(width, None)
+        if warm is not None:
+            warm[0].dispose()
+
+    def follow(self) -> None:
+        """Step each warm worker over the entries committed after its anchor."""
+        import tau_authority
+        import tau_session
+        import tau_speculation
+
+        store = tau_authority.owner().store
+        with self._lock:
+            for width, warm in list(self._ready.items()):
+                session, head, seq = warm
+                try:
+                    new = _entries_after(store, head, seq)
+                    # A hung step holds the lock: the deadline kills it.
+                    deadline = _Deadline(WARM_FOLLOW_BASE_SECONDS
+                                         + WARM_BUILD_SECONDS_PER_ENTRY * len(new))
+                    try:
+                        deadline.watch(session)
+                        # A RESET reaches _no_respawn: a new build.
+                        tau_session.replay_entries(
+                            session, new, respawn=_no_respawn,
+                            expected=[(e.seq, e.result_fingerprint) for e in new])
+                    finally:
+                        expired = deadline.stop()
+                    if expired:
+                        raise AdmissionTimeout("the follow ran out as it finished")
+                except (Exception, tau_speculation.WorkerLost) as exc:
+                    logger.info("warm recheck worker of width %s is built again: %s",
+                                width, exc)
+                    self._drop(width)
+                    self._start(width)
+                    continue
+                if new:
+                    warm[1], warm[2] = new[-1].link, new[-1].seq
+
+    def committed(self) -> None:
+        threading.Thread(target=self._follow_quietly, name="warm-recheck-follow",
+                         daemon=True).start()
+
+    def _follow_quietly(self) -> None:
+        try:
+            self.follow()
+        except Exception:
+            logger.warning("warm recheck worker could not follow", exc_info=True)
+
+    def discard(self) -> None:
+        with self._lock:
+            for width in list(self._ready):
+                self._drop(width)
+
+
+_warm = _WarmRecheck()
 
 
 def enable_standby(on: bool = True, *, cwd=None, env=None) -> None:
@@ -539,6 +853,17 @@ def enable_standby(on: bool = True, *, cwd=None, env=None) -> None:
         _standby.discard()
 
 
+def enable_warm_recheck(on: bool = True, *, cwd=None, env=None) -> None:
+    """Keep a warm worker for the recheck of a refused step (the node does).
+    A worker of a width is built at the first recheck that asks for it."""
+    _warm.enable(on, cwd=cwd, env=env)
+
+
+def warm_recheck_fork(*, width, head, seq, allocation):
+    """A fork of the warm worker of `width` at the committed (`head`, `seq`), or None."""
+    return _warm.fork(width=width, head=head, seq=seq, allocation=allocation)
+
+
 def committed() -> None:
     """Called after a block commits. Best effort: never raises into the commit."""
     try:
@@ -546,12 +871,14 @@ def committed() -> None:
             _standby.committed()
     except Exception:
         logger.warning("admission standby could not be refreshed", exc_info=True)
+    if _warm.enabled:
+        _warm.committed()
 
 
 def reset() -> None:
     """Tests and shutdown."""
-    _standby.enabled = False
-    _standby.discard()
+    _standby.reset()
+    _warm.enable(False)
     with _stats_lock:
         for key in list(stats):
             stats[key] = 0

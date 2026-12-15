@@ -18,6 +18,9 @@ from __future__ import annotations
 import json
 import os
 import select
+import shutil
+import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -210,6 +213,19 @@ class SpeculationSession:
     def state(self, *, timeout=_SESSION_DEFAULT) -> dict:
         return self._request({"op": "state"}, timeout=timeout)
 
+    def fork(self, *, timeout=_SESSION_DEFAULT) -> "ForkedSpeculationSession":
+        """A copy of this worker at its current state, as a session of its own.
+
+        This worker does not change. SpeculationError when it refuses to fork.
+        """
+        resp = self._request({"op": "fork"}, timeout=timeout)
+        if not resp.get("ok"):
+            raise SpeculationError(f"the worker did not fork: {_why_unusable(resp)}")
+        return ForkedSpeculationSession(
+            pid=int(resp["pid"]), address=str(resp["address"]), timeout=self._timeout,
+            state_revision=resp["state_revision"],
+        )
+
     # --- disposal -------------------------------------------------------------
 
     def close(self, *, timeout: float = 5.0) -> int | None:
@@ -273,6 +289,96 @@ class SpeculationSession:
         # An attempt that raised is disposed of, not reused.
         self.kill() if exc_type else self.close()
         return False
+
+
+class ForkedSpeculationSession(SpeculationSession):
+    """A fork child of a worker, on a Unix socket of its own. Its disposal
+    kills only the child, and its loss does not touch the parent."""
+
+    def __init__(self, *, pid: int, address: str, timeout=None, state_revision=-1):
+        self._timeout = timeout
+        self._next_id = 0
+        self._last_state_revision = state_revision
+        self._closed = False
+        self._lock = threading.Lock()
+        self._pid_lock = threading.Lock()
+        self._result = None
+        self._sock = None
+        self.pid = pid
+        self.address = address
+        # Before the connect: the parent reaps a child only when it serves a
+        # request, so here the pid still names the child.
+        try:
+            self._pidfd = os.pidfd_open(pid)
+        except OSError as exc:
+            raise WorkerLost(f"the fork child {pid} is gone: {exc}") from exc
+        try:
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._sock.connect(address)
+        except OSError as exc:
+            self.kill()
+            raise WorkerLost(f"no connection to the fork child {pid}: {exc}") from exc
+        finally:
+            # A child killed before its accept leaves the folder behind.
+            shutil.rmtree(os.path.dirname(address), ignore_errors=True)
+        self._result = self._sock.makefile("rb")
+
+    def _send(self, payload: dict) -> None:
+        blob = json.dumps(payload).encode("utf-8")
+        try:
+            self._sock.sendall(_HDR.pack(len(blob)) + blob)
+        except OSError as exc:
+            raise WorkerLost(f"the fork child closed its channel: {exc}") from exc
+
+    def _wait(self, timeout: float) -> bool:
+        """True when the child is gone within `timeout` seconds."""
+        with self._pid_lock:
+            if self._pidfd is None:
+                return True
+            poller = select.poll()
+            poller.register(self._pidfd, select.POLLIN)
+            return bool(poller.poll(timeout * 1000))
+
+    def close(self, *, timeout: float = 5.0) -> None:
+        self._closed = True
+        try:
+            self._send({"op": "close", "request_id": -1})
+            self._sock.shutdown(socket.SHUT_WR)
+        except (Exception, WorkerLost):
+            pass
+        if not self._wait(timeout):
+            return self.kill()
+        self._release_result()
+        return None
+
+    def kill(self) -> None:
+        self._closed = True
+        with self._pid_lock:
+            if self._pidfd is not None:
+                try:
+                    signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
+                except OSError:
+                    pass
+        self._wait(5.0)
+        self._release_result()
+        return None
+
+    def _release_result(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            for channel in (self._result, self._sock):
+                if channel is not None:
+                    try:
+                        channel.close()
+                    except Exception:
+                        pass
+            with self._pid_lock:
+                if self._pidfd is not None:
+                    os.close(self._pidfd)
+                    self._pidfd = None
+        finally:
+            self._lock.release()
 
 
 def validate_once(spec_text: str, candidate: str, *, cwd=None, env=None,

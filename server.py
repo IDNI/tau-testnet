@@ -961,9 +961,11 @@ def _run_server(container: ServiceContainer):
         logger.info("Authoritative evaluator ready (%s).", tau_authority.owner().state)
         # One admission context kept pre-built at the committed head, so a
         # request does not wait for a replay of the journal (see tau_admission).
+        import tau_admission
         if os.environ.get("TAU_ADMISSION_STANDBY", "1") != "0":
-            import tau_admission
             tau_admission.enable_standby(True)
+        # A recheck of a refused step forks it, with no replay of the journal.
+        tau_admission.enable_warm_recheck(True)
 
     # Define the State Restore Callback
     # This will be called by the Tau Manager thread whenever the process comes up (fresh or restart)

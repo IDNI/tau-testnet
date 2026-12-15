@@ -71,6 +71,22 @@ def test_environment(tmp_path_factory) -> Iterator[None]:
         config.reload_settings(env=original_env)
 
 
+def worker_fork_unavailable() -> str | None:
+    """The feature that a fork of a speculation worker needs and this platform lacks."""
+    if not hasattr(os, "pidfd_open"):
+        return "os.pidfd_open"
+    if not os.path.isdir("/proc/self/task"):
+        return "/proc/self/task"
+    return None
+
+
+_MISSING_FOR_FORK = worker_fork_unavailable()
+needs_worker_fork = pytest.mark.skipif(
+    _MISSING_FOR_FORK is not None,
+    reason=f"a speculation worker cannot fork here: {_MISSING_FOR_FORK} is missing",
+)
+
+
 def tau_manager_threads() -> List[threading.Thread]:
     """Live threads that run `tau_manager.start_and_manage_tau_process`."""
     return [

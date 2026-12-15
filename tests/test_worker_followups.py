@@ -24,13 +24,15 @@ from consensus.engine import TauConsensusEngine
 import test_block_artifact_reuse as reuse
 import test_commit_promotion as promotion
 import test_worker_lost as wl
-from test_tau_speculation import _assert_lost_and_reaped, _session
+from test_tau_speculation import _assert_lost_and_reaped, _fake_worker, _session
 from test_worker_lost import _accept_headers, enabled_owner  # noqa: F401 - fixtures
 
 UNHEALTHY = {"ok": False, "phase": "session", "error": "session unusable",
              "session_healthy": False}
 REFUSED = {"ok": False, "outputs": None, "diagnostics": "error: refused",
            "session_healthy": True}
+ACCEPTED = {"ok": True, "outputs": {"o1": "1", "o5": "1", "o9": "0"},
+            "session_healthy": True}
 
 
 def _answers(**fields):
@@ -60,6 +62,27 @@ def _worker_session(tmp_path, body):
         _session(tmp_path, body),
         allocation=alloc.Allocator(alloc.MappingSnapshot(epoch="e0", committed={}),
                                    width=8, label="proposal"))
+
+
+def _rebuild(tmp_path, body):
+    """The rebuild of a node proposal: each call spawns a fresh worker that answers
+    with `body`."""
+    spawned = []
+
+    def rebuild(journal, plan, *, allocation=None, on_spawn=None, extra=()):
+        worker = _fake_worker(tmp_path, body, name=f"rebuild_{len(spawned)}.py")
+        session = tau_session.WorkerSession(
+            spec.SpeculationSession(worker=worker),
+            allocation=allocation or alloc.Allocator(
+                alloc.MappingSnapshot(epoch="e0", committed={}), width=8,
+                label="proposal"))
+        spawned.append(session)
+        if on_spawn is not None:
+            on_spawn(session)
+        return session
+
+    rebuild.spawned = spawned
+    return rebuild
 
 
 @pytest.fixture(autouse=True)
@@ -196,9 +219,25 @@ def test_apply_aborts_on_an_unhealthy_step_instead_of_rejecting(temp_database, t
 def test_apply_still_rejects_when_a_healthy_session_refuses_the_step(
         temp_database, tmp_path):
     session = _worker_session(tmp_path, _answers(**REFUSED))
-    result = wl._apply(session, wl._proposal(session), wl._transfer_tx())
+    rebuild = _rebuild(tmp_path, _answers(**REFUSED))
+    result = wl._apply(session, wl._proposal(session, rebuild=rebuild),
+                       wl._transfer_tx())
     assert result.rejected_transactions, result
-    session.dispose()
+    assert rebuild.spawned, "the refusal became a verdict with no recheck"
+    for spawned in [session, *rebuild.spawned]:
+        spawned.dispose()
+
+
+def test_apply_gives_no_reject_when_only_the_shrunk_session_refuses_the_step(
+        temp_database, tmp_path):
+    session = _worker_session(tmp_path, _answers(**REFUSED))
+    rebuild = _rebuild(tmp_path, _answers(**ACCEPTED))
+    with pytest.raises(tau_session.StepRefusedLocally,
+                       match="only the shrunk evaluator"):
+        wl._apply(session, wl._proposal(session, rebuild=rebuild), wl._transfer_tx())
+    assert rebuild.spawned
+    for spawned in [session, *rebuild.spawned]:
+        spawned.dispose()
 
 
 def test_a_round_aborts_on_an_unhealthy_step_and_the_batch_stays_pending(

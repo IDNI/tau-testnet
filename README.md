@@ -732,6 +732,9 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
   head changes during admission, and the sequence number or the balance of the sender
   does not fit the new head. This admission adds no row in that case.
+  `ADMISSION_UNAVAILABLE` also comes when the engine refuses a step on the shrunk
+  evaluator of this node and a full-width evaluator does not refuse it.
+  `TX_REJECTED` for a refused step means that both refuse it.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.

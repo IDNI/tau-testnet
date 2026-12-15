@@ -74,14 +74,14 @@ class _LostSession:
         self.disposed = True
 
 
-def _proposal(session, label="proposal"):
+def _proposal(session, label="proposal", rebuild=None):
     plan = tr.plan_representation(candidate_rules=[RULE])
     return tp.ProposalContext(
         session=session,
         journal=tj.Journal(authoritative=False),
         allocator=alloc.Allocator(alloc.DbMappingSnapshot(), width=plan.width,
                                   label="proposal"),
-        plan=plan,
+        plan=plan, rebuild=rebuild,
         lifecycle=MagicMock(
             approval_slots_active=False, faucet_amount=0,
             shared_rule_limits=DEFAULT_SHARED_RULE_LIMITS,
@@ -291,7 +291,7 @@ def test_admission_reports_a_loss_after_the_deadline_as_a_timeout(call):
 
 def _store(rows=()):
     anchor = {"rows": list(rows), "journal_head": None, "journal_sequence": 0,
-              "epoch": "e0", "high_water": 0}
+              "epoch": "e0", "high_water": 0, "plan_id": None}
     return SimpleNamespace(committed_anchor=lambda *a, **k: anchor)
 
 
