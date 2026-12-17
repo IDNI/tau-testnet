@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import logging
@@ -11,6 +12,7 @@ import db
 import tau_admission
 import tau_defs
 import tau_manager
+import tau_native
 from tau_manager import parse_tau_output
 import utils
 from errors import TauCommunicationError
@@ -400,6 +402,7 @@ def _preflight_prepared_rule(rule_text: str):
         context=tau_preflight.capture_context(
             tau_manager.get_evaluator_state(), mapping_epoch=None
         ),
+        timeout=tau_native.admission_compile_timeout(),
     )
     if result.verdict == tau_preflight.REJECT:
         logger.warning("Rule preflight rejected the prepared text: %s", result.detail)
@@ -435,11 +438,30 @@ def _admission_timestamp() -> int:
 
 
 class _TauFacts:
-    """What one request really ran, as opposed to what its mode allowed."""
+    """What the last check of one request really ran, as opposed to what its mode allowed."""
 
     def __init__(self):
+        self.unsigned = False
+        self.start_check()
+
+    def start_check(self) -> None:
         self.tau_steps = 0
         self.fee_estimated = False
+        self._rebuilds_ended = chain_state.rebuilds_ended()
+        self.rule_read_journal = False
+
+    def start_journal_read(self) -> None:
+        """Call this before a rule check that reads the journal or the in-process
+        engine. Raises `_RulesChanged` while a rebuild makes them differ from the
+        held state."""
+        self.rule_read_journal = True
+        if self.rebuild_overlaps():
+            raise _RulesChanged()
+
+    def rebuild_overlaps(self) -> bool:
+        """True when a rebuild makes the verdict on the rule text worthless."""
+        return chain_state.rebuild_overlaps(
+            self._rebuilds_ended, reads_journal=self.rule_read_journal)
 
 
 class _AdmissionTau:
@@ -460,12 +482,16 @@ class _AdmissionTau:
     def __init__(self, *, candidate_rules=(), estimate=False, facts=None, precheck=None):
         import tau_admission
         self.isolated = tau_admission.enabled()
-        self.budget = tau_admission.default_budget()
         self._candidates = tuple(c for c in candidate_rules if c)
         self._estimate = estimate
         self._precheck = precheck
         self._context = None
         self.facts = facts if facts is not None else _TauFacts()
+
+    @property
+    def budget(self) -> float:
+        """The time limit of the next step. In a repeated check it shrinks."""
+        return tau_admission.default_budget()
 
     def _ctx(self):
         if self._context is None:
@@ -577,9 +603,185 @@ def _revision_refusal(receipt: dict):
     )
 
 
-def _check_tx_envelope(payload: dict) -> dict | None:
+def _admission_candidate(tx_type: str, operations: dict, admission_eval) -> str | None:
+    """The revision an isolated admission context plans for, or None."""
+    if not tau_admission.enabled() or tx_type != "user_tx":
+        return None
+    rule_value = operations.get("0")
+    if (isinstance(rule_value, str) and rule_value.strip()
+            and not (admission_eval.data or {}).get("o5_clause_action")):
+        return rule_value.strip()
+    return None
+
+
+def _carries_rule_text(tx_type: str, operations: dict, admission_eval) -> bool:
+    """True when admission checked a rule text of the transaction against the
+    rules of its head: an op "0" rule, a consensus revision or a clause body."""
+    if tx_type == "consensus_rule_update":
+        return True
+    if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RULE_OFFER_ACCEPT, TX_TYPE_RULE_CHANGE_REQUEST):
+        return bool((admission_eval.data or {}).get("clause_body"))
+    rule_value = operations.get("0") if tx_type == "user_tx" else None
+    return isinstance(rule_value, str) and bool(rule_value.strip())
+
+
+def _rule_refusal(tx_type: str, operations: dict, admission_eval, admission_tau, *,
+                  tau_force_test: bool, skip_tau_eval: bool) -> dict | None:
+    """The refusal of the rule text that the transaction carries, or None.
+
+    `operations` holds the op "0" rule of a user_tx, or is empty. Raises the
+    admission exceptions that `_tau_failure_verdict` maps, and `_RulesChanged`
+    when a rebuild blocks a check that needs the journal.
+    """
+    if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RULE_OFFER_ACCEPT):
+        return _clause_build_refusal(
+            (admission_eval.data or {}).get("clause_body"), admission_tau.budget
+        )
+
+    if tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
+        clause_body = (admission_eval.data or {}).get("clause_body")
+        if clause_body:
+            return _clause_build_refusal(clause_body, admission_tau.budget)
+        return None
+
+    if tx_type != "user_tx" or "0" not in operations:
+        return None
+    rule_value = operations.get("0", "")
+    if not isinstance(rule_value, str):
+        return _qt_err(
+            "TX_INVALID",
+            (
+                f"Invalid operation '0' (rule). "
+                f"Must be a string, got {type(rule_value).__name__}."
+            ),
+        )
+    rule_text = rule_value.strip()
+    routed_action = (admission_eval.data or {}).get("o5_clause_action")
+    if rule_text and routed_action:
+        if routed_action == "declare":
+            return _clause_build_refusal(
+                (admission_eval.data or {}).get("o5_clause_body"),
+                admission_tau.budget,
+            )
+        return None
+    if not rule_text:
+        return None
+    if tau_force_test:
+        logger.info("TAU_FORCE_TEST=1: skipping Tau rule validation.")
+        return None
+    if admission_tau.isolated and not skip_tau_eval:
+        admission_tau.facts.start_journal_read()
+        # An evaluator from the committed journal meets each type commitment
+        # of the chain. A fresh process has no such history, and the
+        # in-process mirror is not the form that the authority runs.
+        refusal = _revision_refusal(admission_tau.revise(rule_text))
+        if refusal is None:
+            logger.info("Tau rule validation successful (admission context).")
+        return refusal
+
+    # apply_block compiles the rule only at its activation height. The
+    # isolated compile finds a parse or overflow error before the mempool.
+    # Only the test switch skips it: no unchecked rule enters the mempool.
+    if not tau_manager.tau_ready.is_set():
+        logger.warning("Tau is not ready; rule admission refused.")
+        return _qt_err(
+            "ADMISSION_UNAVAILABLE",
+            "Rule validation is temporarily unavailable; please resubmit.",
+        )
+    try:
+        prior_spec = chain_state.get_committed_rules_state()
+        # The killable subprocess is the only op-"0" compile path: an
+        # in-process compile can hang where the watchdog cannot see it. The
+        # bound is below the client socket timeout, so the refusal arrives.
+        compile_timeout = tau_native.admission_compile_timeout()
+        compile_err = tau_native.compile_revisions_isolated_subprocess(
+            prior_spec,
+            [rule_text],
+            timeout=compile_timeout,
+        )
+    except tau_native.RuleCompileTimeout as compile_exc:
+        # Bounded rejection: the child overran the
+        # admission budget and was SIGKILLed. Return a
+        # distinct code instead of hanging sendtx.
+        logger.warning(
+            "Rule compile timed out at admission: %s",
+            compile_exc,
+        )
+        return _qt_err(
+            "ADMISSION_TIMEOUT",
+            (
+                f"Rule validation timed out after "
+                f"{compile_timeout}s and was rejected."
+            ),
+            timeout_seconds=compile_timeout,
+        )
+    except tau_native.NativeTauUnavailable as compile_exc:
+        # A transient spawn failure (EMFILE, ENOMEM). No fall back to the
+        # unbounded in-process path: the client can resubmit.
+        logger.warning(
+            "Isolated rule compile unavailable; rejecting: %s",
+            compile_exc,
+        )
+        return _qt_err(
+            "ADMISSION_UNAVAILABLE",
+            "Rule validation is temporarily unavailable; please resubmit.",
+        )
+    # Any other (unexpected) exception propagates to the
+    # outer handler -> INTERNAL_ERROR.
+    if compile_err:
+        return _qt_err(
+            "TX_REJECTED",
+            f"Transaction rejected by Tau (rule validation). {compile_err}",
+        )
+    logger.info("Tau rule validation successful (isolated compile).")
+
+    # A fresh process has no type commitments and does no shrinking, so the
+    # prepared rule that apply feeds is checked on the runtime baseline too.
+    # It runs Tau in this process, so a request with no Tau run skips it.
+    if not skip_tau_eval:
+        admission_tau.facts.start_journal_read()
+        return _preflight_prepared_rule(rule_text)
+    return None
+
+
+def _tau_failure_verdict(exc: BaseException, budget: float) -> dict | None:
+    """The sendtx verdict for an exception of a Tau admission step, or None."""
+    if isinstance(exc, tau_admission.RequestRefused):
+        return exc.verdict
+    if isinstance(exc, TauCommunicationError):
+        logger.error("Tau rule validation failed: %s", exc)
+        return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {exc}")
+    if isinstance(exc, tau_admission.StepRefused):
+        # A fresh full-width evaluator refused the same inputs too, so every
+        # node refuses them. A shrunk-only refusal is ADMISSION_UNAVAILABLE.
+        return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {exc}")
+    if isinstance(exc, tau_admission.AdmissionTimeout):
+        logger.warning("Admission evaluation timed out: %s", exc)
+        return _qt_err(
+            "ADMISSION_TIMEOUT",
+            f"Transaction evaluation timed out after {budget:g}s "
+            f"and was rejected.",
+            timeout_seconds=budget,
+        )
+    if isinstance(exc, tau_admission.AdmissionUnavailable):
+        # Operational. Never answered from the in-process interpreter instead:
+        # that is the shared evaluator an admission context exists to replace.
+        logger.warning("Admission evaluation unavailable: %s", exc)
+        return _qt_err(
+            "ADMISSION_UNAVAILABLE",
+            "Transaction validation is temporarily unavailable; please resubmit.",
+        )
+    return None
+
+
+# Hex characters of a BLS12-381 G2 signature.
+_SIGNATURE_HEX_LENGTH = 192
+
+
+def _check_tx_envelope(payload: dict, *, unsigned: bool = False) -> dict | None:
     """Shape, wall-clock expiry and BLS signature checks, in the order sendtx
-    reports them. The `_qt_err` verdict, or None when the envelope is sound."""
+    reports them. The `_qt_err` verdict, or None when the envelope is sound.
+    `unsigned` is for a draft: its size counts the signature it will get."""
     if 'sender_pubkey' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'sender_pubkey' in transaction.")
     sender_pubkey = payload['sender_pubkey']
@@ -641,7 +843,8 @@ def _check_tx_envelope(payload: dict) -> dict | None:
         )
 
     if tx_type != "user_tx":
-        size = len(_canonicalize_transaction(payload).encode("utf-8"))
+        signed = {**payload, "signature": "0" * _SIGNATURE_HEX_LENGTH} if unsigned else payload
+        size = len(_canonicalize_transaction(signed).encode("utf-8"))
         cap = TAU_MAX_TX_BYTES_BY_TYPE[tx_type]
         if size > cap:
             return _qt_err(
@@ -657,6 +860,8 @@ def _check_tx_envelope(payload: dict) -> dict | None:
     elif 'operations' in payload:
         return _qt_err("INVALID_PARAMS", f"A {tx_type} carries no 'operations'; only a user_tx does.")
 
+    if unsigned:
+        return None
     if 'signature' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'signature' in transaction.")
     if not isinstance(payload.get('signature'), str):
@@ -671,6 +876,13 @@ def _check_tx_envelope(payload: dict) -> dict | None:
 
 
 _RESTORE_EVICTED_CODES = frozenset({"RESTORE_LIMIT", "MEMPOOL_FULL"})
+# Checks of one transaction before sendtx or the restore gives up on a chain
+# that keeps moving.
+_HEAD_ATTEMPTS = 3
+# The longest total wait of one restore job for rebuilds. The time of its checks
+# does not count. A replay on the in-process engine can take minutes, and the
+# thread of the restore has no other work.
+_REBUILD_WAIT_SECONDS = 600.0
 
 
 def readmit_orphaned_transactions(txs: list) -> dict:
@@ -678,8 +890,11 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     ones this node would still admit: block building never checks signatures, so
     whatever lands here can be mined as it stands.
 
-    Envelope and policy checks can call Tau before the admission window.
-    Sequence checks, capacity checks and insertion share the window.
+    The checks run on the committed tip, with the rule checks of sendtx: a rule
+    that fails on this tip, or that no check can judge now, is dropped.
+    Sequence checks, capacity checks and insertion share the admission window.
+    The checks run again when the head moves before the window. A rule check
+    that needs the journal waits, with no lock held, while a rebuild blocks it.
     No broadcast or eviction of rows already queued. Returns
     {"restored": [tx_hash], "dropped": {tx_hash: code}}; every drop is also
     recorded for gettxstatus. Never raises.
@@ -689,17 +904,15 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     details: dict = {}
 
     def drop(tx_hash: str, code: str, message: str) -> None:
+        logger.warning("Reorg restore dropped %s: %s %s", tx_hash, code, message)
         dropped[tx_hash] = code
         details[tx_hash] = (code, message)
 
     try:
-        from consensus.admission import validate_mempool_admission
         from consensus.facade import TipAdmissionView
 
-        tip_view = TipAdmissionView()
         budget = int(config.REORG_RESTORE_MAX_VERIFY)
-        verified = 0
-        survivors = []
+        candidates = []
         for tx in txs:
             if not isinstance(tx, dict):
                 continue
@@ -708,67 +921,58 @@ def readmit_orphaned_transactions(txs: list) -> dict:
             except Exception:
                 logger.warning("Orphaned transaction could not be hashed; skipped.", exc_info=True)
                 continue
-            if verified >= budget:
+            if len(candidates) >= budget:
                 drop(tx_hash, "RESTORE_LIMIT",
                      f"Reorg restore verifies at most {budget} transactions.")
                 continue
-            verified += 1
-            try:
-                verdict = _check_tx_envelope(tx)
-                if verdict is None:
-                    admission = validate_mempool_admission(tx, tip_view, compile_rules=False)
-                    if not admission.is_valid:
-                        verdict = _qt_err(admission.code or "TX_REJECTED", admission.error)
-            except Exception as exc:
-                logger.exception("Orphaned transaction %s could not be re-admitted: %s", tx_hash, exc)
-                verdict = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
-            if verdict is not None:
-                drop(tx_hash, verdict["code"], verdict["message"])
-                continue
-            survivors.append((tx_hash, tx, blob))
+            candidates.append((tx_hash, tx, blob))
 
-        by_sender: dict = {}
-        for entry in survivors:
-            by_sender.setdefault(entry[1]["sender_pubkey"], []).append(entry)
-        with chain_state.admission_window():
-            for sender, entries in by_sender.items():
-                chain_seq = chain_state.get_sequence_number(sender)
-                available = db.get_pending_sequences(sender)
-                stalled = False
-                for tx_hash, tx, blob in sorted(entries, key=lambda e: e[1]["sequence_number"]):
-                    seq = tx["sequence_number"]
-                    reach = chain_seq
-                    while reach in available:
-                        reach += 1
-                    if seq < chain_seq:
-                        drop(tx_hash, "INVALID_SEQUENCE",
-                             f"Sequence {seq} was used on the winning branch (next is {chain_seq}).")
+        senders: dict = {}
+        for _hash, tx, _blob in candidates:
+            senders.setdefault(_sender_key(tx), len(senders))
+        candidates.sort(key=lambda e: (senders[_sender_key(e[1])], _sequence_key(e[1])))
+
+        stalled: set = set()
+        wait_left = _REBUILD_WAIT_SECONDS
+        for tx_hash, tx, blob in candidates:
+            # A head that moves or a rebuild between the check and the window
+            # can change the verdict, so the check runs again.
+            checks = 0
+            while checks < _HEAD_ATTEMPTS:
+                facts = _TauFacts()
+                checked_head = chain_state.get_committed_head_hash()
+                # A later reorg can put it back on the chain.
+                if db.get_canonical_tx_location(tx_hash) is not None:
+                    break
+                try:
+                    verdict = _restore_verdict(tx, TipAdmissionView(), facts)
+                    checks += 1
+                except _RulesChanged:
+                    # The check gave no verdict, so this try does not count.
+                    wait_start = time.monotonic()
+                    ended = chain_state.wait_for_rebuild(wait_left)
+                    wait_left = max(0.0, wait_left - (time.monotonic() - wait_start))
+                    if ended:
                         continue
-                    if seq > reach:
-                        drop(tx_hash, "INVALID_SEQUENCE",
-                             f"Sequence gap: {seq} would wait on {reach}, which is not queued.")
+                    drop(tx_hash, "ADMISSION_UNAVAILABLE",
+                         "A reorg did not end in time for the reorg restore.")
+                    break
+                except Exception as exc:
+                    checks += 1
+                    logger.exception("Orphaned transaction %s could not be re-admitted: %s", tx_hash, exc)
+                    verdict = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
+                with chain_state.admission_window():
+                    if (chain_state.get_committed_head_hash() != checked_head
+                            or facts.rebuild_overlaps()):
                         continue
-                    if db.get_mempool_entry(tx_hash) is not None:
-                        restored.append(tx_hash)
-                        continue
-                    lane = classify_lane(tx)
-                    if stalled or not db.mempool_has_room(lane):
-                        stalled = True
-                        drop(tx_hash, "MEMPOOL_FULL", "Mempool is full; restore never evicts.")
-                        continue
-                    try:
-                        db.add_mempool_tx(
-                            blob, tx_hash, int(time.time() * 1000),
-                            fee_limit=fees.parse_fee_limit(tx["fee_limit"]),
-                            estimated_fee=0,
-                            lane=lane,
-                        )
-                    except Exception as exc:
-                        logger.exception("Orphaned transaction %s could not be restored: %s", tx_hash, exc)
-                        drop(tx_hash, "INTERNAL_ERROR", "An unexpected server error occurred.")
-                        continue
-                    available.add(seq)
-                    restored.append(tx_hash)
+                    if verdict is not None:
+                        drop(tx_hash, verdict["code"], verdict["message"])
+                    else:
+                        _insert_restored(tx_hash, tx, blob, stalled, restored, drop)
+                break
+            else:
+                drop(tx_hash, "ADMISSION_UNAVAILABLE",
+                     "The chain head kept changing during the reorg restore.")
     except Exception as exc:
         logger.exception("Mempool restore after a reorg failed part-way: %s", exc)
 
@@ -793,6 +997,87 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     return {"restored": restored, "dropped": dropped}
 
 
+def _restore_verdict(tx: dict, tip_view, facts: _TauFacts | None = None) -> dict | None:
+    """The sendtx verdict of an orphaned transaction on the tip of `tip_view`,
+    or None when sendtx would admit it. Raises `_RulesChanged` as `_rule_refusal`."""
+    from consensus.admission import validate_mempool_admission
+
+    verdict = _check_tx_envelope(tx)
+    if verdict is not None:
+        return verdict
+    admission_tau = None
+    try:
+        admission = validate_mempool_admission(tx, tip_view)
+        if not admission.is_valid:
+            return _qt_err(admission.code or "TX_REJECTED", admission.error)
+        tx_type = tx.get("tx_type", "user_tx")
+        operations = tx.get("operations", {}) if tx_type == "user_tx" else {}
+        candidate = _admission_candidate(tx_type, operations, admission)
+        admission_tau = _AdmissionTau(candidate_rules=(candidate,) if candidate else (),
+                                      facts=facts)
+        return _rule_refusal(
+            tx_type, operations, admission, admission_tau,
+            tau_force_test=tau_manager.is_force_test_enabled(), skip_tau_eval=False,
+        )
+    except (tau_admission.RequestRefused, TauCommunicationError,
+            tau_admission.StepRefused, tau_admission.AdmissionUnavailable) as exc:
+        return _tau_failure_verdict(exc, tau_admission.default_budget())
+    finally:
+        if admission_tau is not None:
+            admission_tau.close()
+
+
+def _sender_key(tx: dict) -> str:
+    sender = tx.get("sender_pubkey")
+    return sender if isinstance(sender, str) else ""
+
+
+def _sequence_key(tx: dict) -> int:
+    seq = tx.get("sequence_number")
+    return seq if isinstance(seq, int) else -1
+
+
+def _insert_restored(tx_hash: str, tx: dict, blob: str, stalled: set,
+                     restored: list, drop) -> None:
+    """Insert one checked orphaned transaction. The restore gives each sender's
+    transactions in sequence order. Callers hold the admission window."""
+    sender = tx["sender_pubkey"]
+    chain_seq = chain_state.get_committed_sequence_number(sender)
+    available = db.get_pending_sequences(sender)
+    seq = tx["sequence_number"]
+    reach = chain_seq
+    while reach in available:
+        reach += 1
+    if seq < chain_seq:
+        drop(tx_hash, "INVALID_SEQUENCE",
+             f"Sequence {seq} was used on the winning branch (next is {chain_seq}).")
+        return
+    if seq > reach:
+        drop(tx_hash, "INVALID_SEQUENCE",
+             f"Sequence gap: {seq} would wait on {reach}, which is not queued.")
+        return
+    if db.get_mempool_entry(tx_hash) is not None:
+        restored.append(tx_hash)
+        return
+    lane = classify_lane(tx)
+    if sender in stalled or not db.mempool_has_room(lane):
+        stalled.add(sender)
+        drop(tx_hash, "MEMPOOL_FULL", "Mempool is full; restore never evicts.")
+        return
+    try:
+        db.add_mempool_tx(
+            blob, tx_hash, int(time.time() * 1000),
+            fee_limit=fees.parse_fee_limit(tx["fee_limit"]),
+            estimated_fee=0,
+            lane=lane,
+        )
+    except Exception as exc:
+        logger.exception("Orphaned transaction %s could not be restored: %s", tx_hash, exc)
+        drop(tx_hash, "INTERNAL_ERROR", "An unexpected server error occurred.")
+        return
+    restored.append(tx_hash)
+
+
 def _next_sequence(sender_pubkey: str, below: int | None = None) -> int:
     """The sequence number after the committed one and the sender's pending rows.
 
@@ -805,28 +1090,83 @@ def _next_sequence(sender_pubkey: str, below: int | None = None) -> int:
     return expected
 
 
+class _RulesChanged(Exception):
+    """A block or a rebuild changed what this admission checked a rule text against."""
+
+
+def _rules_in_force(payload: dict) -> tuple:
+    """What the verdict on the rule text of `payload` depends on."""
+    host_patch = payload.get("host_contract_patch")
+    # The activation of the approval slots audits the clauses of each account.
+    audits_clauses = isinstance(host_patch, dict) and "approval_slots_active" in host_patch
+    return chain_state.get_committed_rules_in_force(
+        payload["sender_pubkey"], all_clauses=audits_clauses)
+
+
 def queue_transaction(json_blob: str, propagate: bool = True, *,
                       dry_run: bool = False, skip_tau_eval: bool = False,
-                      estimate: bool = False) -> dict:
+                      estimate: bool = False, draft: bool = False) -> dict:
     """Validate a transaction and (unless dry_run) queue it in the mempool.
 
     The flags give the forms of checktx (docs/developer_cli.md). Flags on this one
     function keep a dry-run verdict equal to the sendtx verdict by construction.
     `skip_tau_eval` exists because in-process Tau steps intern addresses and advance time.
+    `draft` lets a plain dry run take a transaction with no `signature` key.
+
+    When a block changes the rules during the check of a rule text, or a rebuild
+    that blocks rule checks ends in that time, the whole check runs again. All
+    checks share one time budget: the client waits. A rebuild can block for longer
+    than the client waits, so a blocked check gets a refusal.
     """
+    if draft and (not dry_run or estimate):
+        raise ValueError("a draft is only for a plain dry run")
     facts = _TauFacts()
-    verdict = _queue_transaction(
-        json_blob, propagate, dry_run=dry_run, skip_tau_eval=skip_tau_eval,
-        estimate=estimate, facts=facts,
-    )
+    deadline = time.monotonic() + tau_native.admission_compile_timeout()
+    verdict = None
+    for attempt in range(_HEAD_ATTEMPTS):
+        started = time.monotonic()
+        facts.start_check()
+        bound = tau_native.admission_deadline(deadline) if attempt else contextlib.nullcontext()
+        try:
+            with bound:
+                verdict = _queue_transaction(
+                    json_blob, propagate, dry_run=dry_run, skip_tau_eval=skip_tau_eval,
+                    estimate=estimate, draft=draft, facts=facts,
+                )
+            queued = verdict["ok"] and not dry_run
+            # A refusal and a dry run also need the journal of the held state.
+            if queued or not (facts.rule_read_journal and facts.rebuild_overlaps()):
+                break
+        except _RulesChanged:
+            pass
+        verdict = None
+        if facts.rule_read_journal and chain_state.rule_checks_blocked():
+            verdict = _qt_err(
+                "ADMISSION_UNAVAILABLE",
+                "A reorg runs on this node, so it cannot check the rule now; please resubmit.",
+            )
+            break
+        now = time.monotonic()
+        # The next check takes about as long as this one.
+        if now + (now - started) > deadline:
+            break
+    # A later check has less than the full budget, so its timeout is no
+    # verdict on the rule.
+    if verdict is None or (attempt and verdict.get("code") == "ADMISSION_TIMEOUT"):
+        verdict = _qt_err(
+            "ADMISSION_UNAVAILABLE",
+            "The rules changed during admission; please resubmit.",
+        )
     if dry_run:
         verdict["tau_evaluated"] = facts.tau_steps > 0
         verdict["fee_checked"] = facts.fee_estimated
+        verdict["unsigned"] = facts.unsigned
     return verdict
 
 
 def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
-                       skip_tau_eval: bool, estimate: bool, facts: _TauFacts) -> dict:
+                       skip_tau_eval: bool, estimate: bool, draft: bool,
+                       facts: _TauFacts) -> dict:
     if estimate and (not dry_run or skip_tau_eval):
         raise ValueError("estimate is a dry run that evaluates Tau")
     blob = json_blob.strip()
@@ -840,7 +1180,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         return _qt_err("INVALID_PARAMS", "Transaction must be a JSON object.")
 
     # --- Structural and Cryptographic Validation ---
-    envelope_error = _check_tx_envelope(payload)
+    facts.unsigned = draft and 'signature' not in payload
+    envelope_error = _check_tx_envelope(payload, unsigned=facts.unsigned)
     if envelope_error is not None:
         return envelope_error
     sender_pubkey = payload['sender_pubkey']
@@ -849,7 +1190,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     tx_type = payload.get("tx_type", "user_tx")
 
     # Read before the first account read: a later head shows up in the window.
+    # The head comes before the rules, so no new head goes with old rules.
     admission_head = chain_state.get_committed_head_hash()
+    admission_rules = _rules_in_force(payload)
     expected_seq = _next_sequence(sender_pubkey)
     if sequence_number != expected_seq:
         return _qt_err(
@@ -997,15 +1340,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
     # The revision this request would make, if any, known BEFORE its context is
     # built so the representation is planned for it (see tau_admission).
-    admission_candidate = None
     try:
-        if not tau_admission.enabled():
-            pass
-        elif tx_type == "user_tx" and has_rules:
-            _rule_value = operations.get("0")
-            if (isinstance(_rule_value, str) and _rule_value.strip()
-                    and not (admission_eval.data or {}).get("o5_clause_action")):
-                admission_candidate = _rule_value.strip()
+        admission_candidate = _admission_candidate(tx_type, operations if has_rules else {},
+                                                   admission_eval)
     except Exception as e:
         logger.exception("Could not derive the admission candidate: %s", e)
         return _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
@@ -1041,153 +1378,14 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     admission_ts = _admission_timestamp()
 
     try:
-        if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RULE_OFFER_ACCEPT):
-            refusal = _clause_build_refusal(
-                (admission_eval.data or {}).get("clause_body"), admission_tau.budget
-            )
-            if refusal is not None:
-                return refusal
+        refusal = _rule_refusal(
+            tx_type, operations if has_rules else {}, admission_eval, admission_tau,
+            tau_force_test=tau_force_test, skip_tau_eval=skip_tau_eval,
+        )
+        if refusal is not None:
+            return refusal
 
-        elif tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
-            clause_body = (admission_eval.data or {}).get("clause_body")
-            if clause_body:
-                refusal = _clause_build_refusal(clause_body, admission_tau.budget)
-                if refusal is not None:
-                    return refusal
-
-        elif tx_type in ("user_tx", TX_TYPE_RETRACTABLE_TRANSFER):
-            # --- Tau Validation (Deterministic Two-Step) ---
-
-            # Step 1: Rule Validation (if present)
-            if has_rules:
-                rule_value = operations.get("0", "")
-                if not isinstance(rule_value, str):
-                    return _qt_err(
-                        "TX_INVALID",
-                        (
-                            f"Invalid operation '0' (rule). "
-                            f"Must be a string, got {type(rule_value).__name__}."
-                        ),
-                    )
-                rule_text = rule_value.strip()
-                routed_action = (admission_eval.data or {}).get("o5_clause_action")
-                if rule_text and routed_action:
-                    if routed_action == "declare":
-                        refusal = _clause_build_refusal(
-                            (admission_eval.data or {}).get("o5_clause_body"),
-                            admission_tau.budget,
-                        )
-                        if refusal is not None:
-                            return refusal
-                elif rule_text:
-                    if tau_force_test:
-                        logger.info("TAU_FORCE_TEST=1: skipping Tau rule validation.")
-                    elif admission_tau.isolated and not skip_tau_eval:
-                        # The rule apply will feed, offered to an
-                        # evaluator rebuilt from the committed journal, so it
-                        # meets every type commitment the chain has made,
-                        # superseded rules' included. This replaces both the
-                        # fresh-process compile, which has no such history, and
-                        # the preflight against the in-process mirror, whose
-                        # representation is not the one the authority runs.
-                        refusal = _revision_refusal(
-                            admission_tau.revise(rule_text)
-                        )
-                        if refusal is not None:
-                            return refusal
-                        logger.info("Tau rule validation successful (admission context).")
-                    else:
-                        # Deterministic gate: compile the rule against an
-                        # isolated interpreter seeded from the current
-                        # consensus rules. apply_block compiles the rule lazily
-                        # at its activation height, so parse/overflow errors
-                        # (e.g. a constant too wide for the target stream's
-                        # bit-vector type) would otherwise not surface until
-                        # then and the tx would slip into the mempool. The
-                        # isolated compile surfaces them here without mutating
-                        # live interpreter state.
-                        if tau_manager.tau_ready.is_set() and not getattr(
-                            tau_manager, "tau_test_mode", False
-                        ):
-                            import tau_native
-                            try:
-                                prior_spec = chain_state.get_committed_rules_state()
-                                # Compile the rule in a throwaway subprocess
-                                # with a hard timeout. This killable subprocess
-                                # is the SOLE op-"0" rule-validation path -- there
-                                # is deliberately no in-process live fallback.
-                                # The in-process compile can hang indefinitely
-                                # inside native Tau with no status stamp for the
-                                # watchdog to catch, and its state-restore is
-                                # likewise unbounded and watchdog-blind: that was
-                                # the indefinite-hang vector in issue #24.
-                                # apply_block re-compiles every rule
-                                # deterministically at its activation height, so
-                                # a rare admission-time skip cannot let an invalid
-                                # rule take effect.
-                                # Shared bound with the consensus-revision path
-                                # (consensus/admission.py), below the shipped
-                                # client's socket timeout so the structured
-                                # rejection below actually reaches the caller
-                                # instead of the client giving up first.
-                                compile_timeout = tau_native.admission_compile_timeout()
-                                compile_err = tau_native.compile_revisions_isolated_subprocess(
-                                    prior_spec,
-                                    [rule_text],
-                                    timeout=compile_timeout,
-                                )
-                            except tau_native.RuleCompileTimeout as compile_exc:
-                                # Bounded rejection: the child overran the
-                                # admission budget and was SIGKILLed. Return a
-                                # distinct code instead of hanging sendtx.
-                                logger.warning(
-                                    "Rule compile timed out at admission: %s",
-                                    compile_exc,
-                                )
-                                return _qt_err(
-                                    "ADMISSION_TIMEOUT",
-                                    (
-                                        f"Rule validation timed out after "
-                                        f"{compile_timeout}s and was rejected."
-                                    ),
-                                    timeout_seconds=compile_timeout,
-                                )
-                            except tau_native.NativeTauUnavailable as compile_exc:
-                                # The isolated compile could not run (transient
-                                # worker-spawn failure, e.g. EMFILE/ENOMEM). Do
-                                # NOT fall back to the unbounded, watchdog-blind
-                                # in-process live path; reject promptly so the
-                                # client can resubmit. apply_block remains the
-                                # correctness backstop.
-                                logger.warning(
-                                    "Isolated rule compile unavailable; rejecting: %s",
-                                    compile_exc,
-                                )
-                                return _qt_err(
-                                    "ADMISSION_UNAVAILABLE",
-                                    "Rule validation is temporarily unavailable; please resubmit.",
-                                )
-                            # Any other (unexpected) exception propagates to the
-                            # outer handler -> INTERNAL_ERROR.
-                            if compile_err:
-                                return _qt_err(
-                                    "TX_REJECTED",
-                                    f"Transaction rejected by Tau (rule validation). {compile_err}",
-                                )
-                            logger.info("Tau rule validation successful (isolated compile).")
-
-                            # The canonical compile above runs in a FRESH process,
-                            # which has no type commitments and does no shrinking,
-                            # so it passes text the live process cannot type. Now
-                            # validate what apply will actually feed: the PREPARED
-                            # runtime rule against the runtime baseline.
-                            # The preflight prepares the rule in this process,
-                            # so a request that asks for no Tau run skips it.
-                            if not skip_tau_eval:
-                                preflight_err = _preflight_prepared_rule(rule_text)
-                                if preflight_err is not None:
-                                    return preflight_err
-
+        if tx_type in ("user_tx", TX_TYPE_RETRACTABLE_TRANSFER):
             # Step 2: Custom Input Validation (transfer-less user_tx only).
             # For txs WITH transfers the custom streams are merged into the
             # per-transfer step below (mirrors apply, where the custom-only
@@ -1512,6 +1710,15 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     current_count=pending,
                     limit=config.MAX_MEMPOOL_TXS
                 )
+            # A rebuild that aborts leaves the head equal, so the head does not
+            # decide here. A used sequence number needs no new check: the insert
+            # below answers that case.
+            if (_carries_rule_text(tx_type, operations if has_rules else {}, admission_eval)
+                    and chain_state.get_committed_sequence_number(sender_pubkey)
+                    <= sequence_number
+                    and (facts.rebuild_overlaps()
+                         or _rules_in_force(payload) != admission_rules)):
+                raise _RulesChanged()
             if chain_state.get_committed_head_hash() != admission_head:
                 # A next sequence above this one means that a block used it.
                 # The check after the insert answers that case.
@@ -1583,38 +1790,20 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             extra["update_id"] = update_id
         return _qt_ok(tx_message_id, message=msg, **extra)
 
+    except _RulesChanged:
+        raise
     except tau_admission.RequestRefused as e:
         return e.verdict
     except ValueError as e:
         return _qt_err("INVALID_PARAMS", f"Could not process transaction. {e}")
-    except TauCommunicationError as e:
-        logger.error("Tau rule validation failed: %s", e)
-        return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {e}")
-    except tau_admission.StepRefused as e:
-        # A fresh full-width evaluator refused the same inputs too, so every
-        # node refuses them. A shrunk-only refusal is ADMISSION_UNAVAILABLE.
-        return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {e}")
     except tau_admission.EstimateBusy as e:
         logger.info("Fee estimate refused: %s", e)
         # The sender did not get the slot, so its retry costs it nothing.
         estimate_started = None
         return _estimate_busy()
-    except tau_admission.AdmissionTimeout as e:
-        logger.warning("Admission evaluation timed out: %s", e)
-        return _qt_err(
-            "ADMISSION_TIMEOUT",
-            f"Transaction evaluation timed out after {admission_tau.budget:g}s "
-            f"and was rejected.",
-            timeout_seconds=admission_tau.budget,
-        )
-    except tau_admission.AdmissionUnavailable as e:
-        # Operational. Never answered from the in-process interpreter instead:
-        # that is the shared evaluator an admission context exists to replace.
-        logger.warning("Admission evaluation unavailable: %s", e)
-        return _qt_err(
-            "ADMISSION_UNAVAILABLE",
-            "Transaction validation is temporarily unavailable; please resubmit.",
-        )
+    except (TauCommunicationError, tau_admission.StepRefused,
+            tau_admission.AdmissionUnavailable) as e:
+        return _tau_failure_verdict(e, admission_tau.budget)
     except Exception as e:
         logger.exception("An unexpected error occurred in queue_transaction: %s", e)
         return _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")

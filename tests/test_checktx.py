@@ -194,6 +194,73 @@ class TestChecktx(unittest.TestCase):
         finally:
             config.MAX_MEMPOOL_TXS = old
 
+    # --- a draft: no `signature` key --------------------------------------
+    def _draft(self, **overrides):
+        tx = self._tx(**overrides)
+        del tx["signature"]
+        return tx
+
+    def test_a_good_draft_passes_and_names_the_skipped_signature(self):
+        env = self._check(self._draft())
+        self.assertEqual(env["status"], "ok", msg=env)
+        self.assertIsNone(env["data"]["admissible"])
+        self.assertEqual(env["data"]["checks_skipped"], ["tau_eval", "fee_limit", "signature"])
+        self.assertEqual(db.count_mempool_txs(), 0)
+
+    def test_a_draft_answer_has_no_tx_hash(self):
+        """The hash covers the signature, so a draft has none."""
+        self.assertNotIn("tx_hash", self._check(self._draft())["data"])
+        self.assertIn("tx_hash", self._check(self._tx())["data"])
+
+    def test_a_signed_transaction_does_not_skip_the_signature(self):
+        self.assertNotIn("signature", self._check(self._tx())["data"]["checks_skipped"])
+        env = self._check(self._tx(sequence_number=999))
+        self.assertNotIn("signature", env["error"]["details"]["checks_skipped"])
+
+    def test_a_draft_gets_the_refusal_of_the_signed_transaction(self):
+        cases = {
+            "INVALID_SEQUENCE": {"sequence_number": 999},
+            "TX_EXPIRED": {"expiration_time": int(time.time()) - 1},
+            "UNSCOPED_USER_RULE": {
+                "operations": {"0": "always (o8[t]:bv[24] = { #x000003 }:bv[24])."}},
+            "INSUFFICIENT_FUNDS": {"operations": {"1": [[SENDER, RECIPIENT, "5000"]]}},
+        }
+        for code, fields in cases.items():
+            with self.subTest(code=code):
+                signed = self._check(self._tx(**fields))["error"]
+                draft = self._check(self._draft(**fields))["error"]
+                self.assertEqual(draft["code"], code)
+                self.assertEqual(draft["code"], signed["code"])
+                self.assertEqual(draft["details"]["checks_skipped"],
+                                 signed["details"]["checks_skipped"] + ["signature"])
+
+    def test_a_present_signature_is_never_a_draft(self):
+        for value, code in ((None, "INVALID_PARAMS"), (5, "INVALID_PARAMS"),
+                            ("", "INVALID_SIGNATURE"), ("00" * 96, "INVALID_SIGNATURE")):
+            with self.subTest(value=value):
+                env = self._check(self._tx(signature=value))
+                self.assertEqual(env["error"]["code"], code)
+                self.assertNotIn("signature", env["error"]["details"]["checks_skipped"])
+
+    def test_sendtx_refuses_a_draft(self):
+        env = json.loads(sendtx.execute(f"sendtx {json.dumps(self._draft())}", None))
+        self.assertEqual(env["error"]["code"], "INVALID_PARAMS")
+        self.assertIn("Missing 'signature'", env["error"]["message"])
+        self.assertEqual(db.count_mempool_txs(), 0)
+
+    def test_the_restore_refuses_a_draft(self):
+        result = sendtx.readmit_orphaned_transactions([self._draft()])
+        self.assertEqual(result["restored"], [])
+        self.assertEqual(list(result["dropped"].values()), ["INVALID_PARAMS"])
+
+    def test_only_a_plain_dry_run_takes_the_draft_argument(self):
+        blob = json.dumps(self._draft())
+        with self.assertRaisesRegex(ValueError, "draft"):
+            sendtx.queue_transaction(blob, propagate=False, draft=True)
+        with self.assertRaisesRegex(ValueError, "draft"):
+            sendtx.queue_transaction(blob, dry_run=True, estimate=True, draft=True)
+        self.assertEqual(db.count_mempool_txs(), 0)
+
     def test_registered_in_the_dispatcher(self):
         from app.container import ServiceContainer
         import inspect
