@@ -26,8 +26,7 @@ def get_genesis_hash(host, port) -> bytes:
     try:
         return genesis_hash_from_network(json.loads(resp).get("data"))
     except ValueError as exc:
-        print(f"\n[FATAL] Get network failed: {exc}")
-        sys.exit(1)
+        raise RuntimeError(f"Get network failed: {tx_mod._printable(exc)}") from exc
 
 def sign(payload: dict, sk_int: int, host, port) -> str:
     return G2Basic.Sign(sk_int, signing_digest(payload, get_genesis_hash(host, port))).hex()
@@ -78,15 +77,15 @@ def rpc_json_command(cmd_str, host, port, prefix=None):
     env = _parse_envelope(resp)
     if isinstance(env, dict) and env.get("status") == "ok":
         return env.get("data") or {}
-    print(f"Raw response: {resp.strip()}")
+    print(f"Raw response: {tx_mod._printable(resp.strip())}")
     if not isinstance(env, dict):
         raise RuntimeError(f"failed to parse JSON response for `{cmd_str.strip()}`")
     err = env.get("error")
     if not isinstance(err, dict):
         err = {}
-    raise RuntimeError(
-        f"node rejected {cmd_str.strip()}: {err.get('code', 'ERROR')} {err.get('message', '')}".strip()
-    )
+    code = tx_mod._printable(err.get("code", "ERROR"))
+    message = tx_mod._printable(err.get("message", ""))
+    raise RuntimeError(f"node rejected {cmd_str.strip()}: {code} {message}".strip())
 
 
 def _validate_update_id_hex(update_id: str) -> str:
@@ -109,13 +108,45 @@ EXPIRY_BLOCKS = 1000
 
 
 def get_governance_state(host, port):
-    return rpc_json_command("getgovernance\r\n", host, port)
+    data = rpc_json_command("getgovernance\r\n", host, port)
+    if not isinstance(data, dict):
+        raise RuntimeError("unexpected getgovernance response: `data` is not an object")
+    return data
+
+
+def _int_field(governance_state, key):
+    if key not in governance_state:
+        raise RuntimeError(f"unexpected getgovernance response: no `{key}`")
+    try:
+        return int(governance_state[key])
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError(
+            f"unexpected getgovernance response: `{key}` is not an integer: "
+            f"{tx_mod._printable(governance_state[key])}"
+        ) from None
+
+
+def _typed_field(governance_state, key, kind, default):
+    value = governance_state.get(key, default)
+    if not isinstance(value, kind):
+        raise RuntimeError(f"unexpected getgovernance response: `{key}` is not a {kind.__name__}")
+    return value
+
+
+def _update_entries(governance_state, key):
+    entries = _typed_field(governance_state, key, list, [])
+    if not all(isinstance(entry, dict) for entry in entries):
+        raise RuntimeError(f"unexpected getgovernance response: an entry of `{key}` is not an object")
+    return entries
 
 
 def get_tau_state(host, port):
     data = rpc_json_command("gettaustate\r\n", host, port)
     if isinstance(data, dict):
-        return data.get("rules_state", "")
+        rules_state = data.get("rules_state", "")
+        if not isinstance(rules_state, str):
+            raise RuntimeError("unexpected gettaustate response: `rules_state` is not a str")
+        return rules_state
     return ""
 
 def submit_rule_update(host, port, privkey, activate_at, rule: list, patch=None):
@@ -186,19 +217,19 @@ def submit_vote(host, port, privkey, update_id, approve=True):
 
 
 def compute_target_activation(governance_state, *, extra_buffer=ACTIVATION_BUFFER_BLOCKS):
-    next_block_height = int(governance_state["next_block_height"])
-    validator_count = int(governance_state["active_validator_count"])
+    next_block_height = _int_field(governance_state, "next_block_height")
+    validator_count = _int_field(governance_state, "active_validator_count")
     min_activation = next_block_height + validator_count
     target_activation = min_activation + max(1, int(extra_buffer))
     return target_activation, min_activation
 
 
 def _has_update(governance_state, field_name, update_id):
-    return any(entry.get("update_id") == update_id for entry in governance_state.get(field_name, []))
+    return any(entry.get("update_id") == update_id for entry in _update_entries(governance_state, field_name))
 
 
 def assert_lifecycle(governance_state, update_id, expected_status, context):
-    actual_status = governance_state.get("lifecycle", {}).get(update_id)
+    actual_status = _typed_field(governance_state, "lifecycle", dict, {}).get(update_id)
     if actual_status != expected_status:
         _fail_with_state(
             f"{context} expected lifecycle `{expected_status}` for {update_id}, got `{actual_status}`",
@@ -246,12 +277,12 @@ def run_e2e_scenario(host, port, privkey):
         raise RuntimeError(f"Update {uid_hex} still pending after approval")
     if not _has_update(governance_after_vote, "scheduled_updates", uid_hex):
         raise RuntimeError(f"Update {uid_hex} missing from scheduled_updates after approval")
-    if not any(v.get("update_id") == uid_hex for v in governance_after_vote.get("votes", [])):
+    if not _has_update(governance_after_vote, "votes", uid_hex):
         raise RuntimeError(f"No recorded vote found for approved update {uid_hex}")
     
     # 3. Mine to activation boundary
     print("\n[5] Advancing chain to Activation Height delay...")
-    current_height = int(governance_after_vote["head_number"])
+    current_height = _int_field(governance_after_vote, "head_number")
     while current_height < target_activation:
         next_height = current_height + 1
         print(f"Mining Block {next_height}...")
@@ -260,14 +291,14 @@ def run_e2e_scenario(host, port, privkey):
         resp = rpc_command("createblock allow-empty\r\n", host, port)
         print(f"[BLOCK] {resp.strip()}")
         assert_success(resp, f"Mine Delay Block {next_height}")
-        current_height = int(get_governance_state(host, port)["head_number"])
+        current_height = _int_field(get_governance_state(host, port), "head_number")
         
     print("\n[6] Post-Activation Verification...")
     governance_after_activation = get_governance_state(host, port)
     assert_lifecycle(governance_after_activation, uid_hex, "activated", "After activation height")
     if _has_update(governance_after_activation, "scheduled_updates", uid_hex):
         raise RuntimeError(f"Update {uid_hex} remained scheduled after activation")
-    if rule.strip() not in governance_after_activation.get("consensus_rules", ""):
+    if rule.strip() not in _typed_field(governance_after_activation, "consensus_rules", str, ""):
         _fail_with_state(
             "Activated consensus rules do not contain the expected revision",
             governance_after_activation,
@@ -281,7 +312,7 @@ def run_e2e_scenario(host, port, privkey):
     print("[SUCCESS] Governance update lifecycle verified:")
     print(f"  - pending after proposal")
     print(f"  - approved-and-scheduled after vote")
-    print(f"  - activated at/after height {governance_after_activation['head_number']}")
+    print(f"  - activated at/after height {_int_field(governance_after_activation, 'head_number')}")
     print(f"  - active rules now include the submitted consensus revision")
 
 def main(argv=None):
