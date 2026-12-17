@@ -71,6 +71,7 @@ from consensus.retractable import (
     validate_park_shape,
 )
 from consensus.tx_checks import check_transfer, validate_bls_pubkey
+from utils import shown_text
 from consensus.governance import (
     normalize_validator_delta,
     normalize_validator_set,
@@ -511,7 +512,7 @@ def validate_user_tx_reserved_domains(
         idx = int(key)
         # Block attempts to use reserved streams in application transactions natively
         if 6 <= idx <= 11:
-            return format_error(f"Invalid operation target '{key}'. Streams 6-11 are reserved for consensus ABI inputs.")
+            return format_error(f"Invalid operation target '{shown_text(key, 64)}'. Streams 6-11 are reserved for consensus ABI inputs.")
         # i12 is the sender pubkey the node injects at apply; a custom
         # operations["12"] would override it in the engine's input merge and
         # spoof the sender-scoped o5/o8 policy stream. i14/i15 are consensus
@@ -523,7 +524,7 @@ def validate_user_tx_reserved_domains(
         # RESERVED_STREAMS; i12/i14/i15 are not in that set.)
         if idx in reserved_ops:
             return format_error(
-                f"Invalid operation target '{key}'. Stream {idx} is reserved "
+                f"Invalid operation target '{shown_text(key, 64)}'. Stream {idx} is reserved "
                 f"(i12 sender pubkey; i14/i15 consensus stake/mode inputs; "
                 f"i13 consensus proposer pubkey under tau_validator_set; "
                 f"i18-i25 co-signature approval slots, which only the node may "
@@ -660,15 +661,18 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
     unknown = sorted(set(patch) - HOST_CONTRACT_PATCH_KEYS)
     if unknown:
         return (
-            f"Unknown host_contract_patch key(s): {', '.join(unknown)}. "
+            f"Unknown host_contract_patch key(s): {shown_text(', '.join(unknown))}. "
             f"Supported: {', '.join(sorted(HOST_CONTRACT_PATCH_KEYS))}."
         )
     if "proof_scheme" in patch and patch["proof_scheme"] != "bls_header_sig":
-        return f"Unsupported proof_scheme inside host_contract_patch: {patch['proof_scheme']}"
+        return f"Unsupported proof_scheme inside host_contract_patch: {shown_text(patch['proof_scheme'])}"
     if "fork_choice_scheme" in patch and patch["fork_choice_scheme"] != "height_then_hash":
-        return f"Unsupported fork_choice_scheme inside host_contract_patch: {patch['fork_choice_scheme']}"
+        return f"Unsupported fork_choice_scheme inside host_contract_patch: {shown_text(patch['fork_choice_scheme'])}"
     if "input_contract_version" in patch and patch["input_contract_version"] != 1:
-        return f"Unsupported input_contract_version inside host_contract_patch: {patch['input_contract_version']}"
+        return (
+            "Unsupported input_contract_version inside host_contract_patch: "
+            f"{shown_text(patch['input_contract_version'])}"
+        )
     # Compute the post-delta validator set whenever a delta OR a vote_quorum is
     # present: a fixed-count quorum is bounded against the set it will run under.
     next_validators = None
@@ -954,12 +958,12 @@ def validate_consensus_rule_vote_payload(tx: Dict, tip_view: TipAdmissionView) -
 
     status = tip_view.get_update_lifecycle_state(update_id)
     if status is None:
-         return format_error(f"Vote points natively to unknown update_id: {update_id[:10]}")
+         return format_error(f"Vote points natively to unknown update_id: {shown_text(update_id[:10])}")
     if status != "pending":
-         return format_error(f"Vote targeted update_id {update_id[:10]} resolving to non-pending state: {status}")
+         return format_error(f"Vote targeted update_id {shown_text(update_id[:10])} resolving to non-pending state: {status}")
 
     if tip_view.has_duplicate_vote(update_id, sender):
-         return format_error(f"Duplicate explicit vote actively suppressed for {sender[:10]} natively on {update_id[:10]}")
+         return format_error(f"Duplicate explicit vote actively suppressed for {sender[:10]} natively on {shown_text(update_id[:10])}")
 
     return success()
 
@@ -1133,13 +1137,13 @@ def _screen_guard_domains(body: str) -> Optional[str]:
         if int(match.group(1)) not in GUARD_READABLE_INPUTS:
             return (
                 "Rule-change guards may read only i1, i2, i5 and the approval "
-                f"slots, found i{match.group(1)}"
+                f"slots, found i{shown_text(match.group(1), 64)}"
             )
     for match in re.finditer(r"\bo(\d+)\b", scrubbed):
         if int(match.group(1)) != tau_defs.USER_POLICY_STREAM_INDEX:
             return (
                 "Rule-change guards may reference only o5, "
-                f"found o{match.group(1)}"
+                f"found o{shown_text(match.group(1), 64)}"
             )
     if not re.search(r"\bo5\s*\[", scrubbed):
         return "Rule-change guards must write o5"
@@ -1856,4 +1860,6 @@ def validate_mempool_admission(
          return validate_retract_transfer_payload(payload, tip_view)
 
     else:
-         return format_error(f"Unknown or unsupported tx_type exclusively restricted natively: {tx_type}")
+         return format_error(
+             f"Unknown or unsupported tx_type exclusively restricted natively: {shown_text(tx_type)}"
+         )

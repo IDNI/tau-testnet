@@ -21,6 +21,7 @@ from .host import HostManager
 from .tasks import run_contained
 from .dht_manager import DHTManager
 from .gossip_payloads import decode_json_object
+from utils import shown_text
 
 logger = logging.getLogger(__name__)
 
@@ -351,11 +352,13 @@ class GossipManager:
                 if isinstance(topic, str) and topic and isinstance(is_sub, bool):
                     if is_sub:
                         self._peer_topics.setdefault(sender_peer_id, set()).add(topic)
-                        logger.debug("Peer %s joined topic %s", sender_peer_id, topic)
+                        logger.debug("Peer %s joined topic %s",
+                                     shown_text(sender_peer_id, 80), shown_text(topic))
                     else:
                         if sender_peer_id in self._peer_topics:
                             self._peer_topics[sender_peer_id].discard(topic)
-                            logger.debug("Peer %s left topic %s", sender_peer_id, topic)
+                            logger.debug("Peer %s left topic %s",
+                                         shown_text(sender_peer_id, 80), shown_text(topic))
 
         # 2. Handle Messages
         messages = rpc_data.get("messages")

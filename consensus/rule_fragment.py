@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+from utils import shown_text
+
 FRAGMENT_CODE = "RULE_FRAGMENT"
 TEMPORAL_REFERENCE_PHRASE = "reads a step other than the current one"
 RULE_FRAGMENT_PREFIX = "rule is outside the admitted syntax: "
@@ -93,9 +95,10 @@ def _ident_error(name: str) -> RuleFragmentError:
             f"{SPECIAL_STREAMS[name]}."
         )
     if _STREAM_RE.fullmatch(name):
-        return _fail(f"stream '{name}' must be written {name}[t]:bv[N].")
+        shown = shown_text(name)
+        return _fail(f"stream '{shown}' must be written {shown}[t]:bv[N].")
     if _ZERO_LEAD_STREAM_RE.fullmatch(name):
-        return _fail(f"stream name '{name}' may not have leading zeros.")
+        return _fail(f"stream name '{_clip(name)}' may not have leading zeros.")
     return _fail(f"identifier '{_clip(name)}' is not allowed in rules.")
 
 
@@ -301,7 +304,7 @@ class _Parser:
         known = self.widths.setdefault(key, width)
         if known != width:
             raise _fail(
-                f"stream {io}{index} is typed bv[{known}] and bv[{width}] in one rule."
+                f"stream {shown_text(f'{io}{index}')} is typed bv[{known}] and bv[{width}] in one rule."
             )
 
     def bf_primary(self) -> _Node:

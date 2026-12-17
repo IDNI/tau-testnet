@@ -92,7 +92,7 @@ _LIFECYCLE_TX_TYPES = frozenset(
     | set(APPROVAL_TX_TYPES)
     | set(RULE_CHANGE_TX_TYPES)
 )
-from consensus.tx_checks import apply_tx_error
+from consensus.tx_checks import PUBKEY_HEX_CHARS, apply_tx_error
 from consensus import bls
 from consensus.clause_registry import clause_corpus_label
 from consensus.tx_signing import verify_tx_signature
@@ -101,6 +101,7 @@ import tau_advisory
 import tau_guard
 import tau_journal
 import tau_session
+from utils import shown_text
 
 from errors import (
     BlockchainBug,
@@ -131,7 +132,7 @@ def _stops_apply(exc: Exception, step: str, tx_id=None) -> bool:
     if not is_local_apply_error(exc):
         return False
     mark_owner(exc, tx_id)
-    where = step if tx_id is None else f"{step} of tx {tx_id}"
+    where = step if tx_id is None else f"{step} of tx {shown_text(tx_id)}"
     logger.error(
         "Node-local error in the %s; the apply of the block stops with no "
         "verdict: %s: %s", where, type(exc).__name__, exc,
@@ -1651,6 +1652,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
                 _session = proposal.session
             tx_id = tx_receipt_key(tx, i)
+            # A client or a peer chooses the tx_id, with no fixed length.
+            shown_tx_id = shown_text(tx_id)
             _OPEN_TX.set(tx_id)
             # operations is signed only for user_tx.
             operations = tx.get('operations', {}) if tx.get('tx_type', 'user_tx') == 'user_tx' else {}
@@ -1700,15 +1703,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 else:
                     logger.warning(
                         "Sequence mismatch for %s: expected %s, got %s",
-                        sender,
+                        shown_text(sender, PUBKEY_HEX_CHARS),
                         current_seq,
-                        sequence_number,
+                        shown_text(sequence_number, 64),
                     )
                     accepted_in_block = False
                     hard_reject = True
                     execution_success = False
                     tx_receipt["logs"].append(
-                        f"Invalid sequence number: expected {current_seq}, got {sequence_number}"
+                        f"Invalid sequence number: expected {current_seq}, "
+                        f"got {shown_text(sequence_number, 64)}"
                     )
 
             # Every branch and every account-scoped policy below trusts sender_pubkey.
@@ -1717,7 +1721,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             if not hard_reject:
                 sig_ok, sig_reason = verify_tx_signature(tx)
                 if not sig_ok:
-                    logger.error("Tx %s signature rejected at apply: %s", tx_id, sig_reason)
+                    logger.error("Tx %s signature rejected at apply: %s", shown_tx_id, sig_reason)
                     accepted_in_block = False
                     hard_reject = True
                     execution_success = False
@@ -1731,7 +1735,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             if not hard_reject:
                 tx_error = apply_tx_error(tx)
                 if tx_error is not None:
-                    logger.error("Tx %s rejected at apply: %s", tx_id, tx_error[1])
+                    logger.error("Tx %s rejected at apply: %s", shown_tx_id, tx_error[1])
                     accepted_in_block = False
                     hard_reject = True
                     execution_success = False
@@ -1953,12 +1957,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         # invariant catches any divergence.
                         logger.warning(
                             "Replay without Tau: parked transfer for tx %s assumed "
-                            "blocked, fee 0.", tx_id,
+                            "blocked, fee 0.", shown_tx_id,
                         )
                         note_step_without_evaluator()
                         return False, 0
                     raise FeeRuleError(
-                        f"Tau unavailable measuring a parked transfer (tx {tx_id})"
+                        f"Tau unavailable measuring a parked transfer (tx {shown_tx_id})"
                     )
                 with tau_manager.tau_comm_lock:
                     outputs = _step(
@@ -1982,10 +1986,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     allows = not own_blocks
                 fee = fees.parse_consensus_fee(
                     outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
-                    context=f"tx {tx_id} parked",
+                    context=f"tx {shown_tx_id} parked",
                 ) + fees.parse_custom_fee(
                     outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
-                    context=f"tx {tx_id} parked",
+                    context=f"tx {shown_tx_id} parked",
                 )
                 return allows, fee
 
@@ -2036,7 +2040,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             # invariant catches the divergence.
                             logger.warning(
                                 "Replay without Tau: fee step assumed 0 for tx %s.",
-                                tx_id,
+                                shown_tx_id,
                             )
                             note_step_without_evaluator()
                             fee_components.append(0)
@@ -2045,7 +2049,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             # Tau; "pretend 0" would be a locally-
                             # valid divergent transition. Strict.
                             raise FeeRuleError(
-                                f"Tau unavailable during fee-era transfer execution (tx {tx_id})"
+                                f"Tau unavailable during fee-era transfer execution (tx {shown_tx_id})"
                             )
                     else:
                         with tau_manager.tau_comm_lock:
@@ -2058,10 +2062,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         )
                         step_fee = fees.parse_consensus_fee(
                             tau_outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
-                            context=f"tx {tx_id}",
+                            context=f"tx {shown_tx_id}",
                         ) + fees.parse_custom_fee(
                             tau_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
-                            context=f"tx {tx_id}",
+                            context=f"tx {shown_tx_id}",
                         )
                         fee_components.append(step_fee)
                         if step_fee:
@@ -2153,7 +2157,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     execution_success = False
                     tx_receipt["reason"] = "invalid_fee_limit"
                     tx_receipt["logs"].append(
-                        f"Invalid fee_limit: {tx.get('fee_limit')!r}"
+                        f"Invalid fee_limit: {shown_text(repr(raw_fee_limit), 64)}"
                     )
 
             rule_op_data = None
@@ -2503,7 +2507,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 if refused is not None:
                                     # As at a refused transfer step.
                                     logger.error("Engine refused the transfer of approval "
-                                                 "request tx %s: %s", tx_id, refused)
+                                                 "request tx %s: %s", shown_tx_id, refused)
                                     tx_receipt["logs"].append(
                                         f"Approval request rejected: the engine refused "
                                         f"its transfer: {refused}"
@@ -2812,7 +2816,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     if idx in tau_defs.RESERVED_STREAMS or idx in tau_defs.reserved_operation_keys(
                             getattr(lifecycle_mgr, "effective_eligibility_mode", lambda: "")(),
                             approval_slots_active=approval_slots_on):
-                         reserved_error = f"Operation key '{k}' matches reserved stream {idx}."
+                         reserved_error = f"Operation key '{shown_text(k, 64)}' matches reserved stream {idx}."
                          reserved_reason = "reserved_operation_key"
                          break
                     
@@ -2832,7 +2836,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         valid_type = False
                     
                     if not valid_type:
-                        reserved_error = f"Invalid value type for stream {idx}."
+                        reserved_error = f"Invalid value type for stream {shown_text(idx)}."
                         break
                     
                     custom_tau_inputs[idx] = normalized_val
@@ -2935,7 +2939,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             if not _session.ready(timeout=5):
                                 if not replay_mode:
                                     raise FeeRuleError(
-                                        f"Tau unavailable during rule execution (tx {tx_id})"
+                                        f"Tau unavailable during rule execution (tx {shown_tx_id})"
                                     )
                                 logger.error("Tau process not ready for rule execution")
                                 note_step_without_evaluator()
@@ -3194,12 +3198,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     if not _session.ready(timeout=5):
                         if replay_mode:
                             logger.warning(
-                                "Replay without Tau: fee-query step assumed 0 for tx %s.", tx_id
+                                "Replay without Tau: fee-query step assumed 0 for tx %s.", shown_tx_id
                             )
                             note_step_without_evaluator()
                         else:
                             raise FeeRuleError(
-                                f"Tau unavailable during fee-query step (tx {tx_id})"
+                                f"Tau unavailable during fee-query step (tx {shown_tx_id})"
                             )
                     else:
                         with tau_manager.tau_comm_lock:
@@ -3210,10 +3214,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         fee_components.append(
                             fees.parse_consensus_fee(
                                 fee_outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
-                                context=f"tx {tx_id} fee-query",
+                                context=f"tx {shown_tx_id} fee-query",
                             ) + fees.parse_custom_fee(
                                 fee_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
-                                context=f"tx {tx_id} fee-query",
+                                context=f"tx {shown_tx_id} fee-query",
                             )
                         )
                 except FeeRuleError:
@@ -3221,7 +3225,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 except Exception as e:
                     if _stops_apply(e, "fee-query step", tx_id):
                         raise
-                    logger.error("Error during fee-query step for tx %s: %s", tx_id, e)
+                    logger.error("Error during fee-query step for tx %s: %s", shown_tx_id, e)
                     # The engine cannot tell a node-local cause of this error.
                     note_step_without_evaluator()
                     accepted_in_block = False
