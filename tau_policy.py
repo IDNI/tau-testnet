@@ -28,7 +28,7 @@ PIN_BUILD_SECONDS = 0.100
 RECYCLE_BUILDS = 500
 RECYCLE_STEPS = 20_000
 RECYCLE_RSS_BYTES = 1 << 30
-POOL_NAMES = ("apply", "admission")
+POOL_NAMES = ("apply", "admission", "conflict")
 
 # Without an injected probe, worker memory is read this often (in requests).
 RSS_PROBE_EVERY = 64
@@ -64,6 +64,16 @@ class PolicyBuild:
     built: bool = False
     build_seconds: float = 0.0
     pinned: bool = False
+
+
+@dataclass(frozen=True)
+class PolicyCore:
+    """`core` is the clashing conjuncts, empty for no clash, None for no verdict.
+    A warning means a sub-check or the whole check gave no verdict."""
+
+    core: tuple | None
+    warnings: tuple = ()
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -178,6 +188,28 @@ class PolicyEvaluator:
         value = parse_o5(o5)
         return PolicyVerdict(blocked=value == 0, o5=o5, built=bool(resp.get("built")))
 
+    def unsat_core(self, body: str, *, timeout=_SESSION_DEFAULT) -> PolicyCore:
+        # The engine keeps the stream widths of a core call or a failed build in
+        # the process, so a later build of another width in this worker fails.
+        with self._lock:
+            try:
+                resp = self._run({"op": "unsat_core", "text": body}, timeout)
+            finally:
+                self._retire()
+        if not resp.get("ok"):
+            raise SpeculationError(f"policy unsat core failed: {_failure_text(resp)}")
+        core = resp.get("core")
+        return PolicyCore(
+            core=None if core is None else tuple(str(c) for c in core),
+            warnings=tuple(str(w) for w in resp.get("warnings") or ()),
+            error=str(resp.get("error") or ""),
+        )
+
+    def retire(self) -> None:
+        """Drops the current worker, if any; the next request spawns a fresh one."""
+        with self._lock:
+            self._retire()
+
     def stats(self) -> dict:
         with self._lock:
             out = {}
@@ -224,6 +256,13 @@ class PolicyEvaluator:
             old.dispose()
         return self._worker
 
+    def _retire(self) -> None:
+        """Drops the current worker; the next request spawns a fresh one."""
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            self.recycles += 1
+            worker.dispose()
+
     def _current(self) -> _Worker:
         if self._closed:
             raise WorkerLost("policy evaluator is closed")
@@ -265,7 +304,7 @@ class PolicyEvaluator:
 
     @staticmethod
     def _tally(worker: _Worker, resp: dict) -> None:
-        if resp.get("built"):
+        if resp.get("built") or resp.get("phase") == "unsat_core":
             worker.builds += 1
         if resp.get("phase") == "step" and resp.get("ok"):
             worker.steps += 1

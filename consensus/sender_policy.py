@@ -183,3 +183,14 @@ def clause_builds(body, *, pool: str, timeout=_SESSION_DEFAULT) -> tuple[bool, s
     """
     result = evaluator(pool).validate(body, timeout=timeout)
     return result.ok, result.error
+
+
+def clause_unsat_core(body, *, pool: str, timeout=_SESSION_DEFAULT):
+    """The unrealizable core of `always ( body ).` from the pool's evaluator,
+    as a `tau_policy.PolicyCore`. Loss or timeout of the evaluator propagates."""
+    return evaluator(pool).unsat_core(body, timeout=timeout)
+
+
+def retire_evaluator(pool: str) -> None:
+    """Drop the worker of the pool's evaluator; the next request spawns a fresh one."""
+    evaluator(pool).retire()

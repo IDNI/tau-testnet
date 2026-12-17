@@ -3,8 +3,8 @@ getruleconflict.
 
 getruleconflict is advisory and node-local by construction -- it never gates a
 transaction -- so these tests assert the report's SHAPE and honesty (notably
-that satisfiability is reported as unavailable rather than silently claimed),
-not that any particular verdict is authoritative.
+that the unrealizable layer is never `clean` without an engine verdict), not
+that any particular verdict is authoritative.
 """
 import json
 import types
@@ -237,26 +237,42 @@ def test_conflict_report_is_advisory_and_layered(container):
 
 
 @pytest.fixture
-def admission_evaluator():
+def conflict_evaluator():
     from consensus import sender_policy
     from consensus.policy_mock import MockPolicyEvaluator
 
-    evaluator = MockPolicyEvaluator(pool="admission")
-    sender_policy.set_evaluator("admission", evaluator)
+    evaluator = MockPolicyEvaluator(pool="conflict")
+    sender_policy.set_evaluator("conflict", evaluator)
     getruleconflict._CACHE.clear()
     yield evaluator
-    sender_policy.set_evaluator("admission", None)
+    sender_policy.set_evaluator("conflict", None)
     getruleconflict._CACHE.clear()
 
 
-def test_conflict_report_builds_the_offered_clause_once(container, admission_evaluator):
+def test_conflict_report_leaves_the_admission_pool_alone(container, conflict_evaluator):
+    from consensus import sender_policy
+    from consensus.policy_mock import MockPolicyEvaluator
+
+    admission = MockPolicyEvaluator(pool="admission")
+    sender_policy.set_evaluator("admission", admission)
+    try:
+        _seed(offers=[_offer_row()])
+        _call(getruleconflict, f"getruleconflict {_offer_id()}", container)
+    finally:
+        sender_policy.set_evaluator("admission", None)
+    assert admission.validate_calls == [] and admission.core_calls == []
+    assert conflict_evaluator.validate_calls == [clause_body_v1(RULE)]
+    assert conflict_evaluator.core_calls == [clause_body_v1(RULE)]
+
+
+def test_conflict_report_builds_the_offered_clause_once(container, conflict_evaluator):
     _seed(offers=[_offer_row()])
     _call(getruleconflict, f"getruleconflict {_offer_id()}", container)
-    assert admission_evaluator.validate_calls == [clause_body_v1(RULE)]
+    assert conflict_evaluator.validate_calls == [clause_body_v1(RULE)]
 
 
-def test_conflict_report_flags_a_clause_that_does_not_build(container, admission_evaluator):
-    admission_evaluator.fail_build(clause_body_v1(RULE), "Incompatible type information")
+def test_conflict_report_flags_a_clause_that_does_not_build(container, conflict_evaluator):
+    conflict_evaluator.fail_build(clause_body_v1(RULE), "Incompatible type information")
     _seed(offers=[_offer_row()])
     data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
     layer = _layers(data)["compile"]
@@ -267,28 +283,301 @@ def test_conflict_report_flags_a_clause_that_does_not_build(container, admission
 
 @pytest.mark.parametrize("name", ["WorkerTimeout", "WorkerLost"])
 def test_conflict_report_is_unknown_when_the_evaluator_is_unavailable(
-        container, admission_evaluator, name):
+        container, conflict_evaluator, name):
     import tau_speculation
 
     def _fail(body, *, timeout=None):
         raise getattr(tau_speculation, name)("gone")
 
-    admission_evaluator.validate = _fail
+    conflict_evaluator.validate = _fail
     _seed(offers=[_offer_row()])
     data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
     assert _layers(data)["compile"]["status"] == "unknown"
     assert data["verdict"] == "warn"
 
 
-def test_conflict_report_never_claims_satisfiability(container):
-    """tau-lang exposes sat/unsat/valid/unrealizable in C++ but not to Python,
-    so a clean result means 'no conflict observed', never 'none exists'. The
-    report must say so rather than implying a guarantee."""
+def test_conflict_report_never_claims_satisfiability(container, conflict_evaluator):
+    """`clean` needs a verdict: an engine with no verdict gives `unknown`."""
+    conflict_evaluator.set_core(clause_body_v1(RULE), None)
     _seed(offers=[_offer_row()])
     data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
     layer = _layers(data)["unrealizable"]
-    assert layer["status"] == "unavailable"
-    assert "not" in layer["detail"].lower()
+    assert layer["status"] == "unknown"
+    assert layer["detail"] == "The engine gave no verdict."
+    assert data["verdict"] == "warn"
+
+
+def test_unrealizable_layer_is_unknown_with_the_mock_default(container, conflict_evaluator):
+    from consensus.policy_mock import MOCK_NO_VERDICT
+
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layers = _layers(data)
+    assert layers["compile"]["status"] == "ok"
+    assert layers["unrealizable"] == {
+        "layer": "unrealizable", "status": "unknown", "detail": MOCK_NO_VERDICT}
+    assert data["verdict"] == "warn"
+
+
+def test_unrealizable_layer_is_clean_on_an_empty_core(container, conflict_evaluator):
+    conflict_evaluator.set_core(clause_body_v1(RULE), [])
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layer = _layers(data)["unrealizable"]
+    assert layer == {"layer": "unrealizable", "status": "clean", "warnings": []}
+    assert data["verdict"] == "clean"
+    assert conflict_evaluator.core_calls == [clause_body_v1(RULE)]
+
+
+def test_unrealizable_layer_lists_the_core(container, conflict_evaluator):
+    core = ["always o5[t]:bv[24] = { 1 }:bv[24]", "always o5[t]:bv[24] = { 0 }:bv[24]"]
+    conflict_evaluator.set_core(clause_body_v1(RULE), core)
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layer = _layers(data)["unrealizable"]
+    assert layer["status"] == "conflict"
+    assert layer["core"] == core
+    assert layer["warnings"] == []
+    assert all(c in layer["detail"] for c in core)
+    assert data["verdict"] == "conflict"
+
+
+@pytest.mark.parametrize("core,status,verdict,text", [
+    ([], "clean", "clean", "warning on the check of the whole clause"),
+    (["always o5[t]:bv[24] = { 0 }:bv[24]"], "conflict", "conflict",
+     "may not be minimal"),
+])
+def test_unrealizable_layer_shows_an_engine_warning(
+        container, conflict_evaluator, core, status, verdict, text):
+    conflict_evaluator.set_core(clause_body_v1(RULE), core, ["sub-check timed out"])
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layer = _layers(data)["unrealizable"]
+    assert layer["status"] == status
+    assert layer["warnings"] == ["sub-check timed out"]
+    assert text in layer["detail"]
+    assert ("may not be minimal" in layer["detail"]) == bool(core)
+    assert "sub-check timed out" in layer["detail"]
+    assert data["verdict"] == verdict
+
+
+def test_unrealizable_layer_shows_the_engine_error(container, conflict_evaluator):
+    from tau_policy import PolicyCore
+
+    conflict_evaluator.unsat_core = lambda body, *, timeout=None: PolicyCore(
+        core=None, error="\x1b[31mSyntax Error\x1b[0m")
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layer = _layers(data)["unrealizable"]
+    assert layer["status"] == "unknown"
+    assert layer["detail"] == "Syntax Error"
+    assert data["verdict"] == "warn"
+
+
+@pytest.mark.parametrize("name", ["WorkerTimeout", "WorkerLost", "SpeculationError"])
+def test_unrealizable_layer_is_unknown_when_the_evaluator_fails(
+        container, conflict_evaluator, name):
+    import tau_speculation
+
+    def _fail(body, *, timeout=None):
+        raise getattr(tau_speculation, name)("gone")
+
+    conflict_evaluator.unsat_core = _fail
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layers = _layers(data)
+    assert layers["compile"]["status"] == "ok"
+    assert layers["unrealizable"]["status"] == "unknown"
+    assert layers["unrealizable"]["detail"] == "gone"
+    assert data["verdict"] == "warn"
+
+
+def test_unrealizable_layer_names_the_core_of_a_clause_that_does_not_build(
+        container, conflict_evaluator):
+    core = ["always o5[t]:bv[24] = { 1 }:bv[24]", "always o5[t]:bv[24] = { 0 }:bv[24]"]
+    conflict_evaluator.fail_build(clause_body_v1(RULE), "Tau specification is unsat")
+    conflict_evaluator.set_core(clause_body_v1(RULE), core)
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layers = _layers(data)
+    assert layers["compile"]["status"] == "conflict"
+    assert layers["unrealizable"]["status"] == "conflict"
+    assert layers["unrealizable"]["core"] == core
+    assert data["verdict"] == "conflict"
+
+
+@pytest.mark.parametrize("warnings", [[], ["sub-check timed out"]])
+def test_an_empty_core_of_a_clause_that_does_not_build_names_another_cause(
+        container, conflict_evaluator, warnings):
+    conflict_evaluator.fail_build(clause_body_v1(RULE), "type mismatch")
+    conflict_evaluator.set_core(clause_body_v1(RULE), [], warnings)
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layers = _layers(data)
+    assert layers["compile"]["status"] == "conflict"
+    layer = layers["unrealizable"]
+    assert layer["status"] == "clean"
+    assert layer["detail"].startswith(
+        "The engine found no clashing conjuncts, so the compile error has another cause.")
+    assert "may not be minimal" not in layer["detail"]
+    assert ("whole clause: sub-check timed out" in layer["detail"]) == bool(warnings)
+    assert data["verdict"] == "conflict"
+
+
+def test_unrealizable_layer_is_unknown_when_the_compile_gets_no_answer(
+        container, conflict_evaluator):
+    from tau_speculation import WorkerLost
+
+    def _fail(body, *, timeout=None):
+        raise WorkerLost("gone")
+
+    conflict_evaluator.validate = _fail
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    layer = _layers(data)["unrealizable"]
+    assert layer["status"] == "unknown"
+    assert "no compile answer" in layer["detail"]
+    assert conflict_evaluator.core_calls == []
+    assert data["verdict"] == "warn"
+
+
+def test_unrealizable_layer_is_unknown_when_the_gate_is_busy(
+        container, conflict_evaluator):
+    assert getruleconflict._COMPILE_GATE.acquire(blocking=False)
+    try:
+        _seed(offers=[_offer_row()])
+        data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    finally:
+        getruleconflict._COMPILE_GATE.release()
+    layers = _layers(data)
+    assert layers["compile"]["status"] == "unknown"
+    assert layers["unrealizable"]["status"] == "unknown"
+    assert "retry" in layers["unrealizable"]["detail"]
+    assert conflict_evaluator.core_calls == []
+    assert data["verdict"] == "warn"
+
+
+def test_unrealizable_layer_is_unknown_without_a_clause(container, conflict_evaluator):
+    bad = "always ( o5[t] = 1 ). always ( o5[t] = 0 )."
+    oid = _offer_id(text=bad)
+    _seed(offers=[_offer_row(offer_id=oid, rule_text=bad)])
+    data = _call(getruleconflict, f"getruleconflict {oid}", container)["data"]
+    assert _layers(data)["unrealizable"]["status"] == "unknown"
+    assert conflict_evaluator.core_calls == []
+    assert conflict_evaluator.retire_calls == 0
+    assert data["verdict"] == "conflict"
+
+
+def _speculation_error(name):
+    import tau_speculation
+
+    return getattr(tau_speculation, name)("gone")
+
+
+class _OneWorkerEvaluator:
+    """The worker life of PolicyEvaluator: each request starts a worker, and a
+    core call or `retire` ends it. A compile error leaves the worker running."""
+
+    def __init__(self, compile_error=None, core_error=None):
+        from consensus.policy_mock import MockPolicyEvaluator
+
+        self.mock = MockPolicyEvaluator(pool="conflict")
+        self.compile_error = compile_error
+        self.core_error = core_error
+        self.alive = False
+
+    def validate(self, body, *, timeout=None):
+        self.alive = True
+        if self.compile_error is not None:
+            raise self.compile_error
+        return self.mock.validate(body, timeout=timeout)
+
+    def unsat_core(self, body, *, timeout=None):
+        self.alive = True
+        try:
+            if self.core_error is not None:
+                raise self.core_error
+            return self.mock.unsat_core(body, timeout=timeout)
+        finally:
+            self.alive = False
+
+    def retire(self):
+        self.alive = False
+
+
+@pytest.mark.parametrize("name", [
+    "SpeculationError", "SpeculationProtocolError", "RuntimeError"])
+def test_a_check_with_no_compile_answer_leaves_no_worker(container, name):
+    from consensus import sender_policy
+
+    error = RuntimeError("gone") if name == "RuntimeError" else _speculation_error(name)
+    evaluator = _OneWorkerEvaluator(compile_error=error)
+    sender_policy.set_evaluator("conflict", evaluator)
+    getruleconflict._CACHE.clear()
+    try:
+        _seed(offers=[_offer_row()])
+        data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    finally:
+        sender_policy.set_evaluator("conflict", None)
+        getruleconflict._CACHE.clear()
+    assert _layers(data)["compile"]["status"] == "unknown"
+    assert _layers(data)["unrealizable"]["status"] == "unknown"
+    assert evaluator.alive is False
+
+
+@pytest.mark.parametrize("path", [
+    "builds", "does_not_build", "no_verdict", "compile_lost", "compile_error",
+    "core_lost", "core_error"])
+def test_each_check_retires_the_conflict_worker_once(container, conflict_evaluator, path):
+    body = clause_body_v1(RULE)
+
+    def _raise(error):
+        def _fail(body, *, timeout=None):
+            raise error
+        return _fail
+
+    if path == "does_not_build":
+        conflict_evaluator.fail_build(body, "type mismatch")
+    elif path == "no_verdict":
+        conflict_evaluator.set_core(body, None)
+    elif path == "compile_lost":
+        conflict_evaluator.validate = _raise(_speculation_error("WorkerTimeout"))
+    elif path == "compile_error":
+        conflict_evaluator.validate = _raise(_speculation_error("SpeculationProtocolError"))
+    elif path == "core_lost":
+        conflict_evaluator.unsat_core = _raise(_speculation_error("WorkerLost"))
+    elif path == "core_error":
+        conflict_evaluator.unsat_core = _raise(RuntimeError("gone"))
+    _seed(offers=[_offer_row()])
+    _call(getruleconflict, f"getruleconflict {_offer_id()}", container)
+    assert conflict_evaluator.retire_calls == 1
+
+
+def test_a_busy_gate_retires_no_worker(container, conflict_evaluator):
+    assert getruleconflict._COMPILE_GATE.acquire(blocking=False)
+    try:
+        _seed(offers=[_offer_row()])
+        _call(getruleconflict, f"getruleconflict {_offer_id()}", container)
+    finally:
+        getruleconflict._COMPILE_GATE.release()
+    assert conflict_evaluator.retire_calls == 0
+
+
+@pytest.mark.parametrize("name", ["RuntimeError", "WorkerLost"])
+def test_a_failed_retire_still_answers_and_frees_the_gate(
+        container, conflict_evaluator, name):
+    error = RuntimeError("kill failed") if name == "RuntimeError" else _speculation_error(name)
+
+    def _fail():
+        raise error
+
+    conflict_evaluator.retire = _fail
+    conflict_evaluator.set_core(clause_body_v1(RULE), [])
+    _seed(offers=[_offer_row()])
+    data = _call(getruleconflict, f"getruleconflict {_offer_id()}", container)["data"]
+    assert _layers(data)["unrealizable"]["status"] == "clean"
+    assert getruleconflict._COMPILE_GATE.acquire(blocking=False)
+    getruleconflict._COMPILE_GATE.release()
 
 
 def test_conflict_report_flags_a_bad_shape(container):
