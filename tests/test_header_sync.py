@@ -469,6 +469,48 @@ async def test_fetch_block_chunk_stops_on_an_empty_reply(service):
     assert requests == [["h0", "h1"]]
 
 
+@pytest.mark.parametrize("levels", [37, 100_000])
+async def test_fetch_block_chunk_refuses_a_deep_reply(service, levels):
+    from consensus.json_numbers import value_depth_error
+    from network.protocols import TAU_MAX_FRAME_JSON_DEPTH
+
+    deep = '{"blocks": [' + "[" * (levels - 2) + "]" * (levels - 2) + "]}"
+
+    class DeepReply(_RepliesFromRequest):
+        async def write(self, data):
+            self.payload = deep.encode()
+
+    async def new_stream(peer_id, protocols):
+        return DeepReply(None)
+
+    service.host.new_stream = new_stream
+    if levels <= 1000:
+        assert value_depth_error(json.loads(deep), TAU_MAX_FRAME_JSON_DEPTH) is not None
+    with trio.fail_after(5), pytest.raises(ValueError, match="nests deeper than"):
+        await service._fetch_block_chunk("peerA", ["h0"])
+
+
+@pytest.mark.parametrize("levels,refused", [(36, False), (37, True), (100_000, True)])
+async def test_sync_header_page_refuses_a_deep_reply(service, monkeypatch, caplog, levels, refused):
+    import logging
+
+    from network.protocols import TAU_MAX_FRAME_JSON_DEPTH
+
+    assert TAU_MAX_FRAME_JSON_DEPTH == 36
+    caplog.set_level(logging.WARNING)
+    deep = '{"headers": [' + "[" * (levels - 2) + "]" * (levels - 2) + "]}"
+    _wire(service, FakeChain(10), monkeypatch)
+    service.host.new_stream = AsyncMock(return_value=_reply_stream(deep.encode()))
+    with trio.fail_after(5):
+        page = await service._sync_header_page("peerA", "peerA", ["genesis_local"], None, 10)
+    assert page == (0, False)
+    depth_errors = [
+        r for r in caplog.records
+        if r.exc_info and "nests deeper than" in str(r.exc_info[1])
+    ]
+    assert bool(depth_errors) is refused
+
+
 async def test_fetch_block_chunk_stops_when_the_peer_lacks_the_rest(service):
     known = {"h0": {"block_hash": "h0", "header": {"block_number": 0}}}
     requests = _serve_blocks(

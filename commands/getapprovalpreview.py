@@ -12,7 +12,6 @@ works" is simply false for one that is not. Subsets are capped, and above the ca
 this reports `unavailable` rather than a wrong answer.
 """
 import itertools
-import json
 
 import api_response
 import tau_admission
@@ -25,6 +24,7 @@ from consensus.approvals import (
     _normalize_pubkey,
 )
 from consensus import sender_policy
+from consensus.json_numbers import loads_strict
 
 _CMD = "getapprovalpreview"
 
@@ -267,7 +267,7 @@ def execute(raw_command: str, container):
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
         text = text[1:-1]
     try:
-        draft = json.loads(text)
+        draft = loads_strict(text, max_depth=tau_defs.MAX_TX_JSON_DEPTH)
     except Exception as exc:
         return api_response.error_response(_CMD, f"Invalid JSON: {exc}", "PARSE_ERROR")
     if not isinstance(draft, dict):
