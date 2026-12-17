@@ -355,7 +355,7 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val input = s.toString().trim()
-                if (input.isNotEmpty() && !isValidHexKey(input)) {
+                if (input.isNotEmpty() && normalizeTypedPubkey(input) == null) {
                     actTo.error = "Invalid format: Must be 96-char hex string (BLS PK)"
                 } else {
                     actTo.error = null
@@ -364,9 +364,10 @@ class MainActivity : AppCompatActivity() {
         })
     }
     
-    // Checks for 96 hex characters (BLS public key size)
-    private fun isValidHexKey(hex: String): Boolean {
-        return hex.length == 96 && hex.matches(Regex("^[0-9a-fA-F]+$"))
+    // The node accepts a public key only as 96 lowercase hex digits.
+    private fun normalizeTypedPubkey(text: String): String? {
+        val key = text.trim().lowercase()
+        return if (key.matches(Regex("^[0-9a-f]{96}$"))) key else null
     }
 
 
@@ -622,6 +623,11 @@ class MainActivity : AppCompatActivity() {
         val hasOtherOps = operations.isNotEmpty()
         
         if (to.isNotEmpty()) {
+             val toKey = normalizeTypedPubkey(to)
+             if (toKey == null) {
+                 runOnUiThread { tvResult.text = "Error: Recipient must be a public key of 96 hex digits." }
+                 return
+             }
              // If amount is specified, use it.
              // If not specified, and we have other ops, maybe amount 0?
              // But valid integer parsing handles standard cases.
@@ -635,7 +641,7 @@ class MainActivity : AppCompatActivity() {
                      runOnUiThread { tvResult.text = "Error: Amount exceeds max ($MAX_TRANSFER_AMOUNT)." }
                      return
                  }
-                 val transfer = listOf(listOf(senderPk, to, amount.toString()))
+                 val transfer = listOf(listOf(senderPk, toKey, amount.toString()))
                  operations["1"] = transfer
              } else if (!hasOtherOps) {
                  // No amount, no other ops -> Error
