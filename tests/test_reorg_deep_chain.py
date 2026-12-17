@@ -385,6 +385,26 @@ class TestUnresolvableAncestry(DeepChainTestCase):
         self.assertIn("broken ancestry", logs.output[0])
         self.assertEqual(self.head(), branch[-1].block_hash)
 
+    def test_numbering_break_under_a_broken_head_is_never_adopted(self):
+        # The head's own chain is damaged above the number break of the branch,
+        # so the walk of the head fails first and the branch is walked from
+        # genesis. That walk checks the block numbers too.
+        parent = self.extend(self.main[9].block_hash, 10, 1, proposer=SK_BOB)[0]
+        liar = signed_block(SK_CAROL, block_number=13, previous_hash=parent.block_hash,
+                            transactions=[], timestamp=BASE_TS + 13)
+        above = self.extend(liar.block_hash, 13, 9, proposer=SK_CAROL)
+        for blk in [parent, liar, *above]:
+            db.add_block(blk)
+        self.drop_block(self.main[14])
+        tip = above[-1].block_hash
+        with self.assertRaises(db.ChainAncestryError) as ctx:
+            chain_state._resolve_fork(self.main[-1].block_hash, tip, self.genesis_hash)
+        self.assertEqual((ctx.exception.kind, ctx.exception.side), ("corrupt", "b"))
+        with self.assertLogs('chain_state', level='WARNING') as logs, quiet():
+            self.assertIsNone(chain_state.maybe_update_canonical_head())
+        self.assertTrue(any(tip[:16] in line and "corrupt" in line for line in logs.output))
+        self.assertEqual(self.head(), self.main[-1].block_hash)
+
     def test_stale_fork_tips_below_the_head_are_not_walked(self):
         stale = self.extend(self.main[2].block_hash, 3, 2, proposer=SK_BOB)
         self.ingest(stale)

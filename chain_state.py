@@ -1,5 +1,6 @@
 import contextvars
 import copy
+import heapq
 import threading
 import json
 import logging
@@ -2980,7 +2981,8 @@ def _resolve_fork(old_head_hash: str, new_head_hash: str,
     returns it. The walk stops at the fork point, so a block that extends the
     head costs one step however deep the chain is.
 
-    Raises db.ChainAncestryError when `new_head_hash` does not reach genesis.
+    Raises db.ChainAncestryError when `new_head_hash` does not reach genesis,
+    or when a block number on its way is not its parent's plus one.
     When it is the *current* head's lineage that is broken instead (no fork
     point, yet `new_head_hash` walks back to genesis by itself), that is logged
     at ERROR and genesis is taken as the fork point, so the node can still move
@@ -2993,7 +2995,9 @@ def _resolve_fork(old_head_hash: str, new_head_hash: str,
         if exc.side == "b":
             raise
         head_error = exc
-    new_path = db.get_chain_path(new_head_hash, genesis_hash)
+    # find_fork_point checks each parent number, so each new suffix holds one
+    # block for each height, as on the normal path.
+    new_path = db.find_fork_point(genesis_hash, new_head_hash)[2]
     logger.error(
         "[chain_state] Canonical head %s... has broken ancestry (%s: %s); %s... "
         "reaches genesis by itself, so it is treated as forking at genesis.",
@@ -3024,8 +3028,9 @@ def _branch_from_canonical_chain(cand_hash: str, head_hash: str,
 
 
 # Blocks that a reorg replay refused on their own verdict, oldest first. A
-# verdict on a fixed parent state does not change, so a branch through such a
-# block is no candidate. Memory only: a restart checks each branch again.
+# verdict on a fixed parent state does not change, so such a block and the
+# blocks after it are no candidates. Memory only: a restart checks each
+# branch again.
 REFUSED_BLOCKS_MAX = 1024
 _refused_blocks: dict[str, None] = {}
 
@@ -3039,6 +3044,13 @@ def _record_refused_block(block_hash: str) -> None:
 
 def _holds_refused_block(suffix) -> bool:
     return any(block_hash in _refused_blocks for block_hash in suffix)
+
+
+def _before_first_refused_block(suffix: list[str]) -> list[str]:
+    for index, block_hash in enumerate(suffix):
+        if block_hash in _refused_blocks:
+            return suffix[:index]
+    return suffix
 
 
 # The blocks that a commit refused on their own verdict, while an extension
@@ -3159,18 +3171,31 @@ def maybe_update_canonical_head() -> Optional[bool]:
             # one, so nothing ranked below it is walked. The head connects by
             # definition, so the tips of old forks below it -- walking one means
             # walking the head down to its height -- are never reached.
+            queue = [(_head_rank(cand), *cand, None) for cand in candidates]
+            heapq.heapify(queue)
+            queued = {cand_hash for cand_hash, _ in candidates}
             best_hash = best_suffix = None
-            for cand_hash, _height in sorted(candidates, key=_head_rank):
+            while queue:
+                _rank, cand_hash, height, suffix = heapq.heappop(queue)
                 if cand_hash == current_hash:
                     best_hash = cand_hash
                     break
-                suffix = _branch_from_canonical_chain(
-                    cand_hash, current_hash or genesis_hash, genesis_hash)
                 if suffix is None:
-                    continue
-                if _holds_refused_block(suffix):
+                    suffix = _branch_from_canonical_chain(
+                        cand_hash, current_hash or genesis_hash, genesis_hash)
+                    if suffix is None:
+                        continue
+                prefix = _before_first_refused_block(suffix)
+                if len(prefix) < len(suffix):
                     logger.debug("[chain_state] Candidate head %s... is on a refused branch",
                                  cand_hash[:16])
+                    # A node with no refused block ranks these blocks too.
+                    if prefix and prefix[-1] not in queued:
+                        queued.add(prefix[-1])
+                        # The walk checks each parent number, so the height
+                        # needs no read of the block.
+                        tip = (prefix[-1], height - (len(suffix) - len(prefix)))
+                        heapq.heappush(queue, (_head_rank(tip), *tip, prefix))
                     continue
                 best_hash, best_suffix = cand_hash, suffix
                 break
