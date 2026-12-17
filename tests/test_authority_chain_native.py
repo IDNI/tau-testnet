@@ -204,3 +204,64 @@ def test_a_two_level_chain_classifies_its_top_body(real):
     levels = {1: _needs_x_at_18(X), 2: _needs_x_at_18(Y)}
     result = audit.classify_account(levels, TIMESTAMP)
     assert result["top"] == 2 and result["verdict"] == audit.VERDICT_SAFE
+
+
+# --- the audit command on a refused genesis ---------------------------
+
+def _die_with_parent():
+    import ctypes
+    import signal
+    pr_set_pdeathsig = 1
+    ctypes.CDLL(None, use_errno=True).prctl(pr_set_pdeathsig, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("key, value, reason", [
+    ("vote_quorum", "count:0", "genesis vote_quorum must be"),
+    ("consensus_rules", None, "key 'consensus_rules' must be"),
+], ids=["quorum-count-0", "rules-null"])
+def test_the_audit_command_gives_one_line_on_a_refused_genesis(tmp_path, key, value, reason):
+    import json
+
+    data = json.loads((pathlib.Path(REPO) / "networks" / "tau-testnet-v2" / "genesis.json")
+                      .read_text())
+    if key == "vote_quorum":
+        data["consensus_meta"]["mechanism_specific_metadata"][key] = value
+    else:
+        data[key] = value
+    genesis = tmp_path / "genesis.json"
+    genesis.write_text(json.dumps(data))
+    last = _refused_audit_line(tmp_path, genesis)
+    assert last.startswith("audit cannot run: FATAL: ") and reason in last
+
+
+def test_the_audit_command_gives_one_line_on_a_refused_setting(tmp_path):
+    genesis = pathlib.Path(REPO) / "networks" / "tau-testnet-v2" / "genesis.json"
+    last = _refused_audit_line(tmp_path, genesis, TAU_PORT="abc")
+    assert last.startswith(
+        "audit cannot run: Failed to coerce environment variable TAU_PORT: ")
+
+
+def _refused_audit_line(tmp_path, genesis, **env_extra):
+    """Run the audit command on an empty database, check that it refuses with
+    one line and no traceback, and return that line."""
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+
+    source = tmp_path / "empty.db"
+    sqlite3.connect(source).close()
+    env = dict(os.environ, TAU_FORCE_TEST="0", **env_extra)
+    proc = subprocess.run(
+        [sys.executable, str(pathlib.Path(REPO) / "scripts" / "audit_authority_cutover.py"),
+         str(source), "--work-dir", str(tmp_path / "work"), "--genesis", str(genesis)],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, cwd=REPO,
+        timeout=TIMEOUT,
+        preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None)
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    # The test environment adds config log lines before the audit's own line.
+    assert "Traceback" not in proc.stderr
+    lines = proc.stderr.splitlines()
+    assert [line for line in lines if line.startswith("audit cannot run:")] == lines[-1:]
+    return lines[-1]
