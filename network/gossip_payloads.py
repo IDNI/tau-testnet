@@ -4,14 +4,18 @@ import json
 from typing import Any, Optional
 
 from commands import sendtx
+from consensus.json_numbers import text_depth_error
+from tau_defs import MAX_TX_JSON_DEPTH
 
-from .protocols import TAU_GOSSIP_MAX_RAW_TX_BYTES
+from .protocols import TAU_GOSSIP_MAX_RAW_TX_BYTES, TAU_MAX_FRAME_JSON_DEPTH
 
 
 def decode_json_object(payload: Any) -> Optional[dict]:
     if isinstance(payload, dict):
         return payload
     if not isinstance(payload, str):
+        return None
+    if text_depth_error(payload, TAU_MAX_FRAME_JSON_DEPTH):
         return None
     try:
         obj = json.loads(payload)
@@ -76,6 +80,8 @@ def decode_tx_payload(payload: Any) -> Optional[tuple[str, dict]]:
     except UnicodeEncodeError:
         return None
     if size > TAU_GOSSIP_MAX_RAW_TX_BYTES:
+        return None
+    if text_depth_error(text, MAX_TX_JSON_DEPTH):
         return None
     try:
         obj = json.loads(text)

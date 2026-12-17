@@ -1,7 +1,7 @@
-import json
-
 import api_response
+from consensus.json_numbers import loads_strict
 from consensus.serialization import compute_update_id
+from tau_defs import MAX_TX_JSON_DEPTH
 
 
 def execute(raw_command: str, container):
@@ -12,7 +12,7 @@ def execute(raw_command: str, container):
         )
 
     try:
-        payload = json.loads(parts[1])
+        payload = loads_strict(parts[1], max_depth=MAX_TX_JSON_DEPTH)
     except Exception as e:
         return api_response.error_response(
             "getupdateid", f"Invalid JSON: {e}", "PARSE_ERROR"

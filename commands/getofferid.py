@@ -5,9 +5,8 @@ alone (offerer, recipient, rule text, expiry) and excludes the transaction
 envelope, so a client can compute it up front, show it to the user, and later
 reference it from an accept or reject.
 """
-import json
-
 import api_response
+from consensus.json_numbers import loads_strict
 from consensus.rule_offers import (
     MAX_OFFER_RULE_BYTES,
     MAX_OFFER_WINDOW_BLOCKS,
@@ -16,6 +15,7 @@ from consensus.rule_offers import (
     normalize_offer_rule_text,
 )
 from consensus.serialization import compute_offer_id
+from tau_defs import MAX_TX_JSON_DEPTH
 
 _CMD = "getofferid"
 
@@ -33,7 +33,7 @@ def execute(raw_command: str, container):
         text = text[1:-1]
 
     try:
-        payload = json.loads(text)
+        payload = loads_strict(text, max_depth=MAX_TX_JSON_DEPTH)
     except Exception as exc:
         return api_response.error_response(_CMD, f"Invalid JSON: {exc}", "PARSE_ERROR")
     if not isinstance(payload, dict):
