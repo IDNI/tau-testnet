@@ -245,6 +245,31 @@ def restore_genesis_reload_values(monkeypatch):
         monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "restore_thread: run the reorg mempool restore on its own thread, as a node does",
+    )
+
+
+@pytest.fixture(autouse=True)
+def inline_reorg_restore(monkeypatch, request):
+    """Run the reorg mempool restore inline: a test reads the mempool right
+    after the reorg, and its tearDown closes the database that the restore reads."""
+    import chain_state
+    if request.node.get_closest_marker("restore_thread") is None:
+        monkeypatch.setattr(chain_state._restore_worker, "submit", chain_state._restore_orphaned)
+    yield
+    idle = chain_state.wait_for_mempool_restore(timeout=60)
+    if not idle:
+        # Drop the open jobs, so the next test does not wait for them.
+        chain_state.stop_mempool_restore(timeout=5)
+    else:
+        # A node stop in a test is final. The next test needs a live worker.
+        chain_state.stop_mempool_restore(timeout=5, final=False)
+    assert idle, "the reorg mempool restore did not end"
+
+
 @pytest.fixture(autouse=True)
 def mock_consensus_for_unrelated_tests(monkeypatch, request):
     """Automatically allow block creation turns in non-consensus tests to avoid breaking mempool/faucet tests."""

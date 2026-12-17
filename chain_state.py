@@ -3,6 +3,7 @@ import threading
 import json
 import logging
 import os
+from collections import deque
 from contextlib import contextmanager, ExitStack
 from typing import Dict, List, Optional
 import db
@@ -66,7 +67,7 @@ logger = logging.getLogger(__name__)
 # producers read the same head and build competing blocks at one height; the
 # loser then fails to persist and (pre-fix) destroyed its own transactions.
 #
-# MUST STAY AN RLock: one producer nests it three deep on a single thread --
+# MUST STAY REENTRANT: one producer nests it three deep on a single thread --
 # create_block_from_mempool -> process_new_block -> maybe_update_canonical_head
 # -> reorg_to.
 #
@@ -76,7 +77,158 @@ logger = logging.getLogger(__name__)
 # Never acquire it below tau_comm_lock, and never add it to the Tau
 # restore/replay path: a producer holding it can block on `tau_ready`, so a
 # restart thread that needed the lock would close a real cycle.
-_chain_lock = threading.RLock()
+class _ChainLock:
+    """A reentrant lock that runs the work given to `after_release` when
+    its thread releases the outermost hold."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self) -> None:
+        self._local.depth -= 1
+        jobs = []
+        if self._local.depth == 0:
+            jobs, self._local.after = getattr(self._local, "after", []), []
+        self._lock.release()
+        for job in jobs:
+            # A failed job must not drop the later jobs, nor replace the
+            # exception that the `with` body raises.
+            try:
+                job()
+            except Exception:
+                logger.exception("[chain_state] A job after the chain lock release failed.")
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.release()
+        return False
+
+    def held(self) -> bool:
+        return getattr(self._local, "depth", 0) > 0
+
+    def after_release(self, job) -> None:
+        """Run `job` now when this thread holds no lock, else at its outermost release."""
+        if not self.held():
+            job()
+            return
+        if not hasattr(self._local, "after"):
+            self._local.after = []
+        self._local.after.append(job)
+
+
+_chain_lock = _ChainLock()
+
+
+class _RestoreWorker:
+    """Runs the mempool restore of each reorg on one own thread, one job at a
+    time, in the order of the reorgs. A compile of the restore then never
+    stops the sync thread or the miner thread."""
+
+    def __init__(self) -> None:
+        self._jobs: deque = deque()
+        self._cond = threading.Condition()
+        self._busy = False
+        self._stopping = False
+        self._thread: Optional[threading.Thread] = None
+
+    def submit(self, orphaned: list) -> None:
+        with self._cond:
+            if self._stopping:
+                logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
+                               len(orphaned))
+                return
+            self._jobs.append(orphaned)
+            if self._thread is None or not self._thread.is_alive():
+                self._start_locked()
+            self._cond.notify_all()
+
+    def _start_locked(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="reorg-mempool-restore", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self._run_jobs()
+        finally:
+            with self._cond:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    # A job that raised a BaseException ends this thread.
+                    if self._jobs and not self._stopping:
+                        logger.warning("[chain_state] The reorg mempool restore thread ended "
+                                       "with an error; a new thread runs the open jobs.")
+                        self._start_locked()
+
+    def _run_jobs(self) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._jobs or self._stopping)
+                if self._stopping:
+                    self._drop_jobs_locked()
+                    return
+                orphaned = self._jobs.popleft()
+                self._busy = True
+            try:
+                _restore_orphaned(orphaned)
+            finally:
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """Block until each submitted restore job is done. False after `timeout`."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._jobs and not self._busy, timeout)
+
+    def stop(self, timeout: Optional[float] = None, *, final: bool = False) -> bool:
+        """Drop the jobs that did not start and end the thread. Returns False
+        when the running job does not end in `timeout`. After a `final` stop,
+        each later submit is dropped with a warning."""
+        with self._cond:
+            self._stopping = True
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                return False
+        with self._cond:
+            self._drop_jobs_locked()
+            self._thread = None
+            self._stopping = final
+        return True
+
+    def _drop_jobs_locked(self) -> None:
+        dropped = sum(len(job) for job in self._jobs)
+        self._jobs.clear()
+        self._cond.notify_all()
+        if dropped:
+            logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
+                           dropped)
+
+
+_restore_worker = _RestoreWorker()
+
+
+def wait_for_mempool_restore(timeout: Optional[float] = None) -> bool:
+    """Block until the mempool restore of each earlier reorg is done. False after `timeout`."""
+    return _restore_worker.wait_idle(timeout)
+
+
+def stop_mempool_restore(timeout: Optional[float] = None, *, final: bool = False) -> bool:
+    """End the restore thread. Jobs that did not start are dropped. After a
+    `final` stop, a later reorg starts no restore."""
+    return _restore_worker.stop(timeout, final=final)
 
 # Order: _chain_lock -> _admission_lock -> _balance_lock -> _sequence_lock.
 # A holder never takes _chain_lock, calls Tau or waits for the network, so
@@ -3147,18 +3299,23 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
             # no other restore.
             sweep_error = exc
 
-    # Phase 5: Mempool Restore
+    # Phase 5: Mempool Restore. It checks each rule with a Tau compile, so it
+    # runs on the restore thread, after the outermost release of the chain lock.
     orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
     if orphaned:
-        try:
-            from commands import sendtx
-            sendtx.readmit_orphaned_transactions(orphaned)
-        except Exception as e:
-            logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
+        _chain_lock.after_release(lambda: _restore_worker.submit(orphaned))
 
     if sweep_error is not None:
         raise sweep_error
     return True
+
+
+def _restore_orphaned(orphaned: list) -> None:
+    try:
+        from commands import sendtx
+        sendtx.readmit_orphaned_transactions(orphaned)
+    except Exception as e:
+        logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
 
 
 def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> bool:
