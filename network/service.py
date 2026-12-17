@@ -2202,6 +2202,7 @@ class NetworkService:
         import chain_state
         import config as _config
         from block import Block
+        from errors import MempoolSweepFailed
         import logging
         logger = logging.getLogger(__name__)
 
@@ -2238,6 +2239,11 @@ class NetworkService:
                         "after ingesting %d block(s) from %s (see chain_state error "
                         "log for the failing block# and hashes)", ingested, peer_id,
                     )
+            except MempoolSweepFailed as e:
+                logger.error(
+                    "Canonical head moved after sync from %s, but the mempool "
+                    "sweep failed: %s", peer_id, e,
+                )
             except Exception as e:
                 logger.error("Failed to update canonical head after sync: %s", e)
 
