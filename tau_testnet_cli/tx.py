@@ -17,6 +17,7 @@ from py_ecc.bls import G2Basic
 
 from commands.sendtx import _get_signing_message_bytes
 from tau_manager import DEFAULT_RULE_BV_WIDTH
+from utils import shown_text
 from wallet import _parse_privkey
 
 from tau_testnet_cli import rpc as rpc_mod
@@ -224,14 +225,7 @@ def _is_u64(value) -> bool:
 def _printable(value) -> str:
     """A node value for one error line: control characters escaped, then cut
     before the first character that does not fit, so no escape is split."""
-    pieces, size = [], 0
-    for ch in str(value):
-        piece = ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
-        if size + len(piece) > _SHOWN_CHARS:
-            break
-        pieces.append(piece)
-        size += len(piece)
-    return "".join(pieces)
+    return shown_text(value, _SHOWN_CHARS, mark="")
 
 
 def _ok_answer_data(command: str, response: str) -> dict:
