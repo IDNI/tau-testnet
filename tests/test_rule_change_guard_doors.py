@@ -133,7 +133,8 @@ def test_the_guard_is_fed_the_kind_the_timestamp_and_empty_slots(evaluators, tip
     for pool in ("admission", "apply"):
         body, inputs = evaluators[pool].verdict_calls[0]
         assert body == GUARD
-        assert inputs == sender_policy.change_inputs(int(KIND[door]), 1234567890)
+        assert inputs == sender_policy.change_inputs(
+            int(KIND[door]), 1234567890, part=1)
 
 
 @pytest.mark.parametrize("door", ["set", "revoke"])

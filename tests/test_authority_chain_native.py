@@ -98,13 +98,13 @@ def _needs_x_at_18(key=X):
 def _verdict_blocks(body, kind, voted=None):
     return sender_policy.clause_blocks(
         body, sender_policy.change_inputs(
-            kind, TIMESTAMP, sender_policy.slot_literals(voted)), pool="apply")[0]
+            kind, TIMESTAMP, sender_policy.slot_literals(voted), part=1), pool="apply")[0]
 
 
 def _judged_blocked(bodies, kind, voted=None):
     return sender_policy.rule_change_blocked(
         lambda who, idx: bodies.get(idx), SENDER, kind, TIMESTAMP,
-        pool="apply", voted=voted)[0]
+        part=1, pool="apply", voted=voted)[0]
 
 
 # --- kinds 1..11 reach a body ---------------------------------------------------------

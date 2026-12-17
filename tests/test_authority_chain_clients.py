@@ -92,7 +92,7 @@ def _persist(levels=(), *, policy=False, requests=None):
 
 def _request(kind, *, text="", approvers=None):
     return RuleChangeRequest(
-        sender_pubkey=ALICE, sequence_number=0, kind=kind, rule_text=text,
+        sender_pubkey=ALICE, sequence_number=0, kind=kind, part=1, rule_text=text,
         offer_id="", approvers={18: BOB} if approvers is None else approvers,
         expire_at_height=EXPIRE,
     )
@@ -237,12 +237,12 @@ def test_an_r1_replacement_under_r2_is_judged_by_r2_and_escapes(evaluator):
     assert data["required_approvers"] == {"18": KEYS[2]}
 
 
-def test_a_body_reading_the_balance_is_refused_by_the_screen(evaluator):
+def test_a_body_reading_a_custom_input_is_refused_by_the_screen(evaluator):
     _persist([1])
     _verdicts(evaluator, 1, KEYS[1])
-    bad = f"always ( (i2[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
+    bad = f"always ( (i13[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
     data = _preview(_draft(SET[2], bad))
-    assert data["screen"]["ok"] is False and "i2" in data["screen"]["error"]
+    assert data["screen"]["ok"] is False and "i13" in data["screen"]["error"]
 
 
 def test_new_body_slots_are_reported_apart_from_the_approvers(evaluator):
@@ -288,7 +288,7 @@ def test_rows_carry_levels_and_null_escape_above_r1():
     req = _request(SET[2], text=_text(2, 19))
     low = _request(SET[1], text=_text(1))
     low = RuleChangeRequest(
-        sender_pubkey=ALICE, sequence_number=1, kind=SET[1], rule_text=_text(1),
+        sender_pubkey=ALICE, sequence_number=1, kind=SET[1], part=1, rule_text=_text(1),
         offer_id="", approvers={18: BOB}, expire_at_height=EXPIRE)
     _persist([1], requests=[req, low])
     rows = {r["kind"]: r for r in _data(getapprovalrequests.execute(

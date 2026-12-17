@@ -369,7 +369,7 @@ def test_unreadable_clause_and_guard_only_and_kind_paths():
         ": (o5[t]:bv[24] = { #x000000 }:bv[24])"
     )
     req = RuleChangeRequest(
-        sender_pubkey=A, sequence_number=0, kind=1,
+        sender_pubkey=A, sequence_number=0, kind=1, part=1,
         rule_text=RULE_A_SUBMITTED, offer_id="",
         approvers={18: AUTH}, expire_at_height=EXPIRE,
     )

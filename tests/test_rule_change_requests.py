@@ -57,7 +57,7 @@ GUARD_TEXT = (
     f"{_ON} : {_OFF} )."
 )
 BAD_POLICY_TEXT = f"always ( (i13[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
-BAD_GUARD_TEXT = f"always ( (i2[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
+BAD_GUARD_TEXT = f"always ( (i13[t]:bv[24] = {{ #x000001 }}:bv[24]) ? {_ON} : {_OFF} )."
 OFFER_TEXT = "always ( o5[t]:bv[24] = { #x000003 }:bv[24] )."
 GUARD_KEY = (ALICE, tau_defs.RULE_CHANGE_GUARD_INDEX)
 POLICY_KEY = (ALICE, tau_defs.USER_POLICY_STREAM_INDEX)
@@ -74,14 +74,15 @@ OFFER_ID = OFFER.offer_id_hex
 
 
 def _request(kind=KIND_SET, *, sender=ALICE, seq=0, text=None, offer_id="",
-             approvers=None, expire=EXPIRE):
+             approvers=None, expire=EXPIRE, part=1):
     if text is None:
         text = {KIND_SET: SET_TEXT, KIND_SET_GUARD: GUARD_TEXT,
                 KIND_ACCEPT: OFFER_TEXT}.get(kind, "")
     if kind == KIND_ACCEPT and not offer_id:
         offer_id = OFFER_ID
     return RuleChangeRequest(
-        sender_pubkey=sender, sequence_number=seq, kind=kind, rule_text=text,
+        sender_pubkey=sender, sequence_number=seq, kind=kind, part=part,
+        rule_text=text,
         offer_id=offer_id, approvers=approvers if approvers is not None else {18: BOB},
         expire_at_height=expire,
     )
@@ -99,6 +100,8 @@ def _tx(req, *, sk=SK_ALICE, tx_id=None, fee_limit="100", signer=None):
         "kind": req.kind,
         "approvers": {str(k): v for k, v in req.approvers.items()},
     }
+    if req.part != 1:
+        tx["part"] = req.part
     if req.rule_text:
         tx["rule_text"] = req.rule_text
     if req.offer_id:

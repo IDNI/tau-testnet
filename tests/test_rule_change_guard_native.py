@@ -93,7 +93,7 @@ def _guard_body(name, **keys):
 def _blocked(body, kind, voted=None):
     blocked, detail = sender_policy.rule_change_blocked(
         lambda who, idx: body if idx == tau_defs.RULE_CHANGE_GUARD_INDEX else None,
-        SENDER, kind, TIMESTAMP, pool="apply", voted=voted)
+        SENDER, kind, TIMESTAMP, part=1, pool="apply", voted=voted)
     return blocked
 
 
@@ -168,14 +168,14 @@ def test_the_guard_reads_the_block_timestamp(real):
         "always ( (i5[t]:bv[24] > { #x000064 }:bv[24]) ? "
         "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
     assert not sender_policy.rule_change_blocked(
-        lambda who, idx: body, SENDER, 1, 101, pool="apply")[0]
+        lambda who, idx: body, SENDER, 1, 101, part=1, pool="apply")[0]
     assert sender_policy.rule_change_blocked(
-        lambda who, idx: body, SENDER, 1, 100, pool="apply")[0]
+        lambda who, idx: body, SENDER, 1, 100, part=1, pool="apply")[0]
 
 
 def test_no_guard_is_never_blocked_and_never_asks_the_engine(real):
     assert sender_policy.rule_change_blocked(
-        lambda who, idx: None, SENDER, 1, TIMESTAMP, pool="apply") == (False, "")
+        lambda who, idx: None, SENDER, 1, TIMESTAMP, part=1, pool="apply") == (False, "")
     assert real.stats().get("spawns", 0) == 0
 
 

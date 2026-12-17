@@ -105,6 +105,9 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
         signing_dict["rule_text"] = payload.get("rule_text", "")
         signing_dict["offer_id"] = payload.get("offer_id", "")
         signing_dict["approvers"] = payload.get("approvers", {})
+        # Signed only when present, so a request naming no part keeps its bytes.
+        if "part" in payload:
+            signing_dict["part"] = payload["part"]
     elif tx_type == TX_TYPE_RULE_CHANGE_CANCEL:
         signing_dict["request_id"] = payload.get("request_id")
     elif tx_type == TX_TYPE_TRANSFER_VOTE:

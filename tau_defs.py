@@ -198,6 +198,48 @@ def escape_eligible(kind: int) -> bool:
     return kind_target(kind)[0] <= 1
 
 
+# A transfer passes only if every o5 policy part allows it. Part 1 is the o5 clause;
+# parts 2..N sit near the top of the uint32 range, which no real stream uses,
+# below the authority indices.
+MAX_POLICY_PARTS = 4
+DEFAULT_POLICY_PART = 1
+POLICY_PART_INDEX_BASE = 0xFFFF0000
+
+# i2 of a guard evaluation: the policy part a kind 1..3 change targets, else 0.
+RULE_CHANGE_PART_INPUT_INDEX = 2
+RULE_CHANGE_PART_BV_WIDTH = 24
+
+
+def policy_part_index(part: int) -> int:
+    """Registry stream index of policy part `part`, 1 <= part <= MAX_POLICY_PARTS."""
+    if isinstance(part, bool) or not isinstance(part, int) \
+            or not DEFAULT_POLICY_PART <= part <= MAX_POLICY_PARTS:
+        raise ValueError(f"policy part must be 1..{MAX_POLICY_PARTS}")
+    if part == DEFAULT_POLICY_PART:
+        return USER_POLICY_STREAM_INDEX
+    return POLICY_PART_INDEX_BASE + part
+
+
+def policy_part(index: int) -> Optional[int]:
+    """The part whose clause lives at registry `index`, or None."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None
+    if index == USER_POLICY_STREAM_INDEX:
+        return DEFAULT_POLICY_PART
+    part = index - POLICY_PART_INDEX_BASE
+    if DEFAULT_POLICY_PART < part <= MAX_POLICY_PARTS:
+        return part
+    return None
+
+
+def is_policy_part_index(index: int) -> bool:
+    return policy_part(index) is not None
+
+
+def policy_part_indices() -> list:
+    return [policy_part_index(p) for p in range(DEFAULT_POLICY_PART, MAX_POLICY_PARTS + 1)]
+
+
 # Blocks after which a parked rule-change request may release without approvals.
 RULE_CHANGE_DELAY_BLOCKS = 1000
 

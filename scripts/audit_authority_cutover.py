@@ -244,7 +244,9 @@ def classify_account(levels, timestamp, *, pool="apply"):
     allowed, blocked = [], []
     for kind in judged_kinds(top):
         is_blocked, _ = sender_policy.clause_blocks(
-            body, sender_policy.change_inputs(kind, timestamp, {}), pool=pool)
+            body, sender_policy.change_inputs(
+                kind, timestamp, {}, part=tau_defs.DEFAULT_POLICY_PART),
+            pool=pool)
         (blocked if is_blocked else allowed).append(kind)
     grows = top < tau_defs.MAX_AUTHORITY_LEVELS
     takeover = (tau_defs.authority_kind("set", top + 1) in allowed) if grows else False

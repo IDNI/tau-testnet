@@ -38,6 +38,7 @@ def _body_of(rule):
 GOOD = {
     "kind": _cond("i1[t]:bv[24] = { #x000001 }:bv[24]"),
     "timestamp": _cond("i5[t]:bv[24] > { #x000064 }:bv[24]"),
+    "part": _cond("i2[t]:bv[24] = { #x000002 }:bv[24]"),
     "slot": _cond("i18[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384]"),
     "last_slot": _cond("i25[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384]"),
     "mixed": _cond(
@@ -47,7 +48,11 @@ GOOD = {
 }
 
 BAD = {
-    "i2": _cond("i2[t]:bv[24] > { #x000064 }:bv[24]"),
+    "part_bv16": _cond("i2[t]:bv[16] = { #x0002 }:bv[16]"),
+    "part_untyped": _cond("i2[t] = { #x000002 }:bv[24]"),
+    "part_mixed": _cond(
+        "i2[t]:bv[24] = { #x000002 }:bv[24] && i2[t]:bv[16] = { #x0002 }:bv[16]"
+    ),
     "i3": _cond("i3[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384]"),
     "i12": _cond("i12[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384]"),
     "i13": _cond("i13[t]:bv[24] = { #x000001 }:bv[24]"),
@@ -71,21 +76,21 @@ BAD = {
 # --- change_inputs ------------------------------------------------------------
 
 def test_change_inputs_defaults_every_slot_to_zero():
-    out = change_inputs(tau_defs.RULE_CHANGE_KIND_SET_GUARD, 1234)
+    out = change_inputs(tau_defs.RULE_CHANGE_KIND_SET_GUARD, 1234, part=1)
     slots = {f"i{i}": "0" for i in tau_defs.approval_slot_indices()}
-    assert out == {"i1": "4", "i5": "1234", **slots}
+    assert out == {"i1": "4", "i2": "0", "i5": "1234", **slots}
 
 
 def test_change_inputs_feeds_slot_values_bare():
-    out = change_inputs(1, 7, {18: PUBKEY, 20: "0"})
+    out = change_inputs(1, 7, {18: PUBKEY, 20: "0"}, part=1)
     assert out["i18"] == "#x" + "ab" * 48
     assert out["i19"] == "0"
     assert out["i1"] == "1" and out["i5"] == "7"
 
 
 def test_change_inputs_keys_are_the_guard_read_set():
-    out = change_inputs(1, 7)
-    expected = {f"i{i}" for i in (1, 5, *tau_defs.approval_slot_indices())}
+    out = change_inputs(1, 7, part=1)
+    expected = {f"i{i}" for i in (1, 2, 5, *tau_defs.approval_slot_indices())}
     assert set(out) == expected
 
 
@@ -130,8 +135,8 @@ def test_guard_bodies_may_not_carry_comments():
 
 
 def test_policy_screen_still_admits_what_the_guard_screen_refuses():
-    assert _screen_clause_domains(_body_of(BAD["i2"])) is None
-    assert _screen_guard_domains(_body_of(BAD["i2"])) is not None
+    assert _screen_clause_domains(_body_of(BAD["i3"])) is None
+    assert _screen_guard_domains(_body_of(BAD["i3"])) is not None
 
 
 # --- offers never reach the guard key --------------------------------------------
