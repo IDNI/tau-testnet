@@ -44,6 +44,19 @@ SYNC_REQUEST_EMPTY_TIMEOUT = 10.0
 MAX_GENESIS_REJECTED_PEERS = 1024
 
 
+def _loop_interval(env_key: str, default: float) -> float:
+    """Seconds between two runs of a background loop, from `env_key`."""
+    import config as _config
+    from errors import ConfigurationError
+
+    try:
+        return _config.env_value(env_key, float, default)
+    except ConfigurationError as exc:
+        # A raise here would end the whole service nursery.
+        logger.warning("%s; using the default of %s seconds", exc, default)
+        return default
+
+
 class BlockOverReplyCap(Exception):
     """One block is larger than the get_blocks reply cap, so no request can fetch it."""
 
@@ -766,12 +779,7 @@ class NetworkService:
         connected peers and, only when there are none, runs the normal
         bootstrap dial again. Interval via TAU_BOOTSTRAP_REDIAL_INTERVAL
         seconds (default 60; <= 0 disables)."""
-        import os
-
-        try:
-            interval = float(os.environ.get("TAU_BOOTSTRAP_REDIAL_INTERVAL", "60"))
-        except ValueError:
-            interval = 60.0
+        interval = _loop_interval("TAU_BOOTSTRAP_REDIAL_INTERVAL", 60.0)
         if interval <= 0:
             return
         while not self._runner_stop.is_set():
@@ -806,13 +814,9 @@ class NetworkService:
         returns early when the announced tip is already in the local DB.
         Interval via TAU_HEAD_REANNOUNCE_INTERVAL seconds (default 10;
         <= 0 disables)."""
-        import os
         import db
 
-        try:
-            interval = float(os.environ.get("TAU_HEAD_REANNOUNCE_INTERVAL", "10"))
-        except ValueError:
-            interval = 10.0
+        interval = _loop_interval("TAU_HEAD_REANNOUNCE_INTERVAL", 10.0)
         if interval <= 0:
             return
         beat = 0

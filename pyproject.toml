@@ -55,7 +55,7 @@ test = [
 ]
 
 [project.scripts]
-tau-testnet = "tau_testnet_cli.cli:main"
+tau-testnet = "tau_testnet_cli.entry:main"
 
 [project.urls]
 Homepage = "https://github.com/IDNI/tau-testnet"
