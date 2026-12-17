@@ -4,12 +4,14 @@ A refusal that only this node's shrunk evaluator gives depends on the node, so
 the block apply stops with no verdict and the proposer defers the transaction.
 """
 import copy
+import logging
 import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import tau_allocator as alloc
+import tau_defs
 import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
@@ -80,13 +82,15 @@ def _proposal(session, rebuild, plan=None):
     )
 
 
-def _apply(proposal, tx, *, replay_mode=False, proposer=le.PROPOSER, store=None):
+def _apply(proposal, tx, *, replay_mode=False, proposer=le.PROPOSER, store=None,
+           balances=None, sequences=None):
     if store is None:
         store = MagicMock()
         store.commit.side_effect = lambda snap: snap
     return TauConsensusEngine(state_store=store).apply(
         TauStateSnapshot(b"hash", b"rules", {}), [tx], 1700000000,
-        target_balances={le.SENDER: 1000}, target_sequences={},
+        target_balances={le.SENDER: 1000} if balances is None else balances,
+        target_sequences={} if sequences is None else sequences,
         target_lifecycle=proposal.lifecycle, replay_mode=replay_mode,
         proposer_pubkey=proposer, block_height=1, session=proposal.session,
         proposal=proposal,
@@ -129,6 +133,36 @@ def test_a_confirmed_refusal_at_the_transfer_step_rejects_the_transaction():
     result = _apply(_proposal(le.FakeSession(step_exc=_refused()), rebuild),
                     le._transfer_tx())
     assert [t["tx_id"] for t in result.rejected_transactions] == ["tx1"]
+
+
+class FeeSession(le.FakeSession):
+    """A fee on each multi step makes a different verdict change the balances."""
+
+    def evaluate(self, inputs, *, multi=False, **kwargs):
+        out = super().evaluate(inputs, multi=multi, **kwargs)
+        return {**out, tau_defs.CONSENSUS_FEE_STREAM_INDEX: "10"} if multi else out
+
+
+@pytest.mark.parametrize("name", list(SITES))
+def test_a_confirmed_refusal_gives_one_verdict_live_and_in_replay(name, caplog):
+    def run(replay_mode):
+        tx, session, kwargs = _site(name)
+        session = FeeSession(step_exc=_refused(), multi_only=session.multi_only,
+                             single_only=session.single_only)
+        rebuild, balances, sequences = Rebuild(step_exc=_refused()), {le.SENDER: 1000}, {}
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="consensus.engine"):
+            result = _apply(_proposal(session, rebuild), tx, replay_mode=replay_mode,
+                            balances=balances, sequences=sequences, **kwargs)
+        refusals = [r.getMessage() for r in caplog.records
+                    if str(_refused()) in r.getMessage()]
+        assert len(rebuild.calls) == 1
+        assert refusals
+        return ([t["tx_id"] for t in result.accepted_transactions],
+                [t["tx_id"] for t in result.rejected_transactions],
+                result.receipts["tx1"], refusals, balances, sequences)
+
+    assert run(True) == run(False)
 
 
 @pytest.mark.parametrize("replay_mode", [False, True])
