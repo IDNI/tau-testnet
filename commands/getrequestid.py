@@ -8,7 +8,6 @@ it up front, show it to the user, and later reference it from a vote.
 `sequence_number` is part of the id so two otherwise identical transfers from
 one sender get distinct ids instead of the second colliding with the first.
 """
-import json
 
 import api_response
 from consensus.approvals import (
@@ -18,7 +17,9 @@ from consensus.approvals import (
     validate_request_shape,
     ApprovalRequest,
 )
+from consensus.json_numbers import loads_strict
 from consensus.serialization import compute_request_id
+from tau_defs import MAX_TX_JSON_DEPTH
 
 _CMD = "getrequestid"
 
@@ -36,7 +37,7 @@ def execute(raw_command: str, container):
         text = text[1:-1]
 
     try:
-        payload = json.loads(text)
+        payload = loads_strict(text, max_depth=MAX_TX_JSON_DEPTH)
     except Exception as exc:
         return api_response.error_response(_CMD, f"Invalid JSON: {exc}", "PARSE_ERROR")
     if not isinstance(payload, dict):

@@ -472,3 +472,10 @@ def rule_text_forbidden_input_streams(
     if context == RULE_TEXT_CONTEXT_O5_CLAUSE:
         readable |= set(approval_slot_indices())
     return tuple(f"i{idx}" for idx in keys if idx not in readable)
+
+
+# --- JSON nesting: arrays and objects count as levels ---
+# The deepest honest transaction has 4 (a transfer list in `operations`).
+# A block adds 2: its object and `transactions`.
+MAX_TX_JSON_DEPTH = 32
+MAX_BLOCK_JSON_DEPTH = MAX_TX_JSON_DEPTH + 2
