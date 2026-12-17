@@ -144,6 +144,73 @@ class TestCustomInputs(unittest.TestCase):
                 self.assertTrue(steady["ok"], msg=steady)
                 self.assertEqual(moving, steady)
 
+    def test_sendtx_reserved_key_answer_shows_a_short_key(self):
+        payload = {
+            "sender_pubkey": SENDER,
+            "sequence_number": 1,
+            "expiration_time": 9999999999,
+            "expire_at_height": 5000,
+            "operations": {"0" * 4000 + "3": "val"},
+            "fee_limit": 100,
+        }
+        with patch('commands.sendtx.validate_bls_pubkey', return_value=None):
+            with patch('commands.sendtx.db.add_mempool_tx'):
+                result = sendtx.queue_transaction(_signed(payload), propagate=False)
+        self.assertEqual(result["code"], "TX_INVALID")
+        self.assertIn("Stream 3 is reserved", result["message"])
+        self.assertLess(len(result["message"]), 300)
+
+    def test_sendtx_value_type_answer_shows_a_short_stream(self):
+        for value in ({"a": 1}, [{"a": 1}]):
+            payload = {
+                "sender_pubkey": SENDER,
+                "sequence_number": 1,
+                "expiration_time": 9999999999,
+                "expire_at_height": 5000,
+                "operations": {"9" * 400: value},
+                "fee_limit": 100,
+            }
+            with patch('commands.sendtx.validate_bls_pubkey', return_value=None):
+                with patch('commands.sendtx.db.add_mempool_tx'):
+                    result = sendtx.queue_transaction(_signed(payload), propagate=False)
+            self.assertEqual(result["code"], "TX_INVALID")
+            self.assertIn("Invalid value type for stream 9999", result["message"])
+            self.assertLess(len(result["message"]), 300)
+
+    def test_sendtx_value_type_answer_shows_the_full_stream_index(self):
+        index = "9" * 100
+        for value in ({"a": 1}, [{"a": 1}]):
+            payload = {
+                "sender_pubkey": SENDER,
+                "sequence_number": 1,
+                "expiration_time": 9999999999,
+                "expire_at_height": 5000,
+                "operations": {index: value},
+                "fee_limit": 100,
+            }
+            with patch('commands.sendtx.validate_bls_pubkey', return_value=None):
+                with patch('commands.sendtx.db.add_mempool_tx'):
+                    result = sendtx.queue_transaction(_signed(payload), propagate=False)
+            self.assertEqual(result["code"], "TX_INVALID")
+            self.assertIn(f"Invalid value type for stream {index}. ", result["message"])
+
+    def test_custom_input_log_shows_a_short_stream(self):
+        payload = {
+            "sender_pubkey": SENDER,
+            "sequence_number": 1,
+            "expiration_time": 9999999999,
+            "expire_at_height": 5000,
+            "operations": {"9" * 4000: "1"},
+            "fee_limit": 100,
+        }
+        with patch('commands.sendtx.validate_bls_pubkey', return_value=None):
+            with patch('commands.sendtx.db.add_mempool_tx'):
+                with self.assertLogs("commands.sendtx", level="INFO") as logs:
+                    sendtx.queue_transaction(_signed(payload), propagate=False)
+        lines = [line for line in logs.output if "Validating custom inputs" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertLess(len(lines[0]), 400)
+
     def test_sendtx_reject_key_12_spoof(self):
         """operations["12"] (sender-pubkey stream) is rejected at the authoritative
         admission gate before it can reach the custom-input merge and spoof i12."""
@@ -532,6 +599,49 @@ class TestCustomInputUnification(unittest.TestCase):
         for slot in self._tau_defs.approval_slot_indices():
             self.assertEqual(active[slot], "0")
         self.assertEqual(active_reads, 1)
+
+    def test_transfer_step_log_of_a_custom_input_is_bounded(self):
+        patch('tau_manager.communicate_with_tau', return_value="x1001").start()
+        patch('tau_manager.communicate_with_tau_multi',
+              return_value={1: self._tau_defs.TAU_VALUE_ONE}).start()
+        patch('tau_manager.tau_ready').start().is_set.return_value = True
+
+        tx = self._tx([[self._sender, self._addr_a, "10"]], custom={"13": "x\n\x1b" * 5000})
+        with self.assertLogs("commands.sendtx", level="INFO") as logs:
+            sendtx.queue_transaction(tx, propagate=False)
+        lines = [line for line in logs.output if "Sending Tau inputs" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertLess(len(lines[0]), 1000)
+        self.assertTrue(lines[0].isprintable())
+        self.assertIn("4: '{ #x" + self._addr_a + " }:bv[384]'", lines[0])
+
+    def _transfer_step_line(self, custom):
+        patch('tau_manager.communicate_with_tau', return_value="x1001").start()
+        captured = []
+
+        def mock_multi(input_stream_values=None, **kwargs):
+            captured.append(dict(input_stream_values or {}))
+            return {1: self._tau_defs.TAU_VALUE_ONE}
+        patch('tau_manager.communicate_with_tau_multi', side_effect=mock_multi).start()
+        patch('tau_manager.tau_ready').start().is_set.return_value = True
+
+        tx = self._tx([[self._sender, self._addr_a, "10"]], custom=custom)
+        with self.assertLogs("commands.sendtx", level="INFO") as logs:
+            sendtx.queue_transaction(tx, propagate=False)
+        lines = [line for line in logs.output if "Sending Tau inputs" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith(f"validation: {captured[0]}"), lines[0])
+        self.assertIn("4: '{ #x" + self._addr_a + " }:bv[384]'", lines[0])
+        self.assertIn("12: '{ #x" + self._sender + " }:bv[384]'", lines[0])
+        self.assertIn("5: '", lines[0])
+        return lines[0]
+
+    def test_transfer_step_log_holds_each_value_of_a_normal_transfer(self):
+        self._transfer_step_line(None)
+
+    def test_transfer_step_log_holds_each_custom_input_of_a_normal_transfer(self):
+        line = self._transfer_step_line({"13": "7", "26": ["1", "2"], "27": "x" * 111})
+        self.assertIn("26: ['1', '2'], 27: ['" + "x" * 111 + "']", line)
 
 
 class TestKey12Rejection(unittest.TestCase):

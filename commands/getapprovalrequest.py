@@ -1,6 +1,7 @@
 """One approval request in full, including who has signed and who has not."""
 import api_response
 from consensus.approvals import STATUS_NAMES
+from utils import shown_text
 
 _CMD = "getapprovalrequest"
 
@@ -27,7 +28,7 @@ def execute(raw_command: str, container):
         row = tip.get_rule_change_request(request_id)
     if row is None:
         return api_response.error_response(
-            _CMD, f"Unknown approval request: {request_id}", "REQUEST_UNKNOWN"
+            _CMD, f"Unknown approval request: {shown_text(request_id, 80)}", "REQUEST_UNKNOWN"
         )
 
     approvers = row.get("approvers") or {}

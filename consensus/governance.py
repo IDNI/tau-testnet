@@ -8,6 +8,7 @@ from consensus.rule_fragment import MAX_WIDTH
 from consensus.serialization import compute_update_id
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.retractable import RetractableBook
+from utils import shown_text
 
 logger = logging.getLogger(__name__)
 from consensus.approvals import (
@@ -233,7 +234,7 @@ def validate_shared_rule_limits(value: Any) -> Optional[str]:
         if missing:
             parts.append(f"missing {', '.join(missing)}")
         if extra:
-            parts.append(f"unknown {', '.join(extra)}")
+            parts.append(f"unknown {shown_text(', '.join(extra))}")
         return "must carry exactly " + ", ".join(sorted(expected)) + " (" + "; ".join(parts) + ")"
     for name, (low, high) in _SHARED_RULE_LIMIT_BOUNDS.items():
         item = value[name]

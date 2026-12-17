@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import tau_defs
+from utils import shown_text
 
 # --- Transaction type names -------------------------------------------------
 
@@ -149,7 +150,7 @@ def screen_slot_widths(body: str) -> Optional[str]:
             if w != width:
                 return (
                     f"i{idx} is an approval slot and must be typed bv[{width}], "
-                    f"found bv[{w}]"
+                    f"found bv[{shown_text(w, 64)}]"
                 )
 
     # Every *occurrence* must be one of the typed ones, so count them.
@@ -219,7 +220,7 @@ def _screen_policy_literal(rhs: str, idx: int, width: int) -> Optional[str]:
     if found != width:
         return (
             f"literals assigned to o{idx} must be typed bv[{width}], "
-            f"found bv[{found}]"
+            f"found bv[{shown_text(found, 64)}]"
         )
     return None
 
@@ -243,7 +244,7 @@ def screen_policy_widths(text: str) -> Optional[str]:
         idx, w = int(match.group(1)), int(match.group(2))
         if idx in streams and w != width:
             return (
-                f"o{idx} must be typed bv[{width}], found bv[{w}]"
+                f"o{idx} must be typed bv[{width}], found bv[{shown_text(w, 64)}]"
             )
 
     for match in _POLICY_OCCURRENCE_RE.finditer(scrubbed):
@@ -304,9 +305,10 @@ def screen_stream_widths(body: str) -> Optional[str]:
         name = f"{match.group(1)}{match.group(2)}"
         typed = _STREAM_TYPED_TAIL_RE.match(scrubbed, match.end())
         if typed is None:
+            shown = shown_text(name)
             return (
-                f"every mention of stream {name} must be written "
-                f"{name}[t]:bv[<width>] with an explicit width; an untyped "
+                f"every mention of stream {shown} must be written "
+                f"{shown}[t]:bv[<width>] with an explicit width; an untyped "
                 f"mention lets the engine infer a conflicting width"
             )
         widths.setdefault(name, set()).add(int(typed.group(1)))
@@ -314,7 +316,8 @@ def screen_stream_widths(body: str) -> Optional[str]:
         if len(seen) > 1:
             listed = ", ".join(f"bv[{w}]" for w in sorted(seen))
             return (
-                f"stream {name} is written at several widths ({listed}); "
+                f"stream {shown_text(name)} is written at several widths "
+                f"({shown_text(listed)}); "
                 f"use one width for every mention"
             )
     return None
@@ -404,7 +407,7 @@ def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
         try:
             idx = int(key)
         except (TypeError, ValueError):
-            raise ApprovalShapeError(f"{what} key {key!r} is not a stream index")
+            raise ApprovalShapeError(f"{what} key {shown_text(repr(key), 64)} is not a stream index")
         if idx in out:
             raise ApprovalShapeError(f"{what} names stream {idx} twice")
         out[idx] = val

@@ -1,30 +1,32 @@
 import json
 from typing import Any, Dict, Optional
 
+from utils import shown_text
+
 # --- Primitive Canonical Serialization ---
 
 def encode_uint64(val: int) -> bytes:
     """Encode an unsigned 8-byte big-endian integer. Used for heights and timestamps."""
     if not isinstance(val, int) or val < 0 or val > 0xFFFFFFFFFFFFFFFF:
-        raise ValueError(f"Value must be an unsigned 64-bit integer, got {val}")
+        raise ValueError(f"Value must be an unsigned 64-bit integer, got {shown_text(val, 64)}")
     return val.to_bytes(8, byteorder="big", signed=False)
 
 def encode_uint32(val: int) -> bytes:
     """Encode an unsigned 4-byte big-endian integer. Used for other protocol integers and string lengths."""
     if not isinstance(val, int) or val < 0 or val > 0xFFFFFFFF:
-        raise ValueError(f"Value must be an unsigned 32-bit integer, got {val}")
+        raise ValueError(f"Value must be an unsigned 32-bit integer, got {shown_text(val, 64)}")
     return val.to_bytes(4, byteorder="big", signed=False)
 
 def encode_bool(val: bool) -> bytes:
     """Encode a boolean as a single byte: 0x01 for True, 0x00 for False."""
     if not isinstance(val, bool):
-        raise ValueError(f"Value must be a boolean, got {val}")
+        raise ValueError(f"Value must be a boolean, got {shown_text(val, 64)}")
     return b"\x01" if val else b"\x00"
 
 def encode_string(val: str) -> bytes:
     """Encode a string as UTF-8 with a 4-byte big-endian length prefix."""
     if not isinstance(val, str):
-        raise ValueError(f"Value must be a string, got {val}")
+        raise ValueError(f"Value must be a string, got {shown_text(val, 64)}")
     encoded = val.encode("utf-8")
     return encode_uint32(len(encoded)) + encoded
 
@@ -168,7 +170,7 @@ def encode_host_contract_patch(patch: Dict[str, Union[int, str, bool, List[str]]
         elif isinstance(v, dict):
             v_bytes = b"\x05" + encode_host_contract_patch(v) # Type tag 5 for a nested object
         else:
-            raise ValueError(f"Unsupported property type for key {k}: {type(v)}")
+            raise ValueError(f"Unsupported property type for key {shown_text(k, 64)}: {type(v)}")
         encoded_pairs.append((k, k_bytes, v_bytes))
     
     # Sort lexicographically by original key bytes

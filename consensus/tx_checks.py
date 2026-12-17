@@ -12,8 +12,10 @@ from consensus.approvals import TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RULE_CHANGE_RE
 from consensus.retractable import TX_TYPE_RETRACTABLE_TRANSFER
 from consensus.rule_offers import TX_TYPE_RULE_OFFER
 from consensus import bls
+from utils import shown_text
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+PUBKEY_HEX_CHARS = 96
 
 APPLY_REASON_TRANSFER = "invalid_transfer"
 APPLY_REASON_RECIPIENT_KEY = "invalid_recipient_key"
@@ -21,7 +23,7 @@ APPLY_REASON_RECIPIENT_KEY = "invalid_recipient_key"
 
 def validate_bls_pubkey(key_hex: Any, key_name: str) -> Optional[str]:
     """Error text when `key_hex` is not a valid BLS12-381 public key, else None."""
-    if not isinstance(key_hex, str) or len(key_hex) != 96 or not set(key_hex) <= _HEX_DIGITS:
+    if not isinstance(key_hex, str) or len(key_hex) != PUBKEY_HEX_CHARS or not set(key_hex) <= _HEX_DIGITS:
         return f"Invalid {key_name}: must be a 96-character hex BLS12-381 public key."
     if not bls.pubkey_valid(bytes.fromhex(key_hex)):
         return f"Invalid {key_name}: not a valid BLS12-381 public key."
@@ -31,7 +33,7 @@ def validate_bls_pubkey(key_hex: Any, key_name: str) -> Optional[str]:
 def check_transfer(transfer: Any, sender_pubkey: Any) -> Optional[str]:
     """Error text for one user_tx transfer, or None when it is valid."""
     if not (isinstance(transfer, (list, tuple)) and len(transfer) == 3):
-        return f"invalid transfer format: {transfer!r}"
+        return f"invalid transfer format: {shown_text(repr(transfer))}"
     from_addr, to_addr, amount = transfer
     if not isinstance(sender_pubkey, str) or from_addr != sender_pubkey:
         return "'from' address does not match sender_pubkey"
@@ -42,13 +44,14 @@ def check_transfer(transfer: Any, sender_pubkey: Any) -> Optional[str]:
     if to_addr.lower() == from_addr.lower():
         return "'to' address is the sender"
     if isinstance(amount, bool) or not isinstance(amount, (str, int)):
-        return f"invalid amount: {amount!r}"
+        return f"invalid amount: {shown_text(repr(amount))}"
     try:
         amount_int = int(amount)
     except ValueError:
-        return f"invalid amount: {amount!r}"
+        return f"invalid amount: {shown_text(repr(amount))}"
     if not 0 < amount_int <= tau_defs.MAX_TRANSFER_VALUE:
-        return f"amount must be positive and at most {tau_defs.MAX_TRANSFER_VALUE}: {amount!r}"
+        return (f"amount must be positive and at most {tau_defs.MAX_TRANSFER_VALUE}: "
+                f"{shown_text(repr(amount))}")
     return None
 
 

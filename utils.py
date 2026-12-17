@@ -1,4 +1,68 @@
 import re
+from typing import Any
+
+SHOWN_CHARS = 200
+
+
+def shown_text(value: Any, limit: int = SHOWN_CHARS, mark: str = "...") -> str:
+    """`str(value)` for one answer or log line: control characters escaped, then
+    cut before the first character that does not fit, with `mark` after a cut.
+    A peer or a client chooses the text, so it can be long and hold line ends."""
+    pieces = (ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in str(value))
+    return _joined_up_to(pieces, limit, mark)
+
+
+def _joined_up_to(pieces, limit: int, mark: str) -> str:
+    kept, size = [], 0
+    for piece in pieces:
+        if size + len(piece) > limit:
+            return "".join(kept) + mark
+        kept.append(piece)
+        size += len(piece)
+    return "".join(kept)
+
+
+def _shown_repr(text: str, limit: int) -> str:
+    """`repr(text)` with the text inside the quotes cut as `shown_text` cuts it."""
+    quote = '"' if "'" in text and '"' not in text else "'"
+    pieces = ("\\" + ch if ch == quote else repr(ch)[1:-1] for ch in text)
+    return quote + _joined_up_to(pieces, limit, "...") + quote
+
+
+# Holds a sync request with a full locator and a transfer step with its slots.
+SHOWN_PARTS = 100
+
+
+def shown_parts(value: Any, limit: int = SHOWN_CHARS, max_parts: int = SHOWN_PARTS) -> str:
+    """`shown_text` for each key and item of a dict, list or tuple, at most
+    `max_parts` items in total. A normal message stays whole, and a long one
+    still gives a short line."""
+    budget = [max_parts]
+
+    def show(item: Any) -> str:
+        if isinstance(item, dict):
+            entries, ends = item.items(), "{}"
+        elif isinstance(item, (list, tuple)):
+            entries, ends = ((None, child) for child in item), "[]" if isinstance(item, list) else "()"
+        elif isinstance(item, str):
+            return _shown_repr(item, limit)
+        else:
+            return shown_text(item, limit)
+        parts = []
+        for count, (key, child) in enumerate(entries):
+            if budget[0] == 0:
+                parts.append(f"... {len(item) - count} more")
+                break
+            budget[0] -= 1
+            part = show(child)
+            parts.append(part if key is None else f"{show(key)}: {part}")
+        else:
+            if isinstance(item, tuple) and len(item) == 1:
+                parts[0] += ","
+        return ends[0] + ", ".join(parts) + ends[1]
+
+    return show(value)
+
 
 def normalize_tau_atoms(tau_atom_string: str) -> str:
     """
