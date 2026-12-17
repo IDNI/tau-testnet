@@ -1,6 +1,6 @@
 """The web wallet must sign the same preimage that the node verifies.
 
-The test runs the canonicalize function of web-wallet/app.js in node.
+The test runs the canonicalize and txSigningPreimage functions of web-wallet/app.js in node.
 """
 import json
 import re
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from consensus.tx_signing import signing_message_bytes
+from consensus.tx_signing import signed_fields_json, signing_message_bytes
 
 APP_JS = Path(__file__).resolve().parent.parent / "web-wallet/app.js"
 
@@ -42,6 +42,36 @@ def _js_canonicalize(value) -> bytes:
     )
     return res.stdout
 
+
+def _const_source(src: str, name: str) -> str:
+    m = re.search(rf"^const {name} = [^\n]*;\n", src, re.M)
+    assert m, f"const {name} not found in app.js"
+    return m.group(0)
+
+
+def _js_preimage(value, genesis_hash: bytes) -> bytes:
+    src = APP_JS.read_text(encoding="utf-8")
+    script = (
+        _const_source(src, "TX_SIGNATURE_VERSION")
+        + _function_source(src, "txSigningPreimage")
+        + _function_source(src, "asciiJson")
+        + _function_source(src, "canonicalize")
+        + "const fs = require('fs');\n"
+        + "const v = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        + "const g = Uint8Array.from(Buffer.from(v.genesis, 'hex'));\n"
+        + "process.stdout.write(Buffer.from(txSigningPreimage(v.payload, g)));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps({"payload": value, "genesis": genesis_hash.hex()}).encode(),
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    return res.stdout
+
+
+GENESIS = bytes(range(32))
 
 ENVELOPE = {
     "sender_pubkey": "a" * 96,
@@ -104,7 +134,7 @@ PAYLOADS = [
 def test_web_wallet_preimage_is_the_node_preimage(body):
     # The wallet signs exactly the envelope plus the body, so its keys are the node allowlist.
     payload = {**ENVELOPE, **body}
-    assert _js_canonicalize(payload) == signing_message_bytes(payload)
+    assert _js_canonicalize(payload) == signed_fields_json(payload)
 
 
 def _js_policy_preimage(builder: str, arg) -> bytes:
@@ -143,12 +173,110 @@ def test_wallet_rule_change_request_builder_matches_the_node_preimage(draft):
     wire = _js_policy_preimage("buildRuleChangeRequestBody", draft)
     body = json.loads(wire)
     payload = {**ENVELOPE, **{k: v for k, v in body.items() if k not in ENVELOPE}}
-    assert wire == signing_message_bytes(payload)
+    assert wire == signed_fields_json(payload)
     assert body["tx_type"] == "rule_change_request"
 
 
 def test_wallet_rule_change_cancel_builder_matches_the_node_preimage():
     wire = _js_policy_preimage("buildRuleChangeCancelBody", "E" * 64)
     payload = {**ENVELOPE, **{k: v for k, v in json.loads(wire).items() if k not in ENVELOPE}}
-    assert wire == signing_message_bytes(payload)
+    assert wire == signed_fields_json(payload)
     assert payload["request_id"] == "e" * 64
+
+
+@pytest.mark.parametrize("body", PAYLOADS)
+def test_web_wallet_signs_the_full_node_preimage(body):
+    payload = {**ENVELOPE, **body}
+    assert _js_preimage(payload, GENESIS) == signing_message_bytes(payload, GENESIS)
+
+
+def test_web_wallet_refuses_a_genesis_hash_that_is_not_32_bytes():
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        _js_preimage({**ENVELOPE, "tx_type": "user_tx", "operations": {}}, GENESIS[:31])
+    assert b"genesis hash must be 32 bytes" in exc.value.stderr
+
+
+def _js_network_check(ok, data, err_msg="Request failed.") -> dict:
+    src = APP_JS.read_text(encoding="utf-8")
+    script = (
+        _const_source(src, "TX_SIGNATURE_VERSION")
+        + _function_source(src, "genesisHashFromNetwork")
+        + "const fs = require('fs');\n"
+        + "const v = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        + "process.stdout.write(JSON.stringify(genesisHashFromNetwork(v.ok, v.data, v.err)));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps({"ok": ok, "data": data, "err": err_msg}).encode(),
+        capture_output=True, check=True, timeout=60,
+    )
+    return json.loads(res.stdout)
+
+
+def _network_data(**over):
+    return {"network_id": "n", "genesis_hash": GENESIS.hex(), "signature_version": "TAU_TX_V1", **over}
+
+
+def test_web_wallet_takes_the_genesis_hash_of_a_good_getnetwork_answer():
+    assert _js_network_check(True, _network_data()) == {"genesisHashHex": GENESIS.hex()}
+
+
+def test_web_wallet_names_another_signature_version():
+    error = _js_network_check(True, _network_data(signature_version="TAU_TX_V2"))["error"]
+    assert "unsupported signature version" in error and "TAU_TX_V2" in error
+
+
+@pytest.mark.parametrize("bad", [GENESIS.hex().upper(), GENESIS.hex()[:63], None])
+def test_web_wallet_names_a_bad_genesis_hash(bad):
+    error = _js_network_check(True, _network_data(genesis_hash=bad))["error"]
+    assert error.startswith("bad genesis hash") and json.dumps(bad) in error
+    assert "signature version" not in error
+
+
+def test_web_wallet_gives_the_node_error_of_a_failed_getnetwork():
+    assert _js_network_check(False, {}, "The node has no valid genesis block.") == {
+        "error": "The node has no valid genesis block."}
+
+
+def _js_policy_full_preimage(builder: str, arg, genesis_hash: bytes) -> bytes:
+    src = APP_JS.read_text(encoding="utf-8")
+    kinds = re.search(r"^const RULE_CHANGE_KINDS = \{.*?^\};\n", src, re.S | re.M).group(0)
+    script = (
+        _const_source(src, "TX_SIGNATURE_VERSION")
+        + _function_source(src, "txSigningPreimage")
+        + _function_source(src, "asciiJson")
+        + _function_source(src, "canonicalize")
+        + kinds
+        + _function_source(src, "buildRuleChangeRequestBody")
+        + _function_source(src, "buildRuleChangeCancelBody")
+        + "const fs = require('fs');\n"
+        + "const input = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        + "const g = Uint8Array.from(Buffer.from(input.genesis, 'hex'));\n"
+        + f"const body = {builder}(input.arg);\n"
+        + "const dict = {...input.envelope, ...body};\n"
+        + "process.stdout.write(JSON.stringify({dict, preimage: Buffer.from(txSigningPreimage(dict, g)).toString('hex')}));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps({"arg": arg, "envelope": ENVELOPE, "genesis": genesis_hash.hex()}).encode(),
+        capture_output=True, check=True, timeout=60,
+    )
+    out = json.loads(res.stdout)
+    return out["dict"], bytes.fromhex(out["preimage"])
+
+
+@pytest.mark.parametrize("builder,arg", [
+    pytest.param("buildRuleChangeRequestBody",
+                 {"kind": 4, "rule_text": "always ( o5[t] = 1 ).", "approvers": {"18": "b" * 96}},
+                 id="request"),
+    pytest.param("buildRuleChangeCancelBody", "E" * 64, id="cancel"),
+])
+def test_wallet_rule_change_tx_signs_the_full_node_preimage(builder, arg):
+    payload, preimage = _js_policy_full_preimage(builder, arg, GENESIS)
+    assert preimage == signing_message_bytes(payload, GENESIS)
+
+
+def test_wallet_policy_signer_signs_the_full_preimage():
+    body = _function_source(APP_JS.read_text(encoding="utf-8"), "signPolicyTx")
+    assert "sha256(txSigningPreimage(signingDict, networkGenesisHash))" in body
+    assert "if (!networkGenesisHash) throw" in body

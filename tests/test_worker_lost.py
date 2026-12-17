@@ -26,7 +26,7 @@ import tau_proposal as tp
 import tau_reconstruction as tr
 import tau_session
 import tau_speculation as spec
-from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_tx
+from bls_keys import SK_ALICE, SK_BOB, chain_digest, pubkey_hex, sign_tx
 from consensus.engine import TauConsensusEngine
 from consensus.state import TauStateSnapshot
 from errors import EvaluatorLost, TauTestnetError
@@ -700,8 +700,7 @@ def _queued_transfer(tag):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": 0,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
           "operations": {"1": [[pk, RECIPIENT, "10"]]}, "fee_limit": "0"}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        sendtx._get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     out = sendtx.queue_transaction(json.dumps(tx), propagate=False)
     assert out.get("ok"), out
     return out["tx_hash"]

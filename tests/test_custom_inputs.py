@@ -17,7 +17,7 @@ from consensus.state import TauStateSnapshot
 from tx_labels import by_label
 import chain_state
 import tau_manager
-from bls_keys import SK_ALICE, pubkey_hex, sign_payload, sign_tx
+from bls_keys import SK_ALICE, chain_digest, pubkey_hex, sign_payload, sign_tx
 
 SENDER = pubkey_hex(SK_ALICE)
 
@@ -302,7 +302,6 @@ class TestCustomInputUnification(unittest.TestCase):
         importlib.reload(sendtx)
         import config, db, tau_defs
         from py_ecc.bls import G2Basic as bls
-        from commands.sendtx import _get_signing_message_bytes
 
         self._bls = bls
         self._tau_defs = tau_defs
@@ -324,7 +323,7 @@ class TestCustomInputUnification(unittest.TestCase):
         chain_state._balances[self._sender] = 1000
 
         def _sign(tx_dict):
-            msg_hash = hashlib.sha256(_get_signing_message_bytes(tx_dict)).digest()
+            msg_hash = chain_digest(tx_dict)
             tx_dict["signature"] = bls.Sign(self._sk, msg_hash).hex()
             return json.dumps(tx_dict)
         self._sign = _sign

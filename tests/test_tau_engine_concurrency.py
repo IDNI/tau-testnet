@@ -39,7 +39,7 @@ import db
 import tau_manager
 import tau_native
 from commands import createblock, sendtx
-from commands.sendtx import _get_signing_message_bytes
+from bls_keys import chain_digest
 
 
 # --------------------------------------------------------------------------
@@ -243,7 +243,7 @@ def test_spec_restore_serializes_against_comms(fake_engine, monkeypatch):
 # --------------------------------------------------------------------------
 
 def _sign_tx(tx_dict: dict, sk) -> str:
-    msg_hash = hashlib.sha256(_get_signing_message_bytes(tx_dict)).digest()
+    msg_hash = chain_digest(tx_dict)
     tx_dict["signature"] = bls.Sign(sk, msg_hash).hex()
     return json.dumps(tx_dict)
 

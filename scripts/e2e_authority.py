@@ -380,8 +380,9 @@ class Chain:
 
     def __init__(self, keys):
         self.keys = keys
-        from consensus.tx_signing import signing_message_bytes
-        self._msg = signing_message_bytes
+        from consensus.tx_signing import genesis_hash_from_network, signing_digest
+        self._digest = signing_digest
+        self._genesis_hash_of = genesis_hash_from_network
         self.pending = {}
 
     def signed(self, node, who, ops, fee_limit="5000", seq=None, tx_type="user_tx", **extra):
@@ -395,7 +396,8 @@ class Chain:
                    "fee_limit": fee_limit, **extra}
         if ops is not None:
             payload["operations"] = ops
-        digest = hashlib.sha256(self._msg(payload)).digest()
+        genesis_hash = self._genesis_hash_of(node.rpc("getnetwork").get("data"))
+        digest = self._digest(payload, genesis_hash)
         payload["signature"] = _bls().Sign(self.keys[who]["sk"], digest).hex()
         return payload
 

@@ -26,8 +26,8 @@ import config
 import db
 import tau_defs
 from commands import createblock, getruleconflict, getruleoffer, getruleoffers, sendtx
-from commands.sendtx import _get_signing_message_bytes
 from consensus.lanes import LANE_FAST, LANE_SLOW
+from bls_keys import chain_digest
 from consensus.rule_offers import (
     STATUS_ACCEPTED,
     STATUS_OFFERED,
@@ -127,7 +127,7 @@ class RuleSharingE2E(unittest.TestCase):
         payload["sequence_number"] = chain_state.get_sequence_number(
             payload["sender_pubkey"]
         ) + (db.get_pending_sequence(payload["sender_pubkey"]) is not None and 1 or 0)
-        digest = hashlib.sha256(_get_signing_message_bytes(payload)).digest()
+        digest = chain_digest(payload)
         payload["signature"] = bls.Sign(sk, digest).hex()
         result = sendtx.queue_transaction(json.dumps(payload))
         self.assertTrue(result.get("ok"), result)
@@ -286,7 +286,7 @@ class RuleSharingE2E(unittest.TestCase):
             "fee_limit": "10",
             "sequence_number": chain_state.get_sequence_number(CAROL),
         }
-        digest = hashlib.sha256(_get_signing_message_bytes(payload)).digest()
+        digest = chain_digest(payload)
         payload["signature"] = bls.Sign(SK_CAROL, digest).hex()
         result = sendtx.queue_transaction(json.dumps(payload))
         self.assertFalse(result.get("ok"))
@@ -306,7 +306,7 @@ class RuleSharingE2E(unittest.TestCase):
             "fee_limit": "10",
             "sequence_number": chain_state.get_sequence_number(BOB),
         }
-        digest = hashlib.sha256(_get_signing_message_bytes(payload)).digest()
+        digest = chain_digest(payload)
         payload["signature"] = bls.Sign(SK_BOB, digest).hex()
         result = sendtx.queue_transaction(json.dumps(payload))
         self.assertFalse(result.get("ok"))
@@ -323,7 +323,7 @@ class RuleSharingE2E(unittest.TestCase):
             "fee_limit": "10",
             "sequence_number": chain_state.get_sequence_number(ALICE),
         }
-        digest = hashlib.sha256(_get_signing_message_bytes(payload)).digest()
+        digest = chain_digest(payload)
         payload["signature"] = bls.Sign(SK_ALICE, digest).hex()
         result = sendtx.queue_transaction(json.dumps(payload))
         self.assertFalse(result.get("ok"))

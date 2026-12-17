@@ -30,8 +30,8 @@ from consensus.governance import ConsensusLifecycleManager
 from consensus.rule_offers import STATUS_OFFERED, RuleOffer
 from consensus.state import TauStateSnapshot
 from tx_labels import by_label
-from consensus.tx_signing import signing_message_bytes
 from tau_native import TauInterface
+from bls_keys import chain_digest
 
 pytestmark = pytest.mark.usefixtures("mock_policy_evaluators")
 
@@ -211,7 +211,7 @@ def test_admission_refuses_a_history_rule_on_a_fee_stream(tip_view):
 # --- apply --------------------------------------------------------------------
 
 def _sign(tx, sk):
-    digest = hashlib.sha256(signing_message_bytes(tx)).digest()
+    digest = chain_digest(tx)
     tx["signature"] = G2Basic.Sign(sk, digest).hex()
     return tx
 

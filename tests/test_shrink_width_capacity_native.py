@@ -4,7 +4,6 @@ Block 1 commits a rule that interns its recipient stream. Block 2 transfers to a
 new address, which needs the id 255. The width is node-local, so the block must
 give the same state hash on a node at 10 ids and on a node at 254 ids.
 """
-import hashlib
 import json
 import os
 import sys
@@ -24,8 +23,8 @@ import tau_commit as tc
 import tau_manager
 import tau_shrink
 from block import Block
+from bls_keys import chain_digest
 from commands import createblock, sendtx
-from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 
@@ -149,8 +148,7 @@ def _tx(sk, pk, ops, seq):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
           "operations": ops, "fee_limit": "100000"}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        _get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     return tx
 
 

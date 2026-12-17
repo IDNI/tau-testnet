@@ -12,7 +12,7 @@ if project_root not in sys.path:
 import config
 from commands import sendtx
 import chain_state, db, tau_defs, utils
-from commands.sendtx import _get_signing_message_bytes
+from bls_keys import chain_preimage
 
 GENESIS = chain_state.GENESIS_ADDRESS
 # Use stub BLS keys for test addresses
@@ -100,7 +100,7 @@ class TestSendTxCrypto(unittest.TestCase):
             "fee_limit": "0",
         }
         if sender_privkey is not None:
-            msg_bytes = _get_signing_message_bytes(tx_dict)
+            msg_bytes = chain_preimage(tx_dict)
             msg_hash = hashlib.sha256(msg_bytes).digest()
             sig_bytes = bls.Sign(sender_privkey, msg_hash)
             tx_dict["signature"] = sig_bytes.hex()
@@ -140,7 +140,7 @@ class TestSendTxCrypto(unittest.TestCase):
         seq = chain_state.get_sequence_number(pk_hex)
         ops = {"1": [[pk_hex, ADDR_A, "3"]]}
         wrong_ops = {"1": [[pk_hex, ADDR_A, "4"]]}
-        msg_bytes = _get_signing_message_bytes({
+        msg_bytes = chain_preimage({
             "sender_pubkey": pk_hex,
             "sequence_number": seq,
             "expiration_time": int(time.time()) + 1000,
@@ -162,7 +162,7 @@ class TestSendTxCrypto(unittest.TestCase):
         privkey2 = bls.KeyGen(b"test_seed_5")
         seq = chain_state.get_sequence_number(pk_hex)
         ops = {"1": [[pk_hex, ADDR_A, "5"]]}
-        msg_bytes = _get_signing_message_bytes({
+        msg_bytes = chain_preimage({
             "sender_pubkey": pk_hex,
             "sequence_number": seq,
             "expiration_time": int(time.time()) + 1000,
