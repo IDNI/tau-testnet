@@ -289,7 +289,8 @@ class TestQuorumGrammar(unittest.TestCase):
         for good in ("majority", "supermajority", "count:1", "count:10", "count:999999999"):
             self.assertIsNone(validate_quorum_policy(good), good)
         for bad in ("count:0", "count:010", "count:+5", "count: 5", "count:", "10",
-                    "", "COUNT:5", "count:1000000000", 5, None, True, ["count:5"]):
+                    "", "COUNT:5", "count:1000000000", "count:5\n", "count:5\r\n",
+                    5, None, True, ["count:5"]):
             self.assertIsNotNone(validate_quorum_policy(bad), repr(bad))
 
     def test_quorum_count(self):
@@ -297,6 +298,7 @@ class TestQuorumGrammar(unittest.TestCase):
         self.assertEqual(quorum_count("count:7"), 7)
         self.assertIsNone(quorum_count("majority"))
         self.assertIsNone(quorum_count("count:0"))
+        self.assertIsNone(quorum_count("count:7\n"))
         self.assertIsNone(quorum_count(7))
 
     def test_count_threshold_and_clamp(self):

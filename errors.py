@@ -14,6 +14,25 @@ class DatabaseError(TauTestnetError):
     """Raised for database related issues (initialization, queries, etc.)."""
 
 
+class ChainStateRefused(TauTestnetError, ValueError):
+    """The node refuses its genesis artifact, its database or its stored chain state at load.
+
+    A ValueError too, so a caller that catches ValueError keeps its behavior.
+    """
+
+
+class GenesisFileUnreadable(ChainStateRefused, OSError):
+    """The system cannot read the genesis file. An OSError too, for callers that catch it."""
+
+
+class GenesisDatabaseRefused(ChainStateRefused, DatabaseError):
+    """The database refuses genesis initialization. Callers can still catch DatabaseError."""
+
+
+class GenesisFileMissing(GenesisFileUnreadable, FileNotFoundError):
+    """The genesis file does not exist."""
+
+
 class TauEngineCrash(TauTestnetError):
     """Raised for catastrophic failures of the Tau environment (e.g. process exits unexpectedly, pipes closed)."""
 
