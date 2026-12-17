@@ -114,6 +114,10 @@ def _rewrite_genesis_hash(
         (canonical_hash, old_hash),
     )
     conn.execute(
+        "UPDATE canonical_heights SET block_hash = ? WHERE height = 0 AND block_hash = ?",
+        (canonical_hash, old_hash),
+    )
+    conn.execute(
         "UPDATE peers SET genesis_hash = ? WHERE genesis_hash = ?",
         (canonical_hash, old_hash),
     )
@@ -318,6 +322,15 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS chain_state (
                     key   TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+            ''')
+            # The canonical chain by height, so a canonical test needs no walk
+            # from the head. Additive table: SCHEMA_VERSION stays put, and the
+            # start fill below writes it for an older database.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS canonical_heights (
+                    height     INTEGER PRIMARY KEY,
+                    block_hash TEXT NOT NULL
                 );
             ''')
             conn.execute('''
@@ -638,6 +651,7 @@ def init_db():
                 )
 
             _normalize_legacy_genesis_row(conn)
+            _fill_canonical_heights_if_stale(conn)
 
     except (sqlite3.Error, OSError) as exc:
         if conn is not None:
@@ -2152,6 +2166,58 @@ def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
         current = row[0]
     return path
 
+def _write_canonical_heights(conn, head_hash: str, head_number) -> None:
+    """Make `canonical_heights` equal to the walk from the head, inside the
+    caller's transaction. It stops at the first row that already holds the
+    walked block: a block hash fixes its ancestors, and the rows below it."""
+    try:
+        head_number = int(head_number)
+    except (TypeError, ValueError):
+        head_number = -1
+    if not head_hash or head_number < 0:
+        conn.execute("DELETE FROM canonical_heights")
+        return
+    # Rows that do not reach height 0 end at a block that was missing.
+    reuse_rows = conn.execute("SELECT MIN(height) FROM canonical_heights").fetchone()[0] == 0
+    conn.execute("DELETE FROM canonical_heights WHERE height > ?", (head_number,))
+    current = head_hash
+    visited = set()
+    for height in range(head_number, -1, -1):
+        if reuse_rows:
+            row = conn.execute(
+                "SELECT block_hash FROM canonical_heights WHERE height = ?", (height,)).fetchone()
+            if row is not None and row[0] == current:
+                return
+        conn.execute(
+            "INSERT OR REPLACE INTO canonical_heights (height, block_hash) VALUES (?, ?)",
+            (height, current))
+        if not current or current in visited:
+            break
+        visited.add(current)
+        row = conn.execute(
+            "SELECT previous_hash FROM blocks WHERE block_hash = ?", (current,)).fetchone()
+        if row is None:
+            break
+        current = row[0]
+    conn.execute("DELETE FROM canonical_heights WHERE height < ?", (height,))
+
+def _fill_canonical_heights_if_stale(conn) -> None:
+    """Write `canonical_heights` again from the walk when its top row is not the
+    head or its rows do not reach height 0."""
+    head_hash, head_number = _canonical_head_locked(conn)
+    low, top = conn.execute(
+        "SELECT MIN(height), MAX(height) FROM canonical_heights").fetchone()
+    if not head_hash or head_number < 0:
+        stale = top is not None
+    else:
+        top_row = conn.execute(
+            "SELECT block_hash FROM canonical_heights WHERE height = ?", (top,)).fetchone()
+        stale = (low != 0 or top != head_number
+                 or top_row is None or top_row[0] != head_hash)
+    if stale:
+        conn.execute("DELETE FROM canonical_heights")
+        _write_canonical_heights(conn, head_hash, head_number)
+
 def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
     """Remove each mempool row whose sequence number is below the chain sequence
     of its sender. Returns the number of rows removed.
@@ -2636,6 +2702,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
         'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
         ('canonical_head_number', str(head_num))
     )
+    _write_canonical_heights(_db_conn, head_hash, head_num)
     if active_validators is not None:
         _db_conn.execute(
             'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
