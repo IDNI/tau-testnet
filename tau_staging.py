@@ -97,6 +97,11 @@ class StagedStore:
             raise ValueError('journal base moved during staged replay')
         if allocation_delta and expected_epoch != self.shrink_mapping_epoch():
             raise ValueError('shrink mapping moved during staged replay')
+        last_tip = self.current_tip()
+        if parent is not None and last_tip is not None and last_tip != parent:
+            raise ValueError(
+                f"parent {parent} is not the tip of the last commit record ({last_tip})"
+            )
 
         new_rows = []
         for entry in journal_entries:
