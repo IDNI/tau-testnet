@@ -12,6 +12,7 @@ from typing import NamedTuple
 import tau_defs
 import tau_manager
 import tau_policy
+from consensus import step_inputs
 from consensus.policy_mock import MockPolicyEvaluator
 from tau_policy import PolicyBuildError, PolicyStepError
 from tau_session import WorkerSession
@@ -76,7 +77,7 @@ def change_inputs(kind: int, timestamp: int, slot_values: dict = None, *,
 def slot_literals(voted: dict) -> dict:
     """slot -> approver pubkey, as the `{ #x.. }:bv[384]` literal the transfer path feeds."""
     return {
-        int(slot): "{ #x" + str(pubkey) + " }:bv[%d]" % tau_defs.APPROVAL_SLOT_BV_WIDTH
+        int(slot): step_inputs.slot_literal(pubkey)
         for slot, pubkey in (voted or {}).items()
     }
 

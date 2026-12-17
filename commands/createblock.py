@@ -16,6 +16,7 @@ from consensus.engine import tx_receipt_key
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
+from consensus import step_inputs
 
 
 import tau_commit
@@ -90,17 +91,15 @@ def execute_batch(transactions: List[Dict], reserved_ids: List[int], block_times
                 custom_inputs[idx] = [str(item) for item in value]
         try:
             from_addr, to_addr, amount = transfers[0]
-            tau_input_stream_values = {
-                1: str(amount),
-                2: str(working_balances.get(str(from_addr), chain_state.get_balance(str(from_addr)))),
-                # Real from/to pubkeys so the interpreter's sticky per-stream bv
-                # width is warmed identically to engine.apply (avoids a mid-build
-                # width re-exec). Results here are discarded; apply_block is
-                # authoritative.
-                3: "{ #x" + str(from_addr) + " }:bv[384]",
-                4: "{ #x" + str(to_addr) + " }:bv[384]",
-                5: str(block_timestamp),
-            }
+            # Real from/to pubkeys so the interpreter's sticky per-stream bv
+            # width is warmed identically to engine.apply (avoids a mid-build
+            # width re-exec). Results here are discarded; apply_block is
+            # authoritative.
+            tau_input_stream_values = step_inputs.transfer_inputs(
+                amount,
+                working_balances.get(str(from_addr), chain_state.get_balance(str(from_addr))),
+                from_addr, to_addr, timestamp=block_timestamp,
+            )
             tau_input_stream_values.update(custom_inputs)
             tau_manager.communicate_with_tau_multi(
                 input_stream_values=tau_input_stream_values,

@@ -26,7 +26,7 @@ from consensus.approvals import (
     normalize_request_custom_inputs,
     request_custom_inputs_error,
 )
-from consensus import sender_policy
+from consensus import sender_policy, step_inputs
 
 _CMD = "getapprovalpreview"
 
@@ -78,10 +78,7 @@ def _enumerate(slots, base, candidates, step):
                 # recognises a value to intern by this shape; bare hex skips
                 # interning and overflows the interned slot stream
                 # ("bit-vector size 8 too small to hold value ...").
-                inputs[idx] = (
-                    "{ #x" + candidates[idx] + " }:bv[%d]"
-                    % tau_defs.APPROVAL_SLOT_BV_WIDTH
-                )
+                inputs[idx] = step_inputs.slot_literal(candidates[idx])
             results.append((list(subset), step(inputs)))
         if any(allows for _s, allows in results):
             # Smallest cardinality that works; ties break on lowest slot
@@ -326,18 +323,13 @@ def execute(raw_command: str, container):
     import time as _time
     from commands.sendtx import _admission_i2
 
-    base = {
-        1: str(amount),
-        2: _admission_i2(sender),
-        3: "{ #x" + sender + " }:bv[384]",
-        4: "{ #x" + recipient + " }:bv[384]",
-        12: "{ #x" + sender + " }:bv[384]",
-    }
-    for k, v in customs.items():
-        base[k] = v
     # i5 is advisory here exactly as it is at admission: this is a preview, and
     # apply is authoritative.
-    base[5] = str(int(_time.time()))
+    base = step_inputs.transfer_inputs(
+        amount, _admission_i2(sender),
+        sender, recipient, signer=sender, customs=customs,
+        timestamp=int(_time.time()),
+    )
 
     slots = sorted(candidates)
     parts = sender_policy.policy_parts(tip.clause_for, sender)
