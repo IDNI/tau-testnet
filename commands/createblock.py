@@ -17,7 +17,6 @@ from consensus.json_numbers import loads_strict, number_error
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
-from consensus import step_inputs
 
 
 import tau_commit
@@ -62,97 +61,6 @@ def _fit_transactions_to_byte_cap(
         kept_exec.append(ex)
         kept_ids.append(rid)
     return kept_tx, kept_exec, kept_ids, total_bytes
-
-
-def execute_batch(transactions: List[Dict], reserved_ids: List[int], block_timestamp: int):
-    """
-    Compatibility helper used by tests to simulate a batch over the current
-    in-memory chain state without persisting a block.
-    """
-    from copy import deepcopy
-    from consensus.engine import TauConsensusEngine
-    from consensus.state import TauStateSnapshot, compute_consensus_state_hash
-    from chain_state import compute_accounts_hash
-
-    latest_block = db.get_canonical_head_block()
-    block_number = (latest_block['header']['block_number'] + 1) if latest_block else 0
-
-    app_rules = (chain_state._application_rules_state or "").encode('utf-8')
-    cons_rules = (chain_state._consensus_rules_state or "").encode('utf-8')
-    acc_hash = compute_accounts_hash(chain_state._balances, chain_state._sequence_numbers)
-    meta_hash = chain_state._lifecycle_manager.consensus_meta_hash()
-    state_hash = compute_consensus_state_hash(cons_rules, app_rules, acc_hash, meta_hash)
-
-    parent_snapshot = TauStateSnapshot(
-        state_hash=state_hash,
-        tau_bytes=app_rules,
-        metadata={
-            "source": "chain_state",
-            "balances": chain_state._balances,
-            "sequence_numbers": chain_state._sequence_numbers,
-            "lifecycle_manager": chain_state._lifecycle_manager,
-        }
-    )
-
-    working_balances = deepcopy(chain_state._balances)
-    working_sequences = deepcopy(chain_state._sequence_numbers)
-    working_lifecycle = deepcopy(chain_state._lifecycle_manager)
-
-    for tx in transactions:
-        operations = tx.get("operations", {}) if isinstance(tx, dict) else {}
-        transfers = operations.get("1") if isinstance(operations, dict) else None
-        if not isinstance(transfers, list) or not transfers:
-            continue
-        custom_inputs: dict[int, list[str]] = {}
-        for key, value in operations.items():
-            if not isinstance(key, str) or not key.isdigit():
-                continue
-            idx = int(key)
-            if idx in (0, 1):
-                continue
-            if isinstance(value, (str, int)):
-                custom_inputs[idx] = [str(value)]
-            elif isinstance(value, (list, tuple)):
-                custom_inputs[idx] = [str(item) for item in value]
-        try:
-            from_addr, to_addr, amount = transfers[0]
-            # Real from/to pubkeys so the interpreter's sticky per-stream bv
-            # width is warmed identically to engine.apply (avoids a mid-build
-            # width re-exec). Results here are discarded; apply_block is
-            # authoritative.
-            tau_input_stream_values = step_inputs.transfer_inputs(
-                amount,
-                working_balances.get(str(from_addr), chain_state.get_balance(str(from_addr))),
-                from_addr, to_addr, timestamp=block_timestamp,
-            )
-            tau_input_stream_values.update(custom_inputs)
-            tau_manager.communicate_with_tau_multi(
-                input_stream_values=tau_input_stream_values,
-                apply_rules_update=False,
-            )
-        except Exception:
-            pass
-
-    engine = TauConsensusEngine()
-    exec_result = engine.apply(
-        parent_snapshot,
-        transactions,
-        block_timestamp,
-        target_balances=working_balances,
-        target_sequences=working_sequences,
-        target_lifecycle=working_lifecycle,
-    )
-
-    accepted = {id(tx) for tx in exec_result.accepted_transactions}
-    final_txs = []
-    final_reserved_ids = []
-    for tx, reserved_id in zip(transactions, reserved_ids):
-        if id(tx) in accepted:
-            final_txs.append(tx)
-            final_reserved_ids.append(reserved_id)
-
-    final_rules = exec_result.snapshot.tau_bytes.decode('utf-8', errors='ignore')
-    return final_txs, final_reserved_ids, final_rules, working_balances, working_sequences
 
 
 def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_ids):
