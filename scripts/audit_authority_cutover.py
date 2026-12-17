@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import tau_defs  # noqa: E402
+from errors import ChainStateRefused, ConfigurationError, DatabaseError  # noqa: E402
 
 VERDICT_UNSAFE = "UNSAFE"
 VERDICT_OPEN = "OPEN"
@@ -335,7 +336,8 @@ def main(argv=None):
     try:
         report = run_audit(args.db_path, args.work_dir, args.genesis, args.tip,
                            pool=args.pool)
-    except (AuditError, sqlite3.Error, OSError) as exc:
+    except (AuditError, ChainStateRefused, ConfigurationError, DatabaseError,
+            sqlite3.Error, OSError) as exc:
         print(f"audit cannot run: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2) if args.json else render(report))
