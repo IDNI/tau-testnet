@@ -65,7 +65,9 @@ _POOL = "conflict"
 # of an unchanged chain is free while any relevant change invalidates it.
 # Keying on the application rules alone is not enough: a rejection changes an
 # offer's status without touching them, and a clause can be registered on a
-# stream the caller has not yet looked at.
+# stream the caller did not look at.
+# A report with a layer that asks for a retry is not cached: the key does not
+# hold that cause.
 _CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 64
@@ -85,10 +87,13 @@ def _stream_widths(text: str) -> dict:
     return widths
 
 
-def _layer(name, status, detail=None, **extra):
+def _layer(name, status, detail=None, *, retry=False, **extra):
+    """`retry` marks a layer with no verdict that a later call can change."""
     entry = {"layer": name, "status": status}
     if detail:
         entry["detail"] = detail
+    if retry:
+        entry["retry"] = True
     entry.update(extra)
     return entry
 
@@ -116,7 +121,7 @@ def _compile_layer(body, timeout, layers, escalate) -> bool | None:
         )
     except (Exception, WorkerLost) as exc:  # noqa: BLE001
         logger.warning("Conflict-check compile failed", exc_info=True)
-        layers.append(_layer("compile", "unknown", str(exc)))
+        layers.append(_layer("compile", "unknown", str(exc), retry=True))
         escalate(VERDICT_WARN)
         return None
     if builds:
@@ -136,6 +141,7 @@ def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
         layers.append(_layer(
             "unrealizable", "unknown",
             "The policy worker gave no compile answer, so no core was computed.",
+            retry=True,
         ))
         escalate(VERDICT_WARN)
         return
@@ -145,7 +151,7 @@ def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
         )
     except (Exception, WorkerLost) as exc:  # noqa: BLE001
         logger.warning("Conflict-check unsat core failed", exc_info=True)
-        layers.append(_layer("unrealizable", "unknown", str(exc)))
+        layers.append(_layer("unrealizable", "unknown", str(exc), retry=True))
         escalate(VERDICT_WARN)
         return
     warnings = list(result.warnings)
@@ -156,6 +162,7 @@ def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
         layers.append(_layer(
             "unrealizable", "unknown",
             strip_ansi(result.error) or "The engine gave no verdict.",
+            retry=result.retry,
         ))
         escalate(VERDICT_WARN)
     elif result.core:
@@ -339,8 +346,8 @@ def execute(raw_command: str, container):
         escalate(VERDICT_WARN)
     elif not _COMPILE_GATE.acquire(blocking=False):
         busy = "Another conflict check is compiling; retry shortly."
-        layers.append(_layer("compile", "unknown", busy))
-        layers.append(_layer("unrealizable", "unknown", busy))
+        layers.append(_layer("compile", "unknown", busy, retry=True))
+        layers.append(_layer("unrealizable", "unknown", busy, retry=True))
         escalate(VERDICT_WARN)
     else:
         try:
@@ -367,5 +374,6 @@ def execute(raw_command: str, container):
         "layers": layers,
         "supported_target_streams": sorted(ALLOWED_TARGET_STREAMS),
     }
-    _cache_put(cache_key, data)
+    if not any(layer.get("retry") for layer in layers):
+        _cache_put(cache_key, data)
     return api_response.success_response(_CMD, data)

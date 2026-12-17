@@ -92,6 +92,8 @@ FAKE = textwrap.dedent('''
             elif "CORE_NONE" in text:
                 out.update(phase="unsat_core", core=None, warnings=[],
                            error="fake no verdict")
+                if "CORE_NONE_FIXED" in text:
+                    out["retry"] = False
             else:
                 out.update(phase="unsat_core",
                            core=["always a", "always b"] if "CORE_CLASH" in text else [],
@@ -220,6 +222,8 @@ def test_unsat_core_maps_the_worker_answer(make):
     assert ev.unsat_core("CORE_CLASH").core == ("always a", "always b")
     assert ev.unsat_core("CORE_CLASH CORE_WARN").warnings == ("fake warning",)
     assert ev.unsat_core("CORE_NONE") == tau_policy.PolicyCore(
+        core=None, error="fake no verdict", retry=True)
+    assert ev.unsat_core("CORE_NONE_FIXED") == tau_policy.PolicyCore(
         core=None, error="fake no verdict")
     with pytest.raises(SpeculationError, match="fake core failure"):
         ev.unsat_core("CORE_FAIL")
@@ -230,6 +234,7 @@ def test_worker_unsat_core_reads_the_binding_result():
     class _Report:
         errors, warnings, codes = ["bad"], ["slow"], [15]
         has_error, awaiting_input = True, False
+        code_names = ["Solver error."]
 
         def __str__(self):
             return ""
@@ -253,9 +258,65 @@ def test_worker_unsat_core_reads_the_binding_result():
     out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).unsat_core("o5[t] = 0")
     assert tau.calls == [("always ( o5[t] = 0 ).", True)]
     assert out["core"] == ["always a"] and out["warnings"] == ["slow"]
-    assert "error" not in out
+    assert "error" not in out and "retry" not in out
     out = tau_policy_worker._PolicyWorker(_Tau(None), 4, 0.1).unsat_core("x")
     assert out["core"] is None and out["error"] == "bad"
+    assert out["retry"] is True
+
+
+@pytest.mark.parametrize("names,retry", [
+    (["Parse error."], False),
+    (["Type error.", "Parse error."], False),
+    (["Invalid argument."], False),
+    (["Missing type information."], False),
+    (["Solver error."], True),
+    (["Parse error.", "Solver error."], True),
+    (["Out of range."], True),
+    (["Time.", "Count."], True),
+    ([], True),
+    (None, True),
+    (["Invalid input stream."], False),
+    (["Invalid output stream."], False),
+    (["Unknown character class."], False),
+    (["Unsupported operation."], False),
+    (["Unsatisfiable."], False),
+    (["Invalid input stream.", "Parse error."], False),
+    (["Type error.", "Type error.", "Parse error.", "Time.", "Count."], False),
+    (["Parse error.", "Info.", "Memory.", "Scope."], False),
+    (["Info."], True),
+    (["Type error.", "A label that the engine adds later."], True),
+] + [(["Type error.", name], True) for name in (
+    "Unknown.", "Internal error.", "I/O error.", "Invalid state.", "Not found.",
+    "Invalid memory access.", "Out of range.", "Runtime error.", "No grammar.",
+    "Server path.", "Warning.")])
+def test_worker_unsat_core_with_no_verdict_names_a_retry(names, retry):
+    class _Report:
+        errors, warnings, codes = ["no verdict"], [], []
+        has_error, awaiting_input = True, False
+
+        def __str__(self):
+            return ""
+
+    report = _Report()
+    if names is not None:
+        report.code_names = names
+
+    class _Result:
+        value = None
+
+        def __init__(self):
+            self.report = report
+
+        def __bool__(self):
+            return False
+
+    class _Tau:
+        def unsat_core(self, spec, realizability):
+            return _Result()
+
+    out = tau_policy_worker._PolicyWorker(_Tau(), 4, 0.1).unsat_core("x")
+    assert out["core"] is None
+    assert out["retry"] is retry
 
 
 def test_o5_parsing():
@@ -553,7 +614,7 @@ def test_mock_behaviour():
     mock.set_core("y", ["always a"], ["w"])
     assert mock.unsat_core("y") == tau_policy.PolicyCore(core=("always a",), warnings=("w",))
     mock.set_core("y", None)
-    assert mock.unsat_core("y").core is None
+    assert mock.unsat_core("y") == tau_policy.PolicyCore(core=None, retry=True)
     mock.set_core("bad", ["always c"])
     assert mock.unsat_core("bad").core == ("always c",)
     assert mock.core_calls == ["x", "bad", "x", "y", "y", "bad"]
