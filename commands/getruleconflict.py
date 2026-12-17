@@ -20,9 +20,11 @@ The layers are ordered cheapest-first, and each states what it actually proves:
   L3 widths      the same stream declared at two bitvector widths, compared
                  statically so the live interpreter's typing is never touched
   L4 compile     the clause builds as `always ( body ).` in the policy worker
-  L5 unsat       NOT AVAILABLE: sat/unsat/valid/unrealizable exist in tau-lang's
-                 C++ API but are not exposed by the Python bindings, so logical
-                 contradiction cannot be detected at all
+                 of the "conflict" pool, which no transaction uses
+  L5 unsat       tau-lang's `unsat_core` on the same spec in the same pool:
+                 `clean` for an empty core, `conflict` with the clashing
+                 conjuncts, `unknown` for no verdict, a lost or timed-out
+                 worker or a busy gate
 
 Each clause is evaluated on its own for its owner, so clauses of different
 accounts never conflict -- which is what makes L2 a decidable question rather
@@ -50,9 +52,13 @@ logger = logging.getLogger(__name__)
 
 _CMD = "getruleconflict"
 
-# One compile at a time. This is an unauthenticated read RPC that spawns a
-# worker build, so without a gate it is an amplifier.
+# One compile and unsat core at a time. This is an unauthenticated read RPC that
+# spawns worker work, so without a gate it is an amplifier.
 _COMPILE_GATE = threading.Semaphore(1)
+
+# The check retires its worker at its end and can leave stream widths in it
+# before that, so it runs in its own pool and never in the admission worker.
+_POOL = "conflict"
 
 # Cache keyed on everything the report actually depends on -- the offer, its
 # status, the application rules, and the clause registry -- so repeated polling
@@ -97,6 +103,81 @@ def _cache_put(key, value):
         if len(_CACHE) >= _CACHE_MAX:
             _CACHE.clear()
         _CACHE[key] = value
+
+
+def _compile_layer(body, timeout, layers, escalate) -> bool | None:
+    """Append the compile layer; return whether the clause builds, or None
+    when the worker gave no answer."""
+    try:
+        from tau_native import strip_ansi
+
+        builds, error = sender_policy.clause_builds(
+            body, pool=_POOL, timeout=timeout
+        )
+    except (Exception, WorkerLost) as exc:  # noqa: BLE001
+        logger.warning("Conflict-check compile failed", exc_info=True)
+        layers.append(_layer("compile", "unknown", str(exc)))
+        escalate(VERDICT_WARN)
+        return None
+    if builds:
+        layers.append(_layer("compile", "ok"))
+    else:
+        layers.append(_layer("compile", "conflict", strip_ansi(error)))
+        escalate(VERDICT_CONFLICT)
+    return bool(builds)
+
+
+def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
+    """Append the unrealizable layer: `clean` only on an empty core.
+
+    A clause that does not build still gets a core: the core names the
+    conjuncts that make it fail."""
+    if builds is None:
+        layers.append(_layer(
+            "unrealizable", "unknown",
+            "The policy worker gave no compile answer, so no core was computed.",
+        ))
+        escalate(VERDICT_WARN)
+        return
+    try:
+        result = sender_policy.clause_unsat_core(
+            body, pool=_POOL, timeout=timeout
+        )
+    except (Exception, WorkerLost) as exc:  # noqa: BLE001
+        logger.warning("Conflict-check unsat core failed", exc_info=True)
+        layers.append(_layer("unrealizable", "unknown", str(exc)))
+        escalate(VERDICT_WARN)
+        return
+    warnings = list(result.warnings)
+    warned = "; ".join(warnings)
+    if result.core is None:
+        from tau_native import strip_ansi
+
+        layers.append(_layer(
+            "unrealizable", "unknown",
+            strip_ansi(result.error) or "The engine gave no verdict.",
+        ))
+        escalate(VERDICT_WARN)
+    elif result.core:
+        detail = ("These conjuncts of the clause cannot hold together: "
+                  + "; ".join(result.core))
+        # A sub-check with no verdict can keep a conjunct in the core.
+        note = ("The engine gave a warning, so the core may not be minimal: "
+                + warned) if warnings else None
+        layers.append(_layer(
+            "unrealizable", "conflict",
+            f"{detail}. {note}" if note else detail,
+            core=list(result.core), warnings=warnings,
+        ))
+        escalate(VERDICT_CONFLICT)
+    else:
+        detail = None if builds else (
+            "The engine found no clashing conjuncts, so the compile error "
+            "has another cause.")
+        note = ("The engine gave a warning on the check of the whole clause: "
+                + warned) if warnings else None
+        detail = " ".join(t for t in (detail, note) if t) or None
+        layers.append(_layer("unrealizable", "clean", detail, warnings=warnings))
 
 
 def execute(raw_command: str, container):
@@ -267,42 +348,31 @@ def execute(raw_command: str, container):
         else:
             layers.append(_layer("bv_widths", "ok"))
 
-    # --- L4 does the clause build ----------------------------------------
-    if body is not None and target_stream is not None:
-        if not _COMPILE_GATE.acquire(blocking=False):
-            layers.append(_layer(
-                "compile", "unknown",
-                "Another conflict check is compiling; retry shortly.",
-            ))
-            escalate(VERDICT_WARN)
-        else:
+    # --- L4 does the clause build, L5 unrealizable core ------------------
+    if body is None or target_stream is None:
+        layers.append(_layer(
+            "unrealizable", "unknown", "The offer has no clause to check.",
+        ))
+        escalate(VERDICT_WARN)
+    elif not _COMPILE_GATE.acquire(blocking=False):
+        busy = "Another conflict check is compiling; retry shortly."
+        layers.append(_layer("compile", "unknown", busy))
+        layers.append(_layer("unrealizable", "unknown", busy))
+        escalate(VERDICT_WARN)
+    else:
+        try:
+            timeout = min(getattr(config, "COMM_TIMEOUT", 60) or 60, 30)
+            builds = _compile_layer(body, timeout, layers, escalate)
+            _unrealizable_layer(body, builds, timeout, layers, escalate)
+        finally:
+            # A check with no core call keeps its worker and the stream widths
+            # of its build, so each path ends the check with no worker.
             try:
-                from tau_native import strip_ansi
-
-                timeout = min(getattr(config, "COMM_TIMEOUT", 60) or 60, 30)
-                builds, error = sender_policy.clause_builds(
-                    body, pool="admission", timeout=timeout
-                )
-                if builds:
-                    layers.append(_layer("compile", "ok"))
-                else:
-                    layers.append(_layer("compile", "conflict", strip_ansi(error)))
-                    escalate(VERDICT_CONFLICT)
-            except (Exception, WorkerLost) as exc:  # noqa: BLE001
-                logger.warning("Conflict-check compile failed", exc_info=True)
-                layers.append(_layer("compile", "unknown", str(exc)))
-                escalate(VERDICT_WARN)
+                sender_policy.retire_evaluator(_POOL)
+            except (Exception, WorkerLost):  # noqa: BLE001
+                logger.warning("Conflict-check worker retire failed", exc_info=True)
             finally:
                 _COMPILE_GATE.release()
-
-    # --- L5 satisfiability: not reachable from Python ---------------------
-    layers.append(_layer(
-        "unrealizable", "unavailable",
-        "Logical contradiction cannot be detected: tau-lang exposes "
-        "sat/unsat/valid/unrealizable in C++ but not through its Python "
-        "bindings. A clean result here means no conflict was OBSERVED, not "
-        "that none exists.",
-    ))
 
     data = {
         "offer_id": offer_id,

@@ -531,10 +531,10 @@ Underlying RPCs: `getruleoffers <address> [in|out|all]`, `getruleoffer <offer_id
 
 The conflict report is **advisory and node-local** and never gates a
 transaction. Its layers are `shape`, `reserved_domains`, `registry_collision`,
-`bv_widths`, `compile` (whether the clause builds) and `unrealizable`. It does
-not check satisfiability — tau-lang exposes
-`sat`/`unsat`/`valid`/`unrealizable` in C++ but not through its Python
-bindings — so a clean result means no conflict was *observed*. See the
+`bv_widths`, `compile` (whether the clause builds) and `unrealizable`. The
+`unrealizable` layer runs tau-lang's `unsat_core` on the clause: `clean` for no
+clash, `conflict` with the clashing conjuncts, `unknown` for no verdict, a lost
+or timed-out worker or a busy gate. See the
 [Rule sharing](../README.md#rule-sharing) section for the per-account clause
 registry and the screens a clause must pass.
 
