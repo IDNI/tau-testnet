@@ -15,6 +15,7 @@ from errors import (
     TauSpecIntegrationError,
     TauSpecRejected,
 )
+import tau_defs
 import tau_engine_profile
 import tau_io_logger
 
@@ -45,7 +46,8 @@ COLOR_YELLOW = "\033[93m"
 COLOR_GREEN = "\033[92m"
 COLOR_MAGENTA = "\033[95m"
 COLOR_RESET = "\033[0m"
-_INPUT_STREAM_NAME_RE = re.compile(r"^i\d+$")
+_RULE_INPUT = tau_defs.stream("rule_update")
+_RULE_ACK = tau_defs.stream("rule_ack")
 _HEX_LITERAL_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 def get_memory_rss_mb() -> float:
@@ -374,7 +376,7 @@ def _build_revision_receipt(*, delivered, outputs, before, after, has_error):
         outcome = INCOMPLETE
     elif not outputs:
         outcome = REJECTED_RULE
-    elif named.get("o0") != "F":
+    elif named.get(_RULE_ACK.engine_name) != "F":
         outcome = REJECTED_NOT_ROUTED
     elif before is not None and after is not None and after > before:
         outcome = ACCEPTED_CHANGED
@@ -565,8 +567,7 @@ class TauInterface:
     @staticmethod
     def _fallback_value_for_stream(stream_name: str) -> str:
         # Docker mode sends "F" for i0 (rule stream), and 0 for all other inputs.
-        # return "F" if stream_name == "i0" else "0"
-        if stream_name == "i0":
+        if stream_name == _RULE_INPUT.engine_name:
             return "F"
         return "0"
 
@@ -600,13 +601,16 @@ class TauInterface:
     def _coerce_stream_name(raw_key) -> str | None:
         if isinstance(raw_key, str):
             key = raw_key.strip()
-            if _INPUT_STREAM_NAME_RE.match(key):
+            row = tau_defs.input_stream(key)
+            if row is not None:
+                return row.engine_name
+            if tau_defs.numbered_index(key, "in") is not None:
                 return key
             if key.isdigit():
-                return f"i{int(key)}"
+                return tau_defs.numbered_name(int(key), "in")
             return None
         try:
-            return f"i{int(raw_key)}"
+            return tau_defs.numbered_name(int(raw_key), "in")
         except (TypeError, ValueError):
             return None
 
@@ -692,7 +696,7 @@ class TauInterface:
                         value_to_assign = queue[index]
                         taken[name] = index + 1
                         reason = "Sending queued input"
-                    elif name == "i0" and rule is not None and not rule_delivered:
+                    elif name == _RULE_INPUT.engine_name and rule is not None and not rule_delivered:
                         value_to_assign = rule
                         offered_rule = True
                         reason = "Sending rule text"
@@ -830,7 +834,7 @@ class TauInterface:
             rule_text, input_stream_values, node_generated, record_receipt=True
         )
 
-        target_name = f"o{target_output_stream_index}"
+        target_name = tau_defs.numbered_name(target_output_stream_index, "out")
         result_value = "0"
         found = False
         for output_obj, value in outputs.items():
@@ -868,9 +872,9 @@ class TauInterface:
 
         result: dict[int, str] = {}
         for output_obj, value in outputs.items():
-            name = output_obj.name
-            if name.startswith("o") and name[1:].isdigit():
-                result[int(name[1:])] = str(value)
+            index = tau_defs.numbered_index(output_obj.name, "out")
+            if index is not None:
+                result[index] = str(value)
 
         return result
 
@@ -984,7 +988,7 @@ class TauInterface:
                 consumed_this_iteration = False
                 for input_obj in required_inputs:
                     name = input_obj.name
-                    if name == "i0" and not rev_consumed:
+                    if name == _RULE_INPUT.engine_name and not rev_consumed:
                         assignments[input_obj] = prepared_rev
                         rev_consumed = True
                         consumed_this_iteration = True
@@ -1003,7 +1007,7 @@ class TauInterface:
                 if outputs is not None:
                     if consumed_this_iteration:
                         o0 = next(
-                            (str(v) for k, v in outputs.items() if k.name == "o0"),
+                            (str(v) for k, v in outputs.items() if k.name == _RULE_ACK.engine_name),
                             None,
                         )
                         if o0 is not None and o0 != "F":

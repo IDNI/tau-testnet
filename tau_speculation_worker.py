@@ -36,6 +36,8 @@ import struct
 import sys
 import tempfile
 
+import tau_defs
+
 RESULT_FD = 3
 _HDR = struct.Struct("!I")
 
@@ -57,6 +59,9 @@ ACCEPTED_NOOP = "ACCEPTED_NOOP"
 REJECTED_NOT_ROUTED = "REJECTED_NOT_ROUTED"
 REJECTED_RULE = "REJECTED_RULE"
 INCOMPLETE = "INCOMPLETE"
+
+_RULE_INPUT = tau_defs.stream("rule_update")
+_RULE_ACK = tau_defs.stream("rule_ack")
 
 
 def _read_frame(fh):
@@ -200,7 +205,8 @@ class _Session:
             if asked is not None:
                 vals = {}
                 for slot in asked:
-                    vals[slot] = assignments.get(slot.name, "F" if slot.name == "i0" else "0")
+                    vals[slot] = assignments.get(
+                        slot.name, "F" if slot.name == _RULE_INPUT.engine_name else "0")
                 outs, srep = _unwrap(self.tau.step(self.itp, vals))
                 reports.append(srep)
         self._bump()
@@ -225,7 +231,7 @@ class _Session:
             with _Capture() as peek:
                 asked, _ = _unwrap(self.tau.get_inputs_for_step(self.itp))
             names = [s.name for s in (asked or [])]
-            if "i0" in names:
+            if _RULE_INPUT.engine_name in names:
                 break
             # Not offered i0 yet: advance with fallbacks and try again.
             named, step_asked, cap, reps = self._one_step({})
@@ -240,13 +246,13 @@ class _Session:
                     "binding_id": self.binding_id, **self.observe(),
                 }
 
-        named, asked, cap, reps = self._one_step({"i0": candidate})
-        delivered = "i0" in asked
+        named, asked, cap, reps = self._one_step({_RULE_INPUT.engine_name: candidate})
+        delivered = _RULE_INPUT.engine_name in asked
         if not delivered:
             outcome = INCOMPLETE
         elif named is None:
             outcome = REJECTED_RULE
-        elif named.get("o0") != "F":
+        elif named.get(_RULE_ACK.engine_name) != "F":
             outcome = REJECTED_NOT_ROUTED
         elif self.itp.spec_revision > before:
             outcome = ACCEPTED_CHANGED
@@ -263,7 +269,8 @@ class _Session:
             "ok": outcome in (ACCEPTED_CHANGED, ACCEPTED_NOOP),
             "outcome": outcome,
             "candidate_id": candidate_id,
-            "consumed": delivered and named is not None and named.get("o0") == "F",
+            "consumed": (delivered and named is not None
+                         and named.get(_RULE_ACK.engine_name) == "F"),
             "asked": asked,
             "outputs": named,
             "filler_steps": filler,

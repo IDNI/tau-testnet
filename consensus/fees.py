@@ -44,6 +44,8 @@ Parse policy:
 import logging
 from typing import Optional
 
+import tau_defs
+
 logger = logging.getLogger(__name__)
 
 # Upper bound for fee values (SQLite INTEGER is signed 64-bit; also a
@@ -94,10 +96,9 @@ def _parse_tau_int(raw_output) -> Optional[int]:
     """
     Decode a Tau output value to an int, or None if undecodable.
 
-    Mirrors tau_manager.parse_tau_output's accepted literal forms
-    ("result:" prefix, "{ #x0a }:bv[24]" wrappers, "#b"/"#x" radixes,
-    plain decimals) but — unlike it — does NOT swallow garbage to 0:
-    the strict o9 policy needs to distinguish a real 0 from breakage.
+    It takes the literal forms of tau_manager.parse_tau_output, but it does
+    NOT swallow garbage to 0: the strict o9 policy needs to distinguish a
+    real 0 from breakage.
     """
     try:
         val = str(raw_output).strip()
@@ -105,17 +106,9 @@ def _parse_tau_int(raw_output) -> Optional[int]:
         return None
     if not val:
         return None
-    if val.startswith("result:"):
-        val = val[7:].strip()
-    if val.startswith("{") and "}" in val:
-        val = val[val.find("{") + 1: val.find("}")].strip().rstrip(",")
     try:
-        if val.startswith("#b"):
-            return int(val[2:], 2)
-        if val.startswith("#x"):
-            return int(val[2:], 16)
-        return int(val)
-    except Exception:
+        return tau_defs.decode_tau_int(val)
+    except ValueError:
         return None
 
 

@@ -25,6 +25,7 @@ import logging
 import os
 import threading
 
+import tau_defs
 import tau_speculation
 
 logger = logging.getLogger(__name__)
@@ -125,7 +126,7 @@ class AdvisoryEvaluator:
                 if self._refused(result):
                     return None
                 outputs = result["outputs"]
-                return {t: outputs.get(f"o{t}") for t in targets}
+                return {t: outputs.get(tau_defs.numbered_name(t, "out")) for t in targets}
             except (Exception, tau_speculation.WorkerLost) as exc:
                 logger.warning("advisory consensus evaluation unavailable: %s", exc)
                 self.dispose()
@@ -176,7 +177,7 @@ class AdvisoryEvaluator:
                 if self._refused(result):
                     return None
                 outputs = result["outputs"]
-                return {t: outputs.get(f"o{t}") for t in targets}
+                return {t: outputs.get(tau_defs.numbered_name(t, "out")) for t in targets}
             except (Exception, tau_speculation.WorkerLost) as exc:
                 logger.warning("advisory evaluation unavailable: %s", exc)
                 self.dispose()
@@ -207,8 +208,7 @@ class AdvisoryEvaluator:
 
         named = {}
         for key, value in (inputs or {}).items():
-            name = key if isinstance(key, str) and key.startswith("i") else f"i{key}"
-            named[name] = tau_session.WorkerSession._bare(value)
+            named[tau_defs.worker_input_name(key)] = tau_session.WorkerSession._bare(value)
         return named
 
     def evaluate(self, canonical_spec: str, inputs: dict, target: int):
@@ -225,7 +225,7 @@ class AdvisoryEvaluator:
                 result = session.step(self._named(inputs))
                 if self._refused(result):
                     return None
-                return result["outputs"].get(f"o{target}")
+                return result["outputs"].get(tau_defs.numbered_name(target, "out"))
             except (Exception, tau_speculation.WorkerLost) as exc:
                 logger.warning("advisory evaluation unavailable: %s", exc)
                 self.dispose()
