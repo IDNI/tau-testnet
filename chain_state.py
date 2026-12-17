@@ -14,7 +14,7 @@ import tau_proposal
 import config
 import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
-from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
@@ -958,12 +958,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 # from the committed anchor. For a received block this is THE
                 # verification -- the state hash check below compares the
                 # proposal's result against the block's claim.
-                _candidates = [
-                    (tx.get("operations") or {}).get("0")
-                    for tx in (block.transactions or [])
-                    if isinstance(tx, dict)
-                    and isinstance((tx.get("operations") or {}).get("0"), str)
-                ]
+                _candidates = rule_candidates(block.transactions)
                 _label = f"block-{block.header.block_number}"
                 try:
                     with tau_proposal.boundary(label=_label):
@@ -1455,12 +1450,7 @@ def _replay_chain(start_block, path_hashes):
             _proposal = None
             try:
                 if _enabled:
-                    _candidates = [
-                        (tx.get("operations") or {}).get("0")
-                        for tx in (block.transactions or [])
-                        if isinstance(tx, dict)
-                        and isinstance((tx.get("operations") or {}).get("0"), str)
-                    ]
+                    _candidates = rule_candidates(block.transactions)
                     _label = f"rebuild-{block_number}"
                     with tau_proposal.boundary(label=_label):
                         _proposal = _owner.build_proposal(
@@ -1788,25 +1778,11 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 commit_state_to_db(_canonical_head_hash, latest["header"]["block_number"] if latest else 0)
         print(f"[INFO][chain_state] State loaded successfully. Last known block hash: '{_canonical_head_hash[:16]}...'")
     else:
-        print("[WARN][chain_state] DB has blocks but no canonical state! Rebuilding.")
-        rebuild = rebuild_state_from_blockchain(start_block=0)
-        latest = db.get_canonical_head_block()
-        if rebuild.ok and latest:
-            commit_state_to_db(latest["block_hash"], latest["header"]["block_number"])
-        elif not rebuild.ok:
-            # Preserve "advertised head == applied-state head": commit only the
-            # head we actually replayed (_canonical_head_hash), never the DB tip.
-            good = db.get_block_by_hash(_canonical_head_hash) if _canonical_head_hash else None
-            good_num = good['header']['block_number'] if good else 0
-            logger.error(
-                "[chain_state] Startup rebuild aborted at block #%s (reason=%s); "
-                "committing last-good head %s... (num %s) instead of DB tip.",
-                rebuild.stopped_at_block, rebuild.reason,
-                (_canonical_head_hash or '')[:16], good_num,
-            )
-            if _canonical_head_hash:
-                commit_state_to_db(_canonical_head_hash, good_num)
-        
+        raise ValueError(
+            "FATAL: Canonical head row and stored chain state disagree; "
+            "refusing to start. Restore the database or resync the node."
+        )
+
 def get_balance(address_hex: str) -> int:
     """The spendable balance: the stored balance, or the pending faucet grant
     of an address with no account record."""

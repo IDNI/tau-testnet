@@ -680,6 +680,8 @@ def _check_tx_envelope(payload: dict) -> dict | None:
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
             return _qt_err("INVALID_PARAMS", "Missing or invalid 'operations' in user_tx.")
+    elif 'operations' in payload:
+        return _qt_err("INVALID_PARAMS", f"A {tx_type} carries no 'operations'; only a user_tx does.")
 
     if 'signature' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'signature' in transaction.")

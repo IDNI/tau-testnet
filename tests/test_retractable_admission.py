@@ -388,13 +388,15 @@ def test_a_park_dry_run_without_tau_has_no_estimate(node):
     assert script["calls"] == []
 
 
-def test_a_park_with_stray_operations_is_judged_only_by_its_fields(node):
+def test_a_park_with_operations_is_refused_without_a_tau_step(node):
     sendtx, script = node
     payload = _park_payload(operations={"1": [[SENDER, "d" * 96, 999_999]], "13": "5"})
     result = _queue(sendtx, payload)
-    assert result["ok"], result
-    inputs = script["calls"][0]["input_stream_values"]
-    assert inputs[1] == "100" and 13 not in inputs
+    assert not result["ok"]
+    assert result["code"] == "INVALID_PARAMS"
+    assert "operations" in result["message"]
+    assert script["calls"] == []
+    assert _mempool_hashes() == []
 
 
 def _seed_open_entry(tx):

@@ -521,3 +521,24 @@ def test_the_partner_flag_is_off_unless_given(monkeypatch):
     partner_mod.main(["--once"])
     partner_mod.main(["--once", "--allow-rule-changes"])
     assert seen["v"] == [False, True]
+
+
+def test_the_chain_index_reads_transfers_of_a_user_tx_only(tmp_path):
+    class _Client:
+        def data(self, command):
+            assert command == "getblocks"
+            return {"blocks": [{
+                "header": {"block_number": 7},
+                "transactions": [
+                    {"tx_type": "user_tx", "operations": {"1": [[A, B, "10"]]}},
+                    {"operations": {"1": [[A, B, "20"]]}},
+                    {"tx_type": "retractable_transfer", "operations": {"1": [[A, B, "30"]]}},
+                    {"tx_type": "retractable_transfer", "operations": "x"},
+                ],
+            }]}
+
+    index = scan_mod.ChainIndex(_Client(), path=str(tmp_path / "index.json"))
+    index.refresh()
+    assert index.height == 7
+    assert index.history(A) == [(7, B, 10), (7, B, 20)]
+    assert list(index.transfers) == [A]

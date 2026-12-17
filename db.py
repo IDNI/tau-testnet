@@ -1791,7 +1791,9 @@ def get_mempool_txs_for_address(address: str) -> List[Dict]:
         if isinstance(exp, int) and exp < now_s:
             continue  # expired but not yet pruned; excluded from pending view
         sender = data.get("sender_pubkey")
-        transfers = (data.get("operations") or {}).get("1") or []
+        # Apply reads `operations` for a user_tx only.
+        operations = data.get("operations") if data.get("tx_type", "user_tx") == "user_tx" else None
+        transfers = operations.get("1") if isinstance(operations, dict) else None
         amount_out = 0
         amount_in = 0
         touches = (sender == address)

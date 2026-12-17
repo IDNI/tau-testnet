@@ -16,7 +16,8 @@ python wallet.py balance --address <public_key_hex>
 python wallet.py balance --privkey <private_key>
 ```
 
-### Check transaction history
+### List the queued transactions
+`history` shows only the transactions in the mempool of the node, not the mined ones.
 ```bash
 python wallet.py history --address <public_key_hex>
 # or
