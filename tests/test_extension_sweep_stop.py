@@ -24,7 +24,7 @@ from network.service import NetworkService
 
 from test_mempool_sealed_eviction import SealedEvictionTestCase, _tau_ready
 from test_reorg_mempool_restore import (
-    BASE_TS, CAROL, PROPOSER_B, SK_BOB, quiet, transfer,
+    BASE_TS, CAROL, PROPOSER_B, SK_BOB, _echo_multi, quiet, transfer,
 )
 
 N = 4
@@ -230,9 +230,10 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
 
     def test_createblock_builds_on_the_extension_tip(self):
         self.failed_head_check(1)
-        self.queue(transfer(SK_BOB, CAROL, 1, 0))
         self.owner.enabled = False
         try:
+            with patch("tau_manager.communicate_with_tau_multi", side_effect=_echo_multi):
+                self.queue(transfer(SK_BOB, CAROL, 1, 0))
             mined = self.mine()
         finally:
             self.owner.enabled = True

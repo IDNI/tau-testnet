@@ -29,7 +29,7 @@ from consensus.governance import ConsensusRuleUpdate
 
 from test_reorg_mempool_restore import (
     ALICE, CAROL, FUNDING, MALLORY, PROPOSER_A, PROPOSER_B, SK_ALICE,
-    ReorgRestoreTestCase, quiet, transfer,
+    ReorgRestoreTestCase, _echo_multi, quiet, transfer,
 )
 
 
@@ -121,6 +121,11 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
         self.assertEqual(resp["status"], "ok", resp)
         return resp["data"]
 
+    @staticmethod
+    def queue(tx):
+        with patch("tau_manager.communicate_with_tau_multi", side_effect=_echo_multi):
+            return sendtx.queue_transaction(json.dumps(tx), propagate=False)
+
     def estimate_error(self, tx):
         """The error of `checktx estimate`. A busy estimate slot stops the
         estimate right after its funds check, so no Tau context starts."""
@@ -134,8 +139,7 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
 class TestFundsCheckDuringRebuild(RebuildReadsTestCase):
     def test_funded_sender_that_the_replay_does_not_hold_is_admitted(self):
         tx = transfer(SK_ALICE, CAROL, 5, 0)
-        result = self.during_replay(
-            lambda: sendtx.queue_transaction(json.dumps(tx), propagate=False))
+        result = self.during_replay(lambda: self.queue(tx))
         self.assertTrue(result["ok"], result)
         self.assertTrue(self.in_mempool(tx))
 
@@ -154,8 +158,7 @@ class TestFaucetDuringRebuild(RebuildReadsTestCase):
         self.assertEqual(chain_state.get_balance(ALICE), 0)
 
         tx = transfer(SK_ALICE, MALLORY, 5, 1)
-        result = self.during_replay(
-            lambda: sendtx.queue_transaction(json.dumps(tx), propagate=False))
+        result = self.during_replay(lambda: self.queue(tx))
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["code"], "INSUFFICIENT_FUNDS")
         self.assertEqual(result["details"]["balance"], 0)
