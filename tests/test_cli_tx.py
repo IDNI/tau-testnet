@@ -21,6 +21,17 @@ from bls_keys import getnetwork_response
 # --------------------------------------------------------------------------- #
 
 
+def test_printable_is_the_public_name_of_the_error_line_helper():
+    assert tx_mod.printable is tx_mod._printable
+    assert tx_mod.printable("a\n\x1b" + "b" * 1000) == "a\\n\\x1b" + "b" * (tx_mod._SHOWN_CHARS - 7)
+
+
+def test_printable_lines_keeps_line_ends_and_tabs_and_escapes_each_other_control_character():
+    text = "a\tb\nc\x1b[2J\r\x00\x07\x7f\u2028\x85d" + "e" * 10_000
+    assert tx_mod.printable_lines(text) == "a\tb\nc\\x1b[2J\\r\\x00\\x07\\x7f\\u2028\\x85d" + "e" * 10_000
+    assert tx_mod.printable_lines(7) == "7"
+
+
 def _make_keypair():
     kp = keys_mod.generate_keypair()
     return kp["private_key_hex"], kp["public_key_hex"]
