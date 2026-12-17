@@ -181,6 +181,7 @@ def _execute_rule_change(draft):
         "available": True,
         "kind": request.kind,
         "kind_name": KIND_NAMES.get(request.kind, "unknown"),
+        "part": request.part if target_level == 0 else None,
         "target_level": target_level,
         "judge_status": choice.status,
         "judge_level": (choice.level

@@ -231,6 +231,18 @@ def judged_kinds(top):
     return kinds
 
 
+def judged_pairs(top):
+    """(kind, part) pairs the top rule judges; part is None for a kind that names none."""
+    pairs = []
+    for kind in judged_kinds(top):
+        if tau_defs.kind_target(kind)[0] == 0:
+            pairs += [(kind, part)
+                      for part in range(1, tau_defs.MAX_POLICY_PARTS + 1)]
+        else:
+            pairs.append((kind, None))
+    return pairs
+
+
 def classify_account(levels, timestamp, *, pool="apply"):
     """Verdict for the top body of one account, evaluated by the real engine with
     every approval slot empty."""
@@ -242,14 +254,16 @@ def classify_account(levels, timestamp, *, pool="apply"):
                 "self_replaceable": False}
     body = levels[top]
     allowed, blocked = [], []
-    for kind in judged_kinds(top):
+    for kind, part in judged_pairs(top):
         is_blocked, _ = sender_policy.clause_blocks(
             body, sender_policy.change_inputs(
-                kind, timestamp, {}, part=tau_defs.DEFAULT_POLICY_PART),
+                kind, timestamp, {},
+                part=tau_defs.DEFAULT_POLICY_PART if part is None else part),
             pool=pool)
-        (blocked if is_blocked else allowed).append(kind)
+        (blocked if is_blocked else allowed).append({"kind": kind, "part": part})
     grows = top < tau_defs.MAX_AUTHORITY_LEVELS
-    takeover = (tau_defs.authority_kind("set", top + 1) in allowed) if grows else False
+    takeover = ({"kind": tau_defs.authority_kind("set", top + 1), "part": None}
+                in allowed) if grows else False
     if takeover and blocked:
         verdict = VERDICT_UNSAFE
     elif not blocked:
@@ -257,7 +271,8 @@ def classify_account(levels, timestamp, *, pool="apply"):
     else:
         verdict = VERDICT_SAFE
     return {"top": top, "verdict": verdict, "allowed": allowed, "blocked": blocked,
-            "self_replaceable": tau_defs.authority_kind("set", top) in allowed}
+            "self_replaceable": {"kind": tau_defs.authority_kind("set", top),
+                                 "part": None} in allowed}
 
 
 # --- report and exit code -----------------------------------------------------------
@@ -266,6 +281,12 @@ def exit_code(report):
     replay_ok = bool(report.get("replay", {}).get("ok"))
     unsafe = any(a.get("verdict") == VERDICT_UNSAFE for a in report.get("accounts", []))
     return 0 if replay_ok and not report.get("historical") and not unsafe else 1
+
+
+def _render_pairs(pairs):
+    return ", ".join(
+        f"kind {p['kind']}" if p["part"] is None else f"kind {p['kind']} part {p['part']}"
+        for p in pairs) or "none"
 
 
 def render(report):
@@ -287,8 +308,9 @@ def render(report):
     for acct in accounts:
         lines.append(
             f"  {acct['account']} levels {acct['levels']} top R{acct['top']}: "
-            f"{acct['verdict']} (allowed with no approvals: {acct['allowed']}, "
-            f"blocked: {acct['blocked']})")
+            f"{acct['verdict']} (allowed with no approvals: "
+            f"{_render_pairs(acct['allowed'])}, "
+            f"blocked: {_render_pairs(acct['blocked'])})")
         if acct.get("self_replaceable"):
             lines.append("    warning: replaceable with no approvals")
     lines.append(TIME_NOTE)

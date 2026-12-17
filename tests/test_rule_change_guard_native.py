@@ -62,6 +62,7 @@ GUARDS = shipped_guard_templates()
 ANY = "Guard: Any policy change needs co-signer X"
 TWO_OF_THREE = "Guard: 2 of 3 co-signers for any policy change"
 REVOKE_ONLY = "Guard: Revoking needs a co-signer (weaker)"
+PER_PART = "Guard: one approver per policy part, plus an account-wide one"
 
 
 def _env():
@@ -99,8 +100,8 @@ def _blocked(body, kind, voted=None):
 
 # --- (a) the shipped templates ------------------------------------------------------
 
-def test_there_are_three_shipped_guard_templates():
-    assert set(GUARDS) == {ANY, TWO_OF_THREE, REVOKE_ONLY}
+def test_there_are_four_shipped_guard_templates():
+    assert set(GUARDS) == {ANY, TWO_OF_THREE, REVOKE_ONLY, PER_PART}
 
 
 @pytest.mark.parametrize("name", [ANY, TWO_OF_THREE, REVOKE_ONLY])

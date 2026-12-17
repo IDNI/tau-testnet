@@ -510,6 +510,7 @@ def _node(expr):
     script = (
         consts
         + "const RULE_CHANGE_DELAY_BLOCKS = 1000;\nconst MAX_AUTHORITY_LEVELS = 4;\n"
+        + "const MAX_POLICY_PARTS = 4;\n"
         + "".join(_function(src, n) for n in (
             "authorityKindFor", "authorityKindTarget", "ruleChangeEscapeEligible",
             "buildRuleChangeRequestBody", "formatRuleChangeSummary"))

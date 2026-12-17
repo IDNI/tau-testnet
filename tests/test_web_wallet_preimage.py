@@ -114,6 +114,7 @@ def _js_policy_preimage(builder: str, arg) -> bytes:
         _function_source(src, "asciiJson")
         + _function_source(src, "canonicalize")
         + kinds
+        + re.search(r"^const MAX_POLICY_PARTS = \d+;\n", src, re.M).group(0)
         + _function_source(src, "buildRuleChangeRequestBody")
         + _function_source(src, "buildRuleChangeCancelBody")
         + "const fs = require('fs');\n"
@@ -138,6 +139,11 @@ def _js_policy_preimage(builder: str, arg) -> bytes:
     pytest.param({"kind": 2, "approvers": {}}, id="revoke-policy"),
     pytest.param({"kind": 3, "rule_text": "always ( o5[t] = 1 ).", "offer_id": "A" * 64,
                   "approvers": {"19": "c" * 96}}, id="accept-offer"),
+    pytest.param({"kind": 1, "part": 2, "rule_text": "always ( o5[t] = 1 ).",
+                  "approvers": {"18": "b" * 96}}, id="set-policy-part-two"),
+    pytest.param({"kind": 2, "part": 3, "approvers": {}}, id="revoke-policy-part-three"),
+    pytest.param({"kind": 1, "rule_text": "always ( o5[t] = 1 ).", "approvers": {}},
+                 id="set-policy-default-part"),
 ])
 def test_wallet_rule_change_request_builder_matches_the_node_preimage(draft):
     wire = _js_policy_preimage("buildRuleChangeRequestBody", draft)
@@ -145,6 +151,18 @@ def test_wallet_rule_change_request_builder_matches_the_node_preimage(draft):
     payload = {**ENVELOPE, **{k: v for k, v in body.items() if k not in ENVELOPE}}
     assert wire == signing_message_bytes(payload)
     assert body["tx_type"] == "rule_change_request"
+    assert body["part"] == draft.get("part", 1)
+
+
+@pytest.mark.parametrize("draft,message", [
+    ({"kind": 1, "part": 5, "rule_text": "x"}, "part must be 1 to 4."),
+    ({"kind": 1, "part": 0, "rule_text": "x"}, "part must be 1 to 4."),
+    ({"kind": 4, "part": 2, "rule_text": "x"}, "This kind carries no part."),
+])
+def test_wallet_rule_change_request_builder_refuses_a_bad_part(draft, message):
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        _js_policy_preimage("buildRuleChangeRequestBody", draft)
+    assert message in caught.value.stderr.decode()
 
 
 def test_wallet_rule_change_cancel_builder_matches_the_node_preimage():

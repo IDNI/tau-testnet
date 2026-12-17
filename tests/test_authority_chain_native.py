@@ -168,8 +168,9 @@ def test_the_old_style_weaker_guard_is_unsafe_at_top_one(real):
             _kind_is(2), _kind_is(5), _slot18_is(X), _o5(False), _o5(True)))
     result = _classify(body)
     assert result["verdict"] == audit.VERDICT_UNSAFE
-    assert tau_defs.authority_kind("set", 2) in result["allowed"]
-    assert 2 in result["blocked"] and 5 in result["blocked"]
+    assert {"kind": tau_defs.authority_kind("set", 2), "part": None} in result["allowed"]
+    assert all({"kind": 2, "part": part} in result["blocked"] for part in (1, 2, 3, 4))
+    assert {"kind": 5, "part": None} in result["blocked"]
 
 
 def test_any_change_needs_x_is_safe(real):
@@ -191,9 +192,12 @@ def test_the_shipped_allow_list_weaker_template_is_safe_at_top_one(real):
     body = clause_body_v1(text.replace("a" * 96, X))
     result = _classify(body)
     assert result["verdict"] == audit.VERDICT_SAFE
-    assert sorted(result["allowed"]) == [1, 3, 4]
+    assert result["allowed"] == (
+        [{"kind": 1, "part": part} for part in (1, 2, 3, 4)]
+        + [{"kind": 3, "part": part} for part in (1, 2, 3, 4)]
+        + [{"kind": 4, "part": None}])
     assert result["self_replaceable"] is True
-    assert tau_defs.authority_kind("set", 2) in result["blocked"]
+    assert {"kind": tau_defs.authority_kind("set", 2), "part": None} in result["blocked"]
 
 
 def test_a_two_level_chain_classifies_its_top_body(real):

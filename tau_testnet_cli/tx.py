@@ -645,6 +645,7 @@ def build_rule_change_request_tx(
     offer_id: str = "",
     approvers: dict | None = None,
     fee_limit: str | int = "0",
+    part: int = 1,
 ) -> dict:
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
@@ -668,6 +669,11 @@ def build_rule_change_request_tx(
             raise ValueError("offer_id must be a 64-character hex string")
     elif offer_id:
         raise ValueError("this kind carries no offer id")
+    if isinstance(part, bool) or not isinstance(part, int) \
+            or not 1 <= part <= tau_defs.MAX_POLICY_PARTS:
+        raise ValueError(f"part must be 1..{tau_defs.MAX_POLICY_PARTS}")
+    if part != 1 and tau_defs.kind_target(kind)[0] != 0:
+        raise ValueError("this kind carries no part")
 
     normalized = {}
     for slot, pubkey in (approvers or {}).items():
@@ -691,6 +697,7 @@ def build_rule_change_request_tx(
         "expire_at_height": _check_expire_at_height(expire_at_height),
         "fee_limit": str(fee_limit),
         "kind": kind,
+        "part": part,
         "approvers": normalized,
     }
     if rule_text:
