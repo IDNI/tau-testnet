@@ -57,7 +57,10 @@ HISTORY_RULE = "always ( o8[t]:bv[24] = i1[t-1]:bv[24] )."
 
 
 def _clause(value):
-    return f"always ( o{STREAM}[t]:bv[24] = {{ #x{value} }}:bv[24] )."
+    # The policy worker refuses a clause that reads no input stream.
+    return (f"always ( ( i1[t]:bv[24] > {{ #x0003e8 }}:bv[24] ) "
+            f"? ( o{STREAM}[t]:bv[24] = {{ #x000000 }}:bv[24] ) "
+            f": ( o{STREAM}[t]:bv[24] = {{ #x{value} }}:bv[24] ) ).")
 
 
 def _env():
@@ -68,7 +71,7 @@ def _env():
 
 def _router():
     with open(os.path.join(REPO, "genesis.tau")) as fh:
-        return f"always ( {fh.read().strip()} )."
+        return f"always ( {fh.read().strip()} && (o9[t]:bv[24] = {{ #x000007 }}:bv[24]) )."
 
 
 def _lifecycle():
@@ -118,9 +121,9 @@ def _proposal(lifecycle, *, history=True):
     return ctx
 
 
-def _rule_tx(tx_id, sender, rule, transfer=None):
+def _rule_tx(tx_id, sender, rule, transfer=None, fee_limit="10000"):
     tx = {"tx_id": tx_id, "tx_type": "user_tx", "sender_pubkey": sender,
-          "sequence_number": 0, "fee_limit": "10000", "operations": {"0": rule}}
+          "sequence_number": 0, "fee_limit": fee_limit, "operations": {"0": rule}}
     if transfer:
         tx["operations"]["1"] = [transfer]
     return sign_tx(tx, _SK[sender])
@@ -129,7 +132,9 @@ def _rule_tx(tx_id, sender, rule, transfer=None):
 OFFER = RuleOffer(offerer_pubkey=D_KEY, recipient_pubkey=A_KEY,
                   rule_text=OFFER_RULE, expire_at_height=500)
 TX_A = _rule_tx("A", A_KEY, _clause("000002"))
-TX_B = _rule_tx("B", B_KEY, _clause("000003"), transfer=[B_KEY, C_KEY, "999999"])
+# The router sets o9 = 7, so B registers its clause and then fails on its fee.
+# A rule that shares a tx with transfers is refused before it registers.
+TX_B = _rule_tx("B", B_KEY, _clause("000003"), fee_limit="1")
 TX_C = _rule_tx("C", C_KEY, _clause("000004"))
 TX_D = sign_tx({"tx_id": "D", "tx_type": "rule_offer", "sender_pubkey": D_KEY,
                 "sequence_number": 0, "recipient_pubkey": OFFER.recipient_pubkey,
@@ -205,6 +210,10 @@ def test_the_block_commits_and_its_own_worker_serves_it(temp_database):
     owner = tc.EvaluatorOwner(None)
     try:
         assert sorted(t["tx_id"] for t in result.rejected_transactions) == ["B"]
+        logs = " ".join(result.receipts["B"]["logs"])
+        assert "o5 clause registered" in logs, (
+            f"B never registered its clause, so it contaminated nothing: {logs}"
+        )
 
         before_head = db.committed_journal_head()
         assert before_head == (None, 0), "something was committed before the commit"

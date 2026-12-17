@@ -61,7 +61,10 @@ OFFER_RULE = f"always ( o{STREAM}[t]:bv[24] = {{ #x000000 }}:bv[24] )."
 
 
 def _clause(value):
-    return f"always ( o{STREAM}[t]:bv[24] = {{ #x{value} }}:bv[24] )."
+    # The policy worker refuses a clause that reads no input stream.
+    return (f"always ( ( i1[t]:bv[24] > {{ #x0003e8 }}:bv[24] ) "
+            f"? ( o{STREAM}[t]:bv[24] = {{ #x000000 }}:bv[24] ) "
+            f": ( o{STREAM}[t]:bv[24] = {{ #x{value} }}:bv[24] ) ).")
 
 
 def _env():
