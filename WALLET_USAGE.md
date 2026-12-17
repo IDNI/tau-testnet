@@ -257,7 +257,7 @@ tau-testnet rule show <offer_id>
 tau-testnet rule check <offer_id>
 
 # Bob accepts (the conflict report is printed first; --yes is required if it
-# reports warn or conflict) -- or rejects
+# reports warn or conflict, or if the check gives no verdict) -- or rejects
 tau-testnet rule accept --key bob <offer_id>
 tau-testnet rule reject --key bob <offer_id>
 ```

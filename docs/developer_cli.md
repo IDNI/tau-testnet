@@ -508,8 +508,9 @@ tau-testnet --json rule list <pubkey> | jq '.data.incoming'
 tau-testnet rule show <offer_id>          # full rule text
 tau-testnet rule check <offer_id>         # layered conflict report
 
-# Decide. `accept` prints the conflict report first and refuses on a
-# warn/conflict verdict unless --yes is given.
+# Decide. `accept` prints the conflict report first. It accepts with no --yes
+# only on a clean verdict. A warn or conflict verdict, or a check that gives no
+# verdict (an error, an unreadable answer), needs --yes.
 tau-testnet rule accept --key bob <offer_id>
 tau-testnet rule accept --key bob <offer_id> --yes
 tau-testnet rule reject --key bob <offer_id>
