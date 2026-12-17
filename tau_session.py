@@ -639,6 +639,9 @@ def _replay(session, entries, *, respawn, expected, start_at_last_reset):
             if session is not None and session is not fresh:
                 session.dispose()
             session = fresh
+            # The fingerprint holds only the unit count, so this does not prove
+            # the unit outputs. A later STEP or REVISION entry compares outputs;
+            # a RESET with no later entry gets no output check.
             observed, outcome = None, f"RESET:{len(entry.units)}"
         elif entry.kind == tau_journal.REVISION:
             session.apply_rule(entry.rule_text, record=False,

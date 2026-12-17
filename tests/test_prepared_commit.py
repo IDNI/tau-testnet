@@ -246,3 +246,35 @@ def test_the_gate_reports_every_problem_at_once(temp_database):
     for expected in ("execution", "journal head moved", "allocator delta moved",
                      "worker advanced"):
         assert expected in message, f"{expected!r} missing from {message!r}"
+
+
+def test_a_committed_row_keeps_the_speculative_label(temp_database):
+    """The commit path stores proposal entries as they are. A relabel to `apply`
+    would change the link of each entry, because the phase is in the link."""
+    from dataclasses import replace
+
+    import db
+
+    ctx = _proposal(temp_database)
+    with ctx.transaction("A") as tx:
+        tx.journal.record(tj.REVISION, phase=tj.PHASE_SPECULATIVE, rule_text="tx-A")
+        tx.accept()
+    frozen = _freeze(ctx)
+    out = db.commit_prepared_block(
+        execution_id=frozen.execution_id, tip="tip-1", parent="tip-0",
+        journal_entries=[tc._entry_row(e) for e in frozen.journal_delta],
+        expected_journal_seq=frozen.journal_base_seq,
+        allocation_delta=dict(frozen.allocator_delta),
+        expected_epoch=db.shrink_mapping_epoch(),
+        journal_head=frozen.journal_final_head,
+        allocator_digest=frozen.allocator_final_digest, plan_id="plan-1",
+    )
+    assert out["committed"] is True
+    rows = db.committed_journal_entries()
+    assert len(rows) == 3
+    assert all(r["phase"] == tj.PHASE_SPECULATIVE for r in rows)
+
+    journal = tj.journal_from_rows(rows)
+    journal.verify_chain()
+    first = journal.entries()[0]
+    assert replace(first, phase=tj.PHASE_APPLY).compute_link() != first.link

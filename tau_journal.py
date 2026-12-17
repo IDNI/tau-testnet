@@ -448,6 +448,9 @@ class Journal:
         The proposal's phase labels are rewritten to `apply`: they describe
         committed execution now, and a later reconstruction must replay them.
         """
+        # The commit path stores proposal entries without this method, so a
+        # committed row can keep the label `speculative`. The label alone does
+        # not tell whether a row is committed.
         for entry in proposal.entries():
             self._seq += 1
             self._entries.append(JournalEntry(
