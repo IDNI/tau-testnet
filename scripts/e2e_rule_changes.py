@@ -22,8 +22,15 @@ on net balances)
        R2 ("Y and Z", kind 6) approved by X, then replaces R1 (kind 4), which R2
        now judges: X's vote no longer counts, Y alone is not enough, Y and Z
        together execute it. getapprovalslots follows the judging level.
-    6. Node B ends with the same clause registry, authority rules, request
-       statuses, roots and state hash as node A.
+    6. Policy parts: yuri sets part 2 with no guard (it executes in its own
+       block), installs the per-part guard template with `policy guard set`
+       (xavier part 1, zoe part 2, alice account-wide), then changes part 1
+       and part 2 (the second through `policy change request --part`). Each
+       change releases only with its own approver plus the account-wide one.
+       A transfer must pass both parts and the refusal names the part;
+       `policy parts` shows both bodies.
+    7. Node B ends with the same clause registry, authority rules, policy
+       parts, request statuses, roots and state hash as node A.
 The 1000-block time escape is covered by the mock tests and not mined here.
 
 USAGE
@@ -50,6 +57,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(REPO, "tests"))
 os.environ.setdefault(
     "TAU_NATIVE_PATH", "/Users/ak/idni/tau-lang/build/release/bindings/python/nanobind")
 
@@ -226,6 +234,9 @@ class Rig:
         return any(str(c["target_stream"]) == OWN_POLICY_INDEX
                    for c in self.offers(who, node)["accepted_clauses"])
 
+    def policy_parts(self, who, node=None):
+        return {p["part"]: p["body"] for p in self.offers(who, node)["policy_parts"]}
+
     def authority_rules(self, who, node=None):
         rules = self.offers(who, node).get("authority_rules") or []
         return sorted(({"level": r["level"], "body": r["body"]} for r in rules),
@@ -247,14 +258,14 @@ class Rig:
         from consensus.approvals import parse_rule_change_request
         return parse_rule_change_request(payload).request_id.hex()
 
-    def request_payload(self, kind, text="", approvers=None):
+    def request_payload(self, kind, text="", approvers=None, *, who="alice", part=1):
         from tau_testnet_cli import tx as cli_tx
-        tip = int(self.a.rpc(f"getsequence {self.pk['alice']}")["data"]["tip_height"])
+        tip = int(self.a.rpc(f"getsequence {self.pk[who]}")["data"]["tip_height"])
         return cli_tx.build_rule_change_request_tx(
-            sender_pubkey=self.pk["alice"], sequence_number=0,
+            sender_pubkey=self.pk[who], sequence_number=0,
             expiration_time=int(time.time()) + 3600,
             expire_at_height=tip + 2 * 1000, kind=kind, rule_text=text,
-            approvers=approvers or {})
+            approvers=approvers or {}, part=part)
 
     def cli(self, *args):
         env = dict(os.environ)
@@ -446,8 +457,144 @@ def scenario_authority_chain(rig):
           slots.get("judge_level") == 2, slots)
 
 
+PART_1_CAP, PART_2_CAP, PART_2_NEW_CAP = 1000, 200, 300
+
+
+def cap_text(limit):
+    return ("always ( (i1[t]:bv[24] > { #x%06x }:bv[24]) ? "
+            "( o5[t]:bv[24] = { #x000000 }:bv[24] ) : "
+            "( o5[t]:bv[24] = { #x000001 }:bv[24] ) )." % limit)
+
+
+def per_part_guard_text(first, second, third):
+    from wallet_templates import shipped_guard_templates
+    text = shipped_guard_templates()[
+        "Guard: one approver per policy part, plus an account-wide one"]
+    for placeholder, key in (("a" * 96, first), ("b" * 96, second), ("c" * 96, third)):
+        assert placeholder in text
+        text = text.replace(placeholder, key)
+    return text
+
+
+def open_after_votes(rig, rid, what, voters):
+    for who in voters:
+        res = rig.cast_vote(who, rid)
+        check(f"{who}'s vote on the {what} request is admitted", base.ok(res), res)
+    for _ in range(2):
+        rig.mine()
+    check(f"the {what} request stays open without its own approver",
+          rig.status(rid) == "open", rig.request(rid))
+
+
+def scenario_policy_parts(rig):
+    say("6. Policy parts: one approver per part, plus an account-wide one")
+    pk = rig.pk
+    approvers = {"18": pk["xavier"], "19": pk["zoe"], "20": pk["alice"]}
+    yuri_key = format(rig.keys["yuri"]["sk"], "064x")
+
+    payload = rig.request_payload(1, cap_text(PART_2_CAP), who="yuri", part=2)
+    res = rig.send("yuri", payload)
+    rid = rig.rule_change_id(payload)
+    check("a part 2 request with no guard is admitted", base.ok(res), res)
+    rig.rids["part 2 set, no guard"] = rid
+    rig.settle(lambda: rig.status(rid) == "executed", "the part 2 request to execute")
+    check("a part 2 set with no guard executes in its own block",
+          rig.status(rid) == "executed", rig.request(rid))
+    parts = rig.policy_parts("yuri")
+    check("getruleoffers shows part 2 and no part 1", sorted(parts) == [2], parts)
+    check("no part-1 clause is registered", not rig.has_policy("yuri"))
+    first_part_2 = parts.get(2)
+
+    proc = rig.cli("policy", "guard", "set", "--privkey", yuri_key,
+                   "--body", per_part_guard_text(pk["xavier"], pk["zoe"], pk["alice"]),
+                   "--approver", f"18={pk['xavier']}", "--approver", f"19={pk['zoe']}",
+                   "--approver", f"20={pk['alice']}")
+    check("the CLI submits the per-part guard", proc.returncode == 0,
+          proc.stdout[-300:] + proc.stderr[-300:])
+    guard_rid = next((line.split(":", 1)[1].strip() for line in proc.stdout.splitlines()
+                      if line.startswith("request id:")), None)
+    check("the CLI prints the guard request id", bool(guard_rid), proc.stdout)
+    rig.rids["part guard"] = guard_rid
+    rig.settle(lambda: rig.status(guard_rid) == "executed", "the guard to execute")
+    check("the per-part guard executes", rig.status(guard_rid) == "executed",
+          rig.request(guard_rid))
+    check("the guard is registered", bool(rig.guard("yuri")), rig.offers("yuri"))
+
+    payload = rig.request_payload(1, cap_text(PART_1_CAP), approvers, who="yuri", part=1)
+    res = rig.send("yuri", payload)
+    rid = rig.rule_change_id(payload)
+    check("the part 1 request is admitted", base.ok(res), res)
+    rig.rids["part 1 set"] = rid
+    rig.settle(lambda: rig.request(rid) is not None, "the part 1 request to be mined")
+    row = rig.request(rid) or {}
+    check("the part 1 request parks and names part 1",
+          row.get("status") == "open" and row.get("part") == 1, row)
+    open_after_votes(rig, rid, "part 1", ("zoe", "alice"))
+    res = rig.cast_vote("xavier", rid)
+    check("xavier's vote on the part 1 request is admitted", base.ok(res), res)
+    rig.settle(lambda: rig.status(rid) == "executed", "the part 1 request to execute")
+    check("xavier's vote executes the part 1 request", rig.status(rid) == "executed",
+          rig.request(rid))
+    parts = rig.policy_parts("yuri")
+    first_part_1 = parts.get(1)
+    check("part 1 holds its cap", sorted(parts) == [1, 2] and "0003e8" in parts[1].lower(),
+          parts)
+    check("part 2's body is unchanged by a part 1 change", parts.get(2) == first_part_2,
+          parts)
+
+    proc = rig.cli("policy", "change", "request", "--kind", "set", "--part", "2",
+                   "--privkey", yuri_key, "--body", cap_text(PART_2_NEW_CAP),
+                   "--approver", f"18={pk['xavier']}", "--approver", f"19={pk['zoe']}",
+                   "--approver", f"20={pk['alice']}")
+    check("the CLI submits a part 2 request", proc.returncode == 0,
+          proc.stdout[-300:] + proc.stderr[-300:])
+    rid = next((line.split(":", 1)[1].strip() for line in proc.stdout.splitlines()
+                if line.startswith("request id:")), None)
+    check("the CLI prints the part 2 request id", bool(rid), proc.stdout)
+    rig.rids["part 2 set"] = rid
+    rig.settle(lambda: rig.request(rid) is not None, "the part 2 request to be mined")
+    row = rig.request(rid) or {}
+    check("the part 2 request parks and names part 2",
+          row.get("status") == "open" and row.get("part") == 2, row)
+    open_after_votes(rig, rid, "part 2", ("xavier", "alice"))
+    res = rig.cast_vote("zoe", rid)
+    check("zoe's vote on the part 2 request is admitted", base.ok(res), res)
+    rig.settle(lambda: rig.status(rid) == "executed", "the part 2 request to execute")
+    check("zoe's vote executes the part 2 request", rig.status(rid) == "executed",
+          rig.request(rid))
+    parts = rig.policy_parts("yuri")
+    check("part 2 holds the new cap", "00012c" in parts.get(2, "").lower(), parts)
+    check("part 2 changed", parts.get(2) != first_part_2, parts)
+    check("part 1's body is unchanged by a part 2 change", parts.get(1) == first_part_1,
+          parts)
+
+    check("a transfer of 100 passes both parts",
+          base.verdict(rig.chain, rig.a, "yuri", 100) == "allowed")
+    refused = rig.chain.transfer(rig.a, "yuri", base.fresh_address("part"), 500,
+                                 fee_limit="1")
+    message = base.err(refused).get("message", "")
+    check("a transfer of 500 is refused by the sender's own policy",
+          base.blocked_by_policy(refused), refused)
+    check("the refusal names part 2", message.rstrip().endswith("in policy part 2"),
+          message)
+
+    shown = rig.cli("policy", "parts", pk["yuri"])
+    check("`policy parts` prints parts 1 and 2",
+          shown.returncode == 0 and f"part 1 for {pk['yuri']}" in shown.stdout
+          and f"part 2 for {pk['yuri']}" in shown.stdout, shown.stdout + shown.stderr)
+    listed = rig.cli("policy", "parts", pk["yuri"], "--json")
+    try:
+        body = json.loads(listed.stdout)
+        data = body.get("data", body)
+        got = {p["part"]: p["body"] for p in data["parts"]}
+    except Exception:
+        got = None
+    check("`policy parts --json` lists both bodies", got == rig.policy_parts("yuri"),
+          (got, listed.stdout[-300:]))
+
+
 def scenario_follower(rig):
-    say("6. Node B replays A's blocks and agrees")
+    say("7. Node B replays A's blocks and agrees")
     rig.mine()
     moved = base.relay(rig.a, rig.b)
     check("B ingests A's blocks", rig.b.head()["block_hash"] == rig.a.head()["block_hash"],
@@ -462,6 +609,10 @@ def scenario_follower(rig):
           rig.authority_rules("alice", rig.a) == rig.authority_rules("alice", rig.b)
           and len(rig.authority_rules("alice", rig.b)) == 2,
           (rig.authority_rules("alice", rig.a), rig.authority_rules("alice", rig.b)))
+    check("same policy parts for yuri",
+          rig.policy_parts("yuri", rig.a) == rig.policy_parts("yuri", rig.b)
+          and sorted(rig.policy_parts("yuri", rig.b)) == [1, 2],
+          (rig.policy_parts("yuri", rig.a), rig.policy_parts("yuri", rig.b)))
     check("same guard", rig.guard("alice", rig.a) == rig.guard("alice", rig.b)
           and bool(rig.guard("alice", rig.b)))
     for name, rid in sorted(rig.rids.items()):
@@ -500,6 +651,7 @@ def run(root: str) -> int:
         scenario_revoke_with_cosigner(rig, totp_dir)
         scenario_cancel(rig)
         scenario_authority_chain(rig)
+        scenario_policy_parts(rig)
         scenario_follower(rig)
     except Exception:
         import traceback

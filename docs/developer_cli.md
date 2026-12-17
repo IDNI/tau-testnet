@@ -549,6 +549,8 @@ tau-testnet policy guard show <address>
 tau-testnet policy change request --key alice --kind set --file policy.tau --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind revoke --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind accept --offer-id <offer_id>
+tau-testnet policy change request --key alice --kind set --part 2 --file policy.tau --approver 19=<ypub>
+tau-testnet policy parts <address>
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 
