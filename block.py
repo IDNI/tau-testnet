@@ -81,6 +81,18 @@ class BlockHeader:
     state_hash: str = EMPTY_STATE_HASH
     state_locator: str = ""
 
+    @classmethod
+    def from_dict(cls, header_payload: Dict) -> "BlockHeader":
+        return cls(
+            block_number=int(header_payload.get("block_number") or 0),
+            previous_hash=str(header_payload.get("previous_hash") or "0" * 64),
+            timestamp=int(header_payload.get("timestamp") or 0),
+            merkle_root=str(header_payload.get("merkle_root") or "0" * 64),
+            proposer_pubkey=str(header_payload.get("proposer_pubkey") or ""),
+            state_hash=str(header_payload.get("state_hash") or EMPTY_STATE_HASH),
+            state_locator=str(header_payload.get("state_locator") or ""),
+        )
+
     def canonical_bytes(self) -> bytes:
         return (
             self.block_number.to_bytes(8, byteorder="big", signed=False)
@@ -149,16 +161,7 @@ class Block:
 
     @classmethod
     def from_dict(cls, payload: Dict) -> "Block":
-        header_payload = payload.get("header", {}) if isinstance(payload, dict) else {}
-        header = BlockHeader(
-            block_number=int(header_payload.get("block_number") or 0),
-            previous_hash=str(header_payload.get("previous_hash") or "0" * 64),
-            timestamp=int(header_payload.get("timestamp") or 0),
-            merkle_root=str(header_payload.get("merkle_root") or "0" * 64),
-            proposer_pubkey=str(header_payload.get("proposer_pubkey") or ""),
-            state_hash=str(header_payload.get("state_hash") or EMPTY_STATE_HASH),
-            state_locator=str(header_payload.get("state_locator") or ""),
-        )
+        header = BlockHeader.from_dict(payload.get("header", {}) if isinstance(payload, dict) else {})
         transactions = payload.get("transactions") if isinstance(payload, dict) else None
         if not isinstance(transactions, list):
             transactions = []
