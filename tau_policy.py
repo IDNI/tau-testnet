@@ -69,11 +69,13 @@ class PolicyBuild:
 @dataclass(frozen=True)
 class PolicyCore:
     """`core` is the clashing conjuncts, empty for no clash, None for no verdict.
-    A warning means a sub-check or the whole check gave no verdict."""
+    A warning means a sub-check or the whole check gave no verdict. `retry` says
+    that a second call on the same text can give another answer."""
 
     core: tuple | None
     warnings: tuple = ()
     error: str = ""
+    retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,8 @@ class PolicyEvaluator:
             core=None if core is None else tuple(str(c) for c in core),
             warnings=tuple(str(w) for w in resp.get("warnings") or ()),
             error=str(resp.get("error") or ""),
+            # With no worker flag, a missing verdict can change.
+            retry=core is None and bool(resp.get("retry", True)),
         )
 
     def retire(self) -> None:
