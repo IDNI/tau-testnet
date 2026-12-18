@@ -19,6 +19,7 @@ import db
 import chain_state
 import tau_manager
 from block import Block
+from state_hash_helpers import head_snapshot, seal
 
 PROPOSER = "a" * 96
 TIMESTAMP = 1_700_000_001
@@ -26,11 +27,11 @@ GENESIS_TEMPLATE = os.path.join(
     project_root, "networks", "tau-testnet-v2", "genesis.json")
 
 
-def _block_1(genesis_hash, state_hash):
+def _block_1(genesis_hash, state_hash, timestamp=TIMESTAMP):
     return Block.create(
         block_number=1, previous_hash=genesis_hash,
         transactions=[],
-        proposer_pubkey=PROPOSER, timestamp=TIMESTAMP, state_hash=state_hash,
+        proposer_pubkey=PROPOSER, timestamp=timestamp, state_hash=state_hash,
         consensus_proof="c" * 192,
     )
 
@@ -65,11 +66,11 @@ class TestRebuildApprovalSlots(unittest.TestCase):
         self.wait_patch.start()
         self.genesis_hash = db.get_genesis_hash()
 
-        # The mined block carries no stored hash, so its state hash comes from
-        # the live path alone. The stored copy then holds that hash. The block
-        # is empty because the mock engine defers a block with a user tx.
-        self.mined = _block_1(self.genesis_hash, None)
-        self.mined.header.state_hash = ""
+        # The live path computes the state hash of the mined block. The stored
+        # sibling has another timestamp and the same state. The blocks are
+        # empty because the mock engine defers a block with a user tx.
+        self.mined = _block_1(self.genesis_hash, None, timestamp=TIMESTAMP - 1)
+        seal(self.mined, head_snapshot())
         self.assertTrue(chain_state.process_new_block(self.mined))
         self.mined_hash = chain_state._tau_engine_state_hash
         self.assertTrue(self.mined_hash)

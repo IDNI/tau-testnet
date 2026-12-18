@@ -76,7 +76,8 @@ class RetractableReorgTestCase(DeepChainTestCase):
         prev_hash = parent.block_hash if isinstance(parent, Block) else parent
         for offset, txs in specs:
             number += 1
-            blk = signed_block(PROPOSER_SK, block_number=number, previous_hash=prev_hash,
+            blk = signed_block(PROPOSER_SK, states=self.states, block_number=number,
+                               previous_hash=prev_hash,
                                transactions=txs, timestamp=BASE_TS + offset)
             out.append(blk)
             prev_hash = blk.block_hash
