@@ -587,6 +587,16 @@ def _next_block(snapshot):
     )
 
 
+def _store_canonical_block():
+    """One empty block after genesis as the canonical head: a rebuild evaluates it."""
+    import db
+
+    block = _next_block(_next_snapshot())
+    db.add_block(block)
+    db.set_chain_state_value("canonical_head_hash", block.block_hash)
+    return block
+
+
 def _empty_proposal(worker):
     plan = tr.plan_representation(candidate_rules=[])
     return tp.ProposalContext(
@@ -669,9 +679,12 @@ def test_a_rebuild_stops_instead_of_raising_when_the_worker_is_lost(
         node_state, enabled_owner):
     import chain_state
 
+    _store_canonical_block()
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     enabled_owner.build_proposal = _lose
-    result = chain_state.rebuild_state_from_blockchain(start_block=0)
+    with patch.object(TauConsensusEngine, "verify_block_header", lambda *a, **k: True):
+        result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
     assert "evaluation failed" in (result.reason or "")
 
