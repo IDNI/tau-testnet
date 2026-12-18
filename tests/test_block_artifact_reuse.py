@@ -185,6 +185,29 @@ def test_an_artifact_for_another_block_is_ignored(node_state):
         "the wrong block consumed the artifact"
 
 
+def test_an_artifact_for_another_sender_tx_id_is_ignored(node_state):
+    snapshot = _next_snapshot()
+    tx = {"tx_type": "user_tx", "sender_pubkey": "a" * 96, "sequence_number": 0,
+          "operations": {"1": []}}
+    mined = _block(snapshot, [{**tx, "tx_id": "mined"}])
+    execution_id, prepared, ctx, worker = _artifact(mined, snapshot)
+    tc.registry().offer(execution_id, prepared, ctx)
+
+    received = block_mod.Block.create(
+        block_number=mined.header.block_number,
+        previous_hash=mined.header.previous_hash,
+        transactions=[{**tx, "tx_id": "received"}],
+        proposer_pubkey=mined.header.proposer_pubkey,
+        timestamp=mined.header.timestamp,
+        state_hash=mined.header.state_hash,
+    )
+    chain_state.process_new_block(received)
+
+    assert tc.registry().pending == execution_id, \
+        "a block with another body consumed the artifact"
+    assert not worker.disposed
+
+
 def test_a_stale_artifact_falls_back_instead_of_failing(node_state):
     """The safe direction has to stay cheap to take: a proposal that moved on
     since freezing must not make the block unprocessable."""

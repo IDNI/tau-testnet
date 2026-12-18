@@ -15,7 +15,9 @@ import json
 import pytest
 from unittest.mock import patch
 
+import block as block_mod
 import db
+import tau_commit as tc
 from tau_staging import StagedStore
 from tests.test_staged_store import _canonical
 
@@ -214,6 +216,27 @@ def test_a_different_execution_is_not_a_retry(temp_database):
     assert db.committed_journal_head() == ("link3", 3)
     assert db.find_block_commit("exec-1")["tip"] == "tip-1"
     assert db.find_block_commit("exec-2")["tip"] == "tip-2"
+
+
+def test_a_block_that_differs_only_in_a_sender_tx_id_is_persisted(temp_database):
+    tx = {"tx_type": "user_tx", "sender_pubkey": "a" * 96, "sequence_number": 0,
+          "operations": {"1": []}}
+    for number, tx_id in enumerate(("first", "second")):
+        blk = block_mod.Block.create(
+            block_number=1, previous_hash="0" * 64, timestamp=1_700_000_000,
+            transactions=[{**tx, "tx_id": tx_id}], proposer_pubkey="d4" * 48,
+            state_hash="e" * 64)
+        out = _commit(
+            execution_id=tc.block_execution_id(
+                parent=blk.header.previous_hash, height=blk.header.block_number,
+                timestamp=blk.header.timestamp, proposer=blk.header.proposer_pubkey,
+                transactions=blk.transactions),
+            tip=blk.block_hash, parent=blk.header.previous_hash, block=blk,
+            journal_entries=[], expected_journal_seq=0, allocation_delta={},
+            journal_head=None)
+        assert out["committed"] is True, f"block {number} was taken for a retry"
+        assert db.get_block_by_hash(blk.block_hash)["transactions"] == blk.transactions
+        assert db.latest_block_commit()["tip"] == blk.block_hash
 
 
 def _commit_second(timestamp):
