@@ -46,8 +46,8 @@ keys must be in sorted order (see "Transactions").
 `Block.from_dict` (`block.py`) applies these rules. A block that breaks a rule is
 invalid.
 
-1. The number rule (below) applies to the whole received object. It also applies
-   to unknown keys.
+1. The depth rule and the number rule (below) apply to the whole received object.
+   They also apply to unknown keys.
 2. The block must be a JSON object, and `header` must be a JSON object.
 3. The header has exactly the 6 keys of "Header object key order". The block object
    has exactly the 5 keys of "Top-level block object key order". A missing key and an
@@ -142,6 +142,21 @@ transaction. The node refuses these numbers:
 An integer has no leading zeros and no plus sign, so its form is the same on
 every node.
 
+## Nesting depth
+
+Each array and each object is one level. The block object is level 1, so
+`transactions` is level 2 and each transaction object is level 3. A block is
+invalid when it nests deeper than `MAX_BLOCK_JSON_DEPTH` (34, in `tau_defs.py`).
+Mempool admission refuses a transaction that nests deeper than `MAX_TX_JSON_DEPTH`
+(32). So an admitted transaction always fits the block limit.
+
+The node measures the depth on the received text before it parses the text. A DHT
+block record has the block limit 34 on its text. A `get_blocks` reply
+`{"blocks": [block]}` has the peer frame limit 36 on its text. After the parse,
+`Block.from_dict` refuses a block deeper than 34, so a block at depth 35 or 36 in
+a reply is refused there. So a deep text gives the depth reason on every node, and
+never a parser stack error.
+
 ## String escaping (`ensure_ascii=True`)
 
 Short escapes (two-character JSON backslash sequences, counted as two UTF-8 bytes
@@ -177,11 +192,12 @@ stand in `block_number` or `timestamp`.
 
 ## Validity rule
 
-1. Every number of the received block object obeys the number rule above.
-2. The block passes the strict parse.
-3. Write the block as JSON text, with the separators, the key order and the escapes
+1. The received block object nests at most `MAX_BLOCK_JSON_DEPTH` levels deep.
+2. Every number of the received block object obeys the number rule above.
+3. The block passes the strict parse.
+4. Write the block as JSON text, with the separators, the key order and the escapes
    above.
-4. Count the UTF-8 bytes of the text. A block is valid only if the count is at
+5. Count the UTF-8 bytes of the text. A block is valid only if the count is at
    most `18874368`.
 
 ## Transaction limit at admission

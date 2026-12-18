@@ -872,7 +872,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     if len(blob) >= 2 and ((blob[0] == '"' and blob[-1] == '"') or (blob[0] == "'" and blob[-1] == "'")):
         blob = blob[1:-1]
     try:
-        payload = loads_strict(blob)
+        payload = loads_strict(blob, max_depth=tau_defs.MAX_TX_JSON_DEPTH)
     except Exception as e:
         return _qt_err("PARSE_ERROR", f"Invalid JSON payload: {e}")
     if not isinstance(payload, dict):

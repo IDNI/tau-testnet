@@ -19,9 +19,10 @@ from .gossip import GossipManager
 from .gossip_payloads import block_announce, decode_tx_gossip, decode_tx_payload, peer_advert, tx_type_of
 from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 from .tasks import run_contained
-from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_TX_BYTES_BY_TYPE
+from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_FRAME_JSON_DEPTH, TAU_MAX_TX_BYTES_BY_TYPE
 from commands import sendtx
-from consensus.json_numbers import loads_strict
+from consensus.json_numbers import loads_strict, text_depth_error
+from tau_defs import MAX_TX_JSON_DEPTH
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,15 @@ BLOCKS_HASH_LIMIT = 2000
 SYNC_REQUEST_EMPTY_TIMEOUT = 10.0
 # Bound on remembered peers that failed the genesis gate.
 MAX_GENESIS_REJECTED_PEERS = 1024
+
+
+def _frame_text(data: bytes) -> str:
+    """The text of a peer request, or ValueError when it nests too deep to parse safely."""
+    text = data.decode()
+    reason = text_depth_error(text, TAU_MAX_FRAME_JSON_DEPTH)
+    if reason:
+        raise ValueError(reason)
+    return text
 
 
 class BlockOverReplyCap(Exception):
@@ -946,7 +956,7 @@ class NetworkService:
         # decode_tx_gossip parses with json.loads,
         # which accepts NaN and Infinity.
         try:
-            p_dict = loads_strict(payload_str)
+            p_dict = loads_strict(payload_str, max_depth=MAX_TX_JSON_DEPTH)
         except Exception:
             return
 
@@ -1468,7 +1478,7 @@ class NetworkService:
                 data = await read_json_object(
                     stream, TAU_STREAM_REQUEST_MAX_BYTES, read_timeout=REQUEST_READ_TIMEOUT
                 )
-            req = json.loads(data.decode())
+            req = json.loads(_frame_text(data))
             # Submit tx off the event loop -- see the note in
             # _process_gossip_payload; admission can block for seconds.
             tx = req.get("tx")
@@ -1490,7 +1500,7 @@ class NetworkService:
                 data = await read_json_object(
                     stream, TAU_STREAM_REQUEST_MAX_BYTES, read_timeout=REQUEST_READ_TIMEOUT
                 )
-            req = json.loads((data or b"{}").decode())
+            req = json.loads(_frame_text(data or b"{}"))
 
             sender_pid = req.get("peer_id")
             if not sender_pid:
@@ -2061,7 +2071,7 @@ class NetworkService:
                     stream, 2 * 1024 * 1024, read_timeout=SYNC_READ_TIMEOUT
                 )
             await close_stream_safely(stream)
-            resp = loads_strict((resp_raw or b"{}").decode())
+            resp = loads_strict((resp_raw or b"{}").decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
             headers = resp.get("headers") or []
         except Exception:
             logger.warning("Failed to sync headers from %s", peer_id, exc_info=True)
@@ -2173,7 +2183,7 @@ class NetworkService:
             if len(hashes) == 1:
                 raise BlockOverReplyCap(hashes[0], [])
         else:
-            resp = loads_strict((resp_raw or b"{}").decode())
+            resp = loads_strict((resp_raw or b"{}").decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
             blocks = list(resp.get("blocks") or [])
             remaining = _remaining_hashes_after_partial(hashes, blocks)
             if remaining:

@@ -1,5 +1,7 @@
 # Protocol ID constants for Tau networking
 
+from tau_defs import MAX_BLOCK_JSON_DEPTH
+
 TAU_PROTOCOL_HANDSHAKE = "/tau/handshake/2.0.0"
 TAU_PROTOCOL_PING = "/tau/ping/2.0.0"
 TAU_PROTOCOL_SYNC = "/tau/sync/2.0.0"
@@ -31,6 +33,9 @@ TAU_GOSSIP_MAX_RAW_TX_BYTES = 262144
 TAU_STREAM_REQUEST_MAX_BYTES = 4 * TAU_GOSSIP_MAX_RAW_TX_BYTES
 # A tx or gossip request is one write of at most 1 MiB, so it arrives in seconds.
 REQUEST_READ_TIMEOUT = 30.0
+# A peer message wraps a block in `{"blocks": [...]}`, and a transaction
+# object in 4 levels of a gossip request. A valid block or transaction fits.
+TAU_MAX_FRAME_JSON_DEPTH = MAX_BLOCK_JSON_DEPTH + 2
 # MAX_TRANSFERS_PER_TX (64) transfers with the largest envelope are 13902 bytes.
 TAU_MAX_USER_TX_BYTES = 16384
 TAU_MAX_GOVERNANCE_VOTE_BYTES = 8192
