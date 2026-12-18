@@ -7,13 +7,13 @@ from __future__ import annotations
 
 from typing import Any, Optional, Tuple
 
+import tau_defs
 from consensus.approvals import TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RULE_CHANGE_REQUEST
 from consensus.retractable import TX_TYPE_RETRACTABLE_TRANSFER
 from consensus.rule_offers import TX_TYPE_RULE_OFFER
 from consensus import bls
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_AMOUNT_LIMIT = 1 << 256
 
 APPLY_REASON_TRANSFER = "invalid_transfer"
 APPLY_REASON_RECIPIENT_KEY = "invalid_recipient_key"
@@ -47,8 +47,8 @@ def check_transfer(transfer: Any, sender_pubkey: Any) -> Optional[str]:
         amount_int = int(amount)
     except ValueError:
         return f"invalid amount: {amount!r}"
-    if not 0 < amount_int < _AMOUNT_LIMIT:
-        return f"amount must be positive and below 2**256: {amount!r}"
+    if not 0 < amount_int <= tau_defs.MAX_TRANSFER_VALUE:
+        return f"amount must be positive and at most {tau_defs.MAX_TRANSFER_VALUE}: {amount!r}"
     return None
 
 
