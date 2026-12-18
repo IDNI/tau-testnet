@@ -308,6 +308,12 @@ cd web-wallet && python3 -m http.server 8000
 # then browse http://localhost:8000 and point the wallet at ws://<node-host>:65433
 ```
 
+The wallet asks the node to check each rule. The label under the rule shows the answer:
+
+- "Checked by the node": the node accepts the rule. It checks the rule again at the send.
+- The error text of the node: the node refuses the rule. The wallet does not send it.
+- "Not checked: <reason>": the node did not check the rule. The send is still possible.
+
 ### Console wallet (legacy)
 
 `python wallet.py` provides the original command-line wallet (`new`, `balance`, `history`, `send`); see [WALLET_USAGE.md](WALLET_USAGE.md). The `tau-testnet` CLI above is the preferred path.
@@ -729,12 +735,19 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   wallet retrying a `consensus_rule_update` can tell "already landed" from a real
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
-  and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
+  and a retry is reasonable. The compile also cannot run while the Tau engine of the
+  node is not ready. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
   head changes during admission, and the sequence number or the balance of the sender
-  does not fit the new head. This admission adds no row in that case.
+  does not fit the new head, or the transaction carries a rule text that admission
+  checked against the rules of the old head. This admission adds no row in that case.
   `ADMISSION_UNAVAILABLE` also comes when the engine refuses a step on the shrunk
   evaluator of this node and a full-width evaluator does not refuse it.
   `TX_REJECTED` for a refused step means that both refuse it.
+- After a reorg, the node checks the transactions of the lost branch again on the new
+  tip, with the rule checks of `sendtx`. It drops a transaction whose rule fails there,
+  or whose rule it cannot check at that time. `gettxstatus` gives the code of the drop.
+  The check runs on its own thread after the reorg, so the sync and the block
+  production do not wait for it.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.

@@ -254,5 +254,5 @@ def test_mempool_rule_offer_with_real_recipient():
     view = _rule_offer_tip_view()
     view.active_validators = {OFFERER}
     view.eligibility_mode = ""
-    res = validate_mempool_admission(tx, view, compile_rules=False)
+    res = validate_mempool_admission(tx, view)
     assert res.is_valid is True, res.error

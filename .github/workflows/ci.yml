@@ -122,5 +122,6 @@ jobs:
           tests/test_rebuild_admission_reads.py
           tests/test_apply_block_abcd_native.py
           tests/test_commit_promotion_native.py
+          tests/test_incomplete_rule_native.py
           -p no:asyncio -v
           "
