@@ -397,3 +397,152 @@ def test_a_raw_answer_with_control_characters_is_escaped_and_cut(monkeypatch, ca
     assert out.startswith("Raw response: ERROR\\n\\x1b]0;title\\x07zzz")
     assert out.count("\n") == 1 and "\x1b" not in out
     assert len(out) <= len("Raw response: ") + 200 + 1
+
+
+LONG_ANSWER = "BAD\n\x1b[2J\r" + "q" * 10_000
+
+
+def _single_line(out, tag):
+    lines = [line for line in out.splitlines() if line.startswith(tag)]
+    assert len(lines) == 1
+    return lines[0]
+
+
+@pytest.mark.parametrize(
+    "cmd, word, tag, line",
+    [
+        ("update", "sendtx", "[REPLY] ", "[FATAL] Submit Consensus Rule Update failed\n"),
+        ("vote", "sendtx", "[REPLY] ", "[FATAL] Submit Consensus Rule Vote failed\n"),
+        ("mine", "createblock", "[BLOCK] ", "[FATAL] Mine Block failed\n"),
+        ("e2e", "createblock", "[BLOCK] ", "[FATAL] Mine Proposal Block failed\n"),
+    ],
+)
+def test_a_reply_or_block_answer_with_control_characters_and_10_kb_gives_one_short_line(
+    node, capsys, cmd, word, tag, line
+):
+    node["answers"][word] = LONG_ANSWER
+    node["governance"] = [_e2e_states()["before"]]
+    rc, out, err = _run(ARGV[cmd], capsys)
+    assert (rc, err) == (1, line)
+    shown = _single_line(out, tag)
+    assert shown.startswith(tag + "BAD\\n\\x1b[2J\\rqqq")
+    assert len(shown) == len(tag) + 200
+    assert "\x1b" not in out and "\r" not in out
+
+
+def test_a_delay_block_answer_with_control_characters_and_10_kb_gives_one_short_line(node, monkeypatch, capsys):
+    states = _e2e_states()
+    states["vote"]["head_number"] = E2E_ACTIVATION - 1
+    node["governance"] = [states["before"], states["proposal"], states["vote"]]
+    fake = demo.rpc_command
+
+    def delay_block_fails(command, *args, **kwargs):
+        if command.startswith("createblock allow-empty"):
+            return LONG_ANSWER
+        return fake(command, *args, **kwargs)
+
+    monkeypatch.setattr(demo, "rpc_command", delay_block_fails)
+    rc, out, err = _run(ARGV["e2e"], capsys)
+    assert (rc, err) == (1, f"[FATAL] Mine Delay Block {E2E_ACTIVATION} failed\n")
+    blocks = [line for line in out.splitlines() if line.startswith("[BLOCK] ")]
+    assert len(blocks) == 3
+    assert blocks[-1].startswith("[BLOCK] BAD\\n\\x1b[2J\\rqqq") and len(blocks[-1]) == len("[BLOCK] ") + 200
+    assert "\x1b" not in out and "\r" not in out
+
+
+def test_a_vote_block_answer_with_control_characters_and_10_kb_gives_one_short_line(node, monkeypatch, capsys):
+    node["governance"] = [_e2e_states()[k] for k in ("before", "proposal")]
+    fake = demo.rpc_command
+    blocks_mined = []
+
+    def vote_block_fails(command, *args, **kwargs):
+        if command.startswith("createblock"):
+            blocks_mined.append(command)
+            if len(blocks_mined) == 2:
+                return LONG_ANSWER
+        return fake(command, *args, **kwargs)
+
+    monkeypatch.setattr(demo, "rpc_command", vote_block_fails)
+    rc, out, err = _run(ARGV["e2e"], capsys)
+    assert (rc, err) == (1, "[FATAL] Mine Vote Block failed\n")
+    blocks = [line for line in out.splitlines() if line.startswith("[BLOCK] ")]
+    assert len(blocks) == 2
+    assert blocks[-1].startswith("[BLOCK] BAD\\n\\x1b[2J\\rqqq") and len(blocks[-1]) == len("[BLOCK] ") + 200
+    assert "\x1b" not in out and "\r" not in out
+
+
+RULES_STATE = "always o1[t] = 0.\n\talways o2[t] = 1.\x1b[2J\r\x00\x07\x7f\u2028\x85\n" + "r" * 10_000
+
+
+def _run_state_with_taustate(monkeypatch, capsys, governance, rules_state):
+    answers = {"getgovernance": _ok(governance), "gettaustate": _ok({"rules_state": rules_state})}
+    monkeypatch.setattr(demo, "rpc_command", lambda command, *_args, **_kwargs: answers[command.strip()])
+    return _run([*ARGV["state"], "--include-taustate"], capsys)
+
+
+def test_a_rules_state_with_control_characters_is_escaped_and_shown_whole(monkeypatch, capsys):
+    rc, out, err = _run_state_with_taustate(monkeypatch, capsys, {"head_number": 7}, RULES_STATE)
+    assert (rc, err) == (0, "")
+    shown = out.partition("\nTAUSTATE:\n")[2]
+    assert shown == (
+        "always o1[t] = 0.\n\talways o2[t] = 1.\\x1b[2J\\r\\x00\\x07\\x7f\\u2028\\x85\n" + "r" * 10_000 + "\n"
+    )
+
+
+def test_a_governance_state_with_control_characters_is_shown_escaped_by_json(monkeypatch, capsys):
+    governance = {"head_number": 7, "consensus_rules": "a\x1b[2J\r\x7f\u2028\nb"}
+    rc, out, err = _run_state_with_taustate(monkeypatch, capsys, governance, "")
+    assert (rc, err) == (0, "")
+    assert '"consensus_rules": "a\\u001b[2J\\r\\u007f\\u2028\\nb"' in out
+    assert "\x1b" not in out and "\r" not in out and "\x7f" not in out
+
+
+def test_a_failed_e2e_check_cuts_a_10_kb_state_with_a_mark(node, capsys):
+    states = _e2e_states()
+    states["proposal"]["lifecycle"] = {E2E_UID: "late\n\x1b[31m"}
+    states["proposal"]["notes"] = "n\x1b\n" * 3_000
+    node["governance"] = [states[k] for k in ("before", "proposal")]
+    rc, out, err = _run(ARGV["e2e"], capsys)
+    assert rc == 1
+    assert err == f"[FATAL] After proposal block expected lifecycle `pending` for {E2E_UID}, got `late\\n\\x1b[31m`\n"
+    shown = _single_line(out, "State: ")
+    full = json.dumps(states["proposal"], sort_keys=True)
+    assert shown == f"State: {full[:200]} ... ({len(full)} characters in all)"
+    assert "\x1b" not in out
+
+
+def test_a_short_state_is_shown_whole_with_no_mark(capsys):
+    with pytest.raises(RuntimeError, match="^stop$"):
+        demo._fail_with_state("stop", {"lifecycle": {"id": "x\x1b"}})
+    assert capsys.readouterr().out == 'State: {"lifecycle": {"id": "x\\u001b"}}\n'
+
+
+def test_a_state_too_deep_for_json_gives_one_line_and_keeps_the_reason(monkeypatch, capsys):
+    # json.loads accepts a deeper nesting than json.dumps.
+    # Both limits depend on the stack, so the test fakes the failure.
+    def too_deep(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(demo.json, "dumps", too_deep)
+    with pytest.raises(RuntimeError, match="^stop$"):
+        demo._fail_with_state("stop", {"deep": [[]]})
+    assert capsys.readouterr().out == "State: the JSON nesting is too deep\n"
+
+
+def test_a_first_governance_value_with_control_characters_is_escaped(node, capsys):
+    states = _e2e_states()
+    states["before"]["next_block_height"] = " 1\n"
+    node["answers"]["sendtx"] = ERROR_ANSWER
+    node["governance"] = [states["before"]]
+    rc, out, _err = _run(ARGV["e2e"], capsys)
+    assert rc == 1
+    assert "(next_height= 1\\n, validators=1, " in out
+
+
+@pytest.mark.parametrize("data", [[1, 2], "rules", 7, True], ids=["list", "text", "number", "true"])
+def test_a_gettaustate_answer_whose_data_is_not_an_object_gives_one_fatal_line(monkeypatch, capsys, data):
+    answers = {"getgovernance": _ok({"head_number": 7}), "gettaustate": _ok(data)}
+    monkeypatch.setattr(demo, "rpc_command", lambda command, *_args, **_kwargs: answers[command.strip()])
+    rc, _out, err = _run([*ARGV["state"], "--include-taustate"], capsys)
+    assert rc == 1
+    assert err == "[FATAL] unexpected gettaustate response: `data` is not an object\n"
