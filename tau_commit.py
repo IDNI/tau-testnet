@@ -62,19 +62,14 @@ class PreparedCommitMismatch(RuntimeError):
 def _tx_identity(tx) -> str:
     """A transaction's CONTENT hash -- the one the block's `tx_ids` carry.
 
-    Not its `tx_id` field: that is a synthetic label createblock adds to its
-    execution copies and deliberately keeps out of the persisted block body, so
-    both the miner (hashing the block it built) and ingestion (hashing the block
-    it received) saw no `tx_id` at all. Every transaction then contributed the
-    same `("", "user_tx")`, and two different blocks built in the same second on
-    the same parent shared one execution id -- the artifact for one was claimed
-    for the other, and only the state-hash comparison caught it.
+    Every key counts. No signature covers a top-level `tx_id`, so two bodies can
+    differ in that key alone. Callers pass the transactions of the block body,
+    not the execution copies that createblock labels with a `tx_id`.
     """
     import block as _block
     if not isinstance(tx, dict):
         return _block.sha256_hex(json.dumps(tx, sort_keys=True, default=str).encode())
-    body = {k: v for k, v in tx.items() if k != "tx_id"}
-    return _block.compute_tx_hash(body)
+    return _block.compute_tx_hash(tx)
 
 
 def block_execution_id(*, parent, height, timestamp, proposer, transactions,

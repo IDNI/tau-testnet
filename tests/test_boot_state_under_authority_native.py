@@ -16,6 +16,7 @@ from py_ecc.bls import G2Basic as bls
 from unittest.mock import patch
 
 from bls_keys import SK_CAROL, pubkey_hex
+import block as block_mod
 import chain_state
 import db
 import tau_authority as auth
@@ -110,10 +111,10 @@ def _genesis_sender(tag, balance=1_000_000):
     return sk, pk
 
 
-def _submit(sk, pk, ops, seq=0):
+def _submit(sk, pk, ops, seq=0, **extra):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
-          "operations": ops, "fee_limit": "100000"}
+          "operations": ops, "fee_limit": "100000", **extra}
     tx["signature"] = bls.Sign(sk, hashlib.sha256(
         _get_signing_message_bytes(tx)).digest()).hex()
     return sendtx.queue_transaction(json.dumps(tx), propagate=False)
@@ -144,6 +145,24 @@ def _exec(sql, *args):
     with db._db_lock:
         db._db_conn.execute(sql, args)
         db._db_conn.commit()
+
+
+@pytest.fixture
+def chain_with_a_foreign_id(chain):
+    """The tip body carries a sender `tx_id`, and its commit record has an id
+    that leaves that key out of the hash."""
+    def without_tx_id(tx):
+        return block_mod.compute_tx_hash({k: v for k, v in tx.items() if k != "tx_id"})
+
+    sk, pk = _genesis_sender("boot_c")
+    assert _submit(sk, pk, {"1": [[pk, TRANSFER_PEER, "5"]]}, tx_id="caller").get("ok")
+    validators = db.get_chain_state_value("active_validators", "")
+    with patch.object(tc, "_tx_identity", without_tx_id):
+        _mine()
+    # The commit writes the empty set of the test lifecycle.
+    db.set_chain_state_value("active_validators", validators)
+    tip = db.get_canonical_head_block()
+    return {"head": tip["block_hash"], "tip": tip}
 
 
 @pytest.fixture
@@ -183,6 +202,31 @@ def test_a_consistent_chain_boots_and_the_authority_accepts_it(chain, fresh_proc
     try:
         assert owner.active
         assert db.latest_block_commit()["tip"] == chain["head"]
+    finally:
+        owner.dispose()
+
+
+def test_a_record_whose_id_its_body_does_not_give_boots_and_extends(
+        chain_with_a_foreign_id, fresh_process):
+    head, tip = chain_with_a_foreign_id["head"], chain_with_a_foreign_id["tip"]
+    assert tip["transactions"][0]["tx_id"] == "caller"
+    before = _committed()
+    _boot_state()
+    assert chain_state._canonical_head_hash == head
+    assert db.latest_block_commit()["execution_id"] != tc.block_execution_id(
+        parent=tip["header"]["previous_hash"], height=tip["header"]["block_number"],
+        timestamp=tip["header"]["timestamp"], proposer=tip["header"]["proposer_pubkey"],
+        transactions=tip["transactions"],
+        consensus_context=chain_state._consensus_rules_state or "")
+    owner = _boot_authority()
+    try:
+        assert owner.active
+        assert _committed() == before, "the boot changed the committed rows"
+        out = createblock.create_block_from_mempool(allow_empty=True)
+        assert "error" not in out, out
+        assert out["header"]["previous_hash"] == head
+        assert db.latest_block_commit()["tip"] == out["block_hash"]
+        owner.verify_committed_anchors()
     finally:
         owner.dispose()
 
