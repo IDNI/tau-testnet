@@ -18,11 +18,13 @@ from consensus.lanes import TAU_EVALUATING_TX_TYPES
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
+from consensus.json_numbers import loads_strict
 from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError, MempoolSweepFailed
 from block import Block, block_validity_reason, compute_tx_hash, count_valid_block
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
+from tau_defs import TAU_MAX_FRAME_JSON_DEPTH
 
 def compute_accounts_hash(balances: Dict[str, int], sequences: Dict[str, int]) -> bytes:
     """
@@ -337,7 +339,7 @@ def fetch_tau_state_snapshot(state_hash: str) -> Optional[tuple[str, str, str, s
             
         # Parse JSON payload
         decoded = val_bytes.decode("utf-8")
-        data = json.loads(decoded)
+        data = loads_strict(decoded, max_depth=TAU_MAX_FRAME_JSON_DEPTH)
         if isinstance(data, dict):
             # Old un-split format cannot be revalidated against the consensus hash
             # (the producer no longer writes it), so reject rather than trust it.
@@ -480,7 +482,7 @@ def fetch_accounts_snapshot(block_hash: str) -> Optional[tuple[Dict[str, int], D
             return None
         if not isinstance(val_bytes, (bytes, bytearray)):
             val_bytes = bytes(val_bytes)
-        data = json.loads(val_bytes.decode("utf-8"))
+        data = loads_strict(val_bytes.decode("utf-8"), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
         if not isinstance(data, dict):
             return None
         accounts = data.get("accounts")

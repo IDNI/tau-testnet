@@ -295,6 +295,87 @@ def test_peer_frame_deeper_than_the_limit_is_refused(text):
         _frame_text(text.encode())
 
 
+# --- DHT state records -------------------------------------------------------
+
+
+# The text of an extra key in a record, and whether the node reads the record.
+RECORD_EXTRAS = pytest.mark.parametrize("extra,accepted", [
+    (None, True),
+    (json.dumps(_nested(35)), True),
+    (json.dumps(_nested(36)), False),
+    ("NaN", False),
+], ids=["honest", "at_limit", "one_over", "nan"])
+
+
+def _record(fields: dict, extra) -> bytes:
+    text = json.dumps(fields)
+    if extra is not None:
+        text = f'{text[:-1]}, "extra": {extra}}}'
+    return text.encode("utf-8")
+
+
+def _state_record(extra) -> tuple[str, bytes]:
+    block_hash = "d" * 64
+    accounts = {PROPOSER: {"balance": 7, "sequence": 2}}
+    return block_hash, _record({"block_hash": block_hash, "accounts": accounts}, extra)
+
+
+def _tau_state_record(extra) -> tuple[str, bytes]:
+    from consensus.state import compute_consensus_state_hash
+
+    meta, accounts = b"\x01" * 32, b"\x02" * 32
+    state_hash = compute_consensus_state_hash(b"cons", b"app", accounts, meta)
+    return state_hash, _record({
+        "consensus_rules": "cons",
+        "application_rules": "app",
+        "meta_hash": meta.hex(),
+        "accounts_hash": accounts.hex(),
+    }, extra)
+
+
+@RECORD_EXTRAS
+def test_dht_state_record_has_the_frame_limit(extra, accepted):
+    block_hash, value = _state_record(extra)
+    assert _dht_manager()._validate_state_record(f"state:{block_hash}".encode(), value) is accepted
+
+
+@RECORD_EXTRAS
+def test_dht_tau_state_record_has_the_frame_limit(extra, accepted):
+    state_hash, value = _tau_state_record(extra)
+    assert _dht_manager()._validate_tau_state_record(f"tau_state:{state_hash}".encode(), value) is accepted
+
+
+def test_dht_state_record_keeps_the_raw_bytes_form():
+    from consensus.state import compute_state_hash
+
+    value = _very_deep_text().encode("utf-8")
+    key = f"state:{compute_state_hash(value)}".encode()
+    assert _dht_manager()._validate_state_record(key, value) is True
+
+
+def _serve_record(monkeypatch, value: bytes):
+    import chain_state
+
+    client = MagicMock()
+    client.get_record_sync.return_value = value
+    monkeypatch.setattr(chain_state, "_dht_client", client)
+    return chain_state
+
+
+@RECORD_EXTRAS
+def test_fetched_accounts_snapshot_has_the_frame_limit(monkeypatch, extra, accepted):
+    block_hash, value = _state_record(extra)
+    snapshot = _serve_record(monkeypatch, value).fetch_accounts_snapshot(block_hash)
+    assert snapshot == (({PROPOSER: 7}, {PROPOSER: 2}) if accepted else None)
+
+
+@RECORD_EXTRAS
+def test_fetched_tau_state_snapshot_has_the_frame_limit(monkeypatch, extra, accepted):
+    state_hash, value = _tau_state_record(extra)
+    snapshot = _serve_record(monkeypatch, value).fetch_tau_state_snapshot(state_hash)
+    assert snapshot == (("cons", "app", "01" * 32, "02" * 32) if accepted else None)
+
+
 def test_gossip_request_holds_a_transaction_at_the_limit():
     from network.protocols import TAU_MAX_FRAME_JSON_DEPTH
 

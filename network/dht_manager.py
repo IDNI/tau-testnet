@@ -228,7 +228,9 @@ class DHTManager:
         Validate a `state:<hash>` or `/state/<hash>` record.
         Strictly for legacy accounts snapshots or legacy tests.
         """
-        import json
+        from consensus.json_numbers import loads_strict
+        from tau_defs import TAU_MAX_FRAME_JSON_DEPTH
+
         decoded = self._decode_dht_key(key)
         if not decoded:
              return False
@@ -238,7 +240,7 @@ class DHTManager:
 
         # 1) Accounts JSON payload
         try:
-            data = json.loads(value.decode("utf-8"))
+            data = loads_strict(value.decode("utf-8"), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
             if isinstance(data, dict) and data.get("block_hash") == suffix:
                 return True
         except Exception:
@@ -257,9 +259,10 @@ class DHTManager:
         Payload MUST be JSON: `{"consensus_rules": <str>, "application_rules": <str>, "meta_hash": <hex>, "accounts_hash": <hex>}`.
         Validator recomputes consensus hash and compares to key suffix.
         """
-        import json
+        from consensus.json_numbers import loads_strict
         from consensus.state import compute_consensus_state_hash
-        
+        from tau_defs import TAU_MAX_FRAME_JSON_DEPTH
+
         decoded = self._decode_dht_key(key)
         if not decoded:
             return False
@@ -268,10 +271,10 @@ class DHTManager:
             return False
             
         try:
-            data = json.loads(value.decode("utf-8"))
+            data = loads_strict(value.decode("utf-8"), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
             if not isinstance(data, dict):
                 return False
-            
+
             # Backwards compatibility check
             if "rules" in data:
                 # We do not strictly support validating the old un-split format correctly against

@@ -437,3 +437,6 @@ def rule_text_forbidden_input_streams(
 # A block adds 2: its object and `transactions`.
 MAX_TX_JSON_DEPTH = 32
 MAX_BLOCK_JSON_DEPTH = MAX_TX_JSON_DEPTH + 2
+# A peer message wraps a block in `{"blocks": [...]}`, and a transaction
+# object in 4 levels of a gossip request. A valid block or transaction fits.
+TAU_MAX_FRAME_JSON_DEPTH = MAX_BLOCK_JSON_DEPTH + 2
