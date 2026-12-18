@@ -29,7 +29,7 @@ import db
 import chain_state
 import tau_manager
 from py_ecc.bls import G2Basic
-from block import Block, compute_tx_hash
+from block import MAX_BLOCK_BYTES, Block, compute_tx_hash
 from commands import gettxstatus, sendtx
 from bls_keys import signed_block
 from consensus.lanes import LANE_FAST, LANE_SLOW
@@ -368,6 +368,12 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertIn(good_hash, result["restored"])
         self.assertFalse(self.in_mempool(bad))
         self.assertTrue(self.in_mempool(good))
+
+    def test_restore_drops_a_transaction_too_large_for_an_empty_block(self):
+        big = transfer(SK_ALICE, CAROL, 1, 0, padding="p" * MAX_BLOCK_BYTES)
+        result = sendtx.readmit_orphaned_transactions([big])
+        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(big): "TX_TOO_LARGE"}})
+        self.assertFalse(self.in_mempool(big))
 
     def test_restored_rows_keep_their_fee_limit_and_lane(self):
         plain = transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7")

@@ -67,6 +67,42 @@ def test_miner_pubkeys_env_rejects_invalid_pubkey(monkeypatch):
         config.reload_settings(env="test")
 
 
+SPACED_KEY = "a" * 48 + "  " + "a" * 46
+
+
+def test_miner_pubkey_setting_rejects_whitespace():
+    with pytest.raises(ConfigurationError, match="miner_pubkey must be valid hexadecimal"):
+        config.load_settings("production", {"authority": {"miner_pubkey": SPACED_KEY}})
+
+
+def test_miner_pubkeys_entry_rejects_whitespace():
+    with pytest.raises(ConfigurationError, match="miner_pubkeys\\[1\\] must be valid hexadecimal"):
+        config.load_settings("production", {"authority": {"miner_pubkeys": ["b" * 96, SPACED_KEY]}})
+
+
+def test_miner_pubkey_file_rejects_whitespace(tmp_path):
+    key_file = tmp_path / "miner.pub"
+    key_file.write_text(SPACED_KEY + "\n")
+    authority = {"miner_pubkey": "a" * 96, "miner_pubkey_path": str(key_file)}
+    with pytest.raises(ConfigurationError, match="miner_pubkey must be valid hexadecimal"):
+        config.load_settings("production", {"authority": authority})
+
+
+def test_miner_pubkey_setting_rejects_upper_case():
+    with pytest.raises(ConfigurationError, match="miner_pubkey must be a 96-character lowercase hex string"):
+        config.load_settings("production", {"authority": {"miner_pubkey": "A" * 96}})
+
+
+def test_miner_pubkey_file_rejects_upper_case(tmp_path):
+    key_file = tmp_path / "miner.pub"
+    key_file.write_text("A" * 96 + "\n")
+    authority = {"miner_pubkey": "a" * 96, "miner_pubkey_path": str(key_file)}
+    with pytest.raises(ConfigurationError, match="miner_pubkey must be a 96-character lowercase hex string"):
+        config.load_settings("production", {"authority": authority})
+    key_file.write_text("b" * 96 + "\n")
+    assert config.load_settings("production", {"authority": authority}).authority.miner_pubkey == "b" * 96
+
+
 def test_server_settings_defaults():
     assert config.settings.server.host == "127.0.0.1"
     assert config.settings.server.port == 65432
