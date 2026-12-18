@@ -12,16 +12,24 @@ import trio_websocket
 import subprocess
 import urllib.parse
 
+from errors import ConfigurationError
+
+# config reads the TAU_* values at import, before main() can catch the error.
+try:
+    import config
+except ConfigurationError as exc:
+    if __name__ != "__main__":
+        raise
+    sys.exit(f"Configuration error during startup: {exc}")
 
 from app.container import ServiceContainer
 from network import NetworkListenError, NetworkService
 
 # Project modules
-import config
 import json
 import api_response
 from commands import createblock, sendtx  # Import command handlers
-from errors import ConfigurationError, TauEngineCrash, TauTestnetError
+from errors import TauEngineCrash, TauTestnetError
 import tau_logging
 import tau_manager
 from rate_limit import TokenBucket as _TokenBucket

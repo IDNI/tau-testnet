@@ -16,11 +16,13 @@ from typing import Any, Callable
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 logging.getLogger().setLevel(logging.WARNING)
 
+from errors import ConfigurationError
 from tau_testnet_cli import __version__
 from tau_testnet_cli import docker as docker_mod
 from tau_testnet_cli import keys as keys_mod
 from tau_testnet_cli import rpc as rpc_mod
 from tau_testnet_cli import tx as tx_mod
+from tau_testnet_cli.entry import report_config_error
 from tau_testnet_cli.formatting import (
     parse_json_response,
     print_error,
@@ -3012,6 +3014,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             raise
         return EXIT_NETWORK
+    except ConfigurationError as exc:
+        if args.verbose:
+            raise
+        return report_config_error(exc)
     except FileNotFoundError as exc:
         print_error(f"file not found: {exc}")
         if args.verbose:
