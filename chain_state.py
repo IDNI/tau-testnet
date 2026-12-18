@@ -22,6 +22,7 @@ from consensus import faucet
 from consensus.engine import count_steps_without_evaluator, note_step_without_evaluator
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
+from consensus.tx_checks import block_key_error
 from errors import DatabaseError, MempoolSweepFailed
 from block import Block, block_validity_reason, compute_tx_hash, count_valid_block
 import hashlib
@@ -923,6 +924,11 @@ def _process_new_block_locked(block: Block) -> bool:
             valid_ts, ts_reason = _validate_block_timestamp(block, parent_block_data)
             if not valid_ts:
                 logger.error(f"[BLOCKCHAIN] Block #{block.header.block_number} timestamp invalid: {ts_reason}")
+                return False
+
+            key_error = block_key_error(block.transactions)
+            if key_error:
+                logger.error("[BLOCKCHAIN] Block #%s refused: %s", block.header.block_number, key_error)
                 return False
 
             # Fee model: fees are emitted by the consensus rules on Tau

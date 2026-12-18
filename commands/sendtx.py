@@ -666,8 +666,12 @@ def _check_tx_envelope(payload: dict) -> dict | None:
             fee_limit=utils.shown_text(payload.get('fee_limit'), 64),
         )
 
+    # Block apply keys its receipts by tx_id: an array or an object is no key.
+    if isinstance(payload.get('tx_id'), (list, dict)):
+        return _qt_err("INVALID_PARAMS", "Invalid 'tx_id': must not be an array or an object.")
+
     tx_type = payload.get("tx_type", "user_tx")
-    if tx_type not in KNOWN_TX_TYPES:
+    if not isinstance(tx_type, str) or tx_type not in KNOWN_TX_TYPES:
         shown_type = utils.shown_text(tx_type)
         return _qt_err(
             "TX_REJECTED",
@@ -1489,12 +1493,6 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 "Validated %s transfers (dry-run). State will be updated upon mining.",
                 len(all_validated_transfers),
             )
-            # for from_addr, to_addr, amt in all_validated_transfers:
-            #     if not chain_state.update_balances_after_transfer(from_addr, to_addr, amt):
-            #         return (
-            #             "FAILURE: Transaction invalid. "
-            #             f"Could not apply transfer ({from_addr[:10]}... -> {to_addr[:10]}..., amount {amt})."
-            #         )
 
         # --- Fee cap + best-effort funds check (user_tx only) ---
         # The engine re-derives and charges the fee authoritatively at
