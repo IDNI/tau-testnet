@@ -39,6 +39,7 @@ FAKE = textwrap.dedent('''
     built = {}
     steps = 0
     rev = 0
+    healthy = True
     while True:
         req = read()
         if req is None:
@@ -63,6 +64,8 @@ FAKE = textwrap.dedent('''
                 "NOINPUT" in text and "NOINPUT_WARM" not in text
                 or ("NOINPUT_WARM" in text and len(built) > 0))
             if "PHASE_WORKER" in text:
+                # As tau_policy_worker: an exception marks the session broken.
+                healthy = False
                 out = {"ok": False, "phase": "worker", "error": "fake worker error",
                        "pid": os.getpid()}
             elif probe_failed:
@@ -88,6 +91,8 @@ FAKE = textwrap.dedent('''
                                      None if "ABSENT" in text else "1")
         elif op == "unsat_core":
             if "CORE_FAIL" in text:
+                # As tau_policy_worker: an exception marks the session broken.
+                healthy = False
                 out = {"ok": False, "phase": "worker", "error": "fake core failure"}
             elif "CORE_NONE" in text:
                 out.update(phase="unsat_core", core=None, warnings=[],
@@ -103,7 +108,7 @@ FAKE = textwrap.dedent('''
             break
         out["request_id"] = req["request_id"]
         out["state_revision"] = rev
-        out["session_healthy"] = True
+        out["session_healthy"] = healthy
         write(out)
 ''')
 
@@ -221,7 +226,7 @@ def test_unsat_core_maps_the_worker_answer(make):
     assert ev.unsat_core("CORE_CLASH CORE_WARN").warnings == ("fake warning",)
     assert ev.unsat_core("CORE_NONE") == tau_policy.PolicyCore(
         core=None, error="fake no verdict")
-    with pytest.raises(SpeculationError, match="fake core failure"):
+    with pytest.raises(WorkerLost, match="fake core failure"):
         ev.unsat_core("CORE_FAIL")
     assert ev.unsat_core("x").core == ()
 
@@ -313,21 +318,27 @@ def test_a_core_call_retires_its_worker(make, body):
     ev = make()
     ev.verdict("PASS", {})
     first = ev.worker_pid()
-    try:
+    if body == "CORE_FAIL":
+        with pytest.raises(WorkerLost, match="fake core failure"):
+            ev.unsat_core(body)
+    else:
         ev.unsat_core(body)
-    except SpeculationError:
-        assert body == "CORE_FAIL"
     assert ev.worker_pid() is None
     assert not ev.verdict("PASS", {}).blocked
     assert ev.worker_pid() not in (None, first)
     stats = ev.stats()
-    assert stats["recycles"] == 1 and stats["spawns"] == 2
+    if body == "CORE_FAIL":
+        # The broken worker is replaced once, and the fresh one fails too.
+        assert stats["retries"] == 1 and stats["recycles"] == 0
+        assert stats["spawns"] == 3
+    else:
+        assert stats["retries"] == 0 and stats["recycles"] == 1
+        assert stats["spawns"] == 2
 
 
-def test_retire_drops_the_worker_that_a_failed_build_kept(make):
+def test_retire_drops_the_worker_that_a_good_build_kept(make):
     ev = make()
-    with pytest.raises(SpeculationError, match="fake worker error"):
-        ev.validate("PHASE_WORKER")
+    assert ev.validate("PASS").ok
     first = ev.worker_pid()
     assert first is not None
     ev.retire()
@@ -337,6 +348,96 @@ def test_retire_drops_the_worker_that_a_failed_build_kept(make):
     assert ev.worker_pid() not in (None, first)
     stats = ev.stats()
     assert stats["recycles"] == 1 and stats["spawns"] == 2
+
+
+def _ask(ev, op, body):
+    if op == "validate":
+        return ev.validate(body).ok
+    return not ev.verdict(body, {}).blocked
+
+
+@pytest.mark.parametrize("op", ["validate", "verdict"])
+def test_a_worker_error_drops_the_worker(make, op):
+    ev = make()
+    assert _ask(ev, op, "PASS")
+    first = ev.worker_pid()
+    with pytest.raises(WorkerLost, match="fake worker error"):
+        _ask(ev, op, "PHASE_WORKER")
+    assert ev.worker_pid() is None
+    assert _ask(ev, op, "x")
+    assert ev.worker_pid() not in (None, first)
+    stats = ev.stats()
+    assert stats["retries"] == 1 and stats["spawns"] == 3
+
+
+STUB_ENGINE = textwrap.dedent('''
+    import sys, types
+    sys.path.insert(0, {repo!r})
+
+    class Result:
+        def __init__(self, value):
+            self.value = value
+            self.report = None
+
+    def get_interpreter(spec):
+        if "RAISE" in spec:
+            raise RuntimeError("stub engine fault")
+        return Result(object())
+
+    def unsat_core(spec, realizability):
+        if "RAISE" in spec:
+            raise RuntimeError("stub engine fault")
+        return Result([])
+
+    tau = types.SimpleNamespace(
+        get_interpreter=get_interpreter,
+        unsat_core=unsat_core,
+        get_inputs_for_step=lambda itp: Result([]),
+        step=lambda itp, values: Result({{}}),
+    )
+    sys.modules["tau_native"] = types.SimpleNamespace(load_tau_module=lambda: tau)
+    import tau_policy_worker
+    sys.exit(tau_policy_worker.main())
+''')
+
+
+@pytest.mark.parametrize("op", ["validate", "verdict"])
+def test_the_real_worker_loop_is_dropped_after_an_engine_exception(tmp_path, op):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stub = tmp_path / "stub_policy_worker.py"
+    stub.write_text(STUB_ENGINE.format(repo=repo))
+    ev = tau_policy.PolicyEvaluator(pool="admission", worker=str(stub), timeout=60)
+    try:
+        assert _ask(ev, op, "x")
+        first = ev.worker_pid()
+        with pytest.raises(WorkerLost, match="stub engine fault"):
+            _ask(ev, op, "RAISE")
+        assert ev.worker_pid() is None
+        assert _ask(ev, op, "y")
+        assert ev.worker_pid() not in (None, first)
+        stats = ev.stats()
+        assert stats["retries"] == 1 and stats["spawns"] == 3
+        assert stats["builds"] == 1 and stats["recycles"] == 0
+    finally:
+        ev.close()
+
+
+def test_the_real_worker_loop_reports_an_unsat_core_exception_as_lost(tmp_path):
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stub = tmp_path / "stub_policy_worker.py"
+    stub.write_text(STUB_ENGINE.format(repo=repo))
+    ev = tau_policy.PolicyEvaluator(pool="admission", worker=str(stub), timeout=60)
+    try:
+        assert ev.unsat_core("x").core == ()
+        with pytest.raises(WorkerLost, match="stub engine fault"):
+            ev.unsat_core("RAISE")
+        assert ev.worker_pid() is None
+        assert ev.unsat_core("y").core == ()
+        stats = ev.stats()
+        assert stats["retries"] == 1 and stats["spawns"] == 4
+        assert stats["recycles"] == 2
+    finally:
+        ev.close()
 
 
 def test_a_core_call_counts_as_a_build():
@@ -487,6 +588,58 @@ def test_build_failure_in_a_fresh_worker_is_final(make):
     assert not bad.ok
     stats = ev.stats()
     assert stats["fresh_fallbacks"] == 0 and stats["spawns"] == 1
+
+
+def test_a_failed_build_drops_its_worker(make):
+    ev = make()
+    assert not ev.validate("FAIL_ALWAYS").ok
+    assert ev.worker_pid() is None
+    assert ev.validate("PASS").ok
+    stats = ev.stats()
+    assert stats["spawns"] == 2 and stats["recycles"] == 1
+    assert stats["fresh_fallbacks"] == 0
+
+
+def test_a_failed_verdict_build_drops_its_worker(make):
+    ev = make()
+    with pytest.raises(tau_policy.PolicyBuildError):
+        ev.verdict("FAIL_ALWAYS", {})
+    assert ev.worker_pid() is None
+    assert not ev.verdict("PASS", {}).blocked
+    assert ev.stats()["spawns"] == 2
+
+
+def test_a_build_that_fails_also_fresh_drops_the_fresh_worker(make):
+    ev = make()
+    ev.verdict("PASS", {})
+    assert not ev.validate("FAIL_ALWAYS").ok
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["fresh_fallbacks"] == 1 and stats["spawns"] == 2
+    assert stats["recycles"] == 1
+
+
+def test_a_build_that_succeeds_fresh_keeps_the_fresh_worker(make):
+    ev = make()
+    ev.verdict("PASS", {})
+    assert ev.validate("FAIL_WARM").ok
+    assert ev.worker_pid() is not None
+    assert ev.stats()["recycles"] == 0
+
+
+def test_a_clause_that_builds_but_cannot_be_stepped_keeps_its_worker(make):
+    ev = make()
+    assert not ev.validate("NOINPUT").ok
+    assert ev.worker_pid() is not None
+    assert ev.stats()["recycles"] == 0
+
+
+def test_a_refused_step_keeps_its_worker(make):
+    ev = make()
+    with pytest.raises(tau_policy.PolicyStepError):
+        ev.verdict("STEPFAIL", {})
+    assert ev.worker_pid() is not None
+    assert ev.stats()["recycles"] == 0
 
 
 # --- pools ----------------------------------------------------------------------

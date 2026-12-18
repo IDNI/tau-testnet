@@ -1,4 +1,5 @@
-"""The unrealizable layer of getruleconflict against the real engine."""
+"""The unrealizable layer of getruleconflict, and the stream widths that policy
+builds leave in a worker, against the real engine."""
 import json
 import os
 import types
@@ -82,6 +83,21 @@ def test_a_core_call_leaves_no_stream_width_for_the_next_build(evaluator):
     build = evaluator.validate(WIDE_RULE, timeout=TIMEOUT)
     assert build.ok, build.error
     assert build.built
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_failed_build_leaves_no_stream_width_for_the_next_build(admission, warm):
+    # The bv[16] clause fails to build in the admission worker. Later bv[24]
+    # clauses of the same pool must still build, also in a worker with no
+    # good build before.
+    if warm:
+        assert admission.validate(WIDE_RULE, timeout=TIMEOUT).built
+    assert not admission.validate(CLASH, timeout=TIMEOUT).ok
+    for rule in (WIDE_RULE.replace("#x000001", "#x000003"),
+                 WIDE_RULE.replace("#x000001", "#x000004")):
+        build = admission.validate(rule, timeout=TIMEOUT)
+        assert build.ok, build.error
+        assert build.built
 
 
 def test_a_spec_that_does_not_parse_gets_no_verdict(evaluator):

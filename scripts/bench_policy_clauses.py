@@ -396,7 +396,7 @@ def risk_failed_builds(h: Harness, count=20) -> dict:
         try:
             for body in good:
                 ev.validate(body)
-            before = ev.fresh_fallbacks
+            before = (ev.fresh_fallbacks, ev.recycles, ev.spawns)
             times = []
             for k in range(count):
                 if mode == "interleaved":
@@ -414,7 +414,9 @@ def risk_failed_builds(h: Harness, count=20) -> dict:
                 ev.verdict(good[0], _inputs(0))
                 steady.append(time.perf_counter() - started)
             out[mode] = {"per_bad": med(times), "max_bad": max(times),
-                         "replacements": ev.fresh_fallbacks - before,
+                         "replacements": ev.fresh_fallbacks - before[0],
+                         "recycles": ev.recycles - before[1],
+                         "spawns": ev.spawns - before[2],
                          "next_verdict": after, "steady_verdict": med(steady)}
         finally:
             ev.close()
@@ -535,7 +537,8 @@ def main(argv=None):
         print(f"\nrisk at N={args.risk_at}")
         for mode, v in risks["failed_builds"].items():
             print(f"  (g) 20 failing submissions, {mode}: {v['per_bad'] * 1000:.0f} ms each"
-                  f" (max {v['max_bad'] * 1000:.0f}), {v['replacements']} worker replacements;"
+                  f" (max {v['max_bad'] * 1000:.0f}), {v['replacements']} worker replacements,"
+                  f" {v['recycles']} recycles, {v['spawns']} spawns;"
                   f" next verdict of a warm clause {v['next_verdict'] * 1000:.0f} ms"
                   f" vs {v['steady_verdict'] * 1000:.1f} ms steady")
         r = risks["recycle"]
