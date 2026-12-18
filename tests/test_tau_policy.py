@@ -3,12 +3,13 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 
 import pytest
 
 import tau_policy
 import tau_policy_worker
-from consensus.policy_mock import MockPolicyEvaluator
+from consensus.policy_mock import MOCK_NO_VERDICT, MockPolicyEvaluator
 from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
 
 FAKE = textwrap.dedent('''
@@ -61,7 +62,10 @@ FAKE = textwrap.dedent('''
             probe_failed = op == "build" and req.get("probe") and (
                 "NOINPUT" in text and "NOINPUT_WARM" not in text
                 or ("NOINPUT_WARM" in text and len(built) > 0))
-            if probe_failed:
+            if "PHASE_WORKER" in text:
+                out = {"ok": False, "phase": "worker", "error": "fake worker error",
+                       "pid": os.getpid()}
+            elif probe_failed:
                 out = {"ok": False, "phase": "build", "built": True,
                        "error": "clause cannot be evaluated: it reads no input stream",
                        "pid": os.getpid()}
@@ -82,6 +86,16 @@ FAKE = textwrap.dedent('''
                         out["o5"] = ("#x000000" if "BLOCKHEX" in text else
                                      "0" if "BLOCK" in text else
                                      None if "ABSENT" in text else "1")
+        elif op == "unsat_core":
+            if "CORE_FAIL" in text:
+                out = {"ok": False, "phase": "worker", "error": "fake core failure"}
+            elif "CORE_NONE" in text:
+                out.update(phase="unsat_core", core=None, warnings=[],
+                           error="fake no verdict")
+            else:
+                out.update(phase="unsat_core",
+                           core=["always a", "always b"] if "CORE_CLASH" in text else [],
+                           warnings=["fake warning"] if "CORE_WARN" in text else [])
         elif op == "stats":
             out.update(builds=len(built), steps=steps, rss_bytes=0)
         elif op == "close":
@@ -200,6 +214,50 @@ def test_verdict_raises_policy_build_error(make):
     assert isinstance(info.value, SpeculationError)
 
 
+def test_unsat_core_maps_the_worker_answer(make):
+    ev = make()
+    assert ev.unsat_core("x") == tau_policy.PolicyCore(core=())
+    assert ev.unsat_core("CORE_CLASH").core == ("always a", "always b")
+    assert ev.unsat_core("CORE_CLASH CORE_WARN").warnings == ("fake warning",)
+    assert ev.unsat_core("CORE_NONE") == tau_policy.PolicyCore(
+        core=None, error="fake no verdict")
+    with pytest.raises(SpeculationError, match="fake core failure"):
+        ev.unsat_core("CORE_FAIL")
+    assert ev.unsat_core("x").core == ()
+
+
+def test_worker_unsat_core_reads_the_binding_result():
+    class _Report:
+        errors, warnings, codes = ["bad"], ["slow"], [15]
+        has_error, awaiting_input = True, False
+
+        def __str__(self):
+            return ""
+
+    class _Result:
+        def __init__(self, value):
+            self.value, self.report = value, _Report()
+
+        def __bool__(self):
+            return self.value is not None
+
+    class _Tau:
+        def __init__(self, value):
+            self.value, self.calls = value, []
+
+        def unsat_core(self, spec, realizability):
+            self.calls.append((spec, realizability))
+            return _Result(self.value)
+
+    tau = _Tau(["always a"])
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).unsat_core("o5[t] = 0")
+    assert tau.calls == [("always ( o5[t] = 0 ).", True)]
+    assert out["core"] == ["always a"] and out["warnings"] == ["slow"]
+    assert "error" not in out
+    out = tau_policy_worker._PolicyWorker(_Tau(None), 4, 0.1).unsat_core("x")
+    assert out["core"] is None and out["error"] == "bad"
+
+
 def test_o5_parsing():
     assert tau_policy.parse_o5("0") == 0
     assert tau_policy.parse_o5("#x000000") == 0
@@ -248,6 +306,44 @@ def test_recycle_on_rss(make):
     ev.verdict("PASS", {})
     assert ev.worker_pid() != first
     assert ev.stats()["recycles"] == 1
+
+
+@pytest.mark.parametrize("body", ["x", "CORE_CLASH", "CORE_NONE", "CORE_FAIL"])
+def test_a_core_call_retires_its_worker(make, body):
+    ev = make()
+    ev.verdict("PASS", {})
+    first = ev.worker_pid()
+    try:
+        ev.unsat_core(body)
+    except SpeculationError:
+        assert body == "CORE_FAIL"
+    assert ev.worker_pid() is None
+    assert not ev.verdict("PASS", {}).blocked
+    assert ev.worker_pid() not in (None, first)
+    stats = ev.stats()
+    assert stats["recycles"] == 1 and stats["spawns"] == 2
+
+
+def test_retire_drops_the_worker_that_a_failed_build_kept(make):
+    ev = make()
+    with pytest.raises(SpeculationError, match="fake worker error"):
+        ev.validate("PHASE_WORKER")
+    first = ev.worker_pid()
+    assert first is not None
+    ev.retire()
+    assert ev.worker_pid() is None
+    ev.retire()
+    assert ev.validate("x").ok
+    assert ev.worker_pid() not in (None, first)
+    stats = ev.stats()
+    assert stats["recycles"] == 1 and stats["spawns"] == 2
+
+
+def test_a_core_call_counts_as_a_build():
+    worker = types.SimpleNamespace(builds=0, steps=0)
+    tau_policy.PolicyEvaluator._tally(worker, {"ok": True, "phase": "unsat_core", "core": []})
+    tau_policy.PolicyEvaluator._tally(worker, {"ok": True, "phase": "build", "built": False})
+    assert worker.builds == 1 and worker.steps == 0
 
 
 @pytest.mark.parametrize("worker_alive", [True, False])
@@ -411,6 +507,9 @@ def test_pool_registry_is_a_singleton_per_name():
         assert a is tau_policy.get_policy_evaluator("apply")
         b = tau_policy.get_policy_evaluator("admission")
         assert b is not a
+        c = tau_policy.get_policy_evaluator("conflict")
+        assert c is not a and c is not b
+        assert c.pool == "conflict"
         with pytest.raises(ValueError):
             tau_policy.get_policy_evaluator("other")
     finally:
@@ -424,7 +523,7 @@ def test_pool_registry_is_a_singleton_per_name():
 def test_mock_has_the_same_public_surface():
     real = {n for n in dir(tau_policy.PolicyEvaluator) if not n.startswith("_")}
     mock = {n for n in dir(MockPolicyEvaluator) if not n.startswith("_")}
-    assert {"validate", "verdict", "stats", "close"} <= real & mock
+    assert {"validate", "verdict", "unsat_core", "retire", "stats", "close"} <= real & mock
 
 
 def test_mock_behaviour():
@@ -447,5 +546,19 @@ def test_mock_behaviour():
     with pytest.raises(tau_policy.PolicyStepError):
         mock.verdict("refused", {})
     assert mock.validate("refused").ok
+    assert mock.unsat_core("x") == tau_policy.PolicyCore(core=None, error=MOCK_NO_VERDICT)
+    assert mock.unsat_core("bad") == tau_policy.PolicyCore(core=None, error="nope")
+    mock.set_core("x", [])
+    assert mock.unsat_core("x") == tau_policy.PolicyCore(core=())
+    mock.set_core("y", ["always a"], ["w"])
+    assert mock.unsat_core("y") == tau_policy.PolicyCore(core=("always a",), warnings=("w",))
+    mock.set_core("y", None)
+    assert mock.unsat_core("y").core is None
+    mock.set_core("bad", ["always c"])
+    assert mock.unsat_core("bad").core == ("always c",)
+    assert mock.core_calls == ["x", "bad", "x", "y", "y", "bad"]
+    mock.retire()
+    mock.retire()
+    assert mock.retire_calls == 2
     mock.close()
     assert mock.closed

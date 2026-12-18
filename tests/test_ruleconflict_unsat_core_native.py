@@ -1,0 +1,143 @@
+"""The unrealizable layer of getruleconflict against the real engine."""
+import json
+import os
+import types
+
+import pytest
+
+import db
+import tau_policy
+from commands import getruleconflict
+from consensus import sender_policy
+from consensus.serialization import compute_offer_id
+
+
+def _native_available():
+    try:
+        import tau_native
+        tau_native.load_tau_module()
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau module not built")
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TIMEOUT = 120.0
+
+GUARD = "(i1[t]:bv[16] > {100}:bv[16] -> o5[t]:bv[16] = {1}:bv[16])"
+CLASH = f"{GUARD} && o5[t]:bv[16] = {{0}}:bv[16]"
+NO_CLASH = f"{GUARD} && o6[t]:bv[16] = {{0}}:bv[16]"
+CLASH_CORE = (
+    "always (i1[t]:bv[16] > { 100 }:bv[16] -> o5[t]:bv[16] = { 1 }:bv[16])",
+    "always o5[t]:bv[16] = { 0 }:bv[16]",
+)
+WIDE_RULE = ("(i1[t]:bv[24] > { #x000000 }:bv[24]) ? "
+             "(o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24])")
+A = "aa" * 48
+B = "bb" * 48
+
+
+def _env():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
+    return env
+
+
+def _evaluator(pool):
+    return tau_policy.PolicyEvaluator(pool=pool, cwd=REPO, env=_env(), timeout=TIMEOUT)
+
+
+@pytest.fixture
+def evaluator():
+    ev = _evaluator("conflict")
+    yield ev
+    ev.close()
+
+
+@pytest.fixture
+def admission():
+    ev = _evaluator("admission")
+    yield ev
+    ev.close()
+
+
+def test_the_issue_clash_gives_both_conjuncts(evaluator):
+    result = evaluator.unsat_core(CLASH, timeout=TIMEOUT)
+    assert result.core == CLASH_CORE
+    assert result.warnings == ()
+
+
+def test_the_same_spec_on_another_stream_has_no_clash(evaluator):
+    result = evaluator.unsat_core(NO_CLASH, timeout=TIMEOUT)
+    assert result.core == ()
+    assert result.warnings == ()
+
+
+def test_a_core_call_leaves_no_stream_width_for_the_next_build(evaluator):
+    # The next conflict check builds its clause in the same pool, so a bv[16]
+    # core call must not stop a later bv[24] clause from building there.
+    assert evaluator.unsat_core(CLASH, timeout=TIMEOUT).core == CLASH_CORE
+    build = evaluator.validate(WIDE_RULE, timeout=TIMEOUT)
+    assert build.ok, build.error
+    assert build.built
+
+
+def test_a_spec_that_does_not_parse_gets_no_verdict(evaluator):
+    result = evaluator.unsat_core("o5[t] = (((", timeout=TIMEOUT)
+    assert result.core is None
+    assert "Syntax Error" in result.error
+
+
+def _check_the_clash(evaluators):
+    rule = f"always ( {CLASH} )."
+    offer_id = compute_offer_id(
+        offerer_pubkey=A, recipient_pubkey=B, rule_text=rule, expire_at_height=500,
+    ).hex()
+    db.save_canonical_state_atomically(
+        "head", 1, {}, {}, "", "", "", [], [], [], [],
+        rule_offers=[{"offer_id": offer_id, "offerer_pubkey": A,
+                      "recipient_pubkey": B, "rule_text": rule,
+                      "expire_at_height": 500, "status": "offered"}],
+        rule_clauses=[],
+    )
+    for pool, ev in evaluators.items():
+        sender_policy.set_evaluator(pool, ev)
+    getruleconflict._CACHE.clear()
+    try:
+        resp = json.loads(getruleconflict.execute(
+            f"getruleconflict {offer_id}", types.SimpleNamespace(db=db)))
+    finally:
+        for pool in evaluators:
+            sender_policy.set_evaluator(pool, None)
+        getruleconflict._CACHE.clear()
+    return resp["data"]
+
+
+def _assert_the_clash(data):
+    layers = {layer["layer"]: layer for layer in data["layers"]}
+    assert layers["compile"]["status"] == "conflict"
+    assert layers["unrealizable"]["status"] == "conflict"
+    assert tuple(layers["unrealizable"]["core"]) == CLASH_CORE
+    assert data["verdict"] == "conflict"
+
+
+def test_getruleconflict_reports_the_clash(temp_database, evaluator):
+    _assert_the_clash(_check_the_clash({"conflict": evaluator}))
+
+
+def test_a_conflict_check_leaves_the_admission_worker_as_it_was(
+        temp_database, evaluator, admission):
+    assert admission.validate(WIDE_RULE, timeout=TIMEOUT).built
+    pid, before = admission.worker_pid(), admission.stats()
+    _assert_the_clash(_check_the_clash({"conflict": evaluator, "admission": admission}))
+    after = admission.stats()
+    assert admission.worker_pid() == pid
+    for field in ("live", "builds", "spawns", "recycles", "widths"):
+        assert after[field] == before[field], field
+    assert evaluator.stats()["spawns"] >= 1
+    other = WIDE_RULE.replace("#x000001", "#x000002")
+    build = admission.validate(other, timeout=TIMEOUT)
+    assert build.ok, build.error
+    assert build.built
