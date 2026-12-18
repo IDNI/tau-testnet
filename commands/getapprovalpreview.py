@@ -318,12 +318,12 @@ def execute(raw_command: str, container):
         )
 
     # The same input map an ordinary transfer would be judged on.
-    import chain_state
     import time as _time
+    from commands.sendtx import _admission_i2
 
     base = {
         1: str(amount),
-        2: str(chain_state.get_committed_spendable_balance(sender)),
+        2: _admission_i2(sender),
         3: "{ #x" + sender + " }:bv[384]",
         4: "{ #x" + recipient + " }:bv[384]",
         12: "{ #x" + sender + " }:bv[384]",

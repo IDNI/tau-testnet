@@ -434,6 +434,23 @@ def test_the_context_is_fed_the_inputs_an_admission_step_is(temp_database):
     assert last[18] == "{ #x" + AUTH + " }:bv[%d]" % tau_defs.APPROVAL_SLOT_BV_WIDTH
 
 
+@pytest.mark.parametrize("balance", [
+    0, 100000, tau_defs.MAX_TRANSFER_VALUE, tau_defs.MAX_TRANSFER_VALUE + 1, 10**30,
+])
+def test_the_preview_i2_is_the_admission_i2(temp_database, monkeypatch, balance):
+    from commands.sendtx import _admission_i2
+
+    _activate()
+    _persist()
+    monkeypatch.setitem(chain_state._balances, A, balance)
+    assert chain_state.get_committed_spendable_balance(A) == balance
+    _resp, ctx = _preview_under_authority(_draft(5000, {18: AUTH}))
+    assert ctx.steps
+    for step in ctx.steps:
+        assert step[2] == _admission_i2(A)
+        assert step[2] == str(min(balance, tau_defs.MAX_TRANSFER_VALUE))
+
+
 def test_the_preview_under_authority_reports_a_blocking_policy(temp_database):
     _activate()
     _persist()
