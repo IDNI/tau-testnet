@@ -293,7 +293,7 @@ class DHTManager:
         expected = self._verified_accounts_hash(state_hash)
         if expected is None or compute_accounts_hash(*accounts) != expected:
             return False
-        # Last, because at a fork height this test walks the chain.
+        # Last, so a reorg during the accounts hash changes the answer.
         return db.is_canonical_block(block_hash)
 
     def _stored_block_state_hash(self, block_hash: str) -> Optional[str]:

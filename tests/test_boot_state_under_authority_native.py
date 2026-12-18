@@ -201,6 +201,7 @@ def test_a_head_row_naming_another_block_fails_closed(chain, fresh_process):
 @pytest.mark.parametrize("keep_accounts", [True, False])
 def test_a_missing_head_key_is_not_a_fresh_chain(chain, fresh_process, keep_accounts):
     _exec("DELETE FROM chain_state WHERE key = 'canonical_head_hash'")
+    _exec("DELETE FROM canonical_heights")
     if not keep_accounts:
         _exec("DELETE FROM accounts")
     before = _committed()
@@ -210,8 +211,7 @@ def test_a_missing_head_key_is_not_a_fresh_chain(chain, fresh_process, keep_acco
 
 
 def test_a_head_key_behind_the_tip_is_left_to_the_authority(chain, fresh_process):
-    _exec("UPDATE chain_state SET value = ? WHERE key = 'canonical_head_hash'",
-          chain["parent"])
+    db.set_chain_state_value("canonical_head_hash", chain["parent"])
     before = _committed()
     _boot_state()
     assert _committed() == before

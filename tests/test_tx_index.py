@@ -20,16 +20,8 @@ def _mk_block(number, prev_hash, txs, proposer="a" * 96, ts=1_700_000_000):
 
 
 def _set_canonical_head(block_hash, number):
-    with db._db_lock:
-        db._db_conn.execute(
-            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_hash', ?)",
-            (block_hash,),
-        )
-        db._db_conn.execute(
-            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_number', ?)",
-            (str(number),),
-        )
-        db._db_conn.commit()
+    db.set_chain_state_value("canonical_head_hash", block_hash)
+    db.set_chain_state_value("canonical_head_number", str(number))
 
 
 def test_add_block_populates_tx_index(temp_database):

@@ -144,7 +144,7 @@ class TestDHTFormula(unittest.TestCase):
                             sort_keys=True, separators=(",", ":")).encode("utf-8")
         return block.block_hash, record
 
-    def test_tau_state_storage_and_retrieval(self):
+    def test_state_record_storage_and_retrieval(self):
         """A state record whose accounts fit its canonical block is stored and read back."""
         block_hash, record = self._canonical_block_with_accounts({"alice": 7}, {"alice": 1})
         key = f"state:{block_hash}".encode("ascii")
@@ -155,7 +155,7 @@ class TestDHTFormula(unittest.TestCase):
         retrieved = self.dht_manager.get_record_sync(key)
         self.assertEqual(retrieved, record)
 
-    def test_tau_state_rejects_hash_mismatch(self):
+    def test_state_record_rejects_hash_mismatch(self):
         block_hash, record = self._canonical_block_with_accounts({"alice": 7}, {"alice": 1})
         wrong_key = f"state:{'0'*64}".encode("ascii")
         self.assertNotEqual(wrong_key, f"state:{block_hash}".encode("ascii"))

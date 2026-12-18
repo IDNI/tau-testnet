@@ -4,7 +4,6 @@ import logging
 import os
 import sqlite3
 import threading
-from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 from contextlib import contextmanager
 
@@ -19,12 +18,6 @@ logger = logging.getLogger(__name__)
 # Internal SQLite connection and lock for thread-safety
 _db_conn = None
 _db_lock = threading.Lock()
-
-# Results of is_canonical_block for one connection and one head hash, oldest
-# first. A peer can send the same fork block many times. Guarded by _db_lock.
-CANONICAL_RESULTS_MAX = 1024
-_canonical_results: "OrderedDict[str, bool]" = OrderedDict()
-_canonical_results_owner: tuple = (None, "")
 
 # Expected on-disk schema version. Bump only with an explicit migration path;
 # init_db refuses to start on mismatch instead of silently dropping tables.
@@ -114,6 +107,10 @@ def _rewrite_genesis_hash(
         (canonical_hash, old_hash),
     )
     conn.execute(
+        "UPDATE canonical_heights SET block_hash = ? WHERE height = 0 AND block_hash = ?",
+        (canonical_hash, old_hash),
+    )
+    conn.execute(
         "UPDATE peers SET genesis_hash = ? WHERE genesis_hash = ?",
         (canonical_hash, old_hash),
     )
@@ -132,8 +129,6 @@ def normalize_genesis_hash(old_hash: str, canonical_hash: str, block_payload: di
         changed = _rewrite_genesis_hash(_db_conn, old_hash, canonical_hash, block_payload)
         if changed:
             _db_conn.commit()
-            # The rewrite can change the chain below an unchanged head.
-            _drop_canonical_results()
             logger.info("Normalized legacy genesis hash %s to %s", old_hash, canonical_hash)
         return changed
 
@@ -318,6 +313,15 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS chain_state (
                     key   TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+            ''')
+            # The canonical chain by height, so a canonical test needs no walk
+            # from the head. Additive table: SCHEMA_VERSION stays put, and the
+            # start fill below writes it for an older database.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS canonical_heights (
+                    height     INTEGER PRIMARY KEY,
+                    block_hash TEXT NOT NULL
                 );
             ''')
             conn.execute('''
@@ -638,6 +642,7 @@ def init_db():
                 )
 
             _normalize_legacy_genesis_row(conn)
+            _fill_canonical_heights_if_stale(conn)
 
     except (sqlite3.Error, OSError) as exc:
         if conn is not None:
@@ -1670,9 +1675,8 @@ def get_tx_block_locations(tx_hash: str) -> List[Dict]:
 
 def get_canonical_confirmation(block_hash: str, block_number: int) -> tuple[bool, int]:
     """Return (is_canonical, canonical_head_number). A block is canonical iff
-    walking back from the canonical head by (head_number - block_number) steps
-    lands on `block_hash`. Uses the blocks table's indexed columns (no JSON
-    parse). Returns (False, -1) if there is no canonical head."""
+    the `canonical_heights` row at `block_number` holds `block_hash`.
+    Returns (False, -1) if there is no canonical head."""
     if _db_conn is None:
         init_db()
     with _db_lock:
@@ -1689,21 +1693,20 @@ def get_canonical_tx_location(tx_hash: str) -> Optional[Dict]:
 
 
 def _canonical_tx_location_locked(cur, tx_hash: str) -> Optional[Dict]:
-    for block_hash, block_number in cur.execute(
-            "SELECT block_hash, block_number FROM tx_index WHERE tx_hash = ? "
-            "ORDER BY block_number ASC", (tx_hash,)).fetchall():
-        is_canonical, head_number = _canonical_confirmation_locked(cur, block_hash, block_number)
-        if is_canonical:
-            return {"block_hash": block_hash, "block_number": block_number,
-                    "head_number": head_number}
-    return None
+    _, head_number = _checked_canonical_head_locked(cur)
+    row = cur.execute(
+        "SELECT t.block_hash, t.block_number FROM tx_index t "
+        "JOIN canonical_heights c ON c.height = t.block_number AND c.block_hash = t.block_hash "
+        "WHERE t.tx_hash = ? ORDER BY t.block_number ASC LIMIT 1", (tx_hash,)).fetchone()
+    if row is None:
+        return None
+    return {"block_hash": row[0], "block_number": row[1], "head_number": head_number}
 
 
 def is_canonical_block(block_hash: str) -> bool:
     """True when the stored block `block_hash` is on the canonical chain."""
     if _db_conn is None:
         init_db()
-    global _canonical_results_owner
     with _db_lock:
         cur = _db_conn.cursor()
         row = cur.execute(
@@ -1711,42 +1714,17 @@ def is_canonical_block(block_hash: str) -> bool:
         ).fetchone()
         if row is None:
             return False
-        head_hash, head_number = _canonical_head_locked(cur)
+        head_hash, head_number = _checked_canonical_head_locked(cur)
         if not head_hash:
             return False
-        owner_conn, owner_head = _canonical_results_owner
-        if owner_conn is not _db_conn or owner_head != head_hash:
-            _canonical_results.clear()
-            _canonical_results_owner = (_db_conn, head_hash)
-        kept = _canonical_results.get(block_hash)
-        if kept is not None:
-            return kept
-        result = _is_canonical_stored_block_locked(cur, block_hash, row[0], head_number)
-        _canonical_results[block_hash] = result
-        while len(_canonical_results) > CANONICAL_RESULTS_MAX:
-            _canonical_results.popitem(last=False)
-        return result
+        return _is_canonical_stored_block_locked(cur, block_hash, row[0], head_number)
 
 
 def _is_canonical_stored_block_locked(cur, block_hash: str, block_number: int,
                                       head_number: int) -> bool:
     if block_number > head_number:
         return False
-    stored_at_height = cur.execute(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM blocks WHERE block_number = ? LIMIT 2)",
-        (block_number,),
-    ).fetchone()[0]
-    if stored_at_height == 1:
-        # The canonical chain stores a block at each height up to its head.
-        return True
-    return _canonical_confirmation_locked(cur, block_hash, block_number)[0]
-
-
-def _drop_canonical_results() -> None:
-    """Call under _db_lock."""
-    global _canonical_results_owner
-    _canonical_results.clear()
-    _canonical_results_owner = (None, "")
+    return _canonical_hash_at_locked(cur, block_number) == block_hash
 
 
 def _canonical_head_locked(cur) -> tuple[str, int]:
@@ -1766,28 +1744,48 @@ def _canonical_head_locked(cur) -> tuple[str, int]:
     return (head_hash_row[0], head_number)
 
 
-def _canonical_confirmation_locked(cur, block_hash: str, block_number: int) -> tuple[bool, int]:
+def _checked_canonical_head_locked(cur) -> tuple[str, int]:
+    """The canonical head, after a check that the top row of `canonical_heights`
+    is that head. A head write that skipped the table is a defect: log it and
+    write the table again, so no reader answers from a stale table."""
     head_hash, head_number = _canonical_head_locked(cur)
+    top = cur.execute(
+        "SELECT height, block_hash FROM canonical_heights ORDER BY height DESC LIMIT 1"
+    ).fetchone()
+    expected = (head_number, head_hash) if head_hash and head_number >= 0 else None
+    if (tuple(top) if top is not None else None) != expected:
+        logger.error("canonical_heights top row %s is not the head %s; writing the table again",
+                     tuple(top) if top is not None else None, expected)
+        _repair_canonical_heights_locked(cur.connection, head_hash, head_number)
+    return head_hash, head_number
+
+
+def _repair_canonical_heights_locked(conn, head_hash: str, head_number: int) -> None:
+    # A savepoint commits the repair of a read, and joins the open
+    # transaction of a write.
+    conn.execute("SAVEPOINT canonical_heights_repair")
+    try:
+        _rewrite_canonical_heights(conn, head_hash, head_number)
+    except BaseException:
+        conn.execute("ROLLBACK TO canonical_heights_repair")
+        conn.execute("RELEASE canonical_heights_repair")
+        raise
+    conn.execute("RELEASE canonical_heights_repair")
+
+
+def _canonical_hash_at_locked(cur, height: int) -> Optional[str]:
+    row = cur.execute(
+        "SELECT block_hash FROM canonical_heights WHERE height = ?", (height,)).fetchone()
+    return row[0] if row is not None else None
+
+
+def _canonical_confirmation_locked(cur, block_hash: str, block_number: int) -> tuple[bool, int]:
+    head_hash, head_number = _checked_canonical_head_locked(cur)
     if not head_hash:
         return (False, -1)
     if head_number < block_number:
         return (False, head_number)
-    # Walk back from the head to the target height.
-    current = head_hash
-    steps = head_number - block_number
-    visited = set()
-    for _ in range(steps):
-        if not current or current in visited:
-            return (False, head_number)
-        visited.add(current)
-        row = cur.execute(
-            "SELECT previous_hash FROM blocks WHERE block_hash = ? LIMIT 1",
-            (current,),
-        ).fetchone()
-        if not row:
-            return (False, head_number)
-        current = row[0]
-    return (current == block_hash, head_number)
+    return (_canonical_hash_at_locked(cur, block_number) == block_hash, head_number)
 
 
 def get_mempool_entry(tx_hash: str) -> Optional[Dict]:
@@ -2115,16 +2113,12 @@ def count_settled_pending_mempool_txs() -> int:
             tuple(settled)).fetchone()[0]
 
 def _settled_mempool_hashes_locked(cur) -> List[str]:
-    indexed = cur.execute(
-        "SELECT m.tx_hash, t.block_hash, t.block_number FROM mempool m "
-        "JOIN tx_index t ON t.tx_hash = m.tx_hash"
-    ).fetchall()
-    if not indexed:
-        return []
-    lowest = min(number for _, _, number in indexed)
-    canonical = _canonical_path_locked(cur, lowest)
-    return list({tx_hash for tx_hash, block_hash, number in indexed
-                 if canonical.get(number) == block_hash})
+    _checked_canonical_head_locked(cur)
+    return [row[0] for row in cur.execute(
+        "SELECT DISTINCT m.tx_hash FROM mempool m "
+        "JOIN tx_index t ON t.tx_hash = m.tx_hash "
+        "JOIN canonical_heights c ON c.height = t.block_number AND c.block_hash = t.block_hash"
+    ).fetchall()]
 
 def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
     """{height: block hash} of the canonical chain, from its head to `lowest`."""
@@ -2151,6 +2145,63 @@ def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
             break
         current = row[0]
     return path
+
+def _write_canonical_heights(conn, head_hash: str, head_number) -> None:
+    """Make `canonical_heights` equal to the walk from the head, inside the
+    caller's transaction. It stops at the first row that already holds the
+    walked block: a block hash fixes its ancestors, and the rows below it."""
+    try:
+        head_number = int(head_number)
+    except (TypeError, ValueError):
+        head_number = -1
+    if not head_hash or head_number < 0:
+        conn.execute("DELETE FROM canonical_heights")
+        return
+    # Rows that do not reach height 0 end at a block that was missing.
+    reuse_rows = conn.execute("SELECT MIN(height) FROM canonical_heights").fetchone()[0] == 0
+    conn.execute("DELETE FROM canonical_heights WHERE height > ?", (head_number,))
+    current = head_hash
+    visited = set()
+    for height in range(head_number, -1, -1):
+        if reuse_rows:
+            row = conn.execute(
+                "SELECT block_hash FROM canonical_heights WHERE height = ?", (height,)).fetchone()
+            if row is not None and row[0] == current:
+                return
+        conn.execute(
+            "INSERT OR REPLACE INTO canonical_heights (height, block_hash) VALUES (?, ?)",
+            (height, current))
+        if not current or current in visited:
+            break
+        visited.add(current)
+        row = conn.execute(
+            "SELECT previous_hash FROM blocks WHERE block_hash = ?", (current,)).fetchone()
+        if row is None:
+            break
+        current = row[0]
+    conn.execute("DELETE FROM canonical_heights WHERE height < ?", (height,))
+
+def _fill_canonical_heights_if_stale(conn) -> None:
+    """Write `canonical_heights` again from the walk when its top row is not the
+    head or its rows do not reach height 0."""
+    head_hash, head_number = _canonical_head_locked(conn)
+    low, top = conn.execute(
+        "SELECT MIN(height), MAX(height) FROM canonical_heights").fetchone()
+    if not head_hash or head_number < 0:
+        stale = top is not None
+    else:
+        top_row = conn.execute(
+            "SELECT block_hash FROM canonical_heights WHERE height = ?", (top,)).fetchone()
+        stale = (low != 0 or top != head_number
+                 or top_row is None or top_row[0] != head_hash)
+    if stale:
+        _rewrite_canonical_heights(conn, head_hash, head_number)
+
+def _rewrite_canonical_heights(conn, head_hash: str, head_number: int) -> None:
+    """Write `canonical_heights` from a full walk. Stale rows are no base for
+    the early stop of `_write_canonical_heights`."""
+    conn.execute("DELETE FROM canonical_heights")
+    _write_canonical_heights(conn, head_hash, head_number)
 
 def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
     """Remove each mempool row whose sequence number is below the chain sequence
@@ -2503,6 +2554,9 @@ def set_chain_state_value(key: str, value: str) -> None:
                 "INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)",
                 (key, value),
             )
+            if key in ("canonical_head_hash", "canonical_head_number"):
+                head_hash, head_number = _canonical_head_locked(_db_conn)
+                _write_canonical_heights(_db_conn, head_hash, head_number)
 
 
 def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None):
@@ -2636,6 +2690,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
         'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
         ('canonical_head_number', str(head_num))
     )
+    _write_canonical_heights(_db_conn, head_hash, head_num)
     if active_validators is not None:
         _db_conn.execute(
             'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
