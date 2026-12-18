@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import tau_defs
 from consensus.admission import (
     TipAdmissionView,
+    TipKeyModes,
     validate_approval_request_payload,
     validate_mempool_admission,
     validate_transfer_vote_payload,
@@ -120,6 +121,21 @@ def test_both_types_are_refused_before_activation(tip_view, tx_builder):
     result = validate_mempool_admission(tx_builder(), tip_view)
     assert result.is_valid is False
     assert result.code == "FEATURE_INACTIVE"
+
+
+@pytest.mark.parametrize("tip_active, read_active, admitted", [
+    (False, None, False), (True, None, True), (True, False, False), (False, True, True),
+])
+def test_a_request_screens_the_slot_mode_of_the_caller_read(
+    tip_view, tip_active, read_active, admitted
+):
+    """A caller with no read of its own gets the slot mode of the tip."""
+    tip_view.approval_slots_active = tip_active
+    key_modes = None if read_active is None else TipKeyModes("", read_active)
+    result = validate_approval_request_payload(request_tx(), tip_view, key_modes)
+    assert result.is_valid is admitted, result.error
+    if not admitted:
+        assert result.code == "FEATURE_INACTIVE"
 
 
 # --- request admission -------------------------------------------------------
@@ -302,6 +318,87 @@ def test_a_sender_may_not_write_an_approval_slot(tip_view):
         result = validate_user_tx_reserved_domains(tx, tip_view)
         assert result.is_valid is False, f"operations[{slot}] must be refused"
         assert "reserved" in result.error
+
+
+@pytest.mark.parametrize("key", [str(i) for i in range(6, 12)])
+def test_admission_names_the_consensus_streams(tip_view, key):
+    result = validate_user_tx_reserved_domains(_user_tx(operations={key: "1"}), tip_view)
+    assert result.is_valid is False
+    assert result.error == (
+        f"Invalid operation target '{key}'. Streams 6-11 are reserved for "
+        "consensus ABI inputs."
+    )
+
+
+@pytest.mark.parametrize("key,stream", [
+    ("12", 12), ("012", 12), ("14", 14), ("15", 15), ("18", 18), ("25", 25),
+])
+def test_admission_names_a_reserved_stream(tip_view, key, stream):
+    result = validate_user_tx_reserved_domains(_user_tx(operations={key: "1"}), tip_view)
+    assert result.is_valid is False
+    assert result.error == (
+        f"Invalid operation target '{key}'. Stream {stream} is reserved "
+        "(i12 sender pubkey; i14/i15 consensus stake/mode inputs; "
+        "i13 consensus proposer pubkey under tau_validator_set; "
+        "i18-i25 co-signature approval slots, which only the node may write)."
+    )
+
+
+@pytest.mark.parametrize("key", ["2", "3", "4", "5", "17", "26"])
+def test_the_admission_screen_leaves_the_other_keys(tip_view, key):
+    """Keys 2 to 5 stop at the custom input parse of sendtx and at block apply."""
+    result = validate_user_tx_reserved_domains(_user_tx(operations={key: "1"}), tip_view)
+    assert result.is_valid is True
+
+
+class _MovingTip:
+    """A tip whose modes change after the first read, as when a block commits."""
+
+    def __init__(self, first, later):
+        self._modes = [first, later]
+        self.reads = {"eligibility_mode": 0, "approval_slots_active": 0}
+
+    def _read(self, name, index):
+        self.reads[name] += 1
+        return self._modes[min(self.reads[name] - 1, 1)][index]
+
+    @property
+    def eligibility_mode(self):
+        return self._read("eligibility_mode", 0)
+
+    @property
+    def approval_slots_active(self):
+        return self._read("approval_slots_active", 1)
+
+
+_SLOT_RULE = ("always ( (i18[t]:bv[384] = { #x" + AUTH + " }:bv[384]) -> "
+              "(o12[t]:bv[24] = { #x000001 }:bv[24]) ).")
+
+
+@pytest.mark.parametrize("operations", [{"18": "1"}, {"0": _SLOT_RULE}])
+def test_admission_reads_the_tip_modes_once(operations):
+    tip = _MovingTip(("", False), ("tau_validator_set", True))
+    result = validate_user_tx_reserved_domains(_user_tx(operations=operations), tip)
+    assert result.is_valid is True, result.error
+    assert tip.reads == {"eligibility_mode": 1, "approval_slots_active": 1}
+
+
+@pytest.mark.parametrize("key,modes,valid", [
+    ("18", ("", False), True),
+    ("18", ("", True), False),
+    ("13", ("tau_validator_set", False), False),
+])
+def test_admission_screens_with_the_given_tip_modes(tip_view, key, modes, valid):
+    from consensus.admission import TipKeyModes
+
+    tip_view.eligibility_mode = ""
+    tip_view.approval_slots_active = not modes[1]
+    tx = _user_tx(operations={key: "1"}, expire_at_height=EXPIRE)
+    key_modes = TipKeyModes(*modes)
+    assert validate_user_tx_reserved_domains(
+        tx, tip_view, key_modes=key_modes).is_valid is valid
+    assert validate_mempool_admission(
+        tx, tip_view, key_modes=key_modes).is_valid is valid
 
 
 def test_slots_are_writable_before_activation(tip_view):

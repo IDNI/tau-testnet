@@ -393,6 +393,18 @@ def _normalize_index_map(raw: Any, what: str) -> Dict[int, Any]:
     return dict(sorted(out.items()))
 
 
+def normalize_request_custom_inputs(raw: Any) -> Dict[int, str]:
+    """The custom inputs of an approval request, keyed by stream in numeric order."""
+    customs: Dict[int, str] = {}
+    for idx, val in _normalize_index_map(raw, "custom_inputs").items():
+        if isinstance(val, bool) or not isinstance(val, (int, str)):
+            raise ApprovalShapeError(
+                f"custom_inputs value of stream {idx} must be an integer or a string"
+            )
+        customs[idx] = str(val)
+    return customs
+
+
 @dataclass
 class ApprovalRequest:
     """A parked transfer, as the transaction declared it."""
@@ -460,16 +472,10 @@ def parse_approval_request(tx: Dict[str, Any]) -> Optional[ApprovalRequest]:
         sender_n = _normalize_pubkey(sender)
         recipient_n = _normalize_pubkey(recipient)
         approvers_raw = _normalize_index_map(tx.get("approvers"), "approvers")
-        customs_raw = _normalize_index_map(tx.get("custom_inputs"), "custom_inputs")
         approvers = {idx: _normalize_pubkey(pk) for idx, pk in approvers_raw.items()}
+        customs = normalize_request_custom_inputs(tx.get("custom_inputs"))
     except ApprovalShapeError:
         return None
-
-    customs: Dict[int, str] = {}
-    for idx, val in customs_raw.items():
-        if isinstance(val, bool) or not isinstance(val, (int, str)):
-            return None
-        customs[idx] = str(val)
 
     return ApprovalRequest(
         sender_pubkey=sender_n,
@@ -798,6 +804,21 @@ class ApprovalRequestEntry:
         return answered >= set(self.approvers)
 
 
+def request_custom_inputs_error(custom_inputs: Dict[int, Any]) -> Optional[str]:
+    """Why an approval request may not carry these custom inputs, or None."""
+    if len(custom_inputs) > MAX_CUSTOM_INPUTS_PER_REQUEST:
+        return f"more than {MAX_CUSTOM_INPUTS_PER_REQUEST} custom inputs"
+    for idx, val in sorted(custom_inputs.items()):
+        if idx < tau_defs.REQUEST_CUSTOM_INPUT_MIN:
+            return (
+                f"custom input i{idx} is below i{tau_defs.REQUEST_CUSTOM_INPUT_MIN}; "
+                "lower streams are reserved or are approval slots"
+            )
+        if len(str(val).encode("utf-8")) > MAX_CUSTOM_INPUT_BYTES:
+            return f"custom input i{idx} exceeds {MAX_CUSTOM_INPUT_BYTES} bytes"
+    return None
+
+
 def validate_request_shape(
     request: "ApprovalRequest", next_height: int
 ) -> Optional[str]:
@@ -831,16 +852,9 @@ def validate_request_shape(
     if not (1 <= request.amount <= tau_defs.MAX_TRANSFER_VALUE):
         return f"amount must be in 1..{tau_defs.MAX_TRANSFER_VALUE}"
 
-    if len(request.custom_inputs) > MAX_CUSTOM_INPUTS_PER_REQUEST:
-        return f"more than {MAX_CUSTOM_INPUTS_PER_REQUEST} custom inputs"
-    for idx, val in sorted(request.custom_inputs.items()):
-        if idx < tau_defs.REQUEST_CUSTOM_INPUT_MIN:
-            return (
-                f"custom input i{idx} is below i{tau_defs.REQUEST_CUSTOM_INPUT_MIN}; "
-                "lower streams are reserved or are approval slots"
-            )
-        if len(str(val).encode("utf-8")) > MAX_CUSTOM_INPUT_BYTES:
-            return f"custom input i{idx} exceeds {MAX_CUSTOM_INPUT_BYTES} bytes"
+    custom_error = request_custom_inputs_error(request.custom_inputs)
+    if custom_error:
+        return custom_error
 
     if request.expire_at_height <= next_height:
         return "expire_at_height must be in the future"
