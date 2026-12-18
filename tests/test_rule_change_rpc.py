@@ -22,8 +22,11 @@ from consensus import sender_policy
 from consensus.approvals import (
     MAX_PENDING_REQUESTS_PER_SENDER,
     MAX_PREVIEW_SLOTS,
+    END_REASON_ESCAPE,
     STATUS_CANCELLED,
+    STATUS_DECLINED,
     STATUS_EXECUTED,
+    STATUS_EXPIRED,
     STATUS_FAILED,
     ApprovalRequest,
     ApprovalRequestLifecycleManager,
@@ -661,6 +664,74 @@ def test_a_failed_request_carries_its_reason_and_an_open_one_has_none():
         "getapprovalrequest " + failed.request_id_hex, None))
     assert one["status"] == "failed"
     assert one["failure_reason"] == "superseded at height 14"
+
+
+def _ended_requests():
+    """One request for each end, an open one, and a ready one that still waits."""
+    reqs = {name: _req(KIND_SET, seq=seq, text=SET_TEXT.replace("000000", f"00000{seq}"),
+                       approvers={18: BOB})
+            for seq, name in enumerate(("declined", "escaped", "approved", "failed",
+                                        "cancelled", "expired", "open", "ready"), 1)}
+    mgr = ApprovalRequestLifecycleManager()
+    for r in reqs.values():
+        mgr.submit_rule_change(r, 12)
+    mgr.rule_change_requests[reqs["declined"].request_id].declined.add(18)
+    mgr.resolve_rule_change(reqs["declined"].request_id, STATUS_DECLINED)
+    mgr.rule_change_requests[reqs["escaped"].request_id].ready = True
+    mgr.rule_change_requests[reqs["escaped"].request_id].end_reason = END_REASON_ESCAPE
+    mgr.resolve_rule_change(reqs["escaped"].request_id, STATUS_EXECUTED)
+    mgr.mark_rule_change_ready(reqs["approved"].request_id)
+    mgr.resolve_rule_change(reqs["approved"].request_id, STATUS_EXECUTED)
+    mgr.mark_rule_change_ready(reqs["failed"].request_id)
+    mgr.resolve_rule_change(reqs["failed"].request_id, STATUS_FAILED, "superseded")
+    mgr.resolve_rule_change(reqs["cancelled"].request_id, STATUS_CANCELLED)
+    mgr.resolve_rule_change(reqs["expired"].request_id, STATUS_EXPIRED)
+    mgr.mark_rule_change_ready(reqs["ready"].request_id)
+    _persist(mgr)
+    return reqs
+
+
+def test_a_declined_request_reads_declined_with_its_end_reason_and_no_escape():
+    req = _ended_requests()["declined"]
+    one = _data(getapprovalrequest.execute(
+        "getapprovalrequest " + req.request_id_hex, None))
+    assert one["status"] == "declined" and one["status_code"] == STATUS_DECLINED
+    assert one["end_reason"] == "declined"
+    assert one["escape_height"] is None
+    assert one["escape_eligible"] is True
+    assert one["approvers"]["18"]["state"] == "declined"
+    assert one["all_answered"] is True
+
+
+def test_each_row_names_why_the_request_ended_and_an_open_one_has_no_end():
+    reqs = _ended_requests()
+    out = _data(getapprovalrequests.execute(
+        "getapprovalrequests " + ALICE + " out", None))["outgoing"]
+    by_id = {r["request_id"]: r for r in out}
+    got = {name: (by_id[r.request_id_hex]["status"], by_id[r.request_id_hex]["end_reason"])
+           for name, r in reqs.items()}
+    assert got == {
+        "declined": ("declined", "declined"),
+        "escaped": ("executed", "released by the escape"),
+        "approved": ("executed", "approved"),
+        "failed": ("failed", None),
+        "cancelled": ("cancelled", None),
+        "expired": ("expired", None),
+        "open": ("open", None),
+        "ready": ("open", None),
+    }
+
+
+def test_only_an_open_request_has_an_escape_height():
+    reqs = _ended_requests()
+    out = _data(getapprovalrequests.execute(
+        "getapprovalrequests " + ALICE + " out", None))["outgoing"]
+    escape = {r["request_id"]: r["escape_height"] for r in out}
+    wanted = 12 + tau_defs.RULE_CHANGE_DELAY_BLOCKS
+    assert {name: escape[r.request_id_hex] for name, r in reqs.items()} == {
+        "declined": None, "escaped": None, "approved": None, "failed": None,
+        "cancelled": None, "expired": None, "open": wanted, "ready": wanted,
+    }
 
 
 def test_the_failure_reason_does_not_change_the_state_root():

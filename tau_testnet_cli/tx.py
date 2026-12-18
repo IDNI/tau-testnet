@@ -743,9 +743,12 @@ def build_transfer_vote_tx(
 ) -> dict:
     """Construct a ``tx_type='transfer_vote'`` payload (without signature).
 
-    Feeless, so an approver bot needs no funded account. A decline does not kill
-    the request -- it records a refusal to fill one slot, and the transfer still
-    goes through if the sender's policy did not need that slot.
+    Feeless, so an approver bot needs no funded account. A decline records a
+    refusal to fill one slot. A transfer still goes through if the sender's
+    policy did not need that slot. A transfer request fails when every
+    approver answered and the policy still blocks. A rule-change request
+    ends when every approver answered, one declined, and the judging rule
+    still blocks.
     """
     if not isinstance(request_id, str) or len(request_id) != 64:
         raise ValueError("request_id must be a 64-character hex string")
