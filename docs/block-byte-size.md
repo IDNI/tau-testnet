@@ -157,6 +157,11 @@ block record has the block limit 34 on its text. A `get_blocks` reply
 a reply is refused there. So a deep text gives the depth reason on every node, and
 never a parser stack error.
 
+The peer frame limit 36 also applies to the text of a handshake, a ping, a
+`get_headers` request, a `get_blocks` request, and the DHT `state` and `tau_state`
+records. The node handles a deeper text as invalid JSON. These messages carry no
+block and no transaction, and the deepest one that a node sends has 6 levels.
+
 ## String escaping (`ensure_ascii=True`)
 
 Short escapes (two-character JSON backslash sequences, counted as two UTF-8 bytes
