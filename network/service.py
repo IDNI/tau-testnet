@@ -356,7 +356,7 @@ class NetworkService:
             
             # Process response
             if data:
-                resp = json.loads(data.decode())
+                resp = loads_strict(data.decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
                 
                 # Protocol / Version Gate
                 if resp.get("network_id") != self._config.network_id:
@@ -1098,10 +1098,14 @@ class NetworkService:
             if hasattr(stream, "muxed_conn") and getattr(stream.muxed_conn, "peer_id", None):
                 await self._ensure_peer_route(stream.muxed_conn.peer_id)
 
+            payload = None
             if data:
                 try:
-                    payload = json.loads(data.decode())
-
+                    payload = loads_strict(data.decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
+                except ValueError:
+                    logger.warning("Handshake received invalid JSON")
+            if payload is not None:
+                try:
                     if payload.get("network_id") != self._config.network_id:
                         logger.warning("Rejecting handshake from %s: incompatible network_id '%s'", getattr(stream.muxed_conn, "peer_id", "Unknown"), payload.get("network_id"))
                         # `finally` will close — do not close here (avoid double-close).
@@ -1232,8 +1236,6 @@ class NetworkService:
                                         self._dht_manager.dht.provider_store.add_provider(key, pi)
                             except Exception:
                                 logger.warning("Failed to process handshake provider", exc_info=True)
-                except json.JSONDecodeError:
-                    logger.warning("Handshake received invalid JSON")
                 except Exception:
                     logger.warning("Error processing handshake payload", exc_info=True)
 
@@ -1257,7 +1259,7 @@ class NetworkService:
                 data = await read_json_object(
                     stream, 65535, read_timeout=PING_READ_TIMEOUT
                 )
-            req = json.loads(data.decode())
+            req = loads_strict(data.decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
             resp = {
                 "nonce": req.get("nonce"),
                 "time": time.time(),
@@ -1285,7 +1287,7 @@ class NetworkService:
                     req = {"type": "get_headers"}
                 else:
                     try:
-                        req = json.loads(data.decode())
+                        req = loads_strict(data.decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
                     except Exception:
                         req = {}
             logger.debug("SYNC request parsed: %s", req if req else "<empty>")
@@ -1380,7 +1382,7 @@ class NetworkService:
             req: Dict[str, Any] = {}
             if data:
                 try:
-                    req = json.loads(data.decode())
+                    req = loads_strict(data.decode(), max_depth=TAU_MAX_FRAME_JSON_DEPTH)
                 except Exception:
                     req = {}
 
