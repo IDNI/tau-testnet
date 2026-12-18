@@ -74,6 +74,8 @@ def authority(node_state, monkeypatch):
     monkeypatch.setattr(chain_state, "_genesis_vote_quorum", empty.quorum_policy)
     monkeypatch.setattr(chain_state, "_genesis_eligibility_mode", empty.eligibility_mode)
     monkeypatch.setattr(chain_state, "_genesis_fee_beneficiary", empty.fee_beneficiary)
+    monkeypatch.setattr(chain_state, "_genesis_approval_slots_active", False)
+    monkeypatch.setattr(chain_state, "_genesis_faucet_amount", empty.faucet_amount)
     owner = _fresh_owner()
     auth.reset(owner)
     tc.registry().discard()

@@ -227,7 +227,7 @@ def test_a_signed_part_verifies():
 ])
 def test_changing_or_removing_a_signed_part_breaks_the_signature(tamper, admission):
     tx = _signed_with_part()
-    assert sendtx.queue_transaction(json.dumps(tx))["code"] != "INVALID_SIGNATURE"
+    assert sendtx.queue_transaction(json.dumps(tx)).get("code") != "INVALID_SIGNATURE"
     tamper(tx)
     assert not verify_tx_signature(tx)[0]
     assert sendtx.queue_transaction(json.dumps(tx))["code"] == "INVALID_SIGNATURE"
