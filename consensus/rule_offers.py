@@ -561,12 +561,15 @@ class RuleOfferLifecycleManager:
             return False, str(exc)
         return True, ""
 
-    def submit_decision(self, decision: RuleOfferDecision) -> Optional[int]:
+    def submit_decision(
+        self, decision: RuleOfferDecision, part: int = tau_defs.DEFAULT_POLICY_PART
+    ) -> Optional[int]:
         """Resolve an offer.
 
-        Returns the target stream index when an accept registered a clause,
-        or None when the offer was rejected or unknown.
+        Returns the registry index an accept wrote to (the policy part's), or
+        None when the offer was rejected or unknown.
         """
+        index = tau_defs.policy_part_index(part)
         entry = self.offered.pop(decision.offer_id, None)
         if entry is None:
             return None
@@ -577,13 +580,13 @@ class RuleOfferLifecycleManager:
             return None
 
         body, target = normalize_offer_rule_text(decision.rule_text or "")
-        if tau_defs.is_authority_index(target):
-            raise RuleOfferShapeError("offers cannot register an authority rule")
-        # An acceptor holds at most one clause per stream; accepting a new one
-        # replaces it.
-        self.accepted_clauses[(decision.actor_pubkey, target)] = body
+        if target != tau_defs.USER_POLICY_STREAM_INDEX:
+            raise RuleOfferShapeError("offers can only register an o5 policy")
+        # An acceptor holds at most one clause per policy part; accepting a new
+        # one replaces it.
+        self.accepted_clauses[(decision.actor_pubkey, index)] = body
         self.terminal_status[decision.offer_id] = STATUS_ACCEPTED
-        return target
+        return index
 
     def expire_at_height(self, height: int) -> List[bytes]:
         """Resolve every offer whose window has closed. Returns their ids."""

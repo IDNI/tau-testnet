@@ -62,6 +62,7 @@ GUARDS = shipped_guard_templates()
 ANY = "Guard: Any policy change needs co-signer X"
 TWO_OF_THREE = "Guard: 2 of 3 co-signers for any policy change"
 REVOKE_ONLY = "Guard: Revoking needs a co-signer (weaker)"
+PER_PART = "Guard: one approver per policy part, plus an account-wide one"
 
 
 def _env():
@@ -93,14 +94,14 @@ def _guard_body(name, **keys):
 def _blocked(body, kind, voted=None):
     blocked, detail = sender_policy.rule_change_blocked(
         lambda who, idx: body if idx == tau_defs.RULE_CHANGE_GUARD_INDEX else None,
-        SENDER, kind, TIMESTAMP, pool="apply", voted=voted)
+        SENDER, kind, TIMESTAMP, part=1, pool="apply", voted=voted)
     return blocked
 
 
 # --- (a) the shipped templates ------------------------------------------------------
 
-def test_there_are_three_shipped_guard_templates():
-    assert set(GUARDS) == {ANY, TWO_OF_THREE, REVOKE_ONLY}
+def test_there_are_four_shipped_guard_templates():
+    assert set(GUARDS) == {ANY, TWO_OF_THREE, REVOKE_ONLY, PER_PART}
 
 
 @pytest.mark.parametrize("name", [ANY, TWO_OF_THREE, REVOKE_ONLY])
@@ -168,14 +169,14 @@ def test_the_guard_reads_the_block_timestamp(real):
         "always ( (i5[t]:bv[24] > { #x000064 }:bv[24]) ? "
         "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
     assert not sender_policy.rule_change_blocked(
-        lambda who, idx: body, SENDER, 1, 101, pool="apply")[0]
+        lambda who, idx: body, SENDER, 1, 101, part=1, pool="apply")[0]
     assert sender_policy.rule_change_blocked(
-        lambda who, idx: body, SENDER, 1, 100, pool="apply")[0]
+        lambda who, idx: body, SENDER, 1, 100, part=1, pool="apply")[0]
 
 
 def test_no_guard_is_never_blocked_and_never_asks_the_engine(real):
     assert sender_policy.rule_change_blocked(
-        lambda who, idx: None, SENDER, 1, TIMESTAMP, pool="apply") == (False, "")
+        lambda who, idx: None, SENDER, 1, TIMESTAMP, part=1, pool="apply") == (False, "")
     assert real.stats().get("spawns", 0) == 0
 
 

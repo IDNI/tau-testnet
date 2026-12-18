@@ -276,11 +276,11 @@ def test_r4_can_be_created_replaced_and_revoked(wired):
 
 
 @pytest.mark.parametrize("kind,levels", [(4, 1), (6, 1), (8, 2), (10, 3)])
-def test_an_authority_body_reading_i2_is_refused_at_admission_and_apply(kind, levels):
+def test_an_authority_body_reading_a_custom_input_is_refused_at_admission_and_apply(kind, levels):
     lm = _lm_levels(levels)
     tx = _tx(_request(kind, text=BAD_GUARD_TEXT, approvers={}, expire=LATE))
     admitted = _admit(tx, lm)
-    assert not admitted.is_valid and "i2" in admitted.error
+    assert not admitted.is_valid and "i13" in admitted.error
     result, post, _ = _apply(tx, lm)
     assert tx["tx_id"] not in result.accepted_tx_ids
     assert post.approval_requests.rule_change_requests == {}

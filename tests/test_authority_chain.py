@@ -127,22 +127,21 @@ def test_set_policy_and_set_guard_keep_their_checks():
     assert parse_rule_change_request_checked(_tx(6, "always ( o6[t]:bv[16] = { #x0001 }:bv[16] )."))[0] is not None
 
 
-# Ids computed at the pre-change tree: sender ab*48, seq 7, expire 123,
-# approvers {18: cd*48}.
+# Ids of part-1 requests: sender ab*48, seq 7, expire 123, approvers {18: cd*48}.
 PINNED_IDS = {
-    1: "eed9053313d822ae14149fcad94a0ea247d4b708e7b94c2be895ebd30659b63d",
-    2: "ccc22a4b21828c8f9c5472625e28ee7fd67eba00797f3a54baf6ae1578e9f301",
-    3: "d7dfc63a8764fc087f2ca7e4dde8122f000215eceea40ab6edf73fd89b18082d",
-    4: "8c28fd8352a39b9afad6c3861a37ecb5697963aaaac6f84a04a6bc6014dbe28b",
-    5: "6d1a6c807bbfb7d58431052e88b179ca7bf4e457558b0f7c14f7c15cb2d989bb",
+    1: "18a54a0d10309abf894c53f783d548d8c56e7d7d46b16058b76ddaaffb1aae40",
+    2: "fa3eaa47602396d1fce5e3c24cfadbd6846d51a0a2cc7eaf515249be553c4508",
+    3: "73cca57266c164dadc9412bd7b7c646310178bf413b8c3b3fc71053e3b24b493",
+    4: "e5d0219b9f991c1763274977e26d589238d05388062db1a69039f76fe01ba044",
+    5: "fe96189c6f940177edf0647429f70ae8ce650d8e5ebcd8aa7896b54887a8b41a",
 }
 
 
 @pytest.mark.parametrize("kind", sorted(PINNED_IDS))
-def test_request_ids_unchanged_for_original_kinds(kind):
+def test_request_ids_are_pinned_for_original_kinds(kind):
     text = "always (o5[t]:bv[24] = { #x1 }:bv[24])." if kind in (1, 3, 4) else ""
     offer = "cd" * 32 if kind == 3 else ""
-    req = RuleChangeRequest("ab" * 48, 7, kind, text, offer, {18: "cd" * 48}, 123)
+    req = RuleChangeRequest("ab" * 48, 7, kind, 1, text, offer, {18: "cd" * 48}, 123)
     assert req.request_id_hex == PINNED_IDS[kind]
 
 
@@ -222,7 +221,7 @@ def test_blocked_decides_invalid_before_evaluating(top, target, op, monkeypatch)
     monkeypatch.setattr(sender_policy, "clause_blocks", boom)
     chain = _Chain(top)
     blocked, detail = sender_policy.rule_change_blocked(
-        chain, ALICE, _kind(target, op), 0, pool="t")
+        chain, ALICE, _kind(target, op), 0, part=1, pool="t")
     want = _expected(top, target, op)
     if want == "invalid":
         assert blocked and detail and calls == []

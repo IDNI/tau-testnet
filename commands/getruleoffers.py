@@ -135,7 +135,18 @@ def execute(raw_command: str, container):
         }
         for clause in own
         if not tau_defs.is_authority_index(int(clause["target_stream"]))
+        and tau_defs.policy_part(int(clause["target_stream"]))
+        in (None, tau_defs.DEFAULT_POLICY_PART)
     ]
+    policy_parts = sorted(
+        (
+            {"part": tau_defs.policy_part(int(c["target_stream"])),
+             "body": c["clause_body"]}
+            for c in own
+            if tau_defs.policy_part(int(c["target_stream"])) is not None
+        ),
+        key=lambda entry: entry["part"],
+    )
     authority_rules = sorted(
         (
             {"level": tau_defs.authority_level(int(c["target_stream"])),
@@ -149,6 +160,7 @@ def execute(raw_command: str, container):
         "address": address,
         "pending_incoming": sum(1 for e in incoming if e["status"] == STATUS_OFFERED),
         "accepted_clauses": accepted,
+        "policy_parts": policy_parts,
         "authority_rules": authority_rules,
         "supported_target_streams": sorted(ALLOWED_TARGET_STREAMS),
         "mempool": _mempool_offers(address),

@@ -31,6 +31,7 @@ from test_authority_chain_apply import (
 from test_reorg_deep_chain import FUNDED_ACCOUNT, quiet
 from test_retractable_reorg import RetractableReorgTestCase
 from test_rule_change_release import _vote
+from test_rule_change_requests import _request
 
 ALICE = FUNDED_ACCOUNT
 
@@ -179,3 +180,30 @@ class TestAuthorityReorg(RetractableReorgTestCase):
         self.fresh_node()
         self.adopt(common + longer_a)
         self.assertEqual(self.state(), back)
+
+    def test_a_part_two_write_is_undone_by_a_reorg(self):
+        install_r1 = _req(SET[1], 1, 0, seq=0)
+        common = self.blocks(self.genesis_hash, [(1, [_tx(install_r1)])])
+        part_two = _request(part=2, approvers={SLOT[1]: BOB}, seq=1, expire=3000)
+        a_txs = [_tx(part_two), _vote_tx(part_two, SK_BOB, BOB)]
+        fork_a = self.blocks(common[-1], [(2 + i, [t]) for i, t in enumerate(a_txs)])
+        fork_b = self.blocks(common[-1], [(10 + i, []) for i in range(5)])
+        part_key = (ALICE, 0xFFFF0002)
+
+        self.adopt(common + fork_a)
+        written = self.state()
+        self.assertEqual(written["clauses"].get(part_key), part_two.body)
+        self.assertIsNone(written["clauses"].get((ALICE, 5)))
+        self.assertEqual(
+            written["requests"][part_two.request_id].status, STATUS_EXECUTED)
+        self.assertEqual(written["requests"][part_two.request_id].part, 2)
+
+        self.reorg_to(fork_b)
+        after = self.state()
+        self.assertNotIn(part_key, after["clauses"])
+        self.assertNotIn(part_two.request_id, after["requests"])
+        self.assertEqual(self.authority(after), [_body(1, 0), None, None, None])
+        self.assertFollowsOnly(after)
+        self.fresh_node()
+        self.adopt(common + fork_b)
+        self.assertEqual(self.state(), after)

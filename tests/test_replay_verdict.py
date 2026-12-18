@@ -101,11 +101,14 @@ class Session:
 
 def _apply(txs, *, replay_mode, proposer=PROPOSER, clause=None, **session_args):
     rules = SimpleNamespace(text="rules")
+    lifecycle = ConsensusLifecycleManager()
+    if clause is not None:
+        lifecycle.rule_offers.accepted_clauses[(ALICE, tau_defs.USER_POLICY_STREAM_INDEX)] = "x"
     parent = TauStateSnapshot(
         state_hash="0" * 64, tau_bytes=b"rules",
         metadata={
             "balances": {ALICE: 1000, CAROL: 0, PROPOSER: 0}, "sequence_numbers": {},
-            "last_transfer_ts": {}, "lifecycle_manager": ConsensusLifecycleManager(),
+            "last_transfer_ts": {}, "lifecycle_manager": lifecycle,
             "consensus_rules_state": "", "active_consensus_id": "",
         },
     )
@@ -167,7 +170,8 @@ def test_replay_gives_the_live_verdict(name):
     txs = build()
     live, live_rules = _apply(txs, replay_mode=False, **args)
     replay, replay_rules = _apply(txs, replay_mode=True, **args)
-    empty, _ = _apply([], replay_mode=False, proposer=args.get("proposer", PROPOSER))
+    empty, _ = _apply([], replay_mode=False, proposer=args.get("proposer", PROPOSER),
+                      clause=args.get("clause"))
 
     assert [o.status for o in live.outcomes] == ["invalid"]
     assert _verdicts(replay) == _verdicts(live)

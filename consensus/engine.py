@@ -345,8 +345,11 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         target, op = tau_defs.kind_target(kind)
     except ValueError:
         return f"unknown kind {kind}"
-    stream = (tau_defs.USER_POLICY_STREAM_INDEX if target == 0
-              else tau_defs.authority_index(target))
+    try:
+        stream = (tau_defs.policy_part_index(entry.part) if target == 0
+                  else tau_defs.authority_index(target))
+    except ValueError as exc:
+        return str(exc)
     key = (sender, stream)
 
     def _screen_and_build(body, *, guard=False):
@@ -359,7 +362,8 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         return None if builds else f"does not build: {build_error}"
 
     decision = None
-    problem = sender_policy.rule_change_state_error(offers.clause_for, sender, kind)
+    problem = sender_policy.rule_change_state_error(
+        offers.clause_for, sender, kind, entry.part)
     if problem is None and op == "set":
         problem = _screen_and_build(entry.body, guard=target > 0)
     elif problem is None and op == "accept":
@@ -392,7 +396,7 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
         offers.accepted_clauses.pop(key, None)
     else:
         try:
-            offers.submit_decision(decision)
+            offers.submit_decision(decision, entry.part)
         except RuleOfferShapeError as exc:
             return str(exc)
 
@@ -1803,6 +1807,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY if revoking
                     else tau_defs.RULE_CHANGE_KIND_SET_POLICY,
                     int(block_timestamp or 0),
+                    part=tau_defs.DEFAULT_POLICY_PART,
                     pool="apply",
                     timeout=getattr(_session, "request_budget", None),
                 )
@@ -1917,9 +1922,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     == tau_defs.USER_POLICY_BLOCK_VALUE
                 )
                 if allows:
-                    own_blocks, _own_o5 = sender_policy.clause_blocks(
-                        lifecycle_mgr.rule_offers.clause_for(
-                            from_addr, tau_defs.USER_POLICY_STREAM_INDEX),
+                    own_blocks, _own_o5 = sender_policy.policy_blocks(
+                        sender_policy.policy_parts(
+                            lifecycle_mgr.rule_offers.clause_for, from_addr),
                         inputs, pool="apply",
                         timeout=getattr(_session, "request_budget", None),
                     )
@@ -2035,9 +2040,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             )
                             return False
 
-                        own_blocks, own_o5 = sender_policy.clause_blocks(
-                            lifecycle_mgr.rule_offers.clause_for(
-                                from_addr, tau_defs.USER_POLICY_STREAM_INDEX),
+                        own_blocks, own_o5 = sender_policy.policy_blocks(
+                            sender_policy.policy_parts(
+                                lifecycle_mgr.rule_offers.clause_for, from_addr),
                             tau_input_stream_values, pool="apply",
                             timeout=getattr(_session, "request_budget", None),
                         )
@@ -2245,6 +2250,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 decision.actor_pubkey,
                                 tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
                                 int(block_timestamp or 0),
+                                part=tau_defs.DEFAULT_POLICY_PART,
                                 pool="apply",
                                 timeout=getattr(_session, "request_budget", None),
                             )
@@ -2332,7 +2338,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 problem = rejection
                     if request is not None and problem is None:
                         precondition = sender_policy.rule_change_state_error(
-                            offers.clause_for, request.sender_pubkey, request.kind)
+                            offers.clause_for, request.sender_pubkey, request.kind,
+                            request.part)
                         if precondition is None and \
                                 request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
@@ -2364,6 +2371,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             lambda who, idx: offers.accepted_clauses.get((who, idx)),
                             request.sender_pubkey, request.kind,
                             int(block_timestamp or 0),
+                            part=request.part,
                             pool="apply",
                             timeout=getattr(_session, "request_budget", None),
                         )
@@ -2527,6 +2535,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                             (who, idx)),
                                         rc_entry.sender_pubkey, rc_entry.kind,
                                         int(block_timestamp or 0),
+                                        part=rc_entry.part,
                                         pool="apply",
                                         timeout=getattr(_session, "request_budget", None),
                                         voted=filled,

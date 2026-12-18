@@ -42,6 +42,7 @@ from consensus.approvals import (
     audit_stream_collisions,
     MAX_PENDING_REQUESTS_PER_APPROVER,
     approval_slots_active,
+    screen_input_width,
     MAX_PENDING_REQUESTS_PER_SENDER,
     STATUS_OPEN,
     TX_TYPE_APPROVAL_REQUEST,
@@ -1093,17 +1094,18 @@ def _screen_clause_widths_and_structure(body: str) -> Optional[str]:
     return None
 
 
-# i1 = change kind, i5 = timestamp, i18..i25 = approval slots.
+# i1 = change kind, i2 = policy part, i5 = timestamp, i18..i25 = approval slots.
 GUARD_READABLE_INPUTS = frozenset({
     1,
+    tau_defs.RULE_CHANGE_PART_INPUT_INDEX,
     int(tau_defs.TAU_INPUT_STREAM_TIMESTAMP[1:]),
     *tau_defs.approval_slot_indices(),
 })
 
 
 def _screen_guard_domains(body: str) -> Optional[str]:
-    """Domain screen for a rule-change guard body: reads i1, i5 and the approval
-    slots only, and writes o5 only."""
+    """Domain screen for a rule-change guard body: reads i1, i2, i5 and the
+    approval slots only, and writes o5 only."""
     fragment_error = screen_rule_fragment(clause_unit(body))
     if fragment_error:
         return fragment_error
@@ -1112,7 +1114,7 @@ def _screen_guard_domains(body: str) -> Optional[str]:
     for match in re.finditer(r"\bi(\d+)\b", scrubbed):
         if int(match.group(1)) not in GUARD_READABLE_INPUTS:
             return (
-                "Rule-change guards may read only i1, i5 and the approval "
+                "Rule-change guards may read only i1, i2, i5 and the approval "
                 f"slots, found i{match.group(1)}"
             )
     for match in re.finditer(r"\bo(\d+)\b", scrubbed):
@@ -1123,6 +1125,10 @@ def _screen_guard_domains(body: str) -> Optional[str]:
             )
     if not re.search(r"\bo5\s*\[", scrubbed):
         return "Rule-change guards must write o5"
+    part_error = screen_input_width(
+        body, tau_defs.RULE_CHANGE_PART_INPUT_INDEX, tau_defs.RULE_CHANGE_PART_BV_WIDTH)
+    if part_error:
+        return "Rule-change guards: " + part_error
     return _screen_clause_widths_and_structure(body)
 
 
@@ -1137,6 +1143,7 @@ def _rule_change_refusal(
     try:
         blocked, detail = sender_policy.rule_change_blocked(
             tip_view.clause_for, sender, kind, tip_view.next_block_timestamp,
+            part=tau_defs.DEFAULT_POLICY_PART,
             pool="admission", timeout=tau_admission.default_budget(),
         )
     except WorkerTimeout as exc:
@@ -1473,7 +1480,7 @@ def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Opti
 
     sender = request.sender_pubkey
     state_error = sender_policy.rule_change_state_error(
-        tip_view.clause_for, sender, request.kind)
+        tip_view.clause_for, sender, request.kind, request.part)
     if state_error:
         return state_error
     if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
@@ -1544,8 +1551,8 @@ def validate_rule_change_request_payload(
     request_id_hex = request.request_id_hex
     if tip_view.get_rule_change_request(request_id_hex) is not None:
         return format_error(
-            "Duplicate rule_change_request (same sender, sequence, kind, body, "
-            "approvers and expiry).",
+            "Duplicate rule_change_request (same sender, sequence, kind, part, "
+            "body, approvers and expiry).",
             code="DUPLICATE_REQUEST",
         )
 
@@ -1565,6 +1572,7 @@ def validate_rule_change_request_payload(
     data = {
         "request_id": request_id_hex,
         "kind": request.kind,
+        "part": request.part,
         "approvers": dict(request.approvers),
         "expire_at_height": request.expire_at_height,
     }

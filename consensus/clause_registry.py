@@ -24,6 +24,10 @@ def clause_corpus_label(acceptor: str, stream: int) -> str:
     level = tau_defs.authority_level(int(stream))
     if level is not None:
         return "authority_R%d_%s" % (level, acceptor[:10])
+    part = tau_defs.policy_part(int(stream))
+    if part is not None and part != tau_defs.DEFAULT_POLICY_PART:
+        return "clause_%s_o%d_part%d" % (
+            acceptor[:10], tau_defs.USER_POLICY_STREAM_INDEX, part)
     return "clause_%s_o%d" % (acceptor[:10], int(stream))
 
 

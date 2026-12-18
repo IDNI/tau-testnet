@@ -220,6 +220,23 @@ def execute(raw_command: str, container):
                 "registry_collision", "ok",
                 other_acceptors=others,
             ))
+        other_parts = sorted(
+            part for part in (
+                tau_defs.policy_part(int(c.get("target_stream", -1)))
+                for c in registry
+                if (c.get("acceptor_pubkey") or "").lower() == acceptor
+            )
+            if part is not None and part != tau_defs.DEFAULT_POLICY_PART
+        )
+        if other_parts:
+            layer = layers[-1]
+            sentence = (
+                "Accepting replaces policy part 1 only; the other parts stay "
+                "in force and a transfer must pass every part."
+            )
+            layer["detail"] = (
+                f"{layer['detail']} {sentence}" if layer.get("detail") else sentence)
+            layer["other_parts"] = other_parts
 
     # --- L3 bitvector widths ---------------------------------------------
     # Static comparison only: probing the engine would permanently type streams
