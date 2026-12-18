@@ -53,6 +53,7 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.object(chain_state, "_sweep_owed", False, create=True))
+        self.enterContext(patch.object(chain_state, "_refused_blocks", {}))
         # reorg_to takes the extension only with an enabled authority. The
         # blocks themselves commit on the in-process path of the mock mode.
         self.owner = _Owner()
@@ -117,6 +118,12 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
         self.assertIn("block #2", str(error))
         self.assertFalse(chain_state._sweep_owed)
 
+    def test_a_sweep_failure_records_no_block(self):
+        self.failed_head_check(1)
+        self.assert_whole_extension()
+        for blk in self.chain:
+            self.assertNotIn(blk.block_hash, chain_state._refused_blocks)
+
     def test_failure_at_middle_block(self):
         error = self.failed_head_check(2)
         self.assert_whole_extension()
@@ -153,8 +160,10 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
     def test_a_block_that_does_not_commit_still_stops_the_extension(self):
         branch = self.extend_chain(self.chain[0].block_hash, 3, N, bad_at=3)
         self.ingest(branch)
-        self.assertFalse(self.head_check())
-        self.assertEqual(self.number(), 2)
+        # The extension stops at block 3. The second scan takes the honest tip.
+        self.assertTrue(self.head_check())
+        self.assertEqual(self.head(), self.chain[-1].block_hash)
+        self.assertIn(branch[0].block_hash, chain_state._refused_blocks)
         self.assertFalse(chain_state._sweep_owed)
 
     def test_an_error_that_is_no_sweep_failure_still_stops_the_extension(self):
