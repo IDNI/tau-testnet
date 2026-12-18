@@ -356,3 +356,14 @@ def test_a_failed_staged_commit_leaves_memory_unchanged(temp_database, overrides
     with pytest.raises(ValueError, match=message):
         _commit(store, 1, **overrides)
     assert vars(store) == before
+
+
+def test_a_staged_block_extends_only_the_tip_of_the_last_record(temp_database):
+    _seed()
+    store = _staged()
+    before = deepcopy(vars(store))
+    with pytest.raises(ValueError, match='is not the tip of the last commit record'):
+        _commit(store, 3, parent='tip-1')
+    assert vars(store) == before
+    assert _commit(store, 3, parent=None)['committed'] is True
+    assert _commit(store, 4)['committed'] is True

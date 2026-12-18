@@ -123,5 +123,7 @@ jobs:
           tests/test_commit_promotion_native.py
           tests/test_staged_reorg.py
           tests/test_replay_state_isolation.py
+          tests/test_commit_parent_guard_native.py
+          tests/test_commit_record_order_native.py
           -p no:asyncio -v
           "
