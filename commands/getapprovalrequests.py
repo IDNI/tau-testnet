@@ -122,6 +122,7 @@ def _rule_change_view(row: dict) -> dict:
             TipAdmissionView().clause_for, row["sender_pubkey"], kind,
             int(row["part"]))
     eligible = delay is not None
+    is_open = int(row.get("status", 0)) == STATUS_OPEN
     judge_status, judges = _judge(row, kind)
     return {
         "request_type": "rule_change",
@@ -159,6 +160,8 @@ def _rule_change_view(row: dict) -> dict:
         "expire_at_height": int(row.get("expire_at_height", 0)),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),
         "failure_reason": row.get("failure_reason") or None,
+        # A ready request keeps its cause while it waits, but it has not ended.
+        "end_reason": None if is_open else (row.get("end_reason") or None),
     }
 
 

@@ -2710,6 +2710,9 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) {
         text += `No time escape: this change releases only through the judge's approvals.\n`;
     }
     for (const warning of (answer && answer.warnings) || []) text += `WARNING: ${warning}\n`;
+    if (slots.length) {
+        text += `Decline: once every approver answered, one decline ends the request when the judging rule still blocks.\n`;
+    }
     return text;
 }
 
@@ -2821,6 +2824,12 @@ function renderPolicyRequests(data) {
             why.className = 'small';
             why.textContent = `Why it failed: ${row.failure_reason}`;
             item.appendChild(why);
+        }
+        if (row.end_reason) {
+            const ended = document.createElement('div');
+            ended.className = 'small';
+            ended.textContent = `Why it ended: ${row.end_reason}`;
+            item.appendChild(ended);
         }
         if (row.status === 'open') {
             const btn = document.createElement('button');
