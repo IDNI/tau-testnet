@@ -66,6 +66,10 @@ from rate_limit import KeyedBuckets
 
 logger = logging.getLogger(__name__)
 
+# The caps count canonical bytes, not raw RPC text, but the largest cap holds
+# each normal payload.
+_LONGEST_PAYLOAD_CHARS = max(TAU_MAX_TX_BYTES_BY_TYPE.values())
+
 # The connection limiter does not stop one key that opens a new connection for
 # each estimate. The bucket holds seconds of slot time, so one key holds the
 # estimate slot for at most about a quarter of the time on any chain length.
@@ -660,15 +664,16 @@ def _check_tx_envelope(payload: dict) -> dict | None:
         return _qt_err(
             "INVALID_PARAMS",
             "Invalid 'fee_limit': must be a non-negative integer (int or decimal string) <= 2**63-1.",
-            fee_limit=str(payload.get('fee_limit'))[:64],
+            fee_limit=utils.shown_text(payload.get('fee_limit'), 64),
         )
 
     tx_type = payload.get("tx_type", "user_tx")
     if tx_type not in KNOWN_TX_TYPES:
+        shown_type = utils.shown_text(tx_type)
         return _qt_err(
             "TX_REJECTED",
-            f"Unknown or legacy tx_type explicitly rejected natively: {tx_type}",
-            tx_type=tx_type,
+            f"Unknown or legacy tx_type explicitly rejected natively: {shown_type}",
+            tx_type=shown_type,
         )
 
     if tx_type != "user_tx":
@@ -1009,7 +1014,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         ):
                     return _qt_err(
                         "TX_INVALID",
-                        f"Invalid operation key '{key}'. Stream {idx} is reserved.",
+                        f"Invalid operation key '{utils.shown_text(key, 64)}'. Stream {idx} is reserved.",
                         stream=idx,
                     )
 
@@ -1023,13 +1028,14 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         else:
                             return _qt_err(
                                 "TX_INVALID",
-                                f"Invalid value type for stream {idx}. List items must be str or int.",
+                                f"Invalid value type for stream {utils.shown_text(idx)}. "
+                                f"List items must be str or int.",
                                 stream=idx,
                             )
                 else:
                     return _qt_err(
                         "TX_INVALID",
-                        f"Invalid value type for stream {idx}. Must be str, int.",
+                        f"Invalid value type for stream {utils.shown_text(idx)}. Must be str, int.",
                         stream=idx,
                     )
 
@@ -1252,7 +1258,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 if tau_force_test:
                     logger.info("TAU_FORCE_TEST=1: skipping Tau custom input validation.")
                 else:
-                    logger.info("Validating custom inputs with Tau: %s", custom_tau_inputs.keys())
+                    logger.info("Validating custom inputs with Tau: %s",
+                                utils.shown_parts(list(custom_tau_inputs.keys())))
                     # Send custom inputs targeting o0 (general ack/output)
                     tau_output_custom = tau_manager.communicate_with_tau(
                         rule_text=None,
@@ -1331,7 +1338,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         logger.info(
                             "Sending Tau inputs for transfer #%s validation: %s",
                             i + 1,
-                            tau_input_stream_values,
+                            utils.shown_parts(tau_input_stream_values),
                         )
                         tau_outputs = admission_tau.step_multi(
                             tau_input_stream_values, source=sender_pubkey,
@@ -1680,7 +1687,7 @@ def execute(raw_command: str, container):
         )
 
     json_blob = raw_command[len(prefix):].strip()
-    logger.debug("Received sendtx payload: %s", json_blob)
+    logger.debug("Received sendtx payload: %s", utils.shown_text(json_blob, _LONGEST_PAYLOAD_CHARS))
 
     try:
         result = queue_transaction(json_blob)
