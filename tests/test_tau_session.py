@@ -199,3 +199,34 @@ def test_a_worker_receipt_exposes_accepted_as_a_key():
     receipt = session.last_receipt()
     assert receipt["accepted"] is True
     assert receipt.get("accepted") is True
+
+
+class _ResetSession:
+    def __init__(self, outputs):
+        self._outputs = outputs
+        self.last_outcome = None
+
+    def apply_rule(self, text, record=False, accumulate=True):
+        self.last_outcome = {"outcome": "ACCEPTED_CHANGED",
+                             "outputs": self._outputs[text]}
+
+    def last_receipt(self):
+        return {"accepted": True, "outcome": "ACCEPTED_CHANGED"}
+
+    def dispose(self):
+        pass
+
+
+def test_a_reset_replay_does_not_check_the_unit_outputs():
+    """The RESET fingerprint holds the unit count only, so a replay whose unit
+    gives other outputs passes at the RESET itself."""
+    import tau_journal as tj
+
+    journal = tj.Journal(authoritative=False)
+    entry = journal.record(tj.RESET, phase=tj.PHASE_SPECULATIVE,
+                           units=[("rule-A", True)], outcome="RESET:1")
+    for outputs in ({"rule-A": {"o5": "0"}}, {"rule-A": {"o5": "1"}}):
+        session = ts.replay_entries(
+            None, [entry], respawn=lambda: _ResetSession(outputs),
+            expected=[(entry.seq, entry.result_fingerprint)])
+        assert session.last_outcome["outputs"] == outputs["rule-A"]
