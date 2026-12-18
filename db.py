@@ -451,7 +451,8 @@ def init_db():
                     status           INTEGER NOT NULL DEFAULT 0,
                     failure_reason   TEXT NOT NULL DEFAULT '',
                     part             INTEGER NOT NULL DEFAULT 1,
-                    "escape"         TEXT NOT NULL DEFAULT ''
+                    "escape"         TEXT NOT NULL DEFAULT '',
+                    end_reason       TEXT NOT NULL DEFAULT ''
                 );
             ''')
             conn.execute(
@@ -476,6 +477,11 @@ def init_db():
                 conn.execute(
                     "ALTER TABLE rule_change_requests_v1 "
                     'ADD COLUMN "escape" TEXT NOT NULL DEFAULT \'\';'
+                )
+            if "end_reason" not in rule_change_cols:
+                conn.execute(
+                    "ALTER TABLE rule_change_requests_v1 "
+                    "ADD COLUMN end_reason TEXT NOT NULL DEFAULT '';"
                 )
             # Retractable transfers: the open escrow book. Bound into
             # consensus_meta_hash, so written in the same transaction as accounts.
@@ -2866,8 +2872,9 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO rule_change_requests_v1 '
                 '(request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
                 'voted_json, declined_json, ready, created_height, '
-                'expire_at_height, status, failure_reason, part, "escape") '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'expire_at_height, status, failure_reason, part, "escape", '
+                'end_reason) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     req['request_id'],
                     req.get('sender_pubkey', ''),
@@ -2884,6 +2891,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                     req.get('failure_reason', '') or '',
                     int(req.get('part', 1)),
                     req.get('escape', '') or '',
+                    req.get('end_reason', '') or '',
                 )
             )
 
@@ -3107,7 +3115,8 @@ def load_rule_change_requests() -> List[Dict]:
         cur = _db_conn.execute(
             'SELECT request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
             'voted_json, declined_json, ready, created_height, '
-            'expire_at_height, status, failure_reason, part, "escape" '
+            'expire_at_height, status, failure_reason, part, "escape", '
+            'end_reason '
             'FROM rule_change_requests_v1 ORDER BY request_id'
         )
         return [
@@ -3127,6 +3136,7 @@ def load_rule_change_requests() -> List[Dict]:
                 "failure_reason": r[12] or "",
                 "part": int(r[13]),
                 "escape": r[14] or "",
+                "end_reason": r[15] or "",
             }
             for r in cur.fetchall()
         ]
