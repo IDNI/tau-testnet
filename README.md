@@ -749,19 +749,23 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   transaction again, at most 3 times. After that, it gives `ADMISSION_UNAVAILABLE`.
   The repeated checks get only the time that the first check leaves of
   `TAU_ADMISSION_BUDGET`. In the first check, each step has the full budget. A reorg
-  first replays the new branch. This can take long, and rules get their normal check in
-  that time. Then it switches the node to the new branch, which is short. In that short
-  time, a user rule (operation `"0"`) that registers no policy clause gets
-  `ADMISSION_UNAVAILABLE`. Send it again.
+  first replays the new branch. This can take long, and with isolated admission each
+  transaction gets its normal check in that time. Then it switches the node to the new
+  branch, which is short. In that short time, a transaction that needs a Tau step gets
+  `ADMISSION_UNAVAILABLE`: a transfer, a custom input, a user rule (operation `"0"`) and
+  each other transaction that pays a fee. Send it again.
   `ADMISSION_UNAVAILABLE` also comes when the engine refuses a step on the shrunk
   evaluator of this node and a full-width evaluator does not refuse it.
   `TX_REJECTED` for a refused step means that both refuse it.
 - After a reorg, the node checks the transactions of the lost branch again on the new
-  tip, with the rule checks of `sendtx`. It drops a transaction whose rule fails there,
-  or whose rule it cannot check at that time. `gettxstatus` gives the code of the drop.
-  When another reorg switches the node at that time, the check of a user rule waits for
-  the end of the switch. All these waits of one restore take at most 10 minutes together.
-  The time of the checks does not count.
+  tip, with the checks of `sendtx`: the rule, the custom inputs, the transfers, the fee
+  limit and the funds. It checks each transaction alone. It drops a transaction that a
+  check refuses there, or that it cannot check at that time. `gettxstatus` gives the code
+  of the drop. A restored transaction gets its estimated fee on the new tip.
+  A transaction that is still in the mempool stays there with no new check.
+  When another reorg switches the node at that time, a check that runs a Tau step waits
+  for the end of the switch. All these waits of one restore take at most 10 minutes
+  together. The time of the checks does not count.
   The check runs on its own thread after the reorg, so the sync and the block
   production do not wait for it.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
