@@ -240,6 +240,15 @@ def reset_estimate_limits() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def reset_clause_build_limits() -> Iterator[None]:
+    """The failed clause builds of each sender key are process-global."""
+    sendtx = sys.modules.get("commands.sendtx")
+    if sendtx is not None:
+        sendtx.reset_clause_build_limits()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def restore_lifecycle_manager() -> Iterator[None]:
     """Keep the validator set of one test out of later tests.
 

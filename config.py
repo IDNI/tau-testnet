@@ -236,6 +236,10 @@ class AuthoritySettings:
     # max_rule_txs_per_block bound into the state hash. Kept separate so an
     # operator can be more conservative than consensus requires.
     block_max_rule_txs: int = 8
+    # Node-local: after this many clauses of one sender that do not build at
+    # admission, the sender gets one more failed build each cooldown.
+    clause_build_failures: int = 10
+    clause_build_cooldown: float = 60.0
 
     def validate(self) -> None:
         if self.mining_enabled:
@@ -276,6 +280,12 @@ class AuthoritySettings:
             raise ConfigurationError(
                 "Authority validator_vote_quorum must be 'supermajority' or 'majority'."
             )
+        if isinstance(self.clause_build_failures, bool) or not isinstance(
+                self.clause_build_failures, int) or self.clause_build_failures < 1:
+            raise ConfigurationError("Authority clause_build_failures must be an integer of 1 or more.")
+        if isinstance(self.clause_build_cooldown, bool) or not isinstance(
+                self.clause_build_cooldown, (int, float)) or not 0 < self.clause_build_cooldown < float("inf"):
+            raise ConfigurationError("Authority clause_build_cooldown must be a finite number above 0.")
 
 
 @dataclass
@@ -404,6 +414,8 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_REORG_RESTORE_MAX_VERIFY": ("authority", "reorg_restore_max_verify", int),
     "TAU_MEMPOOL_RULE_LANE_MAX_FRACTION": ("authority", "mempool_rule_lane_max_fraction", float),
     "TAU_BLOCK_MAX_RULE_TXS": ("authority", "block_max_rule_txs", int),
+    "TAU_CLAUSE_BUILD_FAILURES": ("authority", "clause_build_failures", int),
+    "TAU_CLAUSE_BUILD_COOLDOWN": ("authority", "clause_build_cooldown", float),
     "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", float),
     "TAU_BURST_PER_PEER": ("network", "burst_per_peer", float),
     "TAU_DHT_TTL": ("dht", "record_ttl", int),

@@ -148,6 +148,25 @@ def restore_with_rule_checks(compile_result):
 
 
 @contextlib.contextmanager
+def clause_build_limits(failures, cooldown=60.0):
+    """The sender limit of the clause builds, on a clock of the test."""
+    from tests.test_clause_build_limit import _Clock
+    authority = config.settings.authority
+    with patch.object(sendtx, "_clause_build_clock", _Clock()), \
+            patch.object(authority, "clause_build_failures", failures), \
+            patch.object(authority, "clause_build_cooldown", cooldown):
+        sendtx.reset_clause_build_limits()
+        yield sendtx._clause_build_limits()
+
+
+def o5_clause(sk, seq):
+    """An o5 rule registers a clause, and a clause rule carries no transfer."""
+    tx = transfer(sk, CAROL, 1, seq)
+    tx["operations"] = {"0": "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) )."}
+    return sign(tx, sk)
+
+
+@contextlib.contextmanager
 def quiet():
     with contextlib.redirect_stdout(io.StringIO()):
         yield
@@ -564,6 +583,44 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertEqual(builds.call_count, 1, result)
         self.assertEqual(result, {"restored": [],
                                   "dropped": {compute_tx_hash(clause): "ADMISSION_UNAVAILABLE"}})
+
+    def test_a_restore_builds_the_clause_of_a_sender_in_the_cooldown_and_keeps_its_limit(self):
+        from consensus import sender_policy
+        clause = o5_clause(SK_ALICE, 0)
+        key = ALICE.lower()
+        with clause_build_limits(failures=1) as limits:
+            with patch.object(sender_policy, "clause_builds", return_value=(False, "no build")):
+                refused = sendtx._clause_build_refusal("BAD clause", 5.0, ALICE)
+            self.assertEqual(refused["code"], "TX_REJECTED")
+            wait = limits.tokens.seconds_until_token_if_known(key)
+            kept = limits.failed.peek(key, sendtx._clause_digest("BAD clause"))
+            self.assertEqual((wait, kept), (60.0, (refused, False)))
+            with rule_checks(None), \
+                    patch.object(sender_policy, "clause_builds",
+                                 return_value=(True, "")) as builds:
+                result = sendtx.readmit_orphaned_transactions([clause])
+
+            self.assertEqual(result, {"restored": [compute_tx_hash(clause)], "dropped": {}})
+            self.assertEqual(builds.call_count, 1)
+            self.assertEqual(limits.tokens.seconds_until_token_if_known(key), wait)
+            self.assertEqual(limits.failed.peek(key, sendtx._clause_digest("BAD clause")), kept)
+
+    def test_a_restore_drops_a_clause_that_does_not_build_and_leaves_no_limit(self):
+        from consensus import sender_policy
+        clause = o5_clause(SK_ALICE, 0)
+        key = ALICE.lower()
+        with clause_build_limits(failures=1) as limits, rule_checks(None), \
+                patch.object(sender_policy, "clause_builds",
+                             return_value=(False, "no build")) as builds:
+            result = sendtx.readmit_orphaned_transactions([clause])
+            body = builds.call_args.args[0]
+
+            self.assertEqual(result, {"restored": [],
+                                      "dropped": {compute_tx_hash(clause): "TX_REJECTED"}})
+            self.assertEqual(builds.call_count, 1)
+            self.assertNotIn(key, limits.tokens)
+            self.assertEqual(limits.failed.peek(key, sendtx._clause_digest(body)), (None, False))
+            self.assertIsNone(sendtx._clause_build_early_refusal(body, ALICE))
 
     def test_restore_checks_again_when_the_head_moves(self):
         rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
