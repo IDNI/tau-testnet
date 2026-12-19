@@ -59,11 +59,14 @@ class PolicyStepError(SpeculationError):
 
 @dataclass(frozen=True)
 class PolicyBuild:
+    """`retry` says that a failed build can give another answer on a second call."""
+
     ok: bool
     error: str = ""
     built: bool = False
     build_seconds: float = 0.0
     pinned: bool = False
+    retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,7 +174,9 @@ class PolicyEvaluator:
             )
         if resp.get("phase") != "build":
             raise SpeculationError(_failure_text(resp))
-        return PolicyBuild(ok=False, error=str(resp.get("error") or ""))
+        # With no worker flag, a failed build can change.
+        return PolicyBuild(ok=False, error=str(resp.get("error") or ""),
+                           retry=bool(resp.get("retry", True)))
 
     def verdict(self, body: str, inputs: dict, *,
                 timeout=_SESSION_DEFAULT) -> PolicyVerdict:

@@ -72,6 +72,8 @@ FAKE = textwrap.dedent('''
             elif not hit and failed:
                 out = {"ok": False, "phase": "build", "error": "fake build failure",
                        "built": False, "pid": os.getpid()}
+                if "RETRY_" in text:
+                    out["retry"] = "RETRY_YES" in text
             else:
                 built[key] = True
                 out.update(phase="build", built=not hit, build_seconds=0.001,
@@ -210,6 +212,17 @@ def test_validate_reports_build_failure_without_raising(make):
     assert not bad.ok and "fake build failure" in bad.error
 
 
+def test_validate_maps_the_retry_flag_of_a_failed_build(make):
+    ev = make()
+    assert ev.validate("FAIL_ALWAYS RETRY_YES") == tau_policy.PolicyBuild(
+        ok=False, error="fake build failure", retry=True)
+    assert ev.validate("FAIL_ALWAYS RETRY_NO") == tau_policy.PolicyBuild(
+        ok=False, error="fake build failure")
+    # With no worker flag, a failed build can change.
+    assert ev.validate("FAIL_ALWAYS").retry is True
+    assert ev.validate("PASS").retry is False
+
+
 def test_verdict_raises_policy_build_error(make):
     ev = make()
     with pytest.raises(tau_policy.PolicyBuildError) as info:
@@ -319,6 +332,108 @@ def test_worker_unsat_core_with_no_verdict_names_a_retry(names, retry):
     out = tau_policy_worker._PolicyWorker(_Tau(), 4, 0.1).unsat_core("x")
     assert out["core"] is None
     assert out["retry"] is retry
+
+
+class _BuildReport:
+    def __init__(self, names, errors=("no build",)):
+        self.errors, self.warnings, self.codes = list(errors), [], []
+        self.has_error, self.awaiting_input = bool(errors), False
+        if names is not None:
+            self.code_names = list(names)
+
+    def __str__(self):
+        return ""
+
+
+class _BuildResult:
+    def __init__(self, value, report):
+        self.value, self.report = value, report
+
+    def __bool__(self):
+        return self.value is not None
+
+
+class _Slot:
+    def __init__(self, name):
+        self.name = name
+
+
+class _BuildTau:
+    """Fails at `stage` (build, prep or step) with the engine labels `names`."""
+
+    def __init__(self, names, stage="build", asked=("i1",)):
+        self.names, self.stage, self.asked = names, stage, asked
+
+    def _fail(self):
+        return _BuildResult(None, _BuildReport(self.names))
+
+    def get_interpreter(self, spec):
+        if self.stage == "build":
+            return self._fail()
+        return _BuildResult(object(), _BuildReport([], errors=()))
+
+    def get_inputs_for_step(self, itp):
+        if self.stage == "prep":
+            return self._fail()
+        return _BuildResult([_Slot(n) for n in self.asked], _BuildReport([], errors=()))
+
+    def step(self, itp, values):
+        if self.stage == "step":
+            return self._fail()
+        return _BuildResult({}, _BuildReport([], errors=()))
+
+
+_BUILD_LABELS = [
+    (["Runtime error."], True),
+    (["Solver error."], True),
+    (["Parse error."], False),
+    (["Type error.", "Type error.", "Parse error."], False),
+    (["Time.", "Info.", "Unsatisfiable.", "Unsatisfiable."], False),
+    (["Type error.", "Runtime error."], True),
+    (["Time.", "Info."], True),
+    ([], True),
+    (None, True),
+]
+
+
+@pytest.mark.parametrize("names,retry", _BUILD_LABELS)
+def test_worker_build_failure_names_a_retry(names, retry):
+    out = tau_policy_worker._PolicyWorker(_BuildTau(names), 4, 0.1).build("k", "x", True)
+    assert out["ok"] is False and out["built"] is False
+    assert out["retry"] is retry
+
+
+@pytest.mark.parametrize("names,retry", _BUILD_LABELS)
+def test_worker_probe_failure_names_a_retry(names, retry):
+    tau = _BuildTau(names, stage="step")
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", True)
+    assert out["ok"] is False and out["built"] is True
+    assert out["error"] == "clause cannot be evaluated"
+    assert out["retry"] is retry
+
+
+def test_worker_probe_of_a_clause_with_no_input_stream_is_final():
+    # The labels of the real engine for `o5[t]:bv[8] = { 1 }:bv[8]`.
+    tau = _BuildTau(["Time.", "Invalid state."], stage="step", asked=())
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", True)
+    assert out["error"] == "clause cannot be evaluated: it reads no input stream"
+    assert out["retry"] is False
+
+
+@pytest.mark.parametrize("names,retry", [(["Runtime error."], True), (["Parse error."], False)])
+def test_worker_probe_with_a_refused_input_list_names_a_retry(names, retry):
+    tau = _BuildTau(names, stage="prep")
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", True)
+    # Admission and block apply show this text, so it stays.
+    assert out["error"] == "clause cannot be evaluated: it reads no input stream"
+    assert out["retry"] is retry
+
+
+def test_worker_build_that_succeeds_names_no_retry():
+    worker = tau_policy_worker._PolicyWorker(_BuildTau([], stage="none"), 4, 0.1)
+    out = worker.build("k", "x", True)
+    assert out["ok"] is True
+    assert "retry" not in out
 
 
 def test_o5_parsing():
@@ -601,7 +716,10 @@ def test_mock_behaviour():
     assert mock.validate("x").ok
     assert not mock.validate("").ok
     mock.fail_build("bad", "nope")
-    assert mock.validate("bad").error == "nope"
+    assert mock.validate("bad") == tau_policy.PolicyBuild(ok=False, error="nope")
+    mock.fail_build("limit", "Runtime error", retry=True)
+    assert mock.validate("limit") == tau_policy.PolicyBuild(
+        ok=False, error="Runtime error", retry=True)
     with pytest.raises(tau_policy.PolicyBuildError):
         mock.verdict("bad", {})
     assert not mock.verdict("x", {"i1": "1"}).blocked

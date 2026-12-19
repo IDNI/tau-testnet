@@ -20,7 +20,9 @@ The layers are ordered cheapest-first, and each states what it actually proves:
   L3 widths      the same stream declared at two bitvector widths, compared
                  statically so the live interpreter's typing is never touched
   L4 compile     the clause builds as `always ( body ).` in the policy worker
-                 of the "conflict" pool, which no transaction uses
+                 of the "conflict" pool, which no transaction uses: `conflict`
+                 for a failure from the clause text, `unknown` for an engine
+                 limit, by the same rule as the `retry` of L5
   L5 unsat       tau-lang's `unsat_core` on the same spec in the same pool:
                  `clean` for an empty core, `conflict` with the clashing
                  conjuncts, `unknown` for no verdict, a lost or timed-out
@@ -142,21 +144,26 @@ def _compile_layer(body, timeout, layers, escalate, retry_causes) -> bool | None
     try:
         from tau_native import strip_ansi
 
-        builds, error = sender_policy.clause_builds(
-            body, pool=_POOL, timeout=timeout
-        )
+        result = sender_policy.clause_build(body, pool=_POOL, timeout=timeout)
     except (Exception, WorkerLost) as exc:  # noqa: BLE001
         logger.warning("Conflict-check compile failed", exc_info=True)
         layers.append(_layer("compile", "unknown", str(exc), retry=True))
         retry_causes.add(_retry_cause(exc))
         escalate(VERDICT_WARN)
         return None
-    if builds:
+    if result.ok:
         layers.append(_layer("compile", "ok"))
+    elif result.retry:
+        layers.append(_layer(
+            "compile", "unknown",
+            strip_ansi(result.error) or "The engine gave no verdict.", retry=True,
+        ))
+        retry_causes.add(_RETRY_OTHER)
+        escalate(VERDICT_WARN)
     else:
-        layers.append(_layer("compile", "conflict", strip_ansi(error)))
+        layers.append(_layer("compile", "conflict", strip_ansi(result.error)))
         escalate(VERDICT_CONFLICT)
-    return bool(builds)
+    return bool(result.ok)
 
 
 def _unrealizable_layer(body, builds, timeout, layers, escalate, retry_causes) -> None:
