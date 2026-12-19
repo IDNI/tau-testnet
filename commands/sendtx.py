@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from dataclasses import dataclass
 
 
 import config
@@ -1202,14 +1203,6 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             received=sequence_number,
         )
 
-    all_validated_transfers = []
-    transfer_tau_inputs = []
-    empty_transfer_list = False
-    # Admission-time fee estimate: sum over Tau steps of (o9 consensus fee
-    # + o8 user custom fee). Best-effort anti-spam — the engine re-derives
-    # the fee authoritatively at block application.
-    estimated_fee_total = 0
-    
     # 1. Structural Dispatch & Thin Admission Validations
     from consensus.admission import TipKeyModes, validate_mempool_admission
     from consensus.facade import TipAdmissionView
@@ -1251,6 +1244,187 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 "A retract for this retractable transfer is already pending.",
                 pending_tx_hash=rivals[0],
             )
+
+    evaluation = _evaluate_steps(
+        payload, admission_eval, tip_view, key_modes=key_modes,
+        skip_tau_eval=skip_tau_eval, estimate=estimate, facts=facts,
+    )
+    if isinstance(evaluation, dict):
+        return evaluation
+    estimated_fee_total = evaluation.estimated_fee_total
+    required_funds = evaluation.required_funds
+    empty_transfer_list = evaluation.empty_transfer_list
+
+    try:
+        tx_message_id, tx_canonical_blob = _compute_transaction_message_id(payload)
+
+        # --- Evaluation ends here; everything below mutates state. -----------
+        # A dry run returns the verdict now: before the mempool-capacity check
+        # (a capacity fact about the node, not a verdict about this tx) and
+        # before the two mutations.
+        if dry_run:
+            verdict = {
+                "ok": True,
+                "tx_hash": tx_message_id,
+                "message": "Transaction would be admitted.",
+                "admissible": True,
+                "tx_type": tx_type,
+            }
+            if facts.fee_estimated:
+                verdict["estimated_fee"] = str(estimated_fee_total)
+                verdict["fee_limit"] = str(fee_limit_int)
+            update_id = admission_eval.data.get("update_id")
+            if update_id:
+                verdict["update_id"] = update_id
+            return verdict
+
+        # A block apply and a reorg take the same lock, so no head change runs
+        # between the insert and the sequence check below.
+        with chain_state.admission_window():
+            settled = chain_state.settle_owed_sweep()
+            pending = db.count_mempool_txs()
+            if not settled:
+                # The insert removes the settled rows before it evicts
+                # a pending row.
+                pending -= db.count_settled_pending_mempool_txs()
+            if pending >= config.MAX_MEMPOOL_TXS:
+                return _qt_err(
+                    "MEMPOOL_FULL",
+                    f"Mempool is full ({config.MAX_MEMPOOL_TXS} pending transactions). Please try again later.",
+                    current_count=pending,
+                    limit=config.MAX_MEMPOOL_TXS
+                )
+            # A rebuild that aborts leaves the head equal, so the head does not
+            # decide here. A used sequence number needs no new check: the insert
+            # below answers that case.
+            if (_carries_rule_text(tx_type, evaluation.rule_operations, admission_eval)
+                    and chain_state.get_committed_sequence_number(sender_pubkey)
+                    <= sequence_number
+                    and (facts.rebuild_overlaps()
+                         or _rules_in_force(payload) != admission_rules)):
+                raise _RulesChanged()
+            if chain_state.get_committed_head_hash() != admission_head:
+                # A next sequence above this one means that a block used it.
+                # The check after the insert answers that case.
+                next_seq = _next_sequence(sender_pubkey, below=sequence_number)
+                if next_seq < sequence_number or (
+                    next_seq == sequence_number
+                    and tx_type in FEE_BEARING_TX_TYPES
+                    and chain_state.get_committed_spendable_balance(sender_pubkey)
+                    < required_funds
+                ):
+                    return _qt_err(
+                        "ADMISSION_UNAVAILABLE",
+                        "The chain head changed during admission; please resubmit.",
+                    )
+            # Use canonical blob for storage to ensure consistency
+            # Use milliseconds for received_at for better ordering resolution
+            received_at = int(time.time() * 1000)
+            db.add_mempool_tx(
+                tx_canonical_blob, tx_message_id, received_at,
+                fee_limit=fee_limit_int,
+                estimated_fee=estimated_fee_total if tx_type in FEE_BEARING_TX_TYPES else 0,
+                lane=classify_lane(payload),
+            )
+            chain_seq = chain_state.get_committed_sequence_number(sender_pubkey)
+            if chain_seq > sequence_number:
+                # A block used this sequence during admission. Its mempool
+                # sweep ran before this row existed, so the row goes here.
+                db.remove_mempool_by_hashes([tx_message_id])
+                sealed_in = db.get_canonical_tx_location(tx_message_id)
+                if sealed_in is not None:
+                    return _qt_ok(
+                        tx_message_id,
+                        message=f"Transaction confirmed in block {sealed_in['block_number']}.",
+                        status="confirmed",
+                        block_hash=sealed_in["block_hash"],
+                        block_number=sealed_in["block_number"],
+                    )
+                return _qt_err(
+                    "INVALID_SEQUENCE",
+                    f"Invalid sequence number: a block used {sequence_number} during admission "
+                    f"(next is {chain_seq}).",
+                    expected=chain_seq,
+                    received=sequence_number,
+                )
+        logger.info("Transaction successfully queued in mempool.")
+        if propagate:
+            if network_bus is not None:
+                svc = network_bus.get()
+                if svc:
+                    # The row is in the mempool, so the sender must not count
+                    # the transaction as refused.
+                    try:
+                        svc.broadcast_transaction(tx_canonical_blob, tx_message_id)
+                    except Exception as e:
+                        logger.warning("Transaction %s is queued, but its broadcast failed: %s",
+                                       tx_message_id, e, exc_info=True)
+        msg = (
+            "Transaction queued (empty transfer list)."
+            if empty_transfer_list
+            else "Transaction queued."
+        )
+        # Admission already derived the update_id for a consensus_rule_update
+        # (via the same compute_update_id getupdateid uses) and returned it on
+        # the result; hand it back so a wallet can track the proposal without a
+        # second round trip (issue #23).
+        extra = {}
+        update_id = admission_eval.data.get("update_id")
+        if update_id:
+            extra["update_id"] = update_id
+        return _qt_ok(tx_message_id, message=msg, **extra)
+
+    except _RulesChanged:
+        raise
+    except Exception as e:
+        return _evaluation_failure_verdict(e, evaluation.budget)
+
+
+@dataclass(frozen=True)
+class _Evaluation:
+    """What the evaluation steps of one request give the steps that queue it."""
+    rule_operations: dict
+    empty_transfer_list: bool
+    estimated_fee_total: int
+    required_funds: int | None
+    budget: float
+
+
+def _evaluation_failure_verdict(exc: Exception, budget: float) -> dict:
+    """The sendtx answer for an exception of the evaluation or the queue steps."""
+    if isinstance(exc, tau_admission.RequestRefused):
+        return exc.verdict
+    if isinstance(exc, ValueError):
+        return _qt_err("INVALID_PARAMS", f"Could not process transaction. {exc}")
+    if isinstance(exc, tau_admission.EstimateBusy):
+        logger.info("Fee estimate refused: %s", exc)
+        return _estimate_busy()
+    if isinstance(exc, (TauCommunicationError, tau_admission.StepRefused,
+                        tau_admission.AdmissionUnavailable)):
+        return _tau_failure_verdict(exc, budget)
+    logger.error("An unexpected error occurred in queue_transaction: %s", exc, exc_info=exc)
+    return _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
+
+
+def _evaluate_steps(payload: dict, admission_eval, tip_view, *, key_modes,
+                    skip_tau_eval: bool, estimate: bool,
+                    facts: _TauFacts) -> _Evaluation | dict:
+    """The steps from the transfer parse to the funds check: a refusal or an `_Evaluation`.
+
+    The Tau context is closed and the estimate bucket is charged before it returns.
+    """
+    sender_pubkey = payload['sender_pubkey']
+    fee_limit_int = fees.parse_fee_limit(payload['fee_limit'])
+    tx_type = payload.get("tx_type", "user_tx")
+
+    all_validated_transfers = []
+    transfer_tau_inputs = []
+    empty_transfer_list = False
+    # Admission-time fee estimate: sum over Tau steps of (o9 consensus fee
+    # + o8 user custom fee). Best-effort anti-spam — the engine re-derives
+    # the fee authoritatively at block application.
+    estimated_fee_total = 0
+    required_funds = None
 
     if tx_type == "user_tx":
         operations = payload.get("operations", {})
@@ -1672,141 +1846,20 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     required=required_funds,
                 )
 
-        tx_message_id, tx_canonical_blob = _compute_transaction_message_id(payload)
-
-        # --- Evaluation ends here; everything below mutates state. -----------
-        # A dry run returns the verdict now: before the mempool-capacity check
-        # (a capacity fact about the node, not a verdict about this tx) and
-        # before the two mutations.
-        if dry_run:
-            verdict = {
-                "ok": True,
-                "tx_hash": tx_message_id,
-                "message": "Transaction would be admitted.",
-                "admissible": True,
-                "tx_type": tx_type,
-            }
-            if facts.fee_estimated:
-                verdict["estimated_fee"] = str(estimated_fee_total)
-                verdict["fee_limit"] = str(fee_limit_int)
-            update_id = admission_eval.data.get("update_id")
-            if update_id:
-                verdict["update_id"] = update_id
-            return verdict
-
-        # A block apply and a reorg take the same lock, so no head change runs
-        # between the insert and the sequence check below.
-        with chain_state.admission_window():
-            settled = chain_state.settle_owed_sweep()
-            pending = db.count_mempool_txs()
-            if not settled:
-                # The insert removes the settled rows before it evicts
-                # a pending row.
-                pending -= db.count_settled_pending_mempool_txs()
-            if pending >= config.MAX_MEMPOOL_TXS:
-                return _qt_err(
-                    "MEMPOOL_FULL",
-                    f"Mempool is full ({config.MAX_MEMPOOL_TXS} pending transactions). Please try again later.",
-                    current_count=pending,
-                    limit=config.MAX_MEMPOOL_TXS
-                )
-            # A rebuild that aborts leaves the head equal, so the head does not
-            # decide here. A used sequence number needs no new check: the insert
-            # below answers that case.
-            if (_carries_rule_text(tx_type, operations if has_rules else {}, admission_eval)
-                    and chain_state.get_committed_sequence_number(sender_pubkey)
-                    <= sequence_number
-                    and (facts.rebuild_overlaps()
-                         or _rules_in_force(payload) != admission_rules)):
-                raise _RulesChanged()
-            if chain_state.get_committed_head_hash() != admission_head:
-                # A next sequence above this one means that a block used it.
-                # The check after the insert answers that case.
-                next_seq = _next_sequence(sender_pubkey, below=sequence_number)
-                if next_seq < sequence_number or (
-                    next_seq == sequence_number
-                    and tx_type in FEE_BEARING_TX_TYPES
-                    and chain_state.get_committed_spendable_balance(sender_pubkey)
-                    < required_funds
-                ):
-                    return _qt_err(
-                        "ADMISSION_UNAVAILABLE",
-                        "The chain head changed during admission; please resubmit.",
-                    )
-            # Use canonical blob for storage to ensure consistency
-            # Use milliseconds for received_at for better ordering resolution
-            received_at = int(time.time() * 1000)
-            db.add_mempool_tx(
-                tx_canonical_blob, tx_message_id, received_at,
-                fee_limit=fee_limit_int,
-                estimated_fee=estimated_fee_total if tx_type in FEE_BEARING_TX_TYPES else 0,
-                lane=classify_lane(payload),
-            )
-            chain_seq = chain_state.get_committed_sequence_number(sender_pubkey)
-            if chain_seq > sequence_number:
-                # A block used this sequence during admission. Its mempool
-                # sweep ran before this row existed, so the row goes here.
-                db.remove_mempool_by_hashes([tx_message_id])
-                sealed_in = db.get_canonical_tx_location(tx_message_id)
-                if sealed_in is not None:
-                    return _qt_ok(
-                        tx_message_id,
-                        message=f"Transaction confirmed in block {sealed_in['block_number']}.",
-                        status="confirmed",
-                        block_hash=sealed_in["block_hash"],
-                        block_number=sealed_in["block_number"],
-                    )
-                return _qt_err(
-                    "INVALID_SEQUENCE",
-                    f"Invalid sequence number: a block used {sequence_number} during admission "
-                    f"(next is {chain_seq}).",
-                    expected=chain_seq,
-                    received=sequence_number,
-                )
-        logger.info("Transaction successfully queued in mempool.")
-        if propagate:
-            if network_bus is not None:
-                svc = network_bus.get()
-                if svc:
-                    # The row is in the mempool, so the sender must not count
-                    # the transaction as refused.
-                    try:
-                        svc.broadcast_transaction(tx_canonical_blob, tx_message_id)
-                    except Exception as e:
-                        logger.warning("Transaction %s is queued, but its broadcast failed: %s",
-                                       tx_message_id, e, exc_info=True)
-        msg = (
-            "Transaction queued (empty transfer list)."
-            if empty_transfer_list
-            else "Transaction queued."
+        return _Evaluation(
+            rule_operations=operations if has_rules else {},
+            empty_transfer_list=empty_transfer_list,
+            estimated_fee_total=estimated_fee_total,
+            required_funds=required_funds,
+            budget=admission_tau.budget,
         )
-        # Admission already derived the update_id for a consensus_rule_update
-        # (via the same compute_update_id getupdateid uses) and returned it on
-        # the result; hand it back so a wallet can track the proposal without a
-        # second round trip (issue #23).
-        extra = {}
-        update_id = admission_eval.data.get("update_id")
-        if update_id:
-            extra["update_id"] = update_id
-        return _qt_ok(tx_message_id, message=msg, **extra)
-
     except _RulesChanged:
         raise
-    except tau_admission.RequestRefused as e:
-        return e.verdict
-    except ValueError as e:
-        return _qt_err("INVALID_PARAMS", f"Could not process transaction. {e}")
-    except tau_admission.EstimateBusy as e:
-        logger.info("Fee estimate refused: %s", e)
-        # The sender did not get the slot, so its retry costs it nothing.
-        estimate_started = None
-        return _estimate_busy()
-    except (TauCommunicationError, tau_admission.StepRefused,
-            tau_admission.AdmissionUnavailable) as e:
-        return _tau_failure_verdict(e, admission_tau.budget)
     except Exception as e:
-        logger.exception("An unexpected error occurred in queue_transaction: %s", e)
-        return _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
+        if isinstance(e, tau_admission.EstimateBusy):
+            # The sender did not get the slot, so its retry costs it nothing.
+            estimate_started = None
+        return _evaluation_failure_verdict(e, admission_tau.budget)
     finally:
         admission_tau.close()
         if estimate_started is not None:
