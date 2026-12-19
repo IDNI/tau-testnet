@@ -69,13 +69,17 @@ class EvaluatorLost(TauTestnetError):
     boundary that owns the proposal. Operational and node-local, never a verdict.
 
     `timed_out` says the worker was killed for outrunning its budget, and
-    `tx_id` names the transaction that held the evaluator when it went.
+    `tx_id` names the transaction that held the evaluator when it went. For a
+    timeout, `limit` is the limit in seconds when known, and `setting` names
+    the node setting that gave it, or is None for a limit of the caller.
     """
 
-    def __init__(self, *args, tx_id=None, timed_out=False):
+    def __init__(self, *args, tx_id=None, timed_out=False, limit=None, setting=None):
         super().__init__(*args)
         self.tx_id = tx_id
         self.timed_out = timed_out
+        self.limit = limit
+        self.setting = setting
 
 
 class BlockchainBug(TauTestnetError):
