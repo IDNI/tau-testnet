@@ -413,6 +413,70 @@ def test_the_restore_waits_for_the_journal_of_a_rebuild(replayable, monkeypatch)
     assert calls[0].result() == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}}
 
 
+class RestoreKeptARefusedTransfer(AssertionError):
+    """The restore put back a transfer that sendtx refuses on the same tip."""
+
+
+def _signed(sk, pk, ops, seq):
+    tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
+          "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
+          "fee_limit": "100000", "operations": ops}
+    tx["signature"] = bls.Sign(sk, hashlib.sha256(
+        _get_signing_message_bytes(tx)).digest()).hex()
+    return tx
+
+
+def _recipient(tag):
+    return bls.SkToPk(bls.KeyGen(tag.encode().ljust(32, b"_"))).hex()
+
+
+def _restore_judges_like_sendtx(orphan, code):
+    from block import compute_tx_hash
+    judged = sendtx.queue_transaction(json.dumps(orphan), propagate=False, dry_run=True)
+    assert not judged["ok"] and judged["code"] == code, judged
+    result = sendtx.readmit_orphaned_transactions([orphan])
+    if compute_tx_hash(orphan) in result["restored"]:
+        raise RestoreKeptARefusedTransfer(result)
+    assert result == {"restored": [], "dropped": {compute_tx_hash(orphan): code}}
+    assert db.count_mempool_txs() == 0
+
+
+# The sender is blocked when its own custom input i17 is 7.
+OWN_CLAUSE = ("always ( (i17[t]:bv[24] = { #x000007 }:bv[24]) "
+              "? (o5[t]:bv[24] = { #x000000 }:bv[24]) "
+              ": (o5[t]:bv[24] = { #x000001 }:bv[24]) ).")
+
+
+@pytest.mark.xfail(strict=True, raises=RestoreKeptARefusedTransfer,
+                   reason="the restore runs no transfer Tau step")
+def test_restore_drops_a_transfer_that_the_tip_policy_blocks(authority, mining):
+    from commands import createblock
+    sk, pk = _sender("restore_own_clause")
+    sent = sendtx.queue_transaction(json.dumps(_signed(sk, pk, {"0": OWN_CLAUSE}, 0)),
+                                    propagate=False)
+    assert sent["ok"], sent
+    assert "error" not in createblock.create_block_from_mempool()
+    assert db.count_mempool_txs() == 0
+
+    orphan = _signed(sk, pk, {"1": [[pk, _recipient("own_clause_to"), "2"]], "17": "7"}, 1)
+    _restore_judges_like_sendtx(orphan, "TX_REJECTED")
+
+
+@pytest.mark.xfail(strict=True, raises=RestoreKeptARefusedTransfer,
+                   reason="the restore runs no funds check")
+def test_restore_drops_a_transfer_that_the_tip_balance_cannot_cover(authority, mining):
+    from commands import createblock
+    sk, pk = _sender("restore_funds")
+    spend = _signed(sk, pk, {"1": [[pk, _recipient("funds_sink"), "900000"]]}, 0)
+    sent = sendtx.queue_transaction(json.dumps(spend), propagate=False)
+    assert sent["ok"], sent
+    assert "error" not in createblock.create_block_from_mempool()
+    assert db.count_mempool_txs() == 0
+
+    orphan = _signed(sk, pk, {"1": [[pk, _recipient("funds_to"), "500000"]]}, 1)
+    _restore_judges_like_sendtx(orphan, "INSUFFICIENT_FUNDS")
+
+
 def test_complete_rule_passes_checktx_and_sendtx(authority):
     sk, pk = _sender("complete_rule")
     tx = _tx(sk, pk, COMPLETE)
