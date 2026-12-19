@@ -127,7 +127,8 @@ def test_restore_drops_a_rule_that_fails_on_the_new_tip(authority, mining):
     assert db.count_mempool_txs() == 0
 
     result = sendtx.readmit_orphaned_transactions([orphan])
-    assert result == {"restored": [], "dropped": {compute_tx_hash(orphan): "TX_REJECTED"}}
+    assert result == {"restored": [], "dropped": {compute_tx_hash(orphan): "TX_REJECTED"},
+                      "deferred": []}
     assert db.count_mempool_txs() == 0
 
 
@@ -136,7 +137,7 @@ def test_restore_keeps_a_rule_that_is_valid_on_the_new_tip(authority):
     sk, pk = _sender("restore_valid")
     tx = _tx(sk, pk, WIDE)
     result = sendtx.readmit_orphaned_transactions([tx])
-    assert result == {"restored": [compute_tx_hash(tx)], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(tx)], "dropped": {}, "deferred": []}
     assert db.count_mempool_txs() == 1
 
 
@@ -298,7 +299,6 @@ def slow_first_check(monkeypatch):
 
 def test_a_replay_before_its_swap_keeps_each_verdict_of_the_head(replayable, monkeypatch):
     from block import compute_tx_hash
-    monkeypatch.setattr(sendtx, "_REBUILD_WAIT_SECONDS", 0.05)
     wide = _tx(*_sender("wide_sender"), WIDE)
     other = _tx(*_sender("other_sender"), OTHER_RULE)
     orphan = _tx(*_sender("other_orphan"), OTHER_RULE)
@@ -318,7 +318,7 @@ def test_a_replay_before_its_swap_keeps_each_verdict_of_the_head(replayable, mon
     assert checked["status"] == estimated["status"] == "ok", (checked, estimated)
     assert sent["ok"], sent
     assert restored == {"restored": [compute_tx_hash(orphan)],
-                        "dropped": {compute_tx_hash(wide): "TX_REJECTED"}}
+                        "dropped": {compute_tx_hash(wide): "TX_REJECTED"}, "deferred": []}
 
 
 def test_a_check_across_the_swap_runs_again(replayable, slow_first_check):
@@ -393,25 +393,31 @@ def test_a_rebuild_gives_no_verdict_from_its_journal(replayable, monkeypatch):
     assert after["ok"], after
 
 
+def _restore_waits(txs):
+    """The restore of `txs` runs on its thread, and each one waits for the rebuild."""
+    from block import compute_tx_hash
+    worker, hashes = chain_state._restore_worker, [compute_tx_hash(tx) for tx in txs]
+    if worker._thread is None:
+        worker.submit(worker.hold(txs, hashes))
+    deadline = time.monotonic() + 60
+    while len(worker._deferred) < len(txs) or worker._busy:
+        assert time.monotonic() < deadline, "the restore did not defer the transactions"
+        time.sleep(0.01)
+    assert [(e.tx_hash, e.waits_for, e.tries) for e in worker._deferred] == \
+        [(tx_hash, "rebuild", 0) for tx_hash in hashes]
+    assert all(worker.holds(tx_hash) for tx_hash in hashes)
+
+
+@pytest.mark.restore_thread
 def test_the_restore_waits_for_the_journal_of_a_rebuild(replayable, monkeypatch):
     from block import compute_tx_hash
     txs = [_tx(*_sender("wide_orphan"), WIDE), _tx(*_sender("other_orphan"), OTHER_RULE)]
     _fork_without_narrow()
-    calls = []
-
-    def probe():
-        if not calls:
-            calls.append(_Call(lambda: sendtx.readmit_orphaned_transactions(txs)))
-            calls[0].thread.join(3)
-        assert calls[0].results == [], "the restore waits"
-
-    try:
-        _reorg_with(probe, monkeypatch)
-    finally:
-        # The teardown closes the database that the thread reads.
-        for call in calls:
-            call.thread.join(60)
-    assert calls[0].result() == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}}
+    _reorg_with(lambda: _restore_waits(txs), monkeypatch)
+    assert chain_state.wait_for_mempool_restore(timeout=60)
+    for tx in txs:
+        assert db.get_mempool_entry(compute_tx_hash(tx)) is not None
+        assert db.get_dropped_tx(compute_tx_hash(tx)) is None
 
 
 class RestoreKeptARefusedTransfer(AssertionError):
@@ -438,7 +444,7 @@ def _restore_judges_like_sendtx(orphan, code):
     result = sendtx.readmit_orphaned_transactions([orphan])
     if compute_tx_hash(orphan) in result["restored"]:
         raise RestoreKeptARefusedTransfer(result)
-    assert result == {"restored": [], "dropped": {compute_tx_hash(orphan): code}}
+    assert result == {"restored": [], "dropped": {compute_tx_hash(orphan): code}, "deferred": []}
     assert db.count_mempool_txs() == 0
 
 
@@ -524,11 +530,12 @@ def test_restore_drops_a_transfer_that_the_tip_o5_clause_blocks(authority, minin
     judged = sendtx.queue_transaction(json.dumps(allowed), propagate=False, dry_run=True)
     assert judged["ok"] and int(judged["estimated_fee"]) > 0, judged
     result = sendtx.readmit_orphaned_transactions([allowed])
-    assert result == {"restored": [compute_tx_hash(allowed)], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(allowed)], "dropped": {}, "deferred": []}
     assert db.get_mempool_entry(compute_tx_hash(allowed))["estimated_fee"] == \
         int(judged["estimated_fee"])
 
 
+@pytest.mark.restore_thread
 def test_no_tau_step_reads_the_journal_of_a_rebuild(replayable, monkeypatch):
     """sendtx refuses each kind during the switch, and the restore waits for its end."""
     from block import compute_tx_hash
@@ -544,23 +551,15 @@ def test_no_tau_step_reads_the_journal_of_a_rebuild(replayable, monkeypatch):
 
     sent, orphans = txs("sent"), txs("orphan")
     _fork_without_narrow()
-    answers, restores = [], []
+    answers = []
 
     def probe():
         answers.extend(_Call(lambda tx=tx: _send(tx)).result() for tx in sent)
-        if not restores:
-            restores.append(_Call(lambda: sendtx.readmit_orphaned_transactions(orphans)))
-            restores[0].thread.join(3)
-        assert restores[0].results == [], "the restore waits"
+        _restore_waits(orphans)
 
-    try:
-        _reorg_with(probe, monkeypatch)
-    finally:
-        for call in restores:
-            call.thread.join(60)
+    _reorg_with(probe, monkeypatch)
     assert [a.get("code") for a in answers] == ["ADMISSION_UNAVAILABLE"] * 6, answers
-    assert restores[0].result() == {"restored": [compute_tx_hash(tx) for tx in orphans],
-                                    "dropped": {}}
+    assert chain_state.wait_for_mempool_restore(timeout=60)
     for tx in orphans:
         assert db.get_mempool_entry(compute_tx_hash(tx))["estimated_fee"] > 0
     assert all(_send(tx)["ok"] for tx in sent)
@@ -577,7 +576,7 @@ def test_restore_leaves_the_standby_to_sendtx(authority, monkeypatch):
     sk, pk = _sender("restore_standby")
     orphan = _tx(sk, pk, WIDE)
     result = sendtx.readmit_orphaned_transactions([orphan])
-    assert result == {"restored": [compute_tx_hash(orphan)], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(orphan)], "dropped": {}, "deferred": []}
     assert calls == []
 
     other_sk, other_pk = _sender("send_standby")
@@ -642,11 +641,15 @@ def _transfers(tag, n):
     return out
 
 
-def _verdict(tx, base):
-    """The verdict of the restore: the code and the message, or the fee and the funds."""
+def _raw_verdict(tx, base):
     from block import compute_tx_hash
     from consensus.facade import TipAdmissionView
-    verdict = sendtx._restore_verdict(compute_tx_hash(tx), tx, TipAdmissionView(), base)
+    return sendtx._restore_verdict(compute_tx_hash(tx), tx, TipAdmissionView(), base)
+
+
+def _verdict(tx, base):
+    """The verdict of the restore: the code and the message, or the fee and the funds."""
+    verdict = _raw_verdict(tx, base)
     if isinstance(verdict, dict):
         return verdict["code"], verdict["message"]
     return "ok", verdict.estimated_fee_total, verdict.required_funds
@@ -691,7 +694,7 @@ def test_no_step_of_one_restored_transfer_reaches_the_next(authority):
     assert len({v[1] for v in alone}) == 1, alone
     builds, forks = _stat("base_builds"), _stat("base_forks")
     result = sendtx.readmit_orphaned_transactions(txs)
-    assert result == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}, "deferred": []}
     assert (_stat("base_builds") - builds, _stat("base_forks") - forks) == (1, 3)
     for tx, verdict in zip(txs, alone):
         assert db.get_mempool_entry(compute_tx_hash(tx))["estimated_fee"] == verdict[1]
@@ -781,7 +784,7 @@ def test_a_base_that_fails_to_build_leaves_each_check_its_own_context(authority,
     txs = _transfers("failed_base", 3)
     opened, forks = _stat("opened"), _stat("base_forks")
     result = sendtx.readmit_orphaned_transactions(txs)
-    assert result == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}, "deferred": []}
     assert tries == ["admission-base"]
     assert (_stat("opened") - opened, _stat("base_forks") - forks) == (3, 0)
 
@@ -801,18 +804,18 @@ def test_a_block_between_two_checks_ends_the_base(authority, monkeypatch):
 
         # A block between the build of the base and its fork.
         before = base._held[1]
-        real = sendtx._funds_refusal
+        real = tau_admission.ForkBase.prepare
         blocks = []
 
-        def block_first(*args):
+        def block_after(self):
+            real(self)
             if not blocks:
                 blocks.append(_commit_block(authority, amounts=(11,)))
-            return real(*args)
 
-        monkeypatch.setattr(sendtx, "_funds_refusal", block_first)
+        monkeypatch.setattr(tau_admission.ForkBase, "prepare", block_after)
         forks, opened = _stat("base_forks"), _stat("opened")
         got = _verdict(txs[2], base)
-        monkeypatch.setattr(sendtx, "_funds_refusal", real)
+        monkeypatch.setattr(tau_admission.ForkBase, "prepare", real)
         assert blocks and _ended(before) and base._held is None
         assert (_stat("base_forks"), _stat("opened")) == (forks, opened + 1)
         assert got == _verdict(txs[2], None)
@@ -823,7 +826,7 @@ def test_the_genesis_chain_and_a_platform_with_no_fork(authority, monkeypatch):
     txs = _transfers("genesis", 2)
     builds, forks, opened = _stat("base_builds"), _stat("base_forks"), _stat("opened")
     result = sendtx.readmit_orphaned_transactions(txs[:1])
-    assert result == {"restored": [compute_tx_hash(txs[0])], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(txs[0])], "dropped": {}, "deferred": []}
     assert (_stat("base_builds") - builds, _stat("base_forks") - forks) == (1, 1)
 
     # Only for the fork code: subprocess needs os.pidfd_open to reap a worker.
@@ -833,7 +836,7 @@ def test_the_genesis_chain_and_a_platform_with_no_fork(authority, monkeypatch):
         **{n: getattr(os, n) for n in dir(os) if n != "pidfd_open" and not n.startswith("__")}))
     builds, forks, opened = _stat("base_builds"), _stat("base_forks"), _stat("opened")
     result = sendtx.readmit_orphaned_transactions(txs[1:])
-    assert result == {"restored": [compute_tx_hash(txs[1])], "dropped": {}}
+    assert result == {"restored": [compute_tx_hash(txs[1])], "dropped": {}, "deferred": []}
     assert (_stat("base_builds"), _stat("base_forks")) == (builds, forks)
     assert _stat("opened") == opened + 1
 
@@ -875,7 +878,7 @@ def test_the_base_ends_after_each_pass(authority, monkeypatch):
     with patch.object(sendtx, "_insert_restored", side_effect=RuntimeError("insert")), \
             patch.object(sendtx, "_drop_unless_queued", side_effect=RuntimeError("close")):
         result = sendtx.readmit_orphaned_transactions(txs[1:2])
-    assert result == {"restored": [], "dropped": {}}
+    assert result == {"restored": [], "dropped": {}, "deferred": []}
     assert len(built) == 2 and all(_ended(s) for s in built)
 
     with patch.object(sendtx, "_insert_restored", side_effect=KeyboardInterrupt):
@@ -917,7 +920,8 @@ def test_a_reorg_in_the_build_of_the_base_gives_the_next_check_a_new_base(replay
     txs = _transfers("switch_base", 2)
     tip = _fork_without_narrow()
     # Only the restore of `txs` forks a base here.
-    monkeypatch.setattr(chain_state._restore_worker, "submit", lambda _orphaned: None)
+    monkeypatch.setattr(chain_state._restore_worker, "submit",
+                        chain_state._restore_worker.release)
     built = _recorded_base_builds(
         monkeypatch, lambda: switched.append(chain_state.maybe_update_canonical_head()))
     switched, forks = [], _stat("base_forks")
@@ -981,7 +985,7 @@ def test_a_fault_in_a_rebuild_does_not_end_the_base_for_the_pass(authority, monk
 def test_the_wait_for_a_rebuild_keeps_no_base_worker(authority, monkeypatch):
     from block import compute_tx_hash
     txs = _transfers("wait_base", 2)
-    built, waits, holds = _recorded_base_builds(monkeypatch), [], []
+    built, holds = _recorded_base_builds(monkeypatch), []
     real = sendtx._AdmissionTau.step_multi
 
     def step(self, inputs, *, source):
@@ -991,17 +995,26 @@ def test_the_wait_for_a_rebuild_keeps_no_base_worker(authority, monkeypatch):
             holds[0].__enter__()
         return out
 
-    def wait(_timeout):
-        waits.append([_ended(s) for s in built])
-        holds[0].__exit__(None, None, None)
-        return True
+    seen, judge = [], sendtx._restore_verdict
+
+    def verdict(tx_hash, *args):
+        seen.append((tx_hash, [_ended(s) for s in built]))
+        return judge(tx_hash, *args)
 
     monkeypatch.setattr(sendtx._AdmissionTau, "step_multi", step)
-    monkeypatch.setattr(chain_state, "wait_for_rebuild", wait)
-    result = sendtx.readmit_orphaned_transactions(txs)
-    assert waits == [[True]]
-    assert (result["restored"], result["dropped"]) == ([compute_tx_hash(tx) for tx in txs], {})
-    assert len(built) == 2
+    monkeypatch.setattr(sendtx, "_restore_verdict", verdict)
+    first, second = hashes = [compute_tx_hash(tx) for tx in txs]
+    try:
+        waiting = sendtx.readmit_orphaned_transactions(txs)["deferred"]
+        # The second check of the first transaction stops at the rebuild. The
+        # pass goes on with no base worker.
+        assert seen == [(first, []), (first, [False]), (second, [True])]
+    finally:
+        holds[0].__exit__(None, None, None)
+    assert [(e.waits_for, e.tries) for e in waiting] == [("rebuild", 0)] * 2
+    result = sendtx.readmit_orphaned_transactions(waiting)
+    assert result == {"restored": hashes, "dropped": {}, "deferred": []}
+    assert len(built) == 2 and _ended(built[1])
 
 
 def test_a_base_lost_twice_ends_for_the_batch(authority):
@@ -1063,7 +1076,8 @@ def test_the_budget_of_a_request_kills_its_fork(authority, monkeypatch):
         monkeypatch.setattr(tau_admission, "default_budget", lambda: 0.3)
         monkeypatch.setattr(tau_session.WorkerSession, "evaluate", slow)
         forks = _stat("base_forks")
-        assert _verdict(txs[1], base)[0] == "ADMISSION_TIMEOUT"
+        verdict = _raw_verdict(txs[1], base)
+        assert (verdict["code"], verdict["retry"]) == ("ADMISSION_TIMEOUT", "again")
         assert _stat("base_forks") == forks + 1
         assert base._held[1] is held and not _ended(held)
 
@@ -1087,7 +1101,9 @@ def test_a_refusal_of_only_the_shrunk_evaluator_in_a_fork(authority, monkeypatch
         monkeypatch.setattr(tau_session.WorkerSession, "evaluate", refuse_once)
         forks = _stat("base_forks")
         with caplog.at_level(logging.WARNING, logger="commands.sendtx"):
-            assert _verdict(txs[1], base)[0] == "ADMISSION_UNAVAILABLE"
+            verdict = _raw_verdict(txs[1], base)
+        # The same head gives the same answer: the restore drops it at once.
+        assert verdict["code"] == "ADMISSION_UNAVAILABLE" and "retry" not in verdict
         assert _stat("base_forks") == forks + 1
         assert refused and refused[0] is not base._held[1]
         assert "only the shrunk evaluator refuses the step" in caplog.text

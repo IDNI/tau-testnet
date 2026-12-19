@@ -222,9 +222,9 @@ class AuthoritySettings:
     # validators mine via the internal SoleMiner loop, never via remote RPC).
     allow_remote_createblock: bool = False
     max_mempool_txs: int = 5000
-    # Signature checks a single reorg may spend re-admitting the orphaned
-    # branch's transactions while holding the chain lock (~0.4 s each); the
-    # rest of that branch is dropped.
+    # Orphaned transactions of one reorg that the mempool restore checks, the
+    # first sequences of each sender first. The restore runs on its own thread
+    # with no chain lock. It drops the rest of the reorg with RESTORE_LIMIT.
     reorg_restore_max_verify: int = 64
     # Share of the mempool the slow (rule-bearing) lane may occupy. Bounds how
     # much of the queue rule work can hold, so a burst of it cannot crowd out

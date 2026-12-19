@@ -8,6 +8,7 @@ import pytest
 import chain_state
 import tau_admission
 import tau_reconstruction as tr
+import tau_shrink
 import test_checktx_estimate as ce
 from bls_keys import sign_payload
 from commands import checktx, sendtx
@@ -602,6 +603,28 @@ def test_the_fee_estimate_follows_admission(node):
     node["shrunk"].add("100")
     env = ce._check(ce._payload("user_tx"))
     assert env["error"]["code"] == "ADMISSION_UNAVAILABLE", env
+
+
+@pytest.mark.parametrize("error, kind", [
+    (tr.RepresentationConflict("the plan feeds i31 plain"), tau_admission.NodeCannotJudge),
+    (tau_shrink.ShrinkTypeConflict("i31 is typed shrunk"), tau_admission.NodeCannotJudge),
+    (RuntimeError("the worker is lost"), tau_admission.AdmissionUnavailable),
+])
+def test_a_rule_that_the_plan_cannot_represent_cannot_be_judged_here(error, kind):
+    session = Session()
+
+    def refuse(*args, **kwargs):
+        raise error
+
+    session.apply_rule = refuse
+    context = tau_admission.AdmissionContext(session, anchor=ANCHOR, plan=PLAN, label="t",
+                                             deadline=None, release=None)
+    with pytest.raises(tau_admission.AdmissionUnavailable) as raised:
+        context.revise("always (o30[t]:bv[24] = i31[t]:bv[24]).")
+    assert type(raised.value) is kind
+    verdict = sendtx._tau_failure_verdict(raised.value, 1.0)
+    assert verdict["code"] == "ADMISSION_UNAVAILABLE"
+    assert verdict.get("retry") == (None if kind is tau_admission.NodeCannotJudge else "again")
 
 
 def test_a_platform_that_cannot_fork_builds_no_warm_worker(monkeypatch):

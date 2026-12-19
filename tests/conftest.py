@@ -272,8 +272,16 @@ def inline_reorg_restore(monkeypatch, request):
     """Run the reorg mempool restore inline: a test reads the mempool right
     after the reorg, and its tearDown closes the database that the restore reads."""
     import chain_state
+    worker = chain_state._restore_worker
+
+    def inline(hold):
+        try:
+            chain_state._restore_orphaned(hold.txs)
+        finally:
+            worker.release(hold)
+
     if request.node.get_closest_marker("restore_thread") is None:
-        monkeypatch.setattr(chain_state._restore_worker, "submit", chain_state._restore_orphaned)
+        monkeypatch.setattr(worker, "submit", inline)
     yield
     idle = chain_state.wait_for_mempool_restore(timeout=60)
     if not idle:

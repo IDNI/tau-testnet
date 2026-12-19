@@ -5,9 +5,10 @@ import threading
 import json
 import logging
 import os
+import zlib
 from collections import deque
 from contextlib import contextmanager, ExitStack
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import db
 import tau_manager
 import tau_admission
@@ -136,25 +137,119 @@ class _ChainLock:
 _chain_lock = _ChainLock()
 
 
+#: The longest step of a wait of the restore thread for an admission slot or
+#: for Tau.
+#: Below the join of a node stop, so a stop ends the wait in time.
+RESTORE_WAIT_STEP_SECONDS = 0.25
+
+#: The count of the close counters of the restore holds. A status read of one
+#: hash then repeats only for the closes of the hashes in its counter.
+RESTORE_CLOSE_COUNTERS = 1024
+
+
+def _close_counter(tx_hash: str) -> int:
+    return zlib.crc32(tx_hash.encode()) % RESTORE_CLOSE_COUNTERS
+
+
+class _RestoreHold:
+    """The orphaned transactions of one reorg, or the deferred entries of the
+    restore thread. While it is open, `gettxstatus` gives `restoring` for
+    each of its hashes."""
+
+    def __init__(self, txs: list, hashes) -> None:
+        self.txs = txs
+        self.hashes = frozenset(hashes)
+        self.open = True
+
+
 class _RestoreWorker:
     """Runs the mempool restore of each reorg on one own thread, one job at a
     time, in the order of the reorgs. A compile of the restore then never
-    stops the sync thread or the miner thread."""
+    stops the sync thread or the miner thread.
+
+    A pass of `sendtx.readmit_orphaned_transactions` gives back the
+    transactions that a busy node could not judge yet. This thread keeps them
+    and runs a new pass when the node has what they wait for (a free slot, a
+    ready Tau or the end of a rebuild) or their next time comes, at most
+    RESTORE_WAIT_BUDGETS admission budgets after their reorg. While it waits,
+    it holds no chain lock, no admission window, no slot and no worker: the
+    waits for a slot and for Tau take steps of RESTORE_WAIT_STEP_SECONDS, and
+    each other wait is a wait on `_cond`, which the end of a rebuild notifies.
+    The orphans of a new reorg join them at once.
+    A node stop drops them with a warning and no drop record. They are only
+    in memory, so a restart loses them too. For a width re-exec, a pass gives
+    each of them a drop record first, and the thread lets the re-exec run
+    after the last pass.
+
+    A reorg holds its orphans (`hold`) before its commit. Each hold stays
+    open until the pass that ends its transactions has written their drop
+    records, so `gettxstatus` gives `restoring` and never `unknown` in that
+    time. `holds` reads the holds under their own lock, and never waits for
+    a pass, a slot or Tau. Each close of a hold counts in the close counter
+    of each of its hashes, so a reader sees a hold that opened and closed
+    between two of its reads (`hold_state`).
+    """
 
     def __init__(self) -> None:
+        # (arrival, _RestoreHold) of each reorg that waits for its pass.
         self._jobs: deque = deque()
+        # The RestoreEntry objects of sendtx that wait for a new pass.
+        self._deferred: list = []
+        self._deferred_hold = _RestoreHold([], ())
         self._cond = threading.Condition()
         self._busy = False
         self._stopping = False
         self._thread: Optional[threading.Thread] = None
+        # hash -> count of the open holds with it
+        self._held: Dict[str, int] = {}
+        self._closes = [0] * RESTORE_CLOSE_COUNTERS
+        self._held_lock = threading.Lock()
 
-    def submit(self, orphaned: list) -> None:
+    def hold(self, txs: list, hashes) -> _RestoreHold:
+        """Open the hold of the orphans of a reorg. `hashes` are the hashes of
+        the transaction dicts of `txs`. `submit` gives it to the thread."""
+        hold = _RestoreHold(txs, hashes)
+        with self._held_lock:
+            for tx_hash in hold.hashes:
+                self._held[tx_hash] = self._held.get(tx_hash, 0) + 1
+        return hold
+
+    def release(self, hold: _RestoreHold) -> None:
+        """Close `hold`. A second release does nothing."""
+        with self._held_lock:
+            if not hold.open:
+                return
+            hold.open = False
+            for tx_hash in hold.hashes:
+                self._closes[_close_counter(tx_hash)] += 1
+                count = self._held[tx_hash] - 1
+                if count:
+                    self._held[tx_hash] = count
+                else:
+                    del self._held[tx_hash]
+
+    def holds(self, tx_hash: str) -> bool:
+        """Whether an open hold has `tx_hash`."""
+        with self._held_lock:
+            return tx_hash in self._held
+
+    def hold_state(self, tx_hash: str) -> Tuple[bool, int]:
+        """Whether an open hold has `tx_hash`, and the close counter of
+        `tx_hash`, in one read."""
+        with self._held_lock:
+            return tx_hash in self._held, self._closes[_close_counter(tx_hash)]
+
+    def submit(self, hold: _RestoreHold) -> None:
+        from commands import sendtx
+
         with self._cond:
             if self._stopping:
+                self.release(hold)
                 logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
-                               len(orphaned))
+                               len(hold.txs))
                 return
-            self._jobs.append(orphaned)
+            # The limit of the restore counts from the reorg, not from its pass.
+            self._jobs.append((sendtx.restore_now(), hold))
             if self._thread is None or not self._thread.is_alive():
                 self._start_locked()
             self._cond.notify_all()
@@ -172,31 +267,76 @@ class _RestoreWorker:
                 if self._thread is threading.current_thread():
                     self._thread = None
                     # A job that raised a BaseException ends this thread.
-                    if self._jobs and not self._stopping:
+                    if (self._jobs or self._deferred) and not self._stopping:
                         logger.warning("[chain_state] The reorg mempool restore thread ended "
                                        "with an error; a new thread runs the open jobs.")
                         self._start_locked()
 
     def _run_jobs(self) -> None:
+        from commands import sendtx
+
         while True:
             with self._cond:
-                self._cond.wait_for(lambda: self._jobs or self._stopping)
+                self._cond.wait_for(lambda: self._jobs or self._stopping or self._deferred)
                 if self._stopping:
                     self._drop_jobs_locked()
                     return
-                orphaned = self._jobs.popleft()
+                ready = bool(self._jobs)
+            if not ready and not self._wait_for_deferred():
+                continue
+            with self._cond:
+                if self._stopping:
+                    sendtx.restore_release_node()
+                    continue
+                arrival, job = self._jobs.popleft() if self._jobs else (None, None)
+                pending = self._deferred + (list(job.txs) if job is not None else [])
+                self._deferred = []
                 self._busy = True
+            deferred: list = []
             try:
-                _restore_orphaned(orphaned)
+                deferred = _restore_orphaned(pending, arrival) or []
             finally:
+                sendtx.restore_release_node()
+                # The pass wrote its drop records, so its holds may close.
+                # The new hold opens first: a kept hash is held all the time.
+                kept = self.hold([], [e.tx_hash for e in deferred
+                                      if isinstance(e, sendtx.RestoreEntry)])
                 with self._cond:
+                    self.release(self._deferred_hold)
+                    if job is not None:
+                        self.release(job)
+                    self._deferred, self._deferred_hold = deferred, kept
                     self._busy = False
                     self._cond.notify_all()
+                    last = not self._jobs
+            if last:
+                sendtx.restore_give_back_restart()
+
+    def _wait_for_deferred(self) -> bool:
+        """Wait until the deferred transactions may be checked again. False
+        when a stop or a new job comes first."""
+        from commands import sendtx
+
+        while True:
+            with self._cond:
+                if self._stopping or self._jobs:
+                    return False
+                seconds, wait = sendtx.restore_next_pass(self._deferred)
+                if seconds <= 0:
+                    return True
+                step = min(seconds, RESTORE_WAIT_STEP_SECONDS)
+                if wait is None:
+                    self._cond.wait(step)
+                    continue
+            if sendtx.restore_wait_for_node(step, wait):
+                return True
 
     def wait_idle(self, timeout: Optional[float] = None) -> bool:
-        """Block until each submitted restore job is done. False after `timeout`."""
+        """Block until each submitted restore job is done, also each deferred
+        transaction. False after `timeout`."""
         with self._cond:
-            return self._cond.wait_for(lambda: not self._jobs and not self._busy, timeout)
+            return self._cond.wait_for(
+                lambda: not self._jobs and not self._busy and not self._deferred, timeout)
 
     def wait_for_rebuild(self, timeout: float) -> bool:
         """Block until no rebuild blocks the checks that read the journal. False
@@ -230,8 +370,12 @@ class _RestoreWorker:
         return True
 
     def _drop_jobs_locked(self) -> None:
-        dropped = sum(len(job) for job in self._jobs)
+        dropped = sum(len(job.txs) for _arrival, job in self._jobs) + len(self._deferred)
+        for _arrival, job in self._jobs:
+            self.release(job)
+        self.release(self._deferred_hold)
         self._jobs.clear()
+        self._deferred = []
         self._cond.notify_all()
         if dropped:
             logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
@@ -256,6 +400,15 @@ def stop_mempool_restore(timeout: Optional[float] = None, *, final: bool = False
     """End the restore thread. Jobs that did not start are dropped. After a
     `final` stop, a later reorg starts no restore."""
     return _restore_worker.stop(timeout, final=final)
+
+
+def mempool_restore_hold_state(tx_hash: str) -> Tuple[bool, int]:
+    """Whether the reorg restore holds `tx_hash` (from the commit of its
+    reorg until its restore ends), and the count of the closed holds that
+    can hold it. A change of the count between two reads means that a hold
+    of `tx_hash` can have opened and closed between them. Takes no chain
+    lock and never waits for a pass."""
+    return _restore_worker.hold_state(tx_hash)
 
 # Order: _chain_lock -> _admission_lock -> _balance_lock -> _sequence_lock.
 # A holder never takes _chain_lock, calls Tau or waits for the network, so
@@ -3703,42 +3856,57 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         return None
     new_path = shared + new_suffix
 
-    # The hold also covers the swap and the publish after the replay.
-    with ExitStack() as publication:
-        with _committed_state_held():
+    # The orphans are held from before the commit, so `gettxstatus` gives
+    # `restoring` for them, and not `unknown`, until their restore ends.
+    lost = {tx_id: tx for tx_id, tx in old_txs.items() if tx_id not in new_txs}
+    hold = _restore_worker.hold(
+        list(lost.values()), [tx_id for tx_id, tx in lost.items() if isinstance(tx, dict)])
+    submitted = False
+    try:
+        # The held state also covers the swap and the publish after the replay.
+        with ExitStack() as publication:
+            with _committed_state_held():
+                try:
+                    committed = _rebuild_and_commit(new_head_hash, new_path, old_head_hash,
+                                                    new_suffix)
+                finally:
+                    # Hold the window through publication and eviction.
+                    publication.enter_context(admission_window())
+            if not committed:
+                return False
+
+            sweep_error = None
             try:
-                committed = _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix)
-            finally:
-                # Hold the window through publication and eviction.
-                publication.enter_context(admission_window())
-        if not committed:
-            return False
+                _evict_settled_from_mempool(new_txs)
+            except Exception as exc:
+                # The owed mark repeats the sweep. The orphaned rows have
+                # no other restore.
+                sweep_error = exc
 
-        sweep_error = None
-        try:
-            _evict_settled_from_mempool(new_txs)
-        except Exception as exc:
-            # The owed mark repeats the sweep. The orphaned rows have
-            # no other restore.
-            sweep_error = exc
-
-    # Phase 5: Mempool Restore. It checks each rule with a Tau compile, so it
-    # runs on the restore thread, after the outermost release of the chain lock.
-    orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
-    if orphaned:
-        _chain_lock.after_release(lambda: _restore_worker.submit(orphaned))
+        # Phase 5: Mempool Restore. It checks each rule with a Tau compile, so it
+        # runs on the restore thread, after the outermost release of the chain lock.
+        if lost:
+            _chain_lock.after_release(lambda: _restore_worker.submit(hold))
+            submitted = True
+    finally:
+        if not submitted:
+            _restore_worker.release(hold)
 
     if sweep_error is not None:
         raise sweep_error
     return True
 
 
-def _restore_orphaned(orphaned: list) -> None:
+def _restore_orphaned(orphaned: list, arrival: Optional[float] = None) -> list:
+    """One restore pass. `arrival` is the `sendtx.restore_now` time of the
+    reorg of the transaction dicts. Returns the entries that wait for a new
+    pass."""
     try:
         from commands import sendtx
-        sendtx.readmit_orphaned_transactions(orphaned)
+        return sendtx.readmit_orphaned_transactions(orphaned, arrival=arrival)["deferred"]
     except Exception as e:
         logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
+        return []
 
 
 def _replay_canonical_kwargs(st, *, head_hash, head_num) -> dict:

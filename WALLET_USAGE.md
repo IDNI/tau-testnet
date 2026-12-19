@@ -40,9 +40,10 @@ node commands give a wallet the mempool view:
   `chain_balance − available_balance` is the authoritative "not currently
   spendable" amount — it stays correct regardless of how the constituent fields
   are split, so prefer it over summing them yourself.
-- `gettxstatus <tx_hash>` — `queued` | `confirmed` | `expired` | `evicted` |
-  `rejected` | `unknown`. `sendtx` returns the `tx_hash` on success, so a wallet
-  can poll status right after queuing.
+- `gettxstatus <tx_hash>` — `queued` | `confirmed` | `restoring` | `expired` |
+  `evicted` | `rejected` | `unknown`. `sendtx` returns the `tx_hash` on success,
+  so a wallet can poll status right after queuing. `restoring` means that the
+  node checks the transaction again after a reorg; poll again.
 
 ## Sending Transactions
 

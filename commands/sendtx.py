@@ -109,6 +109,16 @@ def _qt_err(code: str, message: str, **details) -> dict:
     return out
 
 
+def _retry(verdict: dict, how: str | None) -> dict:
+    """`verdict` with the internal key `retry`: `tau_admission.RETRY_WAIT`,
+    `RETRY_READY`, `RETRY_REBUILD` or `RETRY_AGAIN` when a later try can judge
+    the transaction.
+    `public_result` keeps the key on the node."""
+    if how is not None:
+        verdict["retry"] = how
+    return verdict
+
+
 def _estimate_busy(message: str = "Another fee estimate is running on this node; please retry.") -> dict:
     return _qt_err("ESTIMATE_BUSY", message)
 
@@ -367,10 +377,10 @@ def _preflight_prepared_rule(rule_text: str):
         return None
     if getattr(tau_manager, "tau_direct_interface", None) is None:
         logger.warning("Rule preflight: native evaluator expected but unavailable")
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_UNAVAILABLE",
             "Rule validation is temporarily unavailable; please resubmit.",
-        )
+        ), tau_admission.RETRY_AGAIN)
 
     try:
         prepared = tau_manager._prepare_rule_for_tau(rule_text)
@@ -392,10 +402,10 @@ def _preflight_prepared_rule(rule_text: str):
         baseline = _genesis_baseline()
     if not baseline:
         logger.warning("Rule preflight: no baseline available to validate against")
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_UNAVAILABLE",
             "Rule validation is temporarily unavailable; please resubmit.",
-        )
+        ), tau_admission.RETRY_AGAIN)
 
     result = tau_preflight.preflight_rule(
         baseline,
@@ -419,10 +429,10 @@ def _preflight_prepared_rule(rule_text: str):
         # verdict instead would let an unvalidated rule into the mempool while
         # reporting that it passed.
         logger.warning("Rule preflight unavailable: %s", result.detail)
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_UNAVAILABLE",
             "Rule validation is temporarily unavailable; please resubmit.",
-        )
+        ), tau_admission.RETRY_AGAIN)
     return None
 
 
@@ -695,10 +705,10 @@ def _rule_refusal(tx_type: str, operations: dict, admission_eval, admission_tau,
     # Only the test switch skips it: no unchecked rule enters the mempool.
     if not tau_manager.tau_ready.is_set():
         logger.warning("Tau is not ready; rule admission refused.")
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_UNAVAILABLE",
             "Rule validation is temporarily unavailable; please resubmit.",
-        )
+        ), tau_admission.RETRY_READY)
     try:
         prior_spec = chain_state.get_committed_rules_state()
         # The killable subprocess is the only op-"0" compile path: an
@@ -718,14 +728,14 @@ def _rule_refusal(tx_type: str, operations: dict, admission_eval, admission_tau,
             "Rule compile timed out at admission: %s",
             compile_exc,
         )
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_TIMEOUT",
             (
                 f"Rule validation timed out after "
                 f"{compile_timeout}s and was rejected."
             ),
             timeout_seconds=compile_timeout,
-        )
+        ), tau_admission.RETRY_AGAIN)
     except tau_native.NativeTauUnavailable as compile_exc:
         # A transient spawn failure (EMFILE, ENOMEM). No fall back to the
         # unbounded in-process path: the client can resubmit.
@@ -733,10 +743,10 @@ def _rule_refusal(tx_type: str, operations: dict, admission_eval, admission_tau,
             "Isolated rule compile unavailable; rejecting: %s",
             compile_exc,
         )
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_UNAVAILABLE",
             "Rule validation is temporarily unavailable; please resubmit.",
-        )
+        ), tau_admission.RETRY_AGAIN)
     # Any other (unexpected) exception propagates to the
     # outer handler -> INTERNAL_ERROR.
     if compile_err:
@@ -768,20 +778,28 @@ def _tau_failure_verdict(exc: BaseException, budget: float) -> dict | None:
         return _qt_err("TX_REJECTED", f"Transaction rejected by Tau. {exc}")
     if isinstance(exc, tau_admission.AdmissionTimeout):
         logger.warning("Admission evaluation timed out: %s", exc)
-        return _qt_err(
+        return _retry(_qt_err(
             "ADMISSION_TIMEOUT",
             f"Transaction evaluation timed out after {budget:g}s "
             f"and was rejected.",
             timeout_seconds=budget,
-        )
+        ), tau_admission.RETRY_AGAIN)
     if isinstance(exc, tau_admission.AdmissionUnavailable):
         # Operational. Never answered from the in-process interpreter instead:
         # that is the shared evaluator an admission context exists to replace.
         logger.warning("Admission evaluation unavailable: %s", exc)
-        return _qt_err(
+        if isinstance(exc, tau_admission.AdmissionBusy):
+            retry = tau_admission.RETRY_WAIT
+        elif isinstance(exc, (tau_admission.NodeCannotJudge, tau_admission.WidthStep)):
+            # A width step restarts the node, and the restart loses each
+            # waiting transaction: the restore records this one now.
+            retry = None
+        else:
+            retry = tau_admission.RETRY_AGAIN
+        return _retry(_qt_err(
             "ADMISSION_UNAVAILABLE",
             "Transaction validation is temporarily unavailable; please resubmit.",
-        )
+        ), retry)
     return None
 
 
@@ -890,29 +908,113 @@ _RESTORE_EVICTED_CODES = frozenset({"RESTORE_LIMIT", "MEMPOOL_FULL"})
 # Checks of one transaction before sendtx or the restore gives up on a chain
 # that keeps moving.
 _HEAD_ATTEMPTS = 3
-# The longest total wait of one restore job for rebuilds. The time of its checks
-# does not count. A replay on the in-process engine can take minutes, and the
-# thread of the restore has no other work.
-_REBUILD_WAIT_SECONDS = 600.0
+#: An orphaned transaction that a busy node cannot judge is checked again for
+#: at most this many admission budgets, counted from its reorg.
+RESTORE_WAIT_BUDGETS = 10
+#: Tries of one orphaned transaction whose check failed on the node side.
+RESTORE_TRIES = 3
+# The clock of the restore waits; a test gives its own.
+_restore_clock = time.monotonic
 
 
-def readmit_orphaned_transactions(txs: list) -> dict:
+def restore_now() -> float:
+    """The time of the clock of the reorg restore, for the `arrival` of
+    `readmit_orphaned_transactions`."""
+    return _restore_clock()
+
+
+@dataclass
+class RestoreEntry:
+    """One orphaned transaction that the reorg restore checks again later.
+    Only the restore thread keeps it, in memory."""
+    tx_hash: str
+    tx: dict
+    blob: str
+    #: The `_restore_clock` time RESTORE_WAIT_BUDGETS admission budgets after
+    #: its reorg. At or after it, a checked entry gets no new check.
+    limit: float
+    #: No try before this `_restore_clock` time.
+    due: float = 0.0
+    #: The `retry` of a node that did no work: `tau_admission.RETRY_WAIT`,
+    #: `RETRY_READY` or `RETRY_REBUILD`. The next try waits for it
+    #: (`restore_wait_for_node`).
+    waits_for: str | None = None
+    #: Checks in a row that a moving head or a rebuild overtook. A wait for a
+    #: rebuild keeps the count, so a rebuild in each check ends the try.
+    overtaken: int = 0
+    #: Tries that failed on the node side (`tau_admission.RETRY_AGAIN`).
+    tries: int = 0
+    #: (code, message) of the last refusal that kept it. A drop at the
+    #: limit gives this code.
+    last: tuple | None = None
+    #: True after its first check.
+    checked: bool = False
+
+
+def readmit_orphaned_transactions(txs: list, arrival: float | None = None) -> dict:
     """Put an orphaned branch's transactions back in the mempool, but only the
     ones this node would still admit: block building never checks signatures, so
     whatever lands here can be mined as it stands.
 
+    One pass, with no wait. `txs` holds the transaction dicts of one reorg and
+    the `RestoreEntry` objects of earlier passes. `arrival` is the
+    `_restore_clock` time of that reorg, by default now. A hash that comes
+    twice keeps its first entry, and an entry of an earlier pass wins over a
+    dict with its hash.
+    The pass checks the transactions by sender, in the order of the first
+    transaction of each sender, and by sequence. In that order, it checks at
+    most REORG_RESTORE_MAX_VERIFY of the dicts and drops the others with
+    RESTORE_LIMIT. The entries of earlier passes count in no cap.
+
     The checks run on the committed tip, with the evaluation steps of sendtx:
-    a transaction that a step refuses on this tip, or that no step can judge
-    now, is dropped with the code of sendtx. Each one is judged alone, as one
-    sendtx request. Sequence checks, the duplicate retract check, capacity
-    checks and insertion share the admission window.
-    The checks run again when the head moves before the window. A step that
-    needs the journal waits, with no lock held, while a rebuild blocks it.
-    A transaction that is already in the mempool counts as restored, with no
-    checks.
+    a transaction that a step refuses on this tip is dropped with the code of
+    sendtx. Each one is judged alone, as one sendtx request. Sequence checks,
+    the duplicate retract check, capacity checks and insertion share the
+    admission window.
+    The checks run again when the head moves before the window, or when a
+    rebuild overlaps them. A transaction that is already in the mempool counts
+    as restored, with no checks. When another queued row of the sender has its
+    sequence, the queued row stays and the transaction is dropped with
+    INVALID_SEQUENCE.
     The pass replays the committed journal once, into a `tau_admission.ForkBase`.
     Each Tau context is a fork of it, and the base ends with the pass. After a
     rebuild, the next check gets a new base.
+
+    A refusal of the node side, with the internal key `retry`, is deferred:
+    - `RETRY_WAIT` (no free slot): the node did no work. The pass ends, and
+      this transaction and each one after it is deferred with no used try.
+      The next try waits for a free slot.
+    - `RETRY_READY` (Tau is not ready): the node did no work, and the
+      transaction is deferred with no used try. The next try waits for Tau.
+      With isolated admission, the other checks fork the committed journal and
+      need no ready Tau, so the pass goes on. Else the pass ends, as for
+      `RETRY_WAIT`.
+    - `RETRY_REBUILD` (a rebuild blocks the check before its first read of the
+      journal): the node did no work, and the transaction is deferred with no
+      used try. The next try waits for the end of the rebuild. The pass goes
+      on, because a transaction with no Tau step needs no journal.
+    - `RETRY_AGAIN` (a lost worker, a timeout after a full budget, 3 checks that
+      a moving head or a rebuild overtook, ...): the transaction uses 1 of
+      RESTORE_TRIES tries, and the next try waits one admission budget. The 3rd
+      failed try drops it.
+    The later sequences of a sender wait with its deferred transaction.
+    The limit of a transaction is RESTORE_WAIT_BUDGETS budgets after its
+    reorg. At or after it, a checked transaction gets no new check, and a
+    deferred one is closed with the code of its last refusal, with no check:
+    with no record when it is on the chain, as restored when it is in the
+    mempool. A wait for a rebuild keeps the code of the refusal before it, and
+    gives ADMISSION_UNAVAILABLE when there was none. An unchecked transaction
+    gets its first check also after its limit, unless the pass ends before it,
+    a rebuild blocks it or it waits behind its sender.
+    Each other code drops at once.
+    While they wait, the restore thread holds their hashes, and `gettxstatus`
+    gives `restoring`. No stored list holds them: a node stop or a restart
+    loses them, with no drop record, and `gettxstatus` gives `unknown` again.
+    A width step restarts the node: its transaction is dropped with
+    ADMISSION_UNAVAILABLE. While the node owes that restart, the pass checks
+    nothing more, and each transaction of the pass that is not on the chain or
+    in the mempool is dropped with ADMISSION_UNAVAILABLE, so it has a record
+    before the restart (`restore_give_back_restart`).
 
     An exception in the check of one transaction gives INTERNAL_ERROR, unless
     its row is in the mempool at the window. After an exception in the restore
@@ -924,12 +1026,13 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     An exception outside the restore of one transaction ends the pass. The
     transactions after it get no record, and the drops before it are recorded.
     No broadcast or eviction of rows already queued. Returns
-    {"restored": [tx_hash], "dropped": {tx_hash: code}}; every drop is also
-    recorded for gettxstatus. Never raises.
+    {"restored": [tx_hash], "dropped": {tx_hash: code}, "deferred": [RestoreEntry]};
+    every drop is also recorded for gettxstatus. Never raises.
     """
     restored: list = []
     dropped: dict = {}
     details: dict = {}
+    deferred: list = []
 
     def drop(tx_hash: str, code: str, message: str) -> None:
         logger.warning("Reorg restore dropped %s: %s %s", tx_hash, code, message)
@@ -940,43 +1043,115 @@ def readmit_orphaned_transactions(txs: list) -> dict:
         from consensus.facade import TipAdmissionView
 
         budget = int(config.REORG_RESTORE_MAX_VERIFY)
-        candidates = []
-        for tx in txs:
-            if not isinstance(tx, dict):
+        budget_seconds = tau_admission.default_budget()
+        if arrival is None:
+            arrival = _restore_clock()
+        limit = arrival + RESTORE_WAIT_BUDGETS * budget_seconds
+        waiting = {item.tx_hash for item in txs if isinstance(item, RestoreEntry)}
+        entries = []
+        seen: set = set()
+        # the hashes of this reorg, which the cap counts
+        fresh: set = set()
+        for item in txs:
+            new = not isinstance(item, RestoreEntry)
+            entry = _restore_entry(item, limit)
+            if entry is None or entry.tx_hash in seen or (new and entry.tx_hash in waiting):
                 continue
-            try:
-                tx_hash, blob = _compute_transaction_message_id(tx)
-            except Exception:
-                logger.warning("Orphaned transaction could not be hashed; skipped.", exc_info=True)
-                continue
-            if len(candidates) >= budget:
-                drop(tx_hash, "RESTORE_LIMIT",
-                     f"Reorg restore verifies at most {budget} transactions.")
-                continue
-            candidates.append((tx_hash, tx, blob))
+            seen.add(entry.tx_hash)
+            if new:
+                fresh.add(entry.tx_hash)
+            entries.append(entry)
 
         senders: dict = {}
-        for _hash, tx, _blob in candidates:
-            senders.setdefault(_sender_key(tx), len(senders))
-        candidates.sort(key=lambda e: (senders[_sender_key(e[1])], _sequence_key(e[1])))
+        for entry in entries:
+            senders.setdefault(_sender_key(entry.tx), len(senders))
+        entries.sort(key=lambda e: (senders[_sender_key(e.tx)], _sequence_key(e.tx)))
+        # After the sort, the cap keeps the first sequences of a sender, so no
+        # kept transaction of this reorg follows a sequence that the cap
+        # dropped.
+        candidates = []
+        counted = 0
+        for entry in entries:
+            if entry.tx_hash in fresh:
+                if counted >= budget:
+                    drop(entry.tx_hash, "RESTORE_LIMIT",
+                         f"Reorg restore verifies at most {budget} transactions.")
+                    continue
+                counted += 1
+            candidates.append(entry)
 
         stalled: set = set()
-        rebuild_wait = _RebuildWait()
+        # sender -> its deferred transaction, which the later ones wait for
+        held: dict = {}
+        # the transaction that met a node that cannot serve: the pass ends
+        ending = None
         # One replay of the journal for the pass: each check forks this base.
         base = _restore_base() if tau_admission.enabled() else None
         try:
-            for tx_hash, tx, blob in candidates:
+            for entry in candidates:
+                restart = tau_manager.width_reexec_pending()
+                at_limit = entry.checked and _restore_clock() >= entry.limit
+                sender = _sender_key(entry.tx)
+                cause = ending if ending is not None else held.get(sender)
+                if cause is None and (entry.due > _restore_clock()
+                                      or not _restore_node_serves(entry.waits_for)):
+                    cause = entry
+                if cause is not None and not restart and not at_limit:
+                    _keep(entry, cause, held, deferred)
+                    continue
                 try:
-                    unjudged = _restore_one(tx_hash, tx, blob, TipAdmissionView, rebuild_wait,
-                                            stalled, restored, drop, base)
+                    if restart:
+                        _restore_before_restart(entry.tx_hash, restored, drop)
+                        continue
+                    if at_limit:
+                        _close_without_check(entry.tx_hash, *entry.last, restored, drop)
+                        continue
+                    entry.checked = True
+                    verdict = _restore_one(entry, TipAdmissionView, stalled, restored, drop,
+                                           base)
+                    if verdict is None:
+                        continue
+                    retry = verdict["retry"]
+                    if retry != tau_admission.RETRY_REBUILD or entry.last is None:
+                        entry.last = (verdict["code"], verdict["message"])
+                    now = _restore_clock()
+                    if retry == tau_admission.RETRY_AGAIN:
+                        entry.tries += 1
+                        entry.waits_for = None
+                        entry.due = min(now + budget_seconds, entry.limit)
+                    else:
+                        entry.waits_for, entry.due = retry, now
+                        if _restore_ends_pass(retry):
+                            ending = entry
+                        elif retry == tau_admission.RETRY_REBUILD:
+                            # No other check of the pass can use the slot.
+                            tau_admission.release_reserved_slot()
+                    if entry.tries >= RESTORE_TRIES or now >= entry.limit:
+                        # A client can send it again after the last check.
+                        _close_without_check(entry.tx_hash, *entry.last, restored, drop)
+                        continue
                 except Exception as exc:
-                    logger.exception("Reorg restore of %s failed: %s", tx_hash, exc)
-                    unjudged = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
-                if unjudged is not None:
-                    _drop_unless_queued(tx_hash, unjudged, restored, dropped, drop)
+                    logger.exception("Reorg restore of %s failed: %s", entry.tx_hash, exc)
+                    _drop_unless_queued(entry.tx_hash, restored, dropped, drop)
+                    continue
+                _keep(entry, entry, held, deferred)
         finally:
             if base is not None:
                 base.dispose()
+            tau_admission.release_reserved_slot()
+
+        now = _restore_clock()
+        restart = tau_manager.width_reexec_pending()
+        for entry in [e for e in deferred if restart or now >= e.limit]:
+            deferred.remove(entry)
+            try:
+                if restart:
+                    _restore_before_restart(entry.tx_hash, restored, drop)
+                else:
+                    _close_without_check(entry.tx_hash, *entry.last, restored, drop)
+            except Exception as exc:
+                logger.exception("Reorg restore of %s failed: %s", entry.tx_hash, exc)
+                _drop_unless_queued(entry.tx_hash, restored, dropped, drop)
     except Exception as exc:
         logger.exception("Mempool restore after a reorg failed part-way: %s", exc)
 
@@ -998,7 +1173,131 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     if dropped:
         logger.warning("Reorg restore kept %d and dropped %d orphaned transactions.",
                        len(restored), len(dropped))
-    return {"restored": restored, "dropped": dropped}
+    if deferred:
+        logger.info("Reorg restore checks %d orphaned transactions again later.",
+                    len(deferred))
+    return {"restored": restored, "dropped": dropped, "deferred": deferred}
+
+
+def _restore_entry(item, limit: float) -> "RestoreEntry | None":
+    """The `RestoreEntry` of a transaction dict, with `limit`, or of an earlier
+    pass. None for an item that is no transaction."""
+    if isinstance(item, RestoreEntry):
+        return item
+    if not isinstance(item, dict):
+        return None
+    try:
+        tx_hash, blob = _compute_transaction_message_id(item)
+    except Exception:
+        logger.warning("Orphaned transaction could not be hashed; skipped.", exc_info=True)
+        return None
+    return RestoreEntry(tx_hash=tx_hash, tx=item, blob=blob, limit=limit)
+
+
+def _keep(entry: RestoreEntry, cause: RestoreEntry, held: dict, deferred: list) -> None:
+    """Defer `entry` until `cause` may be tried again. `cause` is the entry
+    itself, the deferred entry of its sender, or the entry that ended the pass."""
+    if cause is not entry:
+        entry.due = max(entry.due, cause.due)
+        entry.waits_for = cause.waits_for or entry.waits_for
+        if entry.last is None:
+            entry.last = cause.last
+    held.setdefault(_sender_key(entry.tx), entry)
+    deferred.append(entry)
+
+
+def _restore_node_serves(waits_for: str | None) -> bool:
+    """False while the node still lacks what `waits_for` names. A free slot
+    is not checked here: the check takes it, or meets RETRY_WAIT again."""
+    if waits_for == tau_admission.RETRY_REBUILD:
+        return not chain_state.rule_checks_blocked()
+    return waits_for != tau_admission.RETRY_READY or tau_manager.tau_ready.is_set()
+
+
+def _restore_ends_pass(retry: str) -> bool:
+    """Whether a node that did no work for one check can do no other check."""
+    if retry == tau_admission.RETRY_READY:
+        # Isolated contexts fork the committed journal and need no ready Tau.
+        return not tau_admission.enabled()
+    # A rebuild leaves the held state, which is all that a retract needs.
+    return retry != tau_admission.RETRY_REBUILD
+
+
+def _close_without_check(tx_hash: str, code: str, message: str, restored: list, drop) -> None:
+    """Close one orphaned transaction with no check: no record when it is on
+    the chain, restored when it is in the mempool, else dropped with `code`."""
+    if db.get_canonical_tx_location(tx_hash) is not None:
+        return
+    if db.get_mempool_entry(tx_hash) is not None:
+        restored.append(tx_hash)
+        return
+    drop(tx_hash, code, message)
+
+
+def _restore_before_restart(tx_hash: str, restored: list, drop) -> None:
+    """Close one orphaned transaction with no check, while the node owes a
+    width re-exec. The restart loses each waiting transaction, so it gets its
+    drop record now."""
+    _close_without_check(
+        tx_hash, "ADMISSION_UNAVAILABLE",
+        "The node restarts to grow its shrink width; please resubmit after it is back.",
+        restored, drop)
+
+
+def restore_give_back_restart() -> None:
+    """Let a width re-exec that a check of this thread deferred run now. The
+    restore thread calls it after a pass, when no job waits, so each
+    transaction of the pass has its drop record before the restart."""
+    if tau_manager.take_width_reexec_claim():
+        tau_manager.give_back_width_reexec_claim()
+
+
+def restore_next_pass(deferred: list) -> tuple:
+    """(seconds, wait) for the deferred entries of the reorg restore.
+
+    The next pass starts after `seconds`: the time of the first due entry or
+    of the first limit, or at once while the node owes a width re-exec. With
+    `wait` (RETRY_WAIT, RETRY_READY or RETRY_REBUILD) it starts before that
+    time when `restore_wait_for_node(..., wait)` answers True."""
+    if tau_manager.width_reexec_pending():
+        return 0.0, None
+    now = _restore_clock()
+    times = [e.limit for e in deferred]
+    times += [e.due for e in deferred if e.waits_for is None or e.due > now]
+    waits = {e.waits_for for e in deferred if e.waits_for is not None and e.due <= now}
+    seconds = max(0.0, min(times) - now) if times else 0.0
+    # A free slot serves its entries even while Tau is not ready.
+    if tau_admission.RETRY_WAIT in waits:
+        return seconds, tau_admission.RETRY_WAIT
+    # The end of a rebuild wakes the thread at once. Each step of that wait
+    # looks at Tau again.
+    if tau_admission.RETRY_REBUILD in waits and (
+            tau_admission.RETRY_READY not in waits or not tau_manager.tau_ready.is_set()):
+        return seconds, tau_admission.RETRY_REBUILD
+    return seconds, (tau_admission.RETRY_READY if waits else None)
+
+
+def restore_wait_for_node(timeout: float, wait: str) -> bool:
+    """Wait at most `timeout` until the node has what `wait` names.
+
+    RETRY_READY waits for Tau first, and RETRY_REBUILD for the end of the
+    rebuild, with no slot held. With isolated admission, this thread then keeps
+    a free context slot for its next check, until `restore_release_node`.
+    Without it, each check needs Tau."""
+    started = time.monotonic()
+    if wait == tau_admission.RETRY_REBUILD and not chain_state.wait_for_rebuild(timeout):
+        return False
+    if wait == tau_admission.RETRY_READY or not tau_admission.enabled():
+        if not tau_manager.tau_ready.wait(max(0.0, timeout - (time.monotonic() - started))):
+            return False
+    if not tau_admission.enabled():
+        return True
+    return tau_admission.reserve_slot(timeout - (time.monotonic() - started))
+
+
+def restore_release_node() -> None:
+    """Give back the slot that `restore_wait_for_node` kept and no check used."""
+    tau_admission.release_reserved_slot()
 
 
 def _restore_base() -> "tau_admission.ForkBase":
@@ -1008,30 +1307,15 @@ def _restore_base() -> "tau_admission.ForkBase":
         rebuild_overlaps=lambda mark: chain_state.rebuild_overlaps(mark, reads_journal=True))
 
 
-class _RebuildWait:
-    """The waits of one restore job for rebuilds. They share one bound."""
-
-    def __init__(self):
-        self.left = _REBUILD_WAIT_SECONDS
-
-    def wait(self) -> bool:
-        """True when no rebuild blocks the checks any more, False at the bound."""
-        start = time.monotonic()
-        ended = chain_state.wait_for_rebuild(self.left)
-        self.left = max(0.0, self.left - (time.monotonic() - start))
-        return ended
-
-
-def _restore_one(tx_hash: str, tx: dict, blob: str, tip_view_type, rebuild_wait: _RebuildWait,
-                 stalled: set, restored: list, drop, base=None) -> dict | None:
+def _restore_one(entry: RestoreEntry, tip_view_type, stalled: set, restored: list, drop,
+                 base=None) -> dict | None:
     """Judge one orphaned transaction on the committed tip, then queue or drop it.
     `base` is the `tau_admission.ForkBase` of the pass, or None.
-
-    Returns the reason when no check gave a verdict that counts, else None."""
+    Returns the refusal when it has a `retry`: then the caller decides."""
+    tx_hash, tx = entry.tx_hash, entry.tx
     # A head that moves or a rebuild between the check and the window
     # can change the verdict, so the check runs again.
-    checks = 0
-    while checks < _HEAD_ATTEMPTS:
+    while entry.overtaken < _HEAD_ATTEMPTS:
         facts = _TauFacts()
         checked_head = chain_state.get_committed_head_hash()
         # A later reorg can put it back on the chain.
@@ -1044,38 +1328,42 @@ def _restore_one(tx_hash: str, tx: dict, blob: str, tip_view_type, rebuild_wait:
         try:
             verdict = _restore_verdict(tx_hash, tx, tip_view_type(), base, facts)
         except _RulesChanged:
-            # The rebuild made the base worthless, so no wait keeps its worker.
+            # The rebuild made the base worthless, so its worker ends now.
             if base is not None:
                 base.dispose()
-            # A try that read nothing only waits. One that a rebuild stopped at
-            # a later step counts, or a rebuild in each try repeats it forever.
-            checks += facts.journal_reads > 0
-            if checks == _HEAD_ATTEMPTS or rebuild_wait.wait():
-                continue
-            return _qt_err("ADMISSION_UNAVAILABLE",
-                           "A reorg did not end in time for the reorg restore.")
+            if facts.journal_reads == 0:
+                return _retry(_qt_err("ADMISSION_UNAVAILABLE",
+                                      "A reorg did not end in time for the reorg restore."),
+                              tau_admission.RETRY_REBUILD)
+            entry.overtaken += 1
+            continue
         except Exception as exc:
             logger.exception("Orphaned transaction %s could not be re-admitted: %s", tx_hash, exc)
             verdict = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
-        checks += 1
         with chain_state.admission_window():
             if (chain_state.get_committed_head_hash() != checked_head
                     or facts.rebuild_overlaps()):
+                entry.overtaken += 1
                 continue
+            entry.overtaken = 0
             # A sendtx can queue the same row after the check above.
             if db.get_mempool_entry(tx_hash) is not None:
                 restored.append(tx_hash)
             elif isinstance(verdict, dict):
+                if verdict.get("retry"):
+                    return verdict
                 drop(tx_hash, verdict["code"], verdict["message"])
             else:
-                _insert_restored(tx_hash, tx, blob, verdict, stalled, restored, drop)
+                _insert_restored(tx_hash, tx, entry.blob, verdict, stalled, restored, drop)
         return None
-    return _qt_err("ADMISSION_UNAVAILABLE",
-                   "The chain head kept changing during the reorg restore.")
+    entry.overtaken = 0
+    return _retry(_qt_err("ADMISSION_UNAVAILABLE",
+                          "The chain head kept changing during the reorg restore."),
+                  tau_admission.RETRY_AGAIN)
 
 
-def _drop_unless_queued(tx_hash: str, reason: dict, restored: list, dropped: dict, drop) -> None:
-    """Close one orphaned transaction that got no verdict, with the code of `reason`."""
+def _drop_unless_queued(tx_hash: str, restored: list, dropped: dict, drop) -> None:
+    """Close one orphaned transaction after an exception of its restore."""
     if tx_hash in restored or tx_hash in dropped:
         return
     try:
@@ -1088,7 +1376,7 @@ def _drop_unless_queued(tx_hash: str, reason: dict, restored: list, dropped: dic
     if queued:
         restored.append(tx_hash)
     else:
-        drop(tx_hash, reason["code"], reason["message"])
+        drop(tx_hash, "INTERNAL_ERROR", "An unexpected server error occurred.")
 
 
 def _restore_verdict(tx_hash: str, tx: dict, tip_view, base=None,
@@ -1109,7 +1397,8 @@ def _restore_verdict(tx_hash: str, tx: dict, tip_view, base=None,
             tau_admission.StepRefused, tau_admission.AdmissionUnavailable) as exc:
         return _tau_failure_verdict(exc, tau_admission.default_budget())
     if not admission.is_valid:
-        return _qt_err(admission.code or "TX_REJECTED", admission.error)
+        return _retry(_qt_err(admission.code or "TX_REJECTED", admission.error),
+                      admission.retry)
     where = f"the reorg restore of {tx_hash}"
     try:
         # A background restore leaves the standby to the next sendtx.
@@ -1148,6 +1437,11 @@ def _insert_restored(tx_hash: str, tx: dict, blob: str, evaluation: "_Evaluation
     if seq < chain_seq:
         drop(tx_hash, "INVALID_SEQUENCE",
              f"Sequence {seq} was used on the winning branch (next is {chain_seq}).")
+        return
+    # Two rows of one sequence cannot both be mined; the restore never evicts.
+    if seq in available:
+        drop(tx_hash, "INVALID_SEQUENCE",
+             f"Another transaction with sequence {seq} of this sender is queued.")
         return
     if seq > reach:
         drop(tx_hash, "INVALID_SEQUENCE",

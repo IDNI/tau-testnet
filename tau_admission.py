@@ -62,6 +62,26 @@ class JournalReplaced(AdmissionUnavailable):
     verdict would count for nothing."""
 
 
+class AdmissionBusy(AdmissionUnavailable):
+    """The node did no work for the request: no context slot was free. A later
+    try on the same node can judge it."""
+
+
+#: The internal `retry` of a node-side refusal. WAIT (no free slot), READY (Tau
+#: is not ready) and REBUILD (a rebuild blocks the journal): the node did no
+#: work, and the request waits for that. AGAIN: the try failed, a later counts.
+RETRY_WAIT = "wait"
+RETRY_READY = "ready"
+RETRY_REBUILD = "rebuild"
+RETRY_AGAIN = "again"
+
+
+class NodeCannotJudge(AdmissionUnavailable):
+    """This node cannot judge the request on this head: only its shrunk
+    evaluator refuses a step, or its plan cannot represent a rule. Another try
+    on the same head gives the same answer."""
+
+
 class EstimateBusy(AdmissionUnavailable):
     """The fee estimate slot is taken. The caller retries; it does not queue."""
 
@@ -95,6 +115,38 @@ STANDBY_BUDGET_FACTOR = 3
 #: so a burst of submissions must queue for a slot rather than fork without bound.
 MAX_CONCURRENT = 4
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+#: `held` is True while this thread keeps a slot for its next request.
+_reserved = threading.local()
+
+
+def reserve_slot(timeout: float) -> bool:
+    """Keep a context slot for the next request of this thread. False when
+    no slot got free in `timeout`. A caller that waits for slots apart from the
+    budget of its requests waits here, and gives the slot back with
+    `release_reserved_slot` when no request used it."""
+    if getattr(_reserved, "held", False):
+        return True
+    if not _slots.acquire(timeout=max(0.0, timeout)):
+        return False
+    _reserved.held = True
+    return True
+
+
+def release_reserved_slot() -> None:
+    if getattr(_reserved, "held", False):
+        _reserved.held = False
+        _slots.release()
+
+
+def _take_slot(timeout: float):
+    """Take the reserved slot of this thread, or a slot that gets free in
+    `timeout`, and return its release. AdmissionBusy when none is free."""
+    if getattr(_reserved, "held", False):
+        _reserved.held = False
+        return _slots.release
+    if not _slots.acquire(timeout=max(0.0, timeout)):
+        raise AdmissionBusy("every admission context is busy")
+    return _slots.release
 
 #: Fee estimates run apart from admission, one at a time, so a burst of
 #: estimates cannot hold the slots or the standby that sendtx needs.
@@ -212,8 +264,13 @@ class AdmissionContext:
     # --- evaluation ---------------------------------------------------------------
 
     def _operational(self, exc):
+        import tau_reconstruction
+        import tau_shrink
         if self._deadline is not None and self._deadline.expired:
             return AdmissionTimeout(f"{self.label}: the admission budget ran out")
+        if isinstance(exc, (tau_reconstruction.RepresentationConflict,
+                            tau_shrink.ShrinkTypeConflict)):
+            return NodeCannotJudge(f"{self.label}: the plan cannot represent the rule: {exc}")
         return AdmissionUnavailable(f"{self.label}: {exc}")
 
     def _check(self):
@@ -300,7 +357,7 @@ class AdmissionContext:
         finally:
             if session is not None:
                 session.dispose()
-        raise AdmissionUnavailable(
+        raise NodeCannotJudge(
             f"{self.label}: only the shrunk evaluator refuses the step") from refused
 
     # --- disposal -----------------------------------------------------------------
@@ -503,28 +560,33 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
     refill, so a background caller leaves the standby to the next sendtx.
 
     A `base` (a ForkBase) replaces the standby: the request forks it, and builds
-    its own context only when the base cannot serve. The base builds before the
-    budget of the request starts.
+    its own context only when the base cannot serve. The owner of a base waits
+    for slots itself, so such a request takes the reserved slot of its thread
+    or a free one at once, else it raises AdmissionBusy. The precheck and the
+    base build run after the slot and before the budget of the request starts:
+    a busy node builds no base, and a late slot shortens no budget.
     """
     use_standby = standby and not estimate and base is None
-    if base is not None:
-        base.prepare()
-    deadline = _Deadline(default_budget() if budget is None else budget)
-    if estimate:
-        if not _estimate_slot.acquire(blocking=False):
-            deadline.cancel()
-            raise EstimateBusy("another fee estimate is running")
-        release = _estimate_slot.release
-    else:
-        if not _slots.acquire(timeout=deadline.remaining()):
-            deadline.cancel()
-            raise AdmissionUnavailable("every admission context is busy")
-        release = _slots.release
+    budget = default_budget() if budget is None else budget
+    deadline = None
+    release = None
     try:
+        if estimate:
+            deadline = _Deadline(budget)
+            if not _estimate_slot.acquire(blocking=False):
+                raise EstimateBusy("another fee estimate is running")
+            release = _estimate_slot.release
+        elif base is not None:
+            release = _take_slot(0.0)
+        else:
+            deadline = _Deadline(budget)
+            release = _take_slot(deadline.remaining())
         verdict = precheck() if precheck is not None else None
         if verdict is not None:
             raise RequestRefused(verdict)
         if base is not None:
+            base.prepare()
+            deadline = _Deadline(budget)
             taken = base.fork(candidate_rules=candidate_rules, label=label)
         elif use_standby:
             taken = _standby.take(store=store, candidate_rules=candidate_rules)
@@ -555,7 +617,8 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
         release = None
         return context
     except BaseException:
-        deadline.cancel()
+        if deadline is not None:
+            deadline.cancel()
         raise
     finally:
         if release is not None:
@@ -691,9 +754,11 @@ class ForkBase:
     batch of requests on one thread. Each request forks it, so the batch replays
     the journal once, and no step of one request reaches the next one.
 
-    The base takes no step and no admission slot. Its build has the deadline of
-    a warm build, not the budget of one request. The owner disposes it after
-    the batch. When it cannot serve, a request builds its own context.
+    The base takes no step. It builds while the first request that needs it
+    holds its slot, so a busy node builds no base. Its build has the deadline
+    of a warm build, not the budget of one request. The owner disposes it
+    after the batch, also before it waits for a slot. When the base cannot
+    serve, a request builds its own context.
 
     A chain rebuild makes the base worthless, also when the journal then has the
     same head again. `rebuild_mark` gives a mark before a build, and
