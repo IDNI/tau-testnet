@@ -386,10 +386,17 @@ def peak_rss() -> int:
 
 # --- risk measurements ---------------------------------------------------------
 
-def risk_failed_builds(h: Harness, count=20) -> dict:
+def bad_clause(kind: str, k: int) -> str:
+    if kind == "parse":
+        return f"o5[t]:bv[24] = {bv(k, 24)} && ((("
+    # Parses, but i1 has two widths, so type inference fails.
+    return (f"(i1[t]:bv[24] > {bv(k, 16)}) ? (o5[t]:bv[24] = {bv(0, 24)})"
+            f" : (o5[t]:bv[24] = {bv(1, 24)})")
+
+
+def risk_failed_builds(h: Harness | None, count=20, kind="parse") -> dict:
     """Clause submissions that do not build, on the admission pool's evaluator."""
     good = [clause_body(i) for i in range(8)]
-    bad = lambda k: f"o5[t]:bv[24] = {bv(k, 24)} && ((("      # does not parse
     out: dict = {}
     for mode in ("consecutive", "interleaved"):
         ev = TimedEvaluator(pool="admission", cwd=REPO, env=worker_env())
@@ -398,13 +405,15 @@ def risk_failed_builds(h: Harness, count=20) -> dict:
                 ev.validate(body)
             before = (ev.fresh_fallbacks, ev.recycles, ev.spawns)
             times = []
+            run_started = time.perf_counter()
             for k in range(count):
                 if mode == "interleaved":
                     ev.validate(good[k % len(good)])
                 started = time.perf_counter()
-                res = ev.validate(bad(k))
+                res = ev.validate(bad_clause(kind, k))
                 times.append(time.perf_counter() - started)
                 assert not res.ok
+            total = time.perf_counter() - run_started
             warm_started = time.perf_counter()
             ev.verdict(good[0], _inputs(0))
             after = time.perf_counter() - warm_started
@@ -413,7 +422,7 @@ def risk_failed_builds(h: Harness, count=20) -> dict:
                 started = time.perf_counter()
                 ev.verdict(good[0], _inputs(0))
                 steady.append(time.perf_counter() - started)
-            out[mode] = {"per_bad": med(times), "max_bad": max(times),
+            out[mode] = {"per_bad": med(times), "max_bad": max(times), "total": total,
                          "replacements": ev.fresh_fallbacks - before[0],
                          "recycles": ev.recycles - before[1],
                          "spawns": ev.spawns - before[2],
@@ -462,6 +471,66 @@ def risk_recycle(h: Harness, recycles=3) -> dict:
             "request_pause_max": max(hit) if hit else float("nan")}
 
 
+def risk_failed_builds_admission(count: int, kind: str) -> dict:
+    """The same submissions through the admission check: one sender sends the
+    clauses that do not build; in `interleaved`, a second sender sends a good one
+    before each."""
+    from commands import sendtx
+
+    good = [clause_body(i) for i in range(8)]
+    bad_sender, good_sender = pubkey(author_sk(0)), pubkey(author_sk(1))
+    out: dict = {}
+    for mode in ("consecutive", "interleaved"):
+        sendtx.reset_clause_build_limits()
+        ev = TimedEvaluator(pool="admission", cwd=REPO, env=worker_env())
+        sender_policy.set_evaluator("admission", ev)
+        try:
+            for body in good:
+                ev.validate(body)
+            before = (ev.fresh_fallbacks, ev.recycles, ev.spawns)
+            refused = 0
+            run_started = time.perf_counter()
+            for k in range(count):
+                if mode == "interleaved":
+                    assert sendtx._clause_build_refusal(
+                        good[k % len(good)], 60.0, good_sender) is None
+                answer = sendtx._clause_build_refusal(bad_clause(kind, k), 60.0, bad_sender)
+                refused += answer["code"] == "RATE_LIMITED"
+            total = time.perf_counter() - run_started
+            started = time.perf_counter()
+            ev.verdict(good[0], _inputs(0))
+            out[mode] = {"refused": refused, "spawns": ev.spawns - before[2],
+                         "recycles": ev.recycles - before[1],
+                         "replacements": ev.fresh_fallbacks - before[0],
+                         "total": total, "next_verdict": time.perf_counter() - started}
+        finally:
+            sender_policy.set_evaluator("admission", None)
+            ev.close()
+    return out
+
+
+def print_failed_builds(count: int, through_admission: bool) -> int:
+    if through_admission:
+        print("kind     mode          refused  spawns  recycles  fresh  total s"
+              "  next verdict ms")
+        for kind in ("parse", "type"):
+            for mode, v in risk_failed_builds_admission(count, kind).items():
+                print(f"{kind:<8} {mode:<12} {v['refused']:>8} {v['spawns']:>7}"
+                      f" {v['recycles']:>9} {v['replacements']:>6} {v['total']:>8.1f}"
+                      f" {v['next_verdict'] * 1000:>16.1f}", flush=True)
+        return 0
+    print("kind     mode          spawns  recycles  fresh  per bad ms  max ms  total s"
+          "  next verdict ms  steady ms")
+    for kind in ("parse", "type"):
+        for mode, v in risk_failed_builds(None, count, kind).items():
+            print(f"{kind:<8} {mode:<12} {v['spawns']:>7} {v['recycles']:>9}"
+                  f" {v['replacements']:>6} {v['per_bad'] * 1000:>11.1f}"
+                  f" {v['max_bad'] * 1000:>7.0f} {v['total']:>8.1f}"
+                  f" {v['next_verdict'] * 1000:>16.1f} {v['steady_verdict'] * 1000:>10.2f}",
+                  flush=True)
+    return 0
+
+
 # --- main ----------------------------------------------------------------------
 
 def main(argv=None):
@@ -470,10 +539,16 @@ def main(argv=None):
     ap.add_argument("--blocks", type=int, default=5, help="measured blocks per row")
     ap.add_argument("--dir", required=True, help="scratch directory for the SQLite files")
     ap.add_argument("--risk-at", type=int, default=1000)
+    ap.add_argument("--failed-builds", type=int, metavar="COUNT",
+                    help="only measure COUNT clauses that do not build, of each kind")
+    ap.add_argument("--through-admission", action="store_true",
+                    help="with --failed-builds: send them through the admission limit of a sender")
     args = ap.parse_args(argv)
     sizes = [int(s) for s in args.sizes.split(",")]
     os.makedirs(args.dir, exist_ok=True)
     os.environ["TAU_FORCE_TEST"] = "0"
+    if args.failed_builds:
+        return print_failed_builds(args.failed_builds, args.through_admission)
     rng = random.Random(1)
     table, risks = [], {}
     started_all = time.time()
