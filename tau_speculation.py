@@ -322,20 +322,25 @@ class SpeculationSession:
     def close(self, *, timeout: float = 5.0) -> int | None:
         """Close cleanly. A persistent session exits only here. A worker that
         is not gone after `timeout` seconds, also one that reads nothing, is
-        killed."""
+        killed. An interrupt kills it too, and goes on."""
         if self._closed:
             return self._proc.returncode
-        self._closed = True
-        deadline = _Deadline(timeout)
-        self._send_close(deadline)
-        self._close_request()
         try:
-            return self._proc.wait(timeout=deadline.left())
-        except subprocess.TimeoutExpired:
-            return self.kill()
-        finally:
+            self._closed = True
+            deadline = _Deadline(timeout)
+            self._send_close(deadline)
+            self._close_request()
+            try:
+                code = self._proc.wait(timeout=deadline.left())
+            except subprocess.TimeoutExpired:
+                return self.kill()
             self._close_request()
             self._release_result()
+            return code
+        except BaseException:
+            # A later close() returns at once, so nothing else ends the worker.
+            self.kill()
+            raise
 
     def kill(self) -> int | None:
         """Disposal for a rejected speculative attempt: there is no rollback, so
@@ -452,14 +457,18 @@ class ForkedSpeculationSession(SpeculationSession):
             return bool(poller.poll(timeout * 1000))
 
     def close(self, *, timeout: float = 5.0) -> None:
-        self._closed = True
-        deadline = _Deadline(timeout)
-        self._send_close(deadline)
-        self._close_request()
-        if not self._wait(deadline.left()):
-            return self.kill()
-        self._release_result()
-        return None
+        try:
+            self._closed = True
+            deadline = _Deadline(timeout)
+            self._send_close(deadline)
+            self._close_request()
+            if not self._wait(deadline.left()):
+                return self.kill()
+            self._release_result()
+            return None
+        except BaseException:
+            self.kill()
+            raise
 
     def kill(self) -> None:
         self._closed = True

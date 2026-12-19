@@ -27,6 +27,7 @@ authoritative about.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 
@@ -87,6 +88,15 @@ def rebuild_mode_from_env(value):
         f"TAU_REBUILD_JOURNAL={text!r} is not understood; use 1 (rebuild a chain "
         "that has no journal) or discard (replace a contradictory one)"
     )
+
+
+def _end_session(session, what: str) -> None:
+    """Dispose `session`. A dispose that fails must not hide the error that led
+    to it."""
+    try:
+        session.dispose()
+    except (Exception, tau_speculation.WorkerLost):
+        logger.warning("could not dispose %s", what, exc_info=True)
 
 
 class AuthoritativeTauOwner:
@@ -175,6 +185,28 @@ class AuthoritativeTauOwner:
             except Exception:
                 logger.error("could not set readiness", exc_info=True)
 
+    @contextlib.contextmanager
+    def _ended_on_error(self, session):
+        """Hold `session` until somebody else owns it. After an error, also an
+        interrupt, it ends here unless this owner serves it by then."""
+        try:
+            yield
+        except BaseException:
+            if session is not None and session is not self._session:
+                _end_session(session, "an evaluator that nothing serves")
+            raise
+
+    @contextlib.contextmanager
+    def _superseding(self):
+        """Take the served session out of service while the block serves another
+        one. The old session ends on each way out."""
+        old, self._session = self._session, None
+        try:
+            yield
+        finally:
+            if old is not None and old is not self._session:
+                _end_session(old, "the superseded evaluator")
+
     def dispose(self) -> None:
         with self._lock:
             session, self._session = self._session, None
@@ -195,20 +227,15 @@ class AuthoritativeTauOwner:
             session, replay._session = replay._session, None
             descriptor = replay.descriptor
             replay.state = UNINITIALIZED
-        with self._lock:
+        # The replay owner gave the session up, so its dispose cannot end it.
+        with self._ended_on_error(session), self._lock:
             self.enabled = True
             if session is None:
                 self.mark_unavailable("the replay left no serving evaluator")
                 return
-            old, self._session = self._session, None
-            self._serve(session, descriptor=descriptor)
-            self.generation += 1
-            if old is not None:
-                try:
-                    old.dispose()
-                except Exception:
-                    logger.warning("could not dispose the superseded evaluator",
-                                   exc_info=True)
+            with self._superseding():
+                self._serve(session, descriptor=descriptor)
+                self.generation += 1
 
     # --- promotion ------------------------------------------------------------
 
@@ -228,20 +255,16 @@ class AuthoritativeTauOwner:
                     "the proposal has already released its evaluator; promotion "
                     "is one-shot"
                 )
-            if prepared.worker is not None and worker is not prepared.worker:
-                raise tau_commit.PreparedCommitMismatch(
-                    "the proposal released a different evaluator than the one "
-                    "this commit was prepared from"
-                )
-            old, self._session = self._session, None
-            self._serve(worker, descriptor=self._descriptor_from(prepared))
-            self.generation += 1
-            if old is not None and old is not worker:
-                try:
-                    old.dispose()
-                except Exception:
-                    logger.warning("could not dispose the superseded evaluator",
-                                   exc_info=True)
+            # The proposal gave the worker up, so its dispose cannot end it.
+            with self._ended_on_error(worker):
+                if prepared.worker is not None and worker is not prepared.worker:
+                    raise tau_commit.PreparedCommitMismatch(
+                        "the proposal released a different evaluator than the one "
+                        "this commit was prepared from"
+                    )
+                with self._superseding():
+                    self._serve(worker, descriptor=self._descriptor_from(prepared))
+                    self.generation += 1
 
     @staticmethod
     def _descriptor_from(prepared):
@@ -310,20 +333,15 @@ class AuthoritativeTauOwner:
                 self.mark_unavailable(f"reconstruction failed: {exc}")
                 raise
 
-            old, self._session = self._session, None
-            self._serve(session, descriptor=tau_reconstruction.ReconstructionDescriptor(
-                journal_head_hash=journal.entries()[-1].link if len(journal) else None,
-                journal_sequence=len(journal),
-                allocator_state_id=snapshot.epoch,
-                representation_plan_id=plan.plan_id,
-                native_build_id=tau_reconstruction.native_build_id(),
-            ))
-            self.generation += 1
-            if old is not None:
-                try:
-                    old.dispose()
-                except Exception:
-                    pass
+            with self._ended_on_error(session), self._superseding():
+                self._serve(session, descriptor=tau_reconstruction.ReconstructionDescriptor(
+                    journal_head_hash=journal.entries()[-1].link if len(journal) else None,
+                    journal_sequence=len(journal),
+                    allocator_state_id=snapshot.epoch,
+                    representation_plan_id=plan.plan_id,
+                    native_build_id=tau_reconstruction.native_build_id(),
+                ))
+                self.generation += 1
             logger.info("authoritative evaluator reconstructed from %d committed "
                         "journal entries", len(journal))
             return session
@@ -376,12 +394,7 @@ class AuthoritativeTauOwner:
         together; deciding from history alone and meeting a candidate afterwards
         is how the pin conflict this design exists to avoid gets reproduced.
         """
-        import tau_allocator
         import tau_journal
-        import tau_proposal
-        import tau_reconstruction
-        import tau_session
-        import tau_shrink
 
         store = self.store
         baseline = baseline or self._baseline
@@ -390,11 +403,26 @@ class AuthoritativeTauOwner:
 
         committed = tau_journal.journal_from_rows(store.committed_journal_entries())
         committed.verify_chain()
+
+        lent = self._try_lend(committed, candidate_rules, label) if lend else None
+        with self._ended_on_error(lent):
+            return self._proposal_on(lent, committed, candidate_rules, label,
+                                     baseline, cwd=cwd, env=env)
+
+    def _proposal_on(self, lent, committed, candidate_rules, label, baseline, *,
+                     cwd, env):
+        """A proposal on the `lent` worker, or for None on a worker of its own."""
+        import tau_allocator
+        import tau_journal
+        import tau_proposal
+        import tau_reconstruction
+        import tau_session
+        import tau_shrink
+
         fingerprints = committed.fingerprints()
         history = [e.rule_text for e in committed.entries()
                    if e.kind == tau_journal.REVISION and e.rule_text]
 
-        lent = self._try_lend(committed, candidate_rules, label) if lend else None
         if lent is not None:
             plan = lent.plan
         else:
@@ -413,7 +441,8 @@ class AuthoritativeTauOwner:
                 allocation=allocation or allocator,
             )
             if on_spawn is not None:
-                on_spawn(session)
+                with self._ended_on_error(session):
+                    on_spawn(session)
             return session
 
         def _spawn(current_plan, allocation=None, on_spawn=None):
@@ -429,14 +458,11 @@ class AuthoritativeTauOwner:
         def rebuild(proposal_journal, current_plan, *, allocation=None,
                     on_spawn=None, extra=()):
             session = _spawn(current_plan, allocation, on_spawn)
-            try:
+            with self._ended_on_error(session):
                 return tau_session.replay_entries(
                     session, list(proposal_journal.entries()) + list(extra),
                     respawn=lambda: _respawn(current_plan, allocation, on_spawn),
                 )
-            except BaseException:
-                session.dispose()
-                raise
 
         committed_entries = committed.entries()
 
@@ -465,12 +491,14 @@ class AuthoritativeTauOwner:
             logger.info("proposal %s runs on the authoritative worker (lent)", label)
             return proposal
 
-        return tau_proposal.ProposalContext(
-            session=_spawn(plan),
-            journal=_continuation(),
-            allocator=allocator,
-            plan=plan, rebuild=rebuild, label=label, respawn=_respawn,
-        )
+        session = _spawn(plan)
+        with self._ended_on_error(session):
+            return tau_proposal.ProposalContext(
+                session=session,
+                journal=_continuation(),
+                allocator=allocator,
+                plan=plan, rebuild=rebuild, label=label, respawn=_respawn,
+            )
 
     def _try_lend(self, committed, candidate_rules, label):
         """Lend the authoritative worker to a proposal, or answer None.
@@ -672,13 +700,11 @@ class AuthoritativeTauOwner:
         """
         import chain_state
         import tau_allocator
-        import tau_commit
         import tau_journal
         import tau_reconstruction
         import tau_session
         import tau_shrink
 
-        store = self.store
         if not self._baseline:
             self.mark_unavailable("no program baseline to build genesis on")
             raise AuthorityUnavailable("no program baseline")
@@ -703,6 +729,20 @@ class AuthoritativeTauOwner:
         except Exception as exc:
             self.mark_unavailable(f"could not start the genesis worker: {exc}")
             raise
+        with self._ended_on_error(session):
+            return self._execute_genesis(session, genesis_hash, units, plan, allocator,
+                                         journal, persist_canonical)
+
+    def _execute_genesis(self, session, genesis_hash, units, plan, allocator, journal,
+                         persist_canonical):
+        """Execute, commit and serve genesis on `session`. The caller ends the
+        session after an error."""
+        import chain_state
+        import tau_commit
+        import tau_journal
+        import tau_reconstruction
+
+        store = self.store
         session.journal = journal
 
         for unit in units:
@@ -710,12 +750,10 @@ class AuthoritativeTauOwner:
                 session.apply_rule(unit["text"], target=0, record=True,
                                    accumulate=bool(unit.get("persist")))
             except tau_speculation.WorkerLost as exc:
-                session.dispose()
                 self.mark_unavailable(f"the genesis worker was lost: {exc}")
                 raise AuthorityUnavailable(self.reason) from exc
             receipt = session.last_receipt() or {}
             if not receipt.get("accepted"):
-                session.dispose()
                 self.mark_unavailable(
                     f"genesis rule {unit.get('label')} was not accepted: "
                     f"{receipt.get('outcome')}"
@@ -727,7 +765,6 @@ class AuthoritativeTauOwner:
         try:
             state = tau_commit._worker_state(session, strict=True)
         except tau_commit.WorkerUnavailable as exc:
-            session.dispose()
             # The cause, because `exc` repeats that the state is missing.
             self.mark_unavailable("the genesis worker could not report its state: "
                                   f"{exc.__cause__ or exc}")
@@ -757,21 +794,16 @@ class AuthoritativeTauOwner:
             time_point=state.get("time_point"),
         )
         session.journal = tau_journal.Journal(authoritative=False)
-        old, self._session = self._session, None
-        self._serve(session, descriptor=tau_reconstruction.ReconstructionDescriptor(
-            committed_tip_id=genesis_hash,
-            journal_head_hash=entries[-1].link if entries else None,
-            journal_sequence=len(entries),
-            allocator_state_id=store.shrink_mapping_epoch(),
-            representation_plan_id=plan.plan_id,
-            native_build_id=tau_reconstruction.native_build_id(),
-        ))
-        self.generation += 1
-        if old is not None:
-            try:
-                old.dispose()
-            except Exception:
-                pass
+        with self._superseding():
+            self._serve(session, descriptor=tau_reconstruction.ReconstructionDescriptor(
+                committed_tip_id=genesis_hash,
+                journal_head_hash=entries[-1].link if entries else None,
+                journal_sequence=len(entries),
+                allocator_state_id=store.shrink_mapping_epoch(),
+                representation_plan_id=plan.plan_id,
+                native_build_id=tau_reconstruction.native_build_id(),
+            ))
+            self.generation += 1
         logger.info("genesis committed to the journal: %d rule(s)", len(entries))
         return session
 
