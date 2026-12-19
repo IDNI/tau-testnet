@@ -483,12 +483,13 @@ class _AdmissionTau:
     """
 
     def __init__(self, *, candidate_rules=(), estimate=False, facts=None, precheck=None,
-                 standby=True):
+                 standby=True, base=None):
         import tau_admission
         self.isolated = tau_admission.enabled()
         self._candidates = tuple(c for c in candidate_rules if c)
         self._estimate = estimate
         self._standby = standby
+        self._base = base
         self._precheck = precheck
         self._context = None
         self.facts = facts if facts is not None else _TauFacts()
@@ -501,12 +502,15 @@ class _AdmissionTau:
     def _ctx(self):
         if self._context is None:
             import tau_admission
-            self._context = tau_admission.open_context(
-                candidate_rules=self._candidates, budget=self.budget,
-                label="estimate" if self._estimate else "admission",
-                estimate=self._estimate, precheck=self._precheck,
-                standby=self._standby,
-            )
+            try:
+                self._context = tau_admission.open_context(
+                    candidate_rules=self._candidates, budget=self.budget,
+                    label="estimate" if self._estimate else "admission",
+                    estimate=self._estimate, precheck=self._precheck,
+                    standby=self._standby, base=self._base,
+                )
+            except tau_admission.JournalReplaced as exc:
+                raise _RulesChanged() from exc
         return self._context
 
     def revise(self, rule_text: str) -> dict:
@@ -905,10 +909,20 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     The checks run again when the head moves before the window. A step that
     needs the journal waits, with no lock held, while a rebuild blocks it.
     A transaction that is already in the mempool counts as restored, with no
-    checks. An exception in the restore of one transaction drops it with
-    INTERNAL_ERROR, unless its row is in the mempool (then it counts as
-    restored) or the row cannot be read (then it gets no record), and the
-    next transaction goes on.
+    checks.
+    The pass replays the committed journal once, into a `tau_admission.ForkBase`.
+    Each Tau context is a fork of it, and the base ends with the pass. After a
+    rebuild, the next check gets a new base.
+
+    An exception in the check of one transaction gives INTERNAL_ERROR, unless
+    its row is in the mempool at the window. After an exception in the restore
+    of one transaction, the next transaction goes on, and this one closes so:
+    - when it already has a result, restored or dropped, it keeps that result;
+    - else, when its row is in the mempool, it counts as restored;
+    - else, when its row cannot be read, it gets no record;
+    - else it is dropped with INTERNAL_ERROR.
+    An exception outside the restore of one transaction ends the pass. The
+    transactions after it get no record, and the drops before it are recorded.
     No broadcast or eviction of rows already queued. Returns
     {"restored": [tx_hash], "dropped": {tx_hash: code}}; every drop is also
     recorded for gettxstatus. Never raises.
@@ -948,15 +962,21 @@ def readmit_orphaned_transactions(txs: list) -> dict:
 
         stalled: set = set()
         rebuild_wait = _RebuildWait()
-        for tx_hash, tx, blob in candidates:
-            try:
-                unjudged = _restore_one(tx_hash, tx, blob, TipAdmissionView, rebuild_wait,
-                                        stalled, restored, drop)
-            except Exception as exc:
-                logger.exception("Reorg restore of %s failed: %s", tx_hash, exc)
-                unjudged = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
-            if unjudged is not None:
-                _drop_unless_queued(tx_hash, unjudged, restored, dropped, drop)
+        # One replay of the journal for the pass: each check forks this base.
+        base = _restore_base() if tau_admission.enabled() else None
+        try:
+            for tx_hash, tx, blob in candidates:
+                try:
+                    unjudged = _restore_one(tx_hash, tx, blob, TipAdmissionView, rebuild_wait,
+                                            stalled, restored, drop, base)
+                except Exception as exc:
+                    logger.exception("Reorg restore of %s failed: %s", tx_hash, exc)
+                    unjudged = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
+                if unjudged is not None:
+                    _drop_unless_queued(tx_hash, unjudged, restored, dropped, drop)
+        finally:
+            if base is not None:
+                base.dispose()
     except Exception as exc:
         logger.exception("Mempool restore after a reorg failed part-way: %s", exc)
 
@@ -981,6 +1001,13 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     return {"restored": restored, "dropped": dropped}
 
 
+def _restore_base() -> "tau_admission.ForkBase":
+    """The base worker of one restore pass. A rebuild makes it worthless."""
+    return tau_admission.ForkBase(
+        rebuild_mark=chain_state.rebuilds_ended,
+        rebuild_overlaps=lambda mark: chain_state.rebuild_overlaps(mark, reads_journal=True))
+
+
 class _RebuildWait:
     """The waits of one restore job for rebuilds. They share one bound."""
 
@@ -996,8 +1023,9 @@ class _RebuildWait:
 
 
 def _restore_one(tx_hash: str, tx: dict, blob: str, tip_view_type, rebuild_wait: _RebuildWait,
-                 stalled: set, restored: list, drop) -> dict | None:
+                 stalled: set, restored: list, drop, base=None) -> dict | None:
     """Judge one orphaned transaction on the committed tip, then queue or drop it.
+    `base` is the `tau_admission.ForkBase` of the pass, or None.
 
     Returns the reason when no check gave a verdict that counts, else None."""
     # A head that moves or a rebuild between the check and the window
@@ -1014,8 +1042,11 @@ def _restore_one(tx_hash: str, tx: dict, blob: str, tip_view_type, rebuild_wait:
             restored.append(tx_hash)
             return None
         try:
-            verdict = _restore_verdict(tx_hash, tx, tip_view_type(), facts)
+            verdict = _restore_verdict(tx_hash, tx, tip_view_type(), base, facts)
         except _RulesChanged:
+            # The rebuild made the base worthless, so no wait keeps its worker.
+            if base is not None:
+                base.dispose()
             # A try that read nothing only waits. One that a rebuild stopped at
             # a later step counts, or a rebuild in each try repeats it forever.
             checks += facts.journal_reads > 0
@@ -1060,11 +1091,12 @@ def _drop_unless_queued(tx_hash: str, reason: dict, restored: list, dropped: dic
         drop(tx_hash, reason["code"], reason["message"])
 
 
-def _restore_verdict(tx_hash: str, tx: dict, tip_view,
+def _restore_verdict(tx_hash: str, tx: dict, tip_view, base=None,
                      facts: _TauFacts | None = None) -> "_Evaluation | dict":
     """The sendtx refusal of an orphaned transaction on the tip of `tip_view`,
-    or the `_Evaluation` of sendtx when it would admit it. Raises `_RulesChanged`
-    as `_evaluate_steps`."""
+    or the `_Evaluation` of sendtx when it would admit it. Its Tau context is a
+    fork of `base` when the base can serve it. Raises `_RulesChanged` as
+    `_evaluate_steps`."""
     from consensus.admission import TipKeyModes, validate_mempool_admission
 
     verdict = _check_tx_envelope(tx)
@@ -1083,7 +1115,8 @@ def _restore_verdict(tx_hash: str, tx: dict, tip_view,
         # A background restore leaves the standby to the next sendtx.
         return _evaluate_steps(
             tx, admission, tip_view, key_modes=key_modes, skip_tau_eval=False, estimate=False,
-            facts=facts if facts is not None else _TauFacts(), standby=False, where=where,
+            facts=facts if facts is not None else _TauFacts(), standby=False, base=base,
+            where=where,
         )
     except _RulesChanged:
         raise
@@ -1481,12 +1514,13 @@ def _evaluation_failure_verdict(exc: Exception, budget: float,
 
 def _evaluate_steps(payload: dict, admission_eval, tip_view, *, key_modes,
                     skip_tau_eval: bool, estimate: bool, facts: _TauFacts,
-                    standby: bool = True,
+                    standby: bool = True, base=None,
                     where: str = "queue_transaction") -> _Evaluation | dict:
     """The steps from the transfer parse to the funds check: a refusal or an `_Evaluation`.
 
     The Tau context is closed and the estimate bucket is charged before it returns.
-    `standby=False` builds the context with no standby (see `tau_admission.open_context`).
+    `standby=False` builds the context with no standby, and `base` forks the
+    context from a `tau_admission.ForkBase` (see `tau_admission.open_context`).
     `where` names the caller in the log line of an unexpected exception.
     """
     sender_pubkey = payload['sender_pubkey']
@@ -1620,7 +1654,7 @@ def _evaluate_steps(payload: dict, admission_eval, tip_view, *, key_modes,
         estimate_started = _estimate_buckets.clock()
     admission_tau = _AdmissionTau(
         candidate_rules=(admission_candidate,) if admission_candidate else (),
-        estimate=estimate, facts=facts, precheck=precheck, standby=standby,
+        estimate=estimate, facts=facts, precheck=precheck, standby=standby, base=base,
     )
 
     # Advisory block timestamp for i5 at admission (see _admission_timestamp).

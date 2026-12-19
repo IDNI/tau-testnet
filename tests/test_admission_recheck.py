@@ -602,3 +602,17 @@ def test_the_fee_estimate_follows_admission(node):
     node["shrunk"].add("100")
     env = ce._check(ce._payload("user_tx"))
     assert env["error"]["code"] == "ADMISSION_UNAVAILABLE", env
+
+
+def test_a_platform_that_cannot_fork_builds_no_warm_worker(monkeypatch):
+    import tau_speculation
+    warm = tau_admission._WarmRecheck()
+    warm.enable(True)
+    started = []
+    monkeypatch.setattr(warm, "_start", started.append)
+    monkeypatch.setattr(tau_speculation, "fork_unavailable", lambda: "os.pidfd_open")
+    assert warm.fork(width=8, head="h", seq=0, allocation=None) is None
+    assert started == []
+    monkeypatch.setattr(tau_speculation, "fork_unavailable", lambda: None)
+    assert warm.fork(width=8, head="h", seq=0, allocation=None) is None
+    assert started == [8]

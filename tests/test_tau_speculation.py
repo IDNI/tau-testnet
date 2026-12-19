@@ -728,3 +728,20 @@ def test_worker_session_accepts_a_commented_revision_without_trailing_period():
         assert session.apply_rule(once, target=0, accumulate=False) == "ok"
     finally:
         raw.kill()
+
+
+def test_fork_unavailable_names_the_missing_feature(monkeypatch):
+    import types
+
+    def platform(*, pidfd, task_folder):
+        names = {n: getattr(os, n) for n in dir(os)
+                 if not n.startswith("__") and (pidfd or n != "pidfd_open")}
+        names["path"] = types.SimpleNamespace(isdir=lambda path: task_folder)
+        monkeypatch.setattr(spec, "os", types.SimpleNamespace(**names))
+
+    platform(pidfd=False, task_folder=True)
+    assert spec.fork_unavailable() == "os.pidfd_open"
+    platform(pidfd=True, task_folder=False)
+    assert spec.fork_unavailable() == "/proc/self/task"
+    platform(pidfd=True, task_folder=True)
+    assert spec.fork_unavailable() is None
