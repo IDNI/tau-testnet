@@ -108,6 +108,9 @@ def classify_lane(tx: Optional[Dict[str, Any]]) -> int:
         return LANE_FAST
 
     tx_type = tx.get("tx_type") or "user_tx"
+    # No known type, so no rule work. An array or an object is no set member.
+    if not isinstance(tx_type, str):
+        return LANE_FAST
     if tx_type in SLOW_TX_TYPES:
         return LANE_SLOW
     if tx_type != "user_tx":
