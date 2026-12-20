@@ -16,16 +16,18 @@ android {
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
-        // Pass BLST_DIR to CMake
+        // Without blst.dir or BLST_DIR, CMake fetches the pinned blst itself.
         def props = new Properties()
         def lp = rootProject.file('local.properties')
         if (lp.exists()) {
             lp.withInputStream { props.load(it) }
         }
-        def blstDir = props.getProperty('blst.dir', System.getenv('BLST_DIR') ?: '/Users/ak/idni/blst')
+        def blstDir = props.getProperty('blst.dir', System.getenv('BLST_DIR'))
         externalNativeBuild {
             cmake {
-                arguments "-DBLST_DIR=${blstDir}"
+                if (blstDir) {
+                    arguments "-DBLST_DIR=${blstDir}"
+                }
             }
         }
 

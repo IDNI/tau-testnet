@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="color_background">#0F1115</color>
+    <color name="color_surface">#171A21</color>
+    <color name="color_on_background">#FFFFFF</color>
+    <color name="color_on_surface">#FFFFFF</color>
+
+    <color name="tau_outline">#26FFFFFF</color>
+    <color name="tau_success">#34A853</color>
+    <color name="tau_error">#F28B82</color>
+
+    <color name="mono_field_bg">#0B0D12</color>
+    <color name="mono_field_fg">#E6E9F2</color>
+    <color name="text_hint_color">#A8B0C2</color>
+</resources>

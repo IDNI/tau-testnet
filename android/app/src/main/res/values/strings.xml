@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tau Wallet</string>
+    <string name="app_subtitle">Testnet</string>
+
+    <string name="section_connection">Connection</string>
+    <string name="section_wallet">Wallet</string>
+    <string name="section_send">Send</string>
+
+    <string name="hint_host">Host</string>
+    <string name="hint_port">Port</string>
+    <string name="hint_active_wallet">Active wallet</string>
+    <string name="hint_custom_rule">Custom rule (optional)</string>
+    <string name="hint_recipient_pubkey">Recipient public key</string>
+    <string name="hint_amount">Amount</string>
+    <string name="hint_custom_ops">Custom ops (Lines of &quot;Key:Value&quot; e.g. 5:abcd)</string>
+
+    <string name="btn_save">Save</string>
+    <string name="btn_delete">Delete</string>
+    <string name="btn_generate_keypair">Generate keypair</string>
+    <string name="btn_balance">Balance</string>
+    <string name="btn_history">History</string>
+    <string name="btn_send_tx">Send transaction</string>
+
+    <string name="label_private_key">Private key</string>
+    <string name="label_public_key">Public key</string>
+    <string name="label_last_response">Last response</string>
+
+    <string name="cb_random_rule">Include random rule (demo)</string>
+</resources>

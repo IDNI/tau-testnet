@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tau_violet">#5B2D92</color>
+    <color name="tau_violet_dark">#3A1C5E</color>
+    <color name="tau_violet_light">#7E57C2</color>
+    <color name="tau_accent">#00E5FF</color>
+
+    <color name="color_primary">@color/tau_violet</color>
+    <color name="color_primary_variant">@color/tau_violet_dark</color>
+    <color name="color_on_primary">#FFFFFF</color>
+
+    <color name="color_secondary">@color/tau_accent</color>
+    <color name="color_on_secondary">#000000</color>
+
+    <!-- Light theme defaults (values-night/ overrides these) -->
+    <color name="color_background">#F7F7FB</color>
+    <color name="color_surface">#FFFFFF</color>
+    <color name="color_on_background">#121316</color>
+    <color name="color_on_surface">#121316</color>
+
+    <color name="tau_outline">#1F000000</color>
+    <color name="tau_success">#137333</color>
+    <color name="tau_error">#B3261E</color>
+
+    <color name="mono_field_bg">#F1F2F6</color>
+    <color name="mono_field_fg">#121316</color>
+    <color name="text_hint_color">#6B7280</color>
+</resources>
