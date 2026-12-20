@@ -311,19 +311,25 @@ class RetractableBook:
             (h_rows and h_rows[0][0] <= height) or (t_rows and t_rows[0][0] <= ts)
         )
 
+    @staticmethod
+    def _row(rid: bytes, e: RetractableEntry) -> Dict[str, Any]:
+        return {
+            "retractable_id": rid.hex(),
+            "sender_pubkey": e.sender_pubkey,
+            "recipient_pubkey": e.recipient_pubkey,
+            "amount": e.amount,
+            "sequence_number": e.sequence_number,
+            "release_kind": e.kind,
+            "release_at": e.release_at,
+        }
+
     def snapshot_rows(self) -> List[Dict[str, Any]]:
-        return [
-            {
-                "retractable_id": rid.hex(),
-                "sender_pubkey": e.sender_pubkey,
-                "recipient_pubkey": e.recipient_pubkey,
-                "amount": e.amount,
-                "sequence_number": e.sequence_number,
-                "release_kind": e.kind,
-                "release_at": e.release_at,
-            }
-            for rid, e in sorted(self.open.items())
-        ]
+        return [self._row(rid, e) for rid, e in sorted(self.open.items())]
+
+    def row(self, rid: bytes) -> Optional[Dict[str, Any]]:
+        """The table row of this open entry, or None."""
+        entry = self.open.get(rid)
+        return None if entry is None else self._row(rid, entry)
 
     def resolved_state(self) -> Tuple[int, bytes]:
         return self.resolved_count, self.resolved_acc
