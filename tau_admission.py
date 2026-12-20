@@ -434,6 +434,16 @@ def _conflicts(plan, candidate_rules) -> bool:
     return bool(set(needs.plain) & set(plan.interned))
 
 
+def _plan_serves(anchor, plan, candidate_rules) -> bool:
+    """Whether a new context at `anchor` for `candidate_rules` is sure to have `plan`.
+
+    `plan` is what `_plan_for` gives at `anchor` with no candidate."""
+    if not candidate_rules:
+        return True
+    # With no stored plan, a candidate changes the plan of a new context.
+    return bool(anchor.get("plan_json")) and not _conflicts(plan, candidate_rules)
+
+
 def _plan_for(anchor, entries, candidate_rules):
     """The representation a block built now would run this request under.
 
@@ -522,7 +532,8 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store, plan=None,
             f"the committed journal could not be replayed: {exc}") from exc
     _count("replayed", len(entries))
     return session, {k: anchor[k] for k in ("journal_head", "journal_sequence",
-                                            "epoch", "high_water", "plan_id")}, plan
+                                            "epoch", "high_water", "plan_id",
+                                            "plan_json")}, plan
 
 
 def _build_kept(seconds, *, label, **build):
@@ -659,9 +670,9 @@ class _Standby:
         current = _committed_key(store)
         usable = False
         try:
-            usable = current == key and not _conflicts(plan, candidate_rules)
+            usable = current == key and _plan_serves(anchor, plan, candidate_rules)
         finally:
-            # Also when _conflicts raises: nobody else holds this session.
+            # Also when _plan_serves raises: nobody else holds this session.
             if not usable:
                 try:
                     session.dispose()
@@ -772,7 +783,7 @@ class ForkBase:
         self._store, self._cwd, self._env = store, cwd, env
         self._mark = rebuild_mark or (lambda: 0)
         self._overlaps = rebuild_overlaps or (lambda _mark: False)
-        # (anchor key, session, anchor, plan, the plan is the stored one, mark)
+        # (anchor key, session, anchor, plan, mark)
         self._held = None
         self._losses = 0
         # A failed build ends the base for the batch.
@@ -816,9 +827,7 @@ class ForkBase:
                            "context: %s", exc)
             self._failed = True
             return
-        # With no stored plan, a candidate changes the plan of a new context.
-        stored = anchor.get("plan_id") is not None
-        self._held = (_anchor_key(anchor), session, anchor, plan, stored, mark)
+        self._held = (_anchor_key(anchor), session, anchor, plan, mark)
         _count("base_builds")
         self._stop_on_rebuild(mark)
 
@@ -828,7 +837,7 @@ class ForkBase:
         held = self._held
         if held is None:
             return None
-        key, session, anchor, plan, stored, mark = held
+        key, session, anchor, plan, mark = held
         current = _committed_key(self._store)
         self._stop_on_rebuild(mark)
         if current is None:
@@ -837,7 +846,7 @@ class ForkBase:
         if key != current:
             self.dispose()
             return None
-        if candidate_rules and (not stored or _conflicts(plan, candidate_rules)):
+        if not _plan_serves(anchor, plan, candidate_rules):
             return None
         try:
             child = _fork_worker(session, allocation=session.allocation.child(label),
