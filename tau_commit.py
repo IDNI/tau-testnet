@@ -615,11 +615,15 @@ class EvaluatorOwner:
                 "the proposal has already released its evaluator; promotion is "
                 "one-shot"
             )
-        if prepared.worker is not None and worker is not prepared.worker:
-            raise PreparedCommitMismatch(
-                "the proposal released a different evaluator than the one this "
-                "commit was prepared from"
-            )
+        import tau_session
+
+        # The proposal gave the worker up, so its dispose cannot end it.
+        with tau_session.ended_on_error(worker, "an evaluator that nothing serves"):
+            if prepared.worker is not None and worker is not prepared.worker:
+                raise PreparedCommitMismatch(
+                    "the proposal released a different evaluator than the one this "
+                    "commit was prepared from"
+                )
         old = self.session
         self.serve(worker)
         if old is not None and old is not worker:
