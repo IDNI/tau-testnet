@@ -216,10 +216,10 @@ def test_the_standby_disposes_its_session_on_a_width_step(reexec_calls, monkeypa
     store = SimpleNamespace(committed_anchor=lambda rows=False: dict(anchor))
     monkeypatch.setattr(tau_authority, "owner", lambda: SimpleNamespace(store=store))
 
-    def _plan(**_):
+    def _plan(*_, **__):
         raise _overflow()
 
-    monkeypatch.setattr(tau_reconstruction, "plan_representation", _plan)
+    monkeypatch.setattr(tau_reconstruction, "serves", _plan)
     session = SimpleNamespace(disposed=0)
     session.dispose = lambda: setattr(session, "disposed", session.disposed + 1)
     standby = tau_admission._Standby()
@@ -259,8 +259,7 @@ def test_the_standby_keeps_a_usable_session(monkeypatch):
     anchor = {"journal_head": "h", "journal_sequence": 1, "epoch": 0, "plan_json": "{}"}
     store = SimpleNamespace(committed_anchor=lambda rows=False: dict(anchor))
     monkeypatch.setattr(tau_authority, "owner", lambda: SimpleNamespace(store=store))
-    monkeypatch.setattr(tau_reconstruction, "plan_representation",
-                        lambda **_: SimpleNamespace(plain=frozenset()))
+    monkeypatch.setattr(tau_reconstruction, "serves", lambda *_: True)
     session = SimpleNamespace(disposed=0)
     session.dispose = lambda: setattr(session, "disposed", session.disposed + 1)
     plan = SimpleNamespace(interned=frozenset({4}))

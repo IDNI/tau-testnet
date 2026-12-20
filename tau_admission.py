@@ -424,14 +424,13 @@ def _fork_worker(session, *, allocation, label):
 
 
 def _conflicts(plan, candidate_rules) -> bool:
-    """Whether a candidate needs PLAIN a stream this plan interns -- the same
-    test that decides whether the authority can be lent."""
+    """Whether `plan` feeds a stream of a candidate in another form than the
+    candidate reads -- the same test that decides whether the authority can be lent."""
     if not candidate_rules:
         return False
     import tau_reconstruction
     with _width_step():
-        needs = tau_reconstruction.plan_representation(candidate_rules=list(candidate_rules))
-    return bool(set(needs.plain) & set(plan.interned))
+        return not tau_reconstruction.serves(plan, candidate_rules)
 
 
 def _plan_serves(anchor, plan, candidate_rules) -> bool:
@@ -448,7 +447,7 @@ def _plan_for(anchor, entries, candidate_rules):
     """The representation a block built now would run this request under.
 
     The committed plan -- the one the authority runs, and lends to the next
-    proposal -- unless a candidate needs plain a stream it interns; then, as a
+    proposal -- unless it does not serve a candidate; then, as a
     proposal that cannot borrow the authority would, one plan over history and
     the candidate together. Semantically every plan is the same computation;
     matching apply's choice keeps admission from differing in anything else.

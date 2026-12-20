@@ -407,6 +407,28 @@ class _Ref:
     ann_end: int
 
 
+def _read(text: str) -> str:
+    """`text` in the one spelling that the scanner reads.
+
+    The rule screen admits more spellings than the scanner knows. Its own tokens
+    give the text, so both see the same operands. A text that the screen cannot
+    read, such as a genesis rule with a lookback, stays as it is.
+    """
+    from consensus.rule_fragment import one_spelling
+    return one_spelling(text) or text
+
+
+def input_streams(text: str) -> frozenset:
+    """Each input stream that `text` names, at any width and in any form."""
+    return frozenset(int(n) for n in re.findall(r"\bi(\d+)\b", text or ""))
+
+
+def _type_follows(toks: list, pos: int) -> bool:
+    """True when a type that the scanner did not attach starts at `pos`."""
+    return (pos + 1 < len(toks) and toks[pos].kind == "colon"
+            and toks[pos + 1].kind == "ident" and toks[pos + 1].text == "bv")
+
+
 def _tokenize(text: str) -> list:
     toks = []
     for m in _TOKEN_RE.finditer(text):
@@ -581,6 +603,8 @@ def _equality_edges(toks: list) -> list:
                 continue
             if not _operand_complete(pos - 1, -1) or not _operand_complete(pos + 1, +1):
                 continue          # compound operand -> outside the supported fragment
+            if _type_follows(toks, pos + 2) or (pos >= 2 and toks[pos - 1].text == "]"):
+                continue          # the type of an operand is not part of its token
             edges.append((pos - 1, pos + 1, t.text))
     return edges
 
@@ -697,11 +721,12 @@ def _plan(text: str, exclude_streams=frozenset()) -> _Plan:
         if _enclosing_is_funccall(toks, ref.pos):
             return False
         for other_pos, _op in partners:
+            # The engine compares the written widths, also that of a zero. Only
+            # the bare zero (0) has none and takes the width of the stream.
+            if operand_width(other_pos) not in (0, ref.width):
+                return False
             if is_zero_operand(other_pos):
-                continue                              # emptiness check: always fine
-            ow = operand_width(other_pos)
-            if ow is None or ow != ref.width:
-                return False                          # W1.3: canonical widths must AGREE
+                continue
             ot = toks[other_pos]
             if ot.kind == "bvlit":
                 continue
@@ -760,7 +785,7 @@ def wide_input_streams(text: str) -> frozenset:
     """
     out = set()
     try:
-        toks = _tokenize(text or "")
+        toks = _tokenize(_read(text or ""))
         bare_widths = _bare_ref_widths(toks, _equality_edges(toks))
         for pos, t in enumerate(toks):
             if t.kind != "streamref":
@@ -780,7 +805,7 @@ def declared_input_widths(text: str) -> dict:
     """{stream: width} of each input stream that `text` declares at one width only."""
     found: dict = {}
     try:
-        toks = _tokenize(text or "")
+        toks = _tokenize(_read(text or ""))
         bare_widths = _bare_ref_widths(toks, _equality_edges(toks))
         for pos, t in enumerate(toks):
             if t.kind != "streamref":
@@ -804,7 +829,7 @@ def untyped_input_streams(text: str) -> frozenset:
     """
     out = set()
     try:
-        toks = _tokenize(text or "")
+        toks = _tokenize(_read(text or ""))
         bare_widths = _bare_ref_widths(toks, _equality_edges(toks))
         for pos, t in enumerate(toks):
             if t.kind != "streamref" or pos in bare_widths:
@@ -931,6 +956,28 @@ def _audit(canonical: str, runtime: str, plan: _Plan, width: int, id_by_pos: dic
                 )
         else:
             raise ShrinkAuditFailure(f"unapproved change at token {pos}: {b.text!r} -> {a.text!r}")
+    # One width for both operands hides a pair that the engine refuses.
+    ref_widths = {r.pos: r.width for r in plan.refs}
+
+    def written_width(pos):
+        tok = before[pos]
+        if tok.kind == "num" and tok.text == "0":
+            return None           # the bare zero takes the width of its partner
+        if tok.kind == "bvlit":
+            info = _lit_of(tok)
+            return info["width"] if info else -1
+        return ref_widths.get(pos, -1)
+
+    for lpos, rpos, _op in plan.edges:
+        if before[lpos].text == after[lpos].text and before[rpos].text == after[rpos].text:
+            continue
+        if len({written_width(lpos), written_width(rpos)} - {None}) != 1:
+            raise ShrinkAuditFailure(f"operands {lpos} and {rpos} have two widths")
+    # The screen must read the same operands after the rewrite. A text that
+    # the screen cannot read, such as a genesis rule with a lookback, is free.
+    from consensus.rule_fragment import one_spelling
+    if one_spelling(canonical) == canonical and one_spelling(runtime) != runtime:
+        raise ShrinkAuditFailure("the screen reads other operands in the rewritten text")
     # Every occurrence of a shrunk stream must have been rewritten.
     for sidx in plan.shrunk:
         want = sum(1 for r in plan.refs if r.io == "i" and r.index == sidx)
@@ -954,8 +1001,9 @@ def prepare_rule(full_width_text: str, exclude_streams=frozenset()) -> PreparedT
 
     width = current_shrink_width()
 
+    read = _read(canonical)
     try:
-        plan = _plan(canonical, exclude_streams)
+        plan = _plan(read, exclude_streams)
     except Exception as exc:  # classifier must never break the eval path
         logger.warning("tau_shrink: classify failed, disabled reason=%s", exc)
         return PreparedTauSpec(
@@ -1000,10 +1048,10 @@ def prepare_rule(full_width_text: str, exclude_streams=frozenset()) -> PreparedT
             )
         edits.append((ref.ann_start, ref.ann_end, f":bv[{width}]"))
 
-    runtime_text = _apply_edits(canonical, edits)
+    runtime_text = _apply_edits(read, edits)
 
     try:
-        _audit(canonical, runtime_text, plan, width, id_by_pos)
+        _audit(read, runtime_text, plan, width, id_by_pos)
     except ShrinkAuditFailure as exc:
         # NOT a fallback. Choosing an unoptimized representation is legitimate when
         # the fragment is merely unsupported; this is the implementation violating

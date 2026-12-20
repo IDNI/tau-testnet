@@ -477,10 +477,10 @@ class AuthoritativeTauOwner:
 
         Only when it provably holds the committed state -- its descriptor names
         the committed journal head -- and the candidates can run under its
-        representation: none of them needs a stream PLAIN that this worker has
-        interned. A candidate that merely could be optimized further runs
-        unoptimized, which costs time and not correctness; one that conflicts
-        needs a worker planned for it from the start.
+        representation: the plan of this worker feeds each stream of them in the
+        form that the rule reads. A candidate that merely could be optimized
+        further runs unoptimized, which costs time and not correctness; one that
+        conflicts needs a worker planned for it from the start.
         """
         import tau_reconstruction
 
@@ -497,10 +497,8 @@ class AuthoritativeTauOwner:
             if candidate_rules:
                 import tau_manager
                 with tau_manager.reexec_on_width_overflow():
-                    needs = tau_reconstruction.plan_representation(
-                        candidate_rules=list(candidate_rules))
-                if set(needs.plain) & set(plan.interned):
-                    return None
+                    if not tau_reconstruction.serves(plan, candidate_rules):
+                        return None
             self._session = None
             self.state = LENT
             self.reason = f"lent to {label}"

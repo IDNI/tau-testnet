@@ -6,6 +6,9 @@ history and the new rules.
 """
 import contextlib
 import json
+import os
+import random
+import re
 import threading
 import time
 from unittest.mock import patch
@@ -15,14 +18,17 @@ import pytest
 import chain_state
 import db
 import tau_admission
+import tau_allocator
 import tau_authority as auth
 import tau_commit
 import tau_journal
+import tau_reconstruction
+import tau_session
 import tau_shrink
 from block import compute_tx_hash
 from commands import createblock, sendtx
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
-from consensus.rule_fragment import RuleFragmentError, parse_rule_unit
+from consensus.rule_fragment import one_spelling, parse_rule_unit
 from test_incomplete_rule_native import (  # noqa: F401
     I12_EQUAL,
     I12_IS_I3,
@@ -65,6 +71,7 @@ I40_IS_TYPED_ZERO = _rule("i40[t]:bv[384] = 0:bv[384]", 38)
 I40_WITH_SPACED_TYPE = _rule("i41[t]:bv[384] = i40[t]:bv [384]", 38)
 KEY_WITH_SPACED_STREAM = _rule("{ #x" + KEY_40 + " }:bv[384] = i40[t]:bv [ 384 ]", 38)
 I40_IS_ZERO_AT_256 = _rule("i40[t]:bv[384] = { 0 }:bv[256]", 38)
+I40_IS_BARE_ZERO_AT_256 = _rule("i40[t]:bv[384] = 0:bv[256]", 38)
 
 # name: the rule on the chain first, the rule that a peer adds, the rule that
 # waits, and the worker that takes the waiting rule.
@@ -192,16 +199,15 @@ def _rebuild():
 ALL_CASES = pytest.mark.parametrize("case", list(CASES))
 
 
-@pytest.mark.xfail(raises=RuleFragmentError, strict=True,
-                   reason="the rewrite leaves a part of the old type behind")
 @pytest.mark.parametrize("rule", [I40_IS_TYPED_ZERO, I40_WITH_SPACED_TYPE, KEY_WITH_SPACED_STREAM])
 def test_the_text_with_short_ids_is_a_rule(temp_database, rule):
     parse_rule_unit(rule)
-    parse_rule_unit(tau_shrink.prepare_rule(rule).runtime_text)
+    prepared = tau_shrink.prepare_rule(rule)
+    parse_rule_unit(prepared.runtime_text)
+    # The one spelling keeps the speed of short ids for these spellings.
+    assert 40 in prepared.shrunk_streams
 
 
-@pytest.mark.xfail(raises=AssertionError, strict=True,
-                   reason="the rewrite gives both operands one width")
 @pytest.mark.parametrize("condition", [
     "i40[t]:bv[384] = { 0 }:bv[256]",
     "i40[t]:bv[384] != { #x00 }:bv[8]",
@@ -214,7 +220,6 @@ def test_the_text_keeps_two_widths_in_one_comparison(temp_database, condition):
     assert tau_shrink.prepare_rule(rule).runtime_text == rule
 
 
-@_differs("the lent worker plans over the new rule alone")
 @ALL_CASES
 def test_both_miners_put_the_same_transactions_in_a_block(node, case):
     _wait_for_block(node, case)
@@ -224,7 +229,6 @@ def test_both_miners_put_the_same_transactions_in_a_block(node, case):
     assert made[LENT] == (0 if case in REFUSED else 1)
 
 
-@_differs("the lent worker plans over the new rule alone")
 @ALL_CASES
 def test_a_block_with_the_rule_gets_one_verdict(node, case):
     _wait_for_block(node, case)
@@ -251,15 +255,14 @@ def test_the_block_of_the_other_miner_is_valid_on_both_nodes(node, case):
 
 
 @pytest.mark.parametrize("case", [
-    pytest.param("ordered_partner", marks=_differs("the rebuild lends the worker of each block")),
+    "ordered_partner",
     # The rebuild lends from genesis on, so its plan never names i40.
     "new_partner",
-    pytest.param("second_width", marks=_differs("the rebuild has another plan than the author")),
+    "second_width",
     # The rebuild lends, as the author did.
     "typed_zero",
     "spaced_type",
-    pytest.param("zero_at_another_width",
-                 marks=_differs("the rebuild has another plan than the author")),
+    "zero_at_another_width",
 ])
 def test_a_full_rebuild_accepts_the_chain(node, case):
     _put_on_chain(node, case)
@@ -284,7 +287,6 @@ def _quote(tag, ops):
     return out["ok"], out.get("code"), out.get("estimated_fee")
 
 
-@_differs("sendtx judges under the plan that the lent worker has")
 def test_sendtx_takes_a_rule_that_a_new_worker_takes(node):
     """The built-in transfer rules compare i3 with i4, so genesis alone shows it."""
     proposal = node.build_proposal(candidate_rules=[I12_IS_I4], cwd=REPO, env=_env(), lend=False)
@@ -298,14 +300,15 @@ def test_sendtx_takes_a_rule_that_a_new_worker_takes(node):
         raise NodesDiffer({"new worker": takes, "sendtx": sent})
 
 
-@_differs("the plan of the node decides if sendtx sees two widths")
-def test_sendtx_gives_one_verdict_for_a_zero_at_another_width(node):
+@pytest.mark.parametrize("rule", [I40_IS_ZERO_AT_256, I40_IS_BARE_ZERO_AT_256],
+                         ids=["braced", "bare"])
+def test_sendtx_gives_one_verdict_for_a_zero_at_another_width(node, rule):
     _send("lend_first", {"0": I40_EQUAL})
     _mine()
     sent = {}
     for history in (LENT, OWN):
         _apply_chain_again(node, history)
-        sent[history] = _quote("lend_quote", {"0": I40_IS_ZERO_AT_256})[:2]
+        sent[history] = _quote("lend_quote", {"0": rule})[:2]
     if sent[LENT] != sent[OWN]:
         raise NodesDiffer(sent)
     assert sent[LENT] == (False, "TX_REJECTED")
@@ -354,7 +357,6 @@ def _mine_fee_rule():
     assert len(_mine()["transactions"]) == 1
 
 
-@_differs("the lent worker keeps the plan of a rule that the block left out")
 def test_the_miner_and_a_node_that_got_its_block_charge_the_same_fee(node):
     _chain_with_a_refused_rule()
     ops = {"0": _fee_rule(_KEYS["lend_fee"][1])}
@@ -367,14 +369,12 @@ def test_the_miner_and_a_node_that_got_its_block_charge_the_same_fee(node):
         raise NodesDiffer({"miner": miner, "receiver": receiver})
 
 
-@_differs("the chain holds a fee that only the plan of the miner gives")
 def test_a_rebuild_accepts_the_fee_of_the_miner(node):
     _chain_with_a_refused_rule()
     _mine_fee_rule()
     _rebuild()
 
 
-@_differs("the journal holds outputs that only the plan of the miner gives")
 def test_a_new_worker_can_replay_the_journal_of_the_miner(node):
     _chain_with_a_refused_rule()
     _mine_fee_rule()
@@ -384,7 +384,6 @@ def test_a_new_worker_can_replay_the_journal_of_the_miner(node):
         raise NodesDiffer(str(exc)) from exc
 
 
-@_differs("the lent worker keeps the plan of a rule that the reset dropped")
 def test_both_workers_give_the_same_output_after_a_reset(node):
     units = [(e.rule_text, True) for e in tau_journal.journal_from_rows(
         db.committed_journal_entries()).entries() if e.rule_text]
@@ -459,3 +458,293 @@ def test_each_node_accepts_the_activation_block(node):
         assert db.get_canonical_head()["block_hash"] != block.block_hash
     else:
         raise NodesDiffer("the node refuses the block with each kind of worker")
+
+
+def test_a_type_after_an_operand_keeps_the_stream_in_a_text_that_the_screen_refuses(
+        temp_database):
+    """A genesis rule can read an earlier step, so the screen cannot read it."""
+    rule = _rule("i41[t-1]:bv[384] = i41[t]:bv[384] && i40[t]:bv[384] = 0:bv[256]", 38)
+    with pytest.raises(ValueError):
+        parse_rule_unit(rule)
+    assert 40 not in tau_shrink.prepare_rule(rule).shrunk_streams
+
+
+@pytest.mark.parametrize("condition", [
+    # A comparison of two widths leaves the other streams short.
+    f"i40[t]:bv[384] = {{ #x{KEY_40} }}:bv[384] && i41[t]:bv[384] = {{ 0 }}:bv[256]",
+    # The bare zero has no width of its own.
+    "i40[t]:bv[384] = 0",
+])
+def test_the_streams_of_one_width_stay_short(temp_database, condition):
+    assert tau_shrink.prepare_rule(_rule(condition, 38)).shrunk_streams == {40}
+
+
+def test_the_audit_refuses_a_rewrite_that_joins_two_widths(temp_database):
+    """The second line behind the width test of the planner."""
+    one = _rule("i40[t]:bv[384] = { 0 }:bv[384]", 38)
+    two = _rule("i40[t]:bv[384] = { 0 }:bv[256]", 38)
+    plan = tau_shrink._plan(one)
+    assert plan.shrunk == {40}
+    zeros = {tok.start: 0 for tok, _kind in plan.lit_edits}
+    width = tau_shrink.current_shrink_width()
+    runtime = tau_shrink.prepare_rule(one).runtime_text
+    tau_shrink._audit(one, runtime, plan, width, zeros)
+    # Both texts have the same tokens at the same places. Only a width differs.
+    with pytest.raises(tau_shrink.ShrinkAuditFailure, match="two widths"):
+        tau_shrink._audit(two, runtime, plan, width, zeros)
+
+
+def test_the_audit_refuses_a_text_that_the_screen_reads_in_another_way(temp_database):
+    rule = one_spelling(_rule("i40[t]:bv[384] = { #x00 }:bv[384]", 38))
+    plan = tau_shrink._plan(rule)
+    zeros = {tok.start: 0 for tok, _kind in plan.lit_edits}
+    width = tau_shrink.current_shrink_width()
+    runtime = tau_shrink.prepare_rule(rule).runtime_text
+    tau_shrink._audit(rule, runtime, plan, width, zeros)
+    # The scanner reads the same tokens in both texts. Only the screen differs.
+    wrong = runtime.replace(f"i40[t]:bv[{width}]", f"i40[t] :bv[{width}]")
+    assert wrong != runtime
+    with pytest.raises(tau_shrink.ShrinkAuditFailure, match="screen reads other operands"):
+        tau_shrink._audit(rule, wrong, plan, width, zeros)
+
+
+# Random rules against a worker that runs each stream at full width. A lent
+# worker runs under a plan that never saw the streams of the rule, a new worker
+# under a plan over the rule.
+LENT_PLAN = tau_reconstruction.RepresentationPlan(
+    width=8, interned=frozenset({3, 4}), widths=((3, 384), (4, 384)))
+SPACES = ["", "", "", " ", "  ", "\n", "\t", " \n "]
+EQUALITY = ["=", "=", "=", "!=", "!="]
+ORDER = ["<", "<=", ">", ">=", "!<", "!<=", "!>", "!>="]
+KEYS = ["a1" * 48, "B2" * 48, "0c" * 48]
+
+
+def _typed(width):
+    return [":", "bv", "[", str(width), "]"]
+
+
+def _unit(rng, cond):
+    """The tokens of `cond` in a rule for o36, with random spaces between all tokens."""
+    out = ["o36[t]", *_typed(24), "="]
+    toks = (["always", "(", "("] + cond + [")", "?", "("] + out + ["{#x000001}", *_typed(24)]
+            + [")", ":", "("] + out + ["{#x000000}", *_typed(24)] + [")", ")"])
+    return "".join(tok + rng.choice(SPACES) for tok in toks) + "."
+
+
+def _spelled_operand(rng, first):
+    if first or rng.random() < 0.35:
+        toks = [f"i{rng.choice([40, 41, 42])}[t]", *_typed(384)]
+    else:
+        pick = rng.random()
+        if pick < 0.45:
+            key = rng.choice(KEYS)
+            key = rng.choice([key, key.upper(), key.lower()])
+            pad = rng.choice(["", " ", "  "])
+            toks = ["{" + pad + "#x" + key + pad + "}", *_typed(384)]
+        elif pick < 0.60:
+            toks = ["0"]
+        elif pick < 0.75:
+            toks = ["0", *_typed(384)]
+        elif pick < 0.82:
+            toks = ["1"]
+        elif pick < 0.89:
+            toks = ["1", *_typed(384)]
+        else:
+            body = rng.choice(["0", "5", "#b0", "#b101", "#x00", "#x0"])
+            toks = ["{" + body + "}", *_typed(384)]
+    if rng.random() < 0.06:
+        toks = ["(", *toks, ")"]
+    if rng.random() < 0.05:
+        toks = [*toks, "'"]
+    return toks
+
+
+def _spelled_comparison(rng):
+    a, b = _spelled_operand(rng, True), _spelled_operand(rng, False)
+    op = rng.choice(ORDER) if rng.random() < 0.08 else rng.choice(EQUALITY)
+    if rng.random() < 0.4:
+        a, b = b, a
+    toks = a + [op] + b
+    return ["!", "(", *toks, ")"] if rng.random() < 0.2 else toks
+
+
+def _spelled_rule(rng):
+    """Each stream at 384 bits, each token in a form that the screen admits."""
+    parts = [_spelled_comparison(rng) for _ in range(rng.choice([1, 1, 1, 2, 2]))]
+    if len(parts) == 2:
+        parts = [["(", *parts[0], ")", rng.choice(["&&", "||", "->"]), "(", *parts[1], ")"]]
+    return _unit(rng, parts[0]), {}
+
+
+def _sized_key(rng, width):
+    digits = rng.choice(["a1", "B2", "0c"]) * (width // 8)
+    return rng.choice([digits, digits.upper(), digits.lower()])
+
+
+def _partner_width(rng, width):
+    # Half of the partners have the width of the stream, so the engine takes
+    # enough rules.
+    return width if rng.random() < 0.5 else rng.choice([8, 24, 64, 256, 384])
+
+
+def _sized_constant(rng, width):
+    pad = rng.choice(["", " ", "  "])
+    w = _partner_width(rng, width)
+    value = rng.choice(["zero", "zero", "one", "key"])
+    if value == "key":
+        key = _sized_key(rng, w)
+        body = rng.choice(["#x" + key, "#b" + format(int(key, 16), "b")] if w <= 64
+                          else ["#x" + key])
+    else:
+        written = rng.choice(["bare", "bare typed", "braced", "#x", "#b"])
+        digit = "0" if value == "zero" else "1"
+        if written == "bare":
+            return [digit]
+        if written == "bare typed":
+            return [digit, *_typed(w)]
+        zeros = "0" * rng.choice([0, 1, 5])
+        body = {"braced": digit, "#x": "#x" + zeros + digit, "#b": "#b" + zeros + digit}[written]
+    return ["{" + pad + body + pad + "}", *_typed(w)]
+
+
+def _sized_operand(rng, width, streams):
+    pick = rng.random()
+    if pick < 0.72:
+        return _sized_constant(rng, width)
+    if pick < 0.92:
+        s = rng.choice([41, 42])
+        return [f"i{s}[t]", *_typed(streams.setdefault(s, _partner_width(rng, width)))]
+    return ["o37[t]", *_typed(streams.setdefault("o37", _partner_width(rng, width)))]
+
+
+def _sized_comparison(rng, streams):
+    s = rng.choice([40, 40, 41])
+    width = streams.setdefault(s, rng.choice([384, 384, 384, 256, 256, 64, 24, 8]))
+    left, right = [f"i{s}[t]", *_typed(width)], _sized_operand(rng, width, streams)
+    if rng.random() < 0.05:
+        right = ["(", *right, ")"]
+    op = rng.choice(ORDER) if rng.random() < 0.05 else rng.choice(EQUALITY)
+    if rng.random() < 0.5:
+        left, right = right, left
+    toks = left + [op] + right
+    return ["!", "(", *toks, ")"] if rng.random() < 0.15 else toks
+
+
+def _sized_rule(rng):
+    """Each stream and each constant at its own width, so many rules hold two widths."""
+    streams = {}
+    parts = [_sized_comparison(rng, streams) for _ in range(rng.choice([1, 1, 1, 2]))]
+    if len(parts) == 2:
+        parts = [["(", *parts[0], ")", rng.choice(["&&", "||", "->"]), "(", *parts[1], ")"]]
+    return _unit(rng, parts[0]), streams
+
+
+def _steps(streams):
+    """Values of i40 to i42 at the width of each stream, each of them fits."""
+    def at(stream, digits):
+        width = streams.get(stream, 384)
+        return f"{{ #x{(digits * (width // 8))[-(width // 4):]} }}:bv[{width}]"
+
+    steps = [{40: at(40, a), 41: at(41, b), 42: at(42, c)} for a, b, c in (
+        ("a1", "a1", "b2"), ("00", "b2", "a1"), ("b2", "00", "00"), ("0c", "0c", "0c"))]
+    return [*steps, {s: f"{{ 1 }}:bv[{streams.get(s, 384)}]" for s in (40, 41, 42)}]
+
+
+def _scratch_ids():
+    return tau_allocator.Allocator(tau_allocator.DbMappingSnapshot(),
+                                   width=tau_shrink.current_shrink_width(), label="test")
+
+
+def _outputs(base, plan, text, steps):
+    """["refused"], or o36 of each step, on a fork of `base` that runs under `plan`."""
+    session = tau_session.WorkerSession(base._spec.fork(), allocation=_scratch_ids(), plan=plan)
+    try:
+        session.apply_rule(text, record=False)
+        if not session.last_receipt()["accepted"]:
+            return ["refused"]
+        out = []
+        for step in steps:
+            try:
+                out.append(session.evaluate(step, multi=True, record=False).get(36))
+            except tau_session.StepRefused:
+                out.append("step refused")
+        return out
+    finally:
+        session.dispose()
+
+
+@pytest.fixture
+def full_width(temp_database):
+    with open(os.path.join(REPO, "genesis.tau")) as fh:
+        baseline = "always ( " + fh.read().strip() + " )."
+    worker = tau_session.WorkerSession.spawn(
+        baseline, cwd=REPO, env=_env(),
+        plan=tau_reconstruction.RepresentationPlan.no_shrink(8))
+    yield worker
+    worker.dispose()
+
+
+# A value that its stream cannot hold is case G, which the value check closes.
+@pytest.mark.parametrize("make, seed, count", [
+    pytest.param(_spelled_rule, 20261221, 400, id="spellings"),
+    pytest.param(_sized_rule, 20261223, 1200, id="widths"),
+])
+def test_random_rules_give_the_result_of_a_full_width_worker(full_width, make, seed, count):
+    rng = random.Random(seed)
+    differ, short = [], 0
+    for _ in range(count):
+        text, streams = make(rng)
+        parse_rule_unit(text)
+        steps = _steps(streams)
+        full = _outputs(full_width, full_width.plan, text, steps)
+        plan = tau_reconstruction.plan_representation(candidate_rules=[text])
+        short += bool(plan.interned)
+        got = {"lent": _outputs(full_width, LENT_PLAN, text, steps),
+               "new": _outputs(full_width, plan, text, steps) if plan.interned else full}
+        differ += [(worker, text, full, out) for worker, out in got.items() if out != full]
+    assert not differ, f"{len(differ)} results differ, the first: {differ[:3]}"
+    assert short > count // 4
+
+
+def _random_set(rng):
+    """1 to 4 rules over i3, i4, i12, i40 and i41, some with two widths of one stream."""
+    streams = (3, 4, 12, 40, 41)
+    key = "{ #x" + "a1" * 48 + " }"
+    out = []
+    for n in range(rng.choice([1, 2, 3, 4])):
+        parts = []
+        for _ in range(rng.choice([1, 1, 2])):
+            s, w = rng.choice(streams), rng.choice([384, 384, 384, 256, 24, 8])
+            other = rng.choice(["key", "key", "stream", "order", "zero", "bare"])
+            ref = f"i{s}[t]:bv[{w}]"
+            const = f"{key}:bv[384]" if w == 384 else f"{{ 1 }}:bv[{w}]"
+            parts.append({"key": f"{ref} = {const}", "order": f"{ref} > {const}",
+                          "zero": f"{ref} != 0", "bare": f"i{s}[t] = {const}",
+                          "stream": f"{ref} = i{rng.choice(streams)}[t]:bv[{w}]"}[other])
+        cond = " && ".join(f"({p})" for p in parts)
+        out.append(f"always ( {cond} -> o{50 + n}[t]:bv[24] = {{ 1 }}:bv[24] ).")
+    return out
+
+
+def _served(plan, text):
+    """Whether a worker under `plan` reads each interned stream of `text` short and
+    at the width of the plan. The session excludes the streams in this way."""
+    exclude = plan.plain | (tau_shrink.wide_input_streams(text) - plan.interned)
+    with tau_shrink.speculative_allocation(allocator=_scratch_ids()):
+        done = tau_shrink.prepare_rule(text, exclude_streams=exclude)
+    widths = plan.declared_widths()
+    for s in {int(n) for n in re.findall(r"\bi(\d+)\b", text)} & plan.interned:
+        written = {int(w) for n, w in re.findall(r"\bi(\d+)\[t\]:bv\[(\d+)\]", text)
+                   if int(n) == s}
+        if s not in done.shrunk_streams or not written <= {widths.get(s)}:
+            return False
+    return done.shrunk_streams <= plan.interned
+
+
+def test_a_new_plan_serves_each_rule_of_its_set(temp_database):
+    rng = random.Random(20261222)
+    sets = [_random_set(rng) for _ in range(4000)]
+    plans = [tau_reconstruction.plan_representation(candidate_rules=rules) for rules in sets]
+    assert sum(bool(p.interned) for p in plans) > 1000
+    assert [rules for rules, plan in zip(sets, plans)
+            if not all(_served(plan, text) for text in rules)] == []

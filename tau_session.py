@@ -511,23 +511,8 @@ class WorkerSession(EvaluatorSession):
             report["errors"] = [hint] + list(report.get("errors") or [])
 
     def _excluded_streams(self, rule_text):
-        """Streams this rule must leave at full width under this session's plan.
-
-        EVERY wide stream the plan does not intern -- not just the ones it names
-        plain. `_encode` interns input values only for `plan.interned`, so a
-        stream the plan never mentioned is fed full-width; letting the optimizer
-        shrink it in a candidate anyway typed it bv[8] against 384-bit values.
-        Measured on a lent worker: the first sender-scoped rule shrank i12, and
-        from then on every step feeding i12 was refused by the engine -- no o5
-        verdict, no o9 fee -- and read as "no outputs".
-        """
-        if self.plan is None:
-            return frozenset()
-        import tau_shrink
-        return frozenset(self.plan.plain) | (
-            frozenset(tau_shrink.wide_input_streams(rule_text or ""))
-            - frozenset(self.plan.interned)
-        )
+        """Streams this rule must leave at full width under this session's plan."""
+        return frozenset() if self.plan is None else self.plan.excludes_for(rule_text or "")
 
     def evaluate(self, inputs, *, target=None, source="unknown", multi=False,
                  apply_rules_update=False, record=True):
