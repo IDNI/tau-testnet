@@ -603,28 +603,51 @@ class RuleOfferLifecycleManager:
 
     # -- persistence helpers ------------------------------------------------
 
+    def _open_offer_row(self, offer_id: bytes, entry: OfferEntry) -> Dict[str, Any]:
+        return {
+            "offer_id": offer_id.hex(),
+            "offerer_pubkey": entry.offerer_pubkey,
+            "recipient_pubkey": entry.recipient_pubkey,
+            "rule_text": self.offer_payloads.get(offer_id, ""),
+            "expire_at_height": entry.expire_at_height,
+            "status": self.terminal_status.get(offer_id, STATUS_OFFERED),
+        }
+
+    def _resolved_offer_row(self, offer_id: bytes) -> Dict[str, Any]:
+        return {
+            "offer_id": offer_id.hex(),
+            "offerer_pubkey": "",
+            "recipient_pubkey": "",
+            "rule_text": self.offer_payloads.get(offer_id, ""),
+            "expire_at_height": 0,
+            "status": self.terminal_status.get(offer_id, STATUS_REJECTED),
+        }
+
     def snapshot_offers(self) -> List[Dict[str, Any]]:
         """Rows for the node-local offer table, including resolved history."""
-        rows: List[Dict[str, Any]] = []
-        for offer_id, entry in self.offered.items():
-            rows.append({
-                "offer_id": offer_id.hex(),
-                "offerer_pubkey": entry.offerer_pubkey,
-                "recipient_pubkey": entry.recipient_pubkey,
-                "rule_text": self.offer_payloads.get(offer_id, ""),
-                "expire_at_height": entry.expire_at_height,
-                "status": self.terminal_status.get(offer_id, STATUS_OFFERED),
-            })
-        for offer_id in self.resolved:
-            rows.append({
-                "offer_id": offer_id.hex(),
-                "offerer_pubkey": "",
-                "recipient_pubkey": "",
-                "rule_text": self.offer_payloads.get(offer_id, ""),
-                "expire_at_height": 0,
-                "status": self.terminal_status.get(offer_id, STATUS_REJECTED),
-            })
+        rows = [self._open_offer_row(i, e) for i, e in self.offered.items()]
+        rows.extend(self._resolved_offer_row(i) for i in self.resolved)
         return rows
+
+    def offer_row(self, offer_id: bytes) -> Optional[Dict[str, Any]]:
+        """The row that the offer table holds for this id, or None."""
+        # The table writes the resolved rows last and replaces by id.
+        if offer_id in self.resolved:
+            return self._resolved_offer_row(offer_id)
+        entry = self.offered.get(offer_id)
+        return None if entry is None else self._open_offer_row(offer_id, entry)
+
+    def pending_offers(self) -> List[OfferEntry]:
+        """The offers that the offer table holds in status offered."""
+        return [
+            entry for offer_id, entry in self.offered.items()
+            if offer_id not in self.resolved
+            and self.terminal_status.get(offer_id, STATUS_OFFERED) == STATUS_OFFERED
+        ]
+
+    def snapshot_clauses(self) -> List[Dict[str, Any]]:
+        """Rows for the clause table, in key order."""
+        return self._accepted_clauses.snapshot_clauses()
 
     def clause_plan(self) -> ClausePlan:
         """The registry writes for one state save; confirm it after the commit."""

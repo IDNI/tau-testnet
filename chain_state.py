@@ -29,6 +29,7 @@ from consensus.state import (
     GENESIS_CONSENSUS_ID,
     compute_state_hash as compute_rules_hash,
     compute_consensus_state_hash,
+    restoreable_spec,
 )
 
 def compute_accounts_hash(balances: Dict[str, int], sequences: Dict[str, int]) -> bytes:
@@ -2222,12 +2223,8 @@ def _rule_states() -> tuple:
 
 
 def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
-    """
-    Returns a Tau-native restoreable spec. The application rules natively encode the
-    entire spec (due to u state retention). No concatenation needed.
-    """
-    app = (application_rules or "").strip()
-    return app if app else (consensus_rules or "").strip()
+    """The rule text of `restoreable_spec`, which the admission view uses too."""
+    return restoreable_spec(application_rules, consensus_rules)
 
 
 def get_rules_state() -> str:
