@@ -48,6 +48,7 @@ jobs:
           python -m pytest tests/
           --ignore=tests/test_web_wallet_examples.py
           -p no:asyncio -q
+          -p tests.ci_skip_check --ci-job=mock
 
   native-tau-tests:
     name: Consensus tests (real Tau, in docker image)
@@ -95,6 +96,43 @@ jobs:
           tests/test_web_wallet_examples.py
           tests/test_state_reconstruction.py
           tests/test_custom_inputs.py
+          tests/test_admission_isolation_native.py
+          tests/test_advisory_isolation_native.py
+          tests/test_apply_block_governance_native.py
+          tests/test_apply_proposal_native.py
+          tests/test_approval_slots_native.py
+          tests/test_authority_cutover_native.py
+          tests/test_authority_lending_native.py
+          tests/test_boot_state_under_authority_native.py
+          tests/test_clause_registration_native.py
+          tests/test_commit_record_order_native.py
+          tests/test_createblock_proposal_native.py
+          tests/test_inprocess_consensus_equivalence_native.py
+          tests/test_isolated_compile_seed.py
+          tests/test_journal_allocator_agreement_native.py
+          tests/test_journal_migration_native.py
+          tests/test_journal_reconstruction_native.py
+          tests/test_o9_arithmetic_probe_native.py
+          tests/test_proposal_atomicity_native.py
+          tests/test_reconstruction_anchor_native.py
+          tests/test_rejection_isolation_native.py
+          tests/test_replay_determinism_native.py
+          tests/test_replay_fidelity_native.py
+          tests/test_replay_verdict.py
+          tests/test_retractable_native.py
+          tests/test_stake_mode_verify.py
+          tests/test_stake_switch_e2e_native.py
+          tests/test_stake_switch_spike_native.py
+          tests/test_sweep_failed_commit.py::test_a_native_round_after_a_failed_sweep
+          tests/test_tau_authority_native.py
+          tests/test_tau_policy_native.py
+          tests/test_tau_shrink_id_space_native.py
+          tests/test_tau_shrink_native.py
+          tests/test_transfer_all_rules_native.py
+          tests/test_user_policy_enforcement.py
+          tests/test_worker_budgets_native.py
+          tests/test_worker_equivalence_native.py
+          tests/test_worker_lost_native.py
           tests/test_fee_model_native.py
           tests/test_rule_scoping_native.py
           tests/test_shrink_bare_ref_native.py
@@ -123,4 +161,5 @@ jobs:
           tests/test_apply_block_abcd_native.py
           tests/test_commit_promotion_native.py
           -p no:asyncio -v
+          -p tests.ci_skip_check --ci-job=real-tau
           "

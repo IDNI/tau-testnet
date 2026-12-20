@@ -1,0 +1,13 @@
+# Tests that a CI job may skip: "entry" = "reason".
+# An entry is a file, a class or a test, as in a pytest node id.
+# A parameter id is allowed.
+
+# These tests are always skipped. The job fails when one of them runs.
+[always]
+"tests/test_chain_state.py" = "legacy file: it skips itself, its tests do not fit the persistent state"
+"tests/test_persistent_chain_state.py" = "legacy file: it skips itself, its tests do not fit the persistent state"
+"tests/test_wallet_rule_templates.py::test_shipped_policy_template_is_sender_scoped[Time-Decaying Multi-Signature Vault (NOT DEPLOYABLE)]" = "this template has no live rule, so there is no sender scope to test"
+
+# These tests are skipped only on a machine that lacks a feature, or only in one
+# of the two CI jobs. They may also run.
+[some-machines]
