@@ -172,7 +172,7 @@ async def test_a_transaction_that_expires_in_the_thread_wait_is_expired(service)
 
     def admit():
         with patch("commands.sendtx.chain_state.get_committed_sequence_number", return_value=7), \
-                patch("commands.sendtx.db.get_pending_sequence", return_value=None):
+                patch("commands.sendtx.db.get_pending_sequences", return_value=set()):
             answers.append(sendtx.queue_transaction(text, propagate=False))
 
     service._queue_tx.other[text] = admit

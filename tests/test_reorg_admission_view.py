@@ -369,6 +369,36 @@ class TestAdmissionWindow(ReorgRestoreTestCase):
         self.assertTrue(self.in_mempool(rival))
         self.assertTrue(self.in_mempool(self.tx))
 
+    def queue_with_a_gap_at_zero(self):
+        """ALICE's rows 1 and 2, with no row 0."""
+        rows = [transfer(SK_ALICE, CAROL, 2, seq) for seq in range(3)]
+        for row in rows:
+            queued = sendtx.queue_transaction(json.dumps(row), propagate=False)
+            self.assertTrue(queued["ok"], queued)
+        db.remove_mempool_by_hashes([compute_tx_hash(rows[0])])
+        return rows[1:]
+
+    def test_a_row_that_fills_a_gap_across_a_block_of_another_sender_is_admitted(self):
+        above = self.queue_with_a_gap_at_zero()
+        other = transfer(SK_BOB, CAROL, 1, 0)
+
+        result = self.admit_across(self.tx, lambda: self.extend([other]))
+
+        self.assertEqual(chain_state.get_sequence_number(ALICE), 0)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(all(self.in_mempool(tx) for tx in [self.tx, *above]))
+
+    def test_a_row_that_fills_a_gap_across_a_block_that_used_its_number_is_refused(self):
+        above = self.queue_with_a_gap_at_zero()
+
+        result = self.admit_across(self.tx, lambda: self.extend([self.spent]))
+
+        self.assertEqual(chain_state.get_sequence_number(ALICE), 1)
+        self.assertEqual(result["code"], "INVALID_SEQUENCE", result)
+        self.assertEqual(result["details"]["expected"], 1)
+        self.assertFalse(self.in_mempool(self.tx))
+        self.assertTrue(all(self.in_mempool(tx) for tx in above))
+
     def admit_across(self, tx, change, submit=None):
         """Admit `tx`. `change` runs when its evaluation ends and before its admission window."""
         real_id = sendtx._compute_transaction_message_id
@@ -531,7 +561,7 @@ class TestAdmissionWindow(ReorgRestoreTestCase):
         """(balance reads, pending sequence reads) after the evaluation."""
         reads = []
         real_balance = chain_state.get_committed_spendable_balance
-        real_pending = db.get_pending_sequence
+        real_pending = db.get_pending_sequences
 
         def counted(name, real):
             def read(*args, **kwargs):
@@ -545,7 +575,7 @@ class TestAdmissionWindow(ReorgRestoreTestCase):
 
         with patch.object(chain_state, "get_committed_spendable_balance",
                           counted("balance", real_balance)), \
-                patch.object(db, "get_pending_sequence", counted("pending", real_pending)):
+                patch.object(db, "get_pending_sequences", counted("pending", real_pending)):
             result = self.admit_across(self.tx, start_count)
         self.assertTrue(result["ok"], result)
         return reads

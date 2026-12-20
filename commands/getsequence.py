@@ -10,11 +10,9 @@ def execute(raw_command: str, container):
         )
 
     address = parts[1]
-    seq = container.chain_state.get_committed_sequence_number(address)
-
-    pending_seq = db.get_pending_sequence(address)
-    if pending_seq is not None and pending_seq >= seq:
-        seq = pending_seq + 1
+    # The number that sendtx expects, so a wallet signs one that it accepts.
+    committed = container.chain_state.get_committed_sequence_number(address)
+    seq = db.next_sequence(address, committed)
 
     # The tip goes out alongside the sequence because a client needs BOTH to
     # build a transaction -- the sequence and the height its expire_at_height is

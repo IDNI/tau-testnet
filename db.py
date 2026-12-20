@@ -1596,6 +1596,53 @@ def get_min_pending_sequence(sender_pubkey: str) -> Optional[int]:
                 continue
     return min_seq
 
+
+def first_missing_sequence(start: int, held, below: Optional[int] = None) -> int:
+    """The first number from `start` that is not in `held`, at most `below`.
+
+    Block apply takes the sequence numbers of a sender one by one, so a row
+    above this number waits until a row fills it.
+    """
+    seq = start
+    while seq in held and (below is None or seq < below):
+        seq += 1
+    return seq
+
+
+def next_sequence(sender_pubkey: str, start: int, below: Optional[int] = None) -> int:
+    """The next sequence number of a sender whose account is at `start`.
+
+    Only the mempool rows of the sender under `below` count, when it is given.
+    """
+    return first_missing_sequence(start, get_pending_sequences(sender_pubkey), below)
+
+
+def get_mempool_sequences() -> List[Tuple[str, Optional[str], Optional[int]]]:
+    """(tx_hash, sender, sequence number) of each mempool row, in one query.
+
+    The sender or the sequence number is None when the row does not give it
+    as a string or an integer.
+    """
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        try:
+            rows = _db_conn.execute(
+                "SELECT tx_hash,"
+                " COALESCE(sender_pubkey, CASE WHEN json_valid(payload)"
+                "  THEN json_extract(payload, '$.sender_pubkey') END),"
+                " CASE WHEN json_valid(payload) THEN"
+                "  CASE WHEN json_type(payload, '$.sequence_number') = 'integer'"
+                "   THEN json_extract(payload, '$.sequence_number') END END"
+                " FROM mempool"
+            ).fetchall()
+        except sqlite3.Error:
+            logger.warning("Could not read the mempool sequence numbers", exc_info=True)
+            return []
+    return [(tx_hash, sender if isinstance(sender, str) else None, seq)
+            for tx_hash, sender, seq in rows]
+
+
 # --- Dropped-tx audit (issue #11: gettxstatus) ---
 _DROPPED_TTL_MS = 24 * 60 * 60 * 1000  # keep drop records ~24h
 _DROPPED_MAX_ROWS = 5000
