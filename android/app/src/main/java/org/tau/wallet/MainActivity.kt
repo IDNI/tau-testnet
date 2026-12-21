@@ -134,7 +134,8 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) {
                 validateRuleSyntax(s.toString())
             }
-        }
+        })
+    }
 
     private fun setupTabs() {
         tabLayoutTx.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
@@ -152,7 +153,6 @@ class MainActivity : AppCompatActivity() {
         layoutTransfer.visibility = if (position == 0) View.VISIBLE else View.GONE
         layoutRule.visibility = if (position == 1) View.VISIBLE else View.GONE
         layoutCustom.visibility = if (position == 2) View.VISIBLE else View.GONE
-    })
     }
 
     private fun setupWalletDropdown() {

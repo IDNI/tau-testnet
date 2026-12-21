@@ -277,6 +277,22 @@
                     android:text="@string/section_send"
                     android:textAppearance="@style/TextAppearance.TauWallet.SectionTitle" />
 
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="end"
+                    android:layout_marginBottom="0dp">
+
+                    <Button
+                        android:id="@+id/btnFetchPeers"
+                        style="@style/Widget.MaterialComponents.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Fetch Peers"
+                        android:textSize="12sp"/>
+                </LinearLayout>
+
                 <com.google.android.material.textfield.TextInputLayout
                     android:id="@+id/tilTo"
                     android:layout_width="match_parent"
