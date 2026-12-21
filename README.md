@@ -422,7 +422,7 @@ Real Tau evaluation is **enabled by default**. Setting `TAU_FORCE_TEST=1` bypass
 
 When native bindings are active (`TAU_USE_DIRECT_BINDINGS=1`, default in Docker), the node holds a single `tau::interpreter` instance and reads state updates from its output streams. The interpreter is process-global and Tau calls are serialized; a watchdog (`TAU_COMM_TIMEOUT`) kills a stalled in-process evaluation, while block evaluation runs in worker processes bounded per request by `TAU_MINING_BUDGET` and `TAU_VALIDATION_CEILING`. A native segfault inside a block-evaluation worker is contained: the worker is lost and the attempt is operational, never a verdict on a transaction or a block. The in-process interpreter, which holds the consensus rules and answers the header and eligibility fallbacks, can still take the node process down (see [Security & risk model](#security--risk-model)).
 
-Per-account `o5` policy clauses are evaluated in separate policy worker processes, one pool for block apply and one for admission. A worker is replaced after 500 builds or 20 000 steps, or once its memory passes 1 GiB, and a worker lost during a call is replaced and the call retried once.
+Per-account `o5` policy clauses are evaluated in separate policy worker processes, one pool for block apply, one for admission and one for the `getruleconflict` check. A worker is replaced after 500 builds or 20 000 steps, or once its memory passes 1 GiB, and a worker lost during a call is replaced and the call retried once.
 
 The node pins the engine configuration at startup (`tau_engine_profile.py`): engine option variables (`TAU_<option>`) are ignored, and the node refuses to start when the engine does not match the tested profile.
 
@@ -620,11 +620,11 @@ Registration also needs the engine to build the clause and step it once. A claus
 | `registry_collision` | whether you already hold a clause on this stream (accepting **replaces** it), and who else holds one |
 | `bv_widths` | the same stream declared at two bitvector widths, compared statically so the live interpreter's typing is never touched |
 | `compile` | the clause builds as `always ( <body> ).` in a policy worker |
-| `unrealizable` | **unavailable** — see below |
+| `unrealizable` | `clean` (empty core), `conflict` (with the clashing conjuncts in `core`) or `unknown` (no verdict) — see below |
 
 Because each account's clause is evaluated on its own, clauses of different accounts never conflict, which is what makes `registry_collision` a decidable question rather than a guess.
 
-**Satisfiability is not checked.** tau-lang exposes `sat`/`unsat`/`valid`/`unrealizable` in its C++ API but not through its Python bindings, so a logical contradiction cannot be detected at all. A clean report means *no conflict was observed*, never *no conflict exists*.
+**Contradictions.** The `unrealizable` layer runs tau-lang's `unsat_core` on the same `always ( <body> ).` spec, in the same policy worker pool and under the same one-at-a-time gate as `compile`. This pool serves only the conflict check, so the check never touches the admission worker. It runs also when the clause does not build, because the core then names the conjuncts that make it fail. An empty core gives `clean`. A non-empty core gives `conflict` and lists the conjuncts that cannot hold together. No verdict, a lost or timed-out worker or a busy gate gives `unknown`, never `clean`. When the clause does not build and the core is empty, the `clean` detail says that the compile error has another cause. The layer shows each warning of the engine in its detail. With a non-empty core, a warning means that the core may not be minimal. With `TAU_FORCE_TEST=1`, the mock evaluator has no engine, so the layer is `unknown`.
 
 ### State-hash binding
 

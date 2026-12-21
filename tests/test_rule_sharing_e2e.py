@@ -194,6 +194,15 @@ class RuleSharingE2E(unittest.TestCase):
         self.assertEqual(detail["target_stream"], TARGET)
 
     def test_conflict_report_is_available_before_accepting(self):
+        from consensus import sender_policy
+        from consensus.policy_mock import MockPolicyEvaluator
+
+        evaluator = MockPolicyEvaluator(pool="conflict")
+        evaluator.set_core(clause_body_v1(BLOCK_RULE), [])
+        sender_policy.set_evaluator("conflict", evaluator)
+        self.addCleanup(sender_policy.set_evaluator, "conflict", None)
+        getruleconflict._CACHE.clear()
+        self.addCleanup(getruleconflict._CACHE.clear)
         offer_id = self._offer(SK_ALICE, ALICE, BOB)
         self._mine()
         report = self._rpc(getruleconflict, f"getruleconflict {offer_id}")["data"]
@@ -201,8 +210,8 @@ class RuleSharingE2E(unittest.TestCase):
         statuses = {l["layer"]: l["status"] for l in report["layers"]}
         self.assertEqual(statuses["shape"], "ok")
         self.assertEqual(statuses["reserved_domains"], "ok")
-        # Never claims satisfiability -- the bindings cannot answer it.
-        self.assertEqual(statuses["unrealizable"], "unavailable")
+        self.assertEqual(statuses["unrealizable"], "clean")
+        self.assertEqual(evaluator.retire_calls, 1)
         self.assertEqual(statuses["compile"], "ok")
         self.assertEqual(set(report), {
             "offer_id", "acceptor_pubkey", "target_stream", "status", "verdict",

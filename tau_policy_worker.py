@@ -192,6 +192,23 @@ class _PolicyWorker:
         return {"ok": True, "phase": "step", "o5": named.get("o5"), "asked": names,
                 **info}
 
+    def unsat_core(self, text: str) -> dict:
+        """The subset-minimal unrealizable core of `always ( text ).`; `core` is
+        None when the engine gives no verdict."""
+        self.state_revision += 1
+        with _Capture() as cap:
+            res = self.tau.unsat_core(_spec(text), realizability=True)
+        core, report = _unwrap(res)
+        summary = _report_summary(report)
+        out = {"ok": True, "phase": "unsat_core",
+               "core": None if core is None else [str(c) for c in core],
+               "warnings": summary["warnings"], "report": summary,
+               "capture_complete": cap.complete}
+        if core is None:
+            out["error"] = ("\n".join(summary["errors"])
+                            or _diag(cap.text, report))[:_ERROR_LIMIT]
+        return out
+
     def stats(self) -> dict:
         self.state_revision += 1
         return {
@@ -233,6 +250,8 @@ def main(argv=None) -> int:
             elif op == "step":
                 body = worker.step(req.get("key", ""), req.get("text", ""),
                                    req.get("inputs") or {})
+            elif op == "unsat_core":
+                body = worker.unsat_core(req.get("text", ""))
             elif op == "stats":
                 body = worker.stats()
             elif op == "close":

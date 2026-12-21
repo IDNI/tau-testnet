@@ -249,8 +249,9 @@ def scenario_offer_accept_isolation(n: Node):
     check("advisory", rep["advisory"] is True)
     check("compile layer ran", layers["compile"]["status"] == "ok",
           str(layers["compile"].get("detail"))[:100])
-    check("satisfiability reported unavailable",
-          layers["unrealizable"]["status"] == "unavailable")
+    check("unrealizable layer finds no clash",
+          layers["unrealizable"]["status"] == "clean",
+          str(layers["unrealizable"].get("detail"))[:100])
 
     say("== bob accepts ==")
     n.decide("bob", oid, True, BLOCK_RULE)
