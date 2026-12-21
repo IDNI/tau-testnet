@@ -188,6 +188,21 @@ class TestSendTxValidation(unittest.TestCase):
         self.assertIn("operation '0'", result["message"])
         self.assertIn("string", result["message"])
 
+    def test_fail_amount_above_max_transfer_value_matches_apply(self):
+        from consensus.tx_checks import APPLY_REASON_TRANSFER, apply_tx_error
+
+        chain_state._balances[SENDER] = tau_defs.MAX_TRANSFER_VALUE + 1000
+        for amount in (str(tau_defs.MAX_TRANSFER_VALUE + 1), "16777221"):
+            tx_json = self._create_tx([[SENDER, ADDR_B, amount]])
+            result = sendtx.queue_transaction(tx_json)
+            self.assertFalse(result["ok"], f"expected failure for {amount}, got {result!r}")
+            self.assertEqual(result["code"], "TX_INVALID")
+            self.assertIn(str(tau_defs.MAX_TRANSFER_VALUE), result["message"])
+            apply_err = apply_tx_error(json.loads(tx_json))
+            self.assertIsNotNone(apply_err)
+            self.assertEqual(apply_err[0], APPLY_REASON_TRANSFER)
+            self.assertIn(str(tau_defs.MAX_TRANSFER_VALUE), apply_err[1])
+
 
 class TestTransferValueCeiling(unittest.TestCase):
     """The host must not accept a transfer value the shipped rules cannot hold.

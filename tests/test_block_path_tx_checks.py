@@ -126,19 +126,77 @@ def test_a_transfer_from_a_foreign_account_is_refused(engine, replay_mode):
 
 
 @pytest.mark.parametrize("replay_mode", [False, True])
+def test_a_transfer_at_max_transfer_value_is_applied(engine, replay_mode):
+    ceiling = tau_defs.MAX_TRANSFER_VALUE
+    balances = {ALICE: ceiling + 100}
+    result = _apply(
+        engine,
+        [_transfer(ALICE, SK_ALICE, [[ALICE, CAROL, str(ceiling)]])],
+        balances,
+        replay_mode=replay_mode,
+    )
+    assert [t["tx_id"] for t in result.accepted_transactions] == ["tx"]
+    assert balances == {ALICE: 100, CAROL: ceiling}
+
+
+@pytest.mark.parametrize("replay_mode", [False, True])
 @pytest.mark.parametrize("transfer", [
     [ALICE, ALICE, "1"],
     [ALICE, CAROL, "0"],
+    [ALICE, CAROL, str(tau_defs.MAX_TRANSFER_VALUE + 1)],
+    [ALICE, CAROL, "16777221"],
     [ALICE, CAROL, str(2 ** 256)],
     [ALICE, INVALID_PUBKEYS[1][1], "1"],
-], ids=["to-sender", "zero-amount", "amount-too-large", "to-not-in-subgroup"])
+], ids=[
+    "to-sender",
+    "zero-amount",
+    "amount-above-max",
+    "amount-16777221",
+    "amount-too-large",
+    "to-not-in-subgroup",
+])
 def test_an_invalid_transfer_is_refused(engine, replay_mode, transfer):
-    balances = {ALICE: 1000}
+    initial_balance = tau_defs.MAX_TRANSFER_VALUE + 1000
+    balances = {ALICE: initial_balance}
     result = _apply(engine, [_transfer(ALICE, SK_ALICE, [transfer])], balances,
                     replay_mode=replay_mode)
     assert result.accepted_transactions == []
     assert _reason(result, "tx") == APPLY_REASON_TRANSFER
-    assert balances == {ALICE: 1000}
+    assert balances == {ALICE: initial_balance}
+
+
+@pytest.mark.parametrize("amount", [str(tau_defs.MAX_TRANSFER_VALUE + 1), "16777221"])
+def test_an_oversized_transfer_is_refused_before_tau_and_pays_no_fee(amount):
+    initial_balance = tau_defs.MAX_TRANSFER_VALUE + 1000
+    balances, sequences = {ALICE: initial_balance}, {}
+    tx = _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, amount]], fee_limit="100")
+    with patch("tau_manager.tau_ready") as ready, \
+         patch("tau_manager.communicate_with_tau_multi", side_effect=_tau_multi(FEE)) as tau_multi, \
+         patch("tau_manager.communicate_with_tau", return_value="ok"):
+        ready.is_set.return_value = True
+        store = MagicMock()
+        store.commit.side_effect = lambda snap: snap
+        result = _apply(TauConsensusEngine(state_store=store), [tx], balances,
+                        sequences=sequences)
+    assert result.accepted_transactions == []
+    assert _reason(result, "tx") == APPLY_REASON_TRANSFER
+    assert result.receipts["tx"]["fee_charged"] == 0
+    assert balances == {ALICE: initial_balance}
+    assert sequences.get(ALICE, 0) == 0
+    assert tau_multi.call_count == 0
+
+
+def test_a_multi_transfer_tx_with_one_oversized_leg_is_refused(engine):
+    initial_balance = tau_defs.MAX_TRANSFER_VALUE + 1000
+    balances = {ALICE: initial_balance}
+    tx = _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "10"], [ALICE, CAROL, "16777221"]])
+    reason, detail = apply_tx_error(tx)
+    assert reason == APPLY_REASON_TRANSFER
+    assert "transfer #2" in detail
+    result = _apply(engine, [tx], balances)
+    assert result.accepted_transactions == []
+    assert _reason(result, "tx") == APPLY_REASON_TRANSFER
+    assert balances == {ALICE: initial_balance}
 
 
 def test_an_int_address_is_refused_and_a_restart_keeps_the_state_hash(engine, temp_database):
@@ -221,6 +279,10 @@ def test_a_rule_offer_to_an_invalid_key_is_refused_at_apply(engine, replay_mode)
     ([ALICE, ALICE.upper(), "1"], "'to' address is the sender"),
     ([ALICE, CAROL, "0"], "amount must be positive"),
     ([ALICE, CAROL, -1], "amount must be positive"),
+    ([ALICE, CAROL, tau_defs.MAX_TRANSFER_VALUE + 1], f"at most {tau_defs.MAX_TRANSFER_VALUE}"),
+    ([ALICE, CAROL, str(tau_defs.MAX_TRANSFER_VALUE + 1)], f"at most {tau_defs.MAX_TRANSFER_VALUE}"),
+    ([ALICE, CAROL, 16777221], f"at most {tau_defs.MAX_TRANSFER_VALUE}"),
+    ([ALICE, CAROL, "16777221"], f"at most {tau_defs.MAX_TRANSFER_VALUE}"),
     ([ALICE, CAROL, 2 ** 256], "amount must be positive"),
     ([ALICE, CAROL, True], "invalid amount"),
     ([ALICE, CAROL, 1.5], "invalid amount"),
@@ -238,7 +300,18 @@ def test_check_transfer_refuses_an_invalid_key(label, bad_key):
 
 def test_check_transfer_accepts_a_valid_transfer():
     assert check_transfer([ALICE, CAROL, "1"], ALICE) is None
-    assert check_transfer((ALICE, CAROL, 2 ** 256 - 1), ALICE) is None
+    assert check_transfer((ALICE, CAROL, tau_defs.MAX_TRANSFER_VALUE), ALICE) is None
+    assert check_transfer([ALICE, CAROL, str(tau_defs.MAX_TRANSFER_VALUE)], ALICE) is None
+
+
+def test_apply_tx_error_enforces_max_transfer_value():
+    at_limit = _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, str(tau_defs.MAX_TRANSFER_VALUE)]])
+    assert apply_tx_error(at_limit) is None
+    for amount in (str(tau_defs.MAX_TRANSFER_VALUE + 1), "16777221"):
+        over_limit = _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, amount]])
+        reason, detail = apply_tx_error(over_limit)
+        assert reason == APPLY_REASON_TRANSFER
+        assert str(tau_defs.MAX_TRANSFER_VALUE) in detail
 
 
 def _tip_view():
@@ -252,6 +325,8 @@ def _tip_view():
     [CAROL, ALICE, "1"],
     [ALICE, ALICE, "1"],
     [ALICE, CAROL, "0"],
+    [ALICE, CAROL, str(tau_defs.MAX_TRANSFER_VALUE + 1)],
+    [ALICE, CAROL, "16777221"],
 ])
 def test_admission_refuses_what_apply_refuses(transfer):
     tx = {"sender_pubkey": ALICE, "operations": {"1": [transfer]}}
@@ -293,17 +368,19 @@ def _block_txs():
     return [
         _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "100"]], tx_id="genuine"),
         _transfer(MALLORY, SK_MALLORY, [[ALICE, MALLORY, "500"]], tx_id="steal"),
+        _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "16777221"]], tx_id="oversized", seq=1),
         _offer(INVALID_PUBKEYS[1][1], tx_id="bad-offer", seq=1),
     ]
 
 
 def _apply_block(*, proposal_mode):
     lm = ConsensusLifecycleManager(active_validators=[PROPOSER])
+    alice_start = tau_defs.MAX_TRANSFER_VALUE + 1000
     parent = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=b"always ( o0[t]=1 ).",
         metadata={
-            "balances": {ALICE: 1000, CAROL: 0, MALLORY: 0},
+            "balances": {ALICE: alice_start, CAROL: 0, MALLORY: 0},
             "sequence_numbers": {},
             "last_transfer_ts": {},
             "lifecycle_manager": lm,
@@ -346,13 +423,14 @@ def _apply_block(*, proposal_mode):
 def test_proposal_and_direct_apply_give_the_same_block_hash(temp_database):
     proposed, proposed_block = _apply_block(proposal_mode=True)
     direct, direct_block = _apply_block(proposal_mode=False)
+    alice_start = tau_defs.MAX_TRANSFER_VALUE + 1000
 
     for result in (proposed, direct):
         assert result.accepted_tx_ids == ["genuine"]
-        assert sorted(result.invalid_tx_ids) == ["bad-offer", "steal"]
+        assert sorted(result.invalid_tx_ids) == ["bad-offer", "oversized", "steal"]
         assert sorted(o.reason for o in result.outcomes if o.reason) == [
-            APPLY_REASON_RECIPIENT_KEY, APPLY_REASON_TRANSFER]
+            APPLY_REASON_RECIPIENT_KEY, APPLY_REASON_TRANSFER, APPLY_REASON_TRANSFER]
         assert result.next_snapshot.metadata["balances"] == {
-            ALICE: 900, CAROL: 100, MALLORY: 0}
+            ALICE: alice_start - 100, CAROL: 100, MALLORY: 0}
     assert proposed.next_snapshot.state_hash == direct.next_snapshot.state_hash
     assert proposed_block.block_hash == direct_block.block_hash
