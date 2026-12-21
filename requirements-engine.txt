@@ -1,0 +1,6 @@
+# The tau-lang engine: version 0.8.6, commit 0cfd91ba33fe18dea006c3196131216fff1f81e1.
+# scripts/engine_venv.sh installs it. Never install tau-nanobind by its name: the project does not own that name on PyPI.
+tau-nanobind @ https://github.com/IDNI/tau-lang/releases/download/v0.8.6/tau_nanobind-0.8.6-cp315-cp315-manylinux_2_39_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" --hash=sha256:240ecb7e53405e02321084aff41f8518f1474fa13d9a05e308da1b1a6f8bb4b6
+tau-nanobind @ https://github.com/IDNI/tau-lang/releases/download/v0.8.6/tau_nanobind-0.8.6-cp315-cp315-manylinux_2_39_aarch64.whl ; sys_platform == "linux" and platform_machine == "aarch64" --hash=sha256:9a63a945474f148941842950bd1555fc585333bc8ae866452a462987b99d0fce
+tau-nanobind @ https://github.com/IDNI/tau-lang/releases/download/v0.8.6/tau_nanobind-0.8.6-cp315-cp315-macosx_15_0_arm64.whl ; sys_platform == "darwin" and platform_machine == "arm64" --hash=sha256:062d265d76cd967051e89711b63d3fc577921b3f4ec60cc1c973035917a82b8d
+tau-nanobind @ https://github.com/IDNI/tau-lang/releases/download/v0.8.6/tau_nanobind-0.8.6-cp315-cp315-macosx_15_0_x86_64.whl ; sys_platform == "darwin" and platform_machine == "x86_64" --hash=sha256:33b31b7e213ab9c670773a3e4487e097599ce5c40efeda32a204bc6c939680b2
