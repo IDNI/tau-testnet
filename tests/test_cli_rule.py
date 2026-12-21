@@ -293,6 +293,113 @@ def test_rule_accept_proceeds_with_yes(alice, verdict):
     assert _sent_payload(recorded)["tx_type"] == "rule_offer_accept"
 
 
+_NO_VERDICT_ANSWERS = {
+    "error_envelope": (
+        json.dumps({"status": "error", "command": "getruleconflict",
+                    "error": {"code": "BUSY", "message": "compile gate\x1b[2J busy"}}),
+        "BUSY compile gate\\x1b[2J busy",
+    ),
+    "error_text": ("error internal", "unexpected getruleconflict response"),
+    "not_json": ("<html>gateway</html>", "unexpected getruleconflict response"),
+    "data_not_object": (_ok(["clean"]), "unexpected getruleconflict response"),
+    "no_verdict": (_ok({"layers": []}), "the answer has no verdict"),
+    "null_verdict": (_ok({"verdict": None, "layers": []}), "the answer has no verdict"),
+    "unknown_verdict": (_ok({"verdict": "ok\x07", "layers": []}), "unknown verdict 'ok\\x07'"),
+    "verdict_wrong_case": (_ok({"verdict": "CLEAN", "layers": []}), "unknown verdict 'CLEAN'"),
+    "verdict_not_text": (_ok({"verdict": ["clean"], "layers": []}), "verdict is not text"),
+    "layers_not_list": (_ok({"verdict": "clean", "layers": "none"}), "unreadable layers"),
+    "layer_without_status": (
+        _ok({"verdict": "clean", "layers": [{"layer": "shape"}]}), "unreadable layers",
+    ),
+    "layer_detail_not_text": (
+        _ok({"verdict": "clean", "layers": [
+            {"layer": "shape", "status": "ok", "detail": [[1]]}]}),
+        "unreadable layers",
+    ),
+}
+
+
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("case", sorted(_NO_VERDICT_ANSWERS))
+def test_rule_accept_refuses_without_yes_when_the_check_gives_no_verdict(
+        alice, case, json_mode):
+    """Only a readable `clean` verdict accepts with no --yes."""
+    answer, reason = _NO_VERDICT_ANSWERS[case]
+    recorded = []
+    rc, _, err = _run_cli(
+        (["--json"] if json_mode else []) + ["rule", "accept", "--key", "alice", OFFER_ID],
+        send_responses=[_ok({"offer_id": OFFER_ID, "rule_text": RULE}), answer],
+        recorded=recorded,
+    )
+    assert rc == cli.EXIT_APP_ERROR
+    assert "conflict check gave no verdict" in err
+    assert reason in err
+    assert "--yes" in err
+    assert not any(c.startswith("sendtx") for c in recorded)
+
+
+@pytest.mark.parametrize("case", sorted(_NO_VERDICT_ANSWERS))
+def test_rule_accept_with_yes_accepts_when_the_check_gives_no_verdict(alice, case):
+    answer, reason = _NO_VERDICT_ANSWERS[case]
+    recorded = []
+    rc, _, err = _run_cli(
+        ["rule", "accept", "--key", "alice", OFFER_ID, "--yes"],
+        send_responses=[
+            _ok({"offer_id": OFFER_ID, "rule_text": RULE}),
+            answer,
+            _ok({"sequence_number": 2, "tip_height": TIP}),
+            _ok({"tx_hash": "x"}),
+        ],
+        recorded=recorded,
+    )
+    assert rc == 0, err
+    assert "conflict check gave no verdict" in err
+    assert reason in err
+    payload = _sent_payload(recorded)
+    assert payload["tx_type"] == "rule_offer_accept"
+    assert payload["rule_text"] == RULE
+
+
+def test_rule_accept_cuts_a_long_error_of_the_check(alice):
+    message = "x" * 5000
+    rc, _, err = _run_cli(
+        ["rule", "accept", "--key", "alice", OFFER_ID],
+        send_responses=[
+            _ok({"offer_id": OFFER_ID, "rule_text": RULE}),
+            json.dumps({"status": "error", "error": {"code": "E", "message": message}}),
+        ],
+    )
+    assert rc == cli.EXIT_APP_ERROR
+    assert "conflict check gave no verdict" in err
+    assert "x" * tx_mod._SHOWN_CHARS in err
+    assert "x" * (tx_mod._SHOWN_CHARS + 1) not in err
+
+
+@pytest.mark.parametrize("verdict", ["warn", "conflict"])
+def test_rule_accept_refuses_a_bad_verdict_without_yes_in_json_mode(alice, verdict):
+    recorded = []
+    rc, out, err = _run_cli(
+        ["--json", "rule", "accept", "--key", "alice", OFFER_ID],
+        send_responses=_accept_responses(verdict)[:2],
+        recorded=recorded,
+    )
+    assert rc == cli.EXIT_APP_ERROR
+    assert f"conflict check returned '{verdict}'" in err
+    assert not any(c.startswith("sendtx") for c in recorded)
+
+
+def test_rule_accept_with_a_clean_verdict_needs_no_yes_in_json_mode(alice):
+    recorded = []
+    rc, out, err = _run_cli(
+        ["--json", "rule", "accept", "--key", "alice", OFFER_ID],
+        send_responses=_accept_responses("clean"),
+        recorded=recorded,
+    )
+    assert rc == 0, err
+    assert "conflict check" not in out
+    assert _sent_payload(recorded)["tx_type"] == "rule_offer_accept"
+
+
 def test_rule_accept_fails_when_the_node_lost_the_text(alice):
     """Offer text is node-local; a node that dropped it cannot build an accept."""
     rc, _, err = _run_cli(
