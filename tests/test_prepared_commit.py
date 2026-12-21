@@ -87,8 +87,13 @@ def test_the_execution_id_covers_every_evaluator_relevant_field():
         "a transaction whose content changed"
     )
     assert _exec(consensus_context="v2") != base
-    # the label createblock adds to its execution copies is not content
-    assert _exec(transactions=[{**TX_A, "tx_id": "x"}, {**TX_B, "tx_id": "y"}]) == base
+
+
+def test_a_sender_tx_id_is_content():
+    """No signature covers a top-level `tx_id`, so a body can differ in it alone."""
+    labelled = _exec(transactions=[{**TX_A, "tx_id": "x"}, TX_B])
+    assert labelled != _exec()
+    assert labelled != _exec(transactions=[{**TX_A, "tx_id": "y"}, TX_B])
 
 
 # --- freezing -----------------------------------------------------------------

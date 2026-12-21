@@ -22,6 +22,7 @@ import db
 import tau_admission
 import tau_authority as auth
 import tau_commit as tc
+from block import Block
 from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
@@ -82,10 +83,10 @@ def _sender(tag):
     return sk, pk
 
 
-def _submit(sk, pk, ops, seq=0):
+def _submit(sk, pk, ops, seq=0, **extra):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
-          "operations": ops, "fee_limit": "100000"}
+          "operations": ops, "fee_limit": "100000", **extra}
     tx["signature"] = bls.Sign(sk, hashlib.sha256(
         _get_signing_message_bytes(tx)).digest()).hex()
     return sendtx.queue_transaction(json.dumps(tx), propagate=False)
@@ -209,6 +210,34 @@ def test_two_candidates_off_one_parent_only_the_bound_artifact_commits(authority
     # returning the lent worker after the fact changes nothing
     assert authority.state == auth.ACTIVE and authority.current() is served
     assert lent._spec._proc.poll() is not None, "the stale candidate's worker leaked"
+
+
+@pytest.mark.parametrize("reuse", [True, False], ids=["artifact", "evaluated"])
+def test_the_miner_and_ingestion_name_one_block_alike(authority, reuse):
+    """One body carries a sender `tx_id`, the other gets the createblock label
+    in its execution copy."""
+    (sk_a, pk_a), (sk_b, pk_b) = _sender("name_a"), _sender("name_b")
+    assert _submit(sk_a, pk_a, {"1": [[pk_a, TRANSFER_PEER, "3"]]}, tx_id="caller").get("ok")
+    assert _submit(sk_b, pk_b, {"1": [[pk_b, TRANSFER_PEER, "4"]]}).get("ok")
+    mined, key, _, _ = _hold_candidate()
+    assert sorted(tx.get("tx_id", "") for tx in mined.transactions) == ["", "caller"]
+    if not reuse:
+        tc.registry().discard()
+
+    received = Block.from_dict(json.loads(json.dumps(mined.to_dict())))
+    real_apply = TauConsensusEngine.apply_block
+    evaluations = []
+
+    def _record(self, *a, **kw):
+        evaluations.append(True)
+        return real_apply(self, *a, **kw)
+
+    with patch.object(TauConsensusEngine, "apply_block", _record):
+        assert chain_state.process_new_block(received) is True
+
+    assert bool(evaluations) is not reuse
+    record = db.latest_block_commit()
+    assert (record["execution_id"], record["tip"]) == (key, mined.block_hash)
 
 
 def test_a_stale_loan_returned_late_does_not_take_the_authority_out_of_service(authority):
