@@ -13,7 +13,7 @@ A live, working blockchain whose state transitions and consensus rules are gover
 >
 > ⚠️ **This alpha network has no economic finality, no slashing, and limited DoS protection, and it may reorg. Do not use it with real funds.** Specifically: tokens have **no real value**; there is **no finality** (PoA with possible deep reorgs); **no validator slashing**; the cryptography and consensus are **not audited**; sustained Tau use can hit a **native segfault** that stops the node process; and a **bad governance update can halt the chain** until corrected. See [Security & risk model](#security--risk-model).
 
-> **Platforms:** Linux and macOS run the node natively. **Windows is supported via Docker Desktop or WSL2** — the node is not supported on *native* Windows (it relies on Unix-only process control and a bash/cmake Tau build). See [Windows](#windows).
+> **Platforms:** Linux and macOS run the node natively. **Windows is supported via Docker Desktop or WSL2** — the node is not supported on *native* Windows (it relies on Unix-only process control, and no Tau engine for Windows is pinned). See [Windows](#windows).
 
 ---
 
@@ -22,7 +22,7 @@ A live, working blockchain whose state transitions and consensus rules are gover
 The standalone Docker image bundles the node **and** the Tau engine — no separate Tau install needed.
 
 ```bash
-# 1. Build (compiles tau-lang inside the image; one-time, slow)
+# 1. Build (one time, a few minutes; the image installs the pinned Tau engine)
 docker build -f Dockerfile.standalone -t tau-testnet-standalone .
 
 # 2. Run a local node (isolated, no mining) with persistent data in ./data
@@ -60,8 +60,8 @@ To **join a network** instead of running isolated, jump to [Join the Tau Testnet
 
 | Path | Best for | Tau engine |
 | --- | --- | --- |
-| **Docker standalone** (above) | Fastest start, operators | Bundled (compiled in image) |
-| **From source + native bindings** | Development, contributors | You build `tau-lang` locally |
+| **Docker standalone** (above) | Fastest start, operators | The pinned engine, in the image |
+| **From source** | Development, contributors | The pinned engine, installed by `scripts/engine_venv.sh` |
 | **`tau-testnet node run`** | Either of the above, ergonomic flags | Whatever the env provides |
 
 ### Node roles
@@ -71,7 +71,7 @@ To **join a network** instead of running isolated, jump to [Join the Tau Testnet
 
 ### Windows
 
-The node does **not** run on native Windows: the watchdog uses `SIGKILL`/`pgrep`, the Tau engine reads `/proc` and loads a `.so`, and tau-lang builds with bash/cmake/clang. Use one of:
+The node does **not** run on native Windows: the watchdog uses `SIGKILL`/`pgrep`, and `requirements-engine.txt` pins no Tau engine for Windows. Use one of:
 
 - **Docker Desktop (recommended).** Run the exact same image as everyone else. The only difference from the Linux/macOS commands is the volume-mount path. In **PowerShell**:
 
@@ -92,10 +92,23 @@ The `tau-testnet` CLI is pure Python and runs under native Windows Python to que
 
 > On Windows, run these inside **WSL2** (see [Windows](#windows)). On Linux/macOS, run them directly.
 
-**Prerequisites:** Python **3.15+**, and the tools `pip` needs to build the dependencies that publish no Python 3.15 wheel:
+**Prerequisites:** Python **3.15** (when your system has no package for it: `uv python install 3.15`), and the tools to build the dependencies that publish no Python 3.15 wheel:
 
 - **A C compiler and the GMP headers.** Debian/Ubuntu: `sudo apt-get install build-essential cmake pkg-config libgmp-dev libffi-dev`. macOS: `xcode-select --install` and `brew install gmp`.
 - **A Rust toolchain** (`cargo`, `rustc`), wherever `py_arkworks_bls12381` has no Python 3.15 wheel. At the pinned version only glibc Linux on x86 (64- and 32-bit) has one.
+
+```bash
+./scripts/engine_venv.sh               # makes venv/ with the packages, the `tau-testnet` CLI and the pinned Tau engine
+source venv/bin/activate
+```
+
+On macOS, point the build at Homebrew's GMP first: `export CFLAGS="-I$(brew --prefix)/include" LDFLAGS="-L$(brew --prefix)/lib"`
+
+The script uses `uv` when it is installed, and `pip` if not. Run it again after each update of the checkout: it changes only what is out of date. `./scripts/engine_venv.sh --check` tells whether the environment is ready, and `--help` lists the options.
+
+**Systems for the pinned engine:** Linux with glibc 2.39 or later (Debian 13, Ubuntu 24.04) and macOS 15 or later, on x86_64 and arm64. The engine uses the system libraries GMP and libcurl (Debian/Ubuntu: `libgmp10`, `libcurl4t64`). On an older system, use Docker or [build the engine from source](#build-the-engine-from-source).
+
+**Without an engine**, for example for the CLI or the mock node of option A:
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
@@ -103,30 +116,57 @@ python3 -m venv venv && source venv/bin/activate
 pip install -e .                       # installs deps + the `tau-testnet` CLI
 ```
 
-On macOS, point the build at Homebrew's GMP: `CFLAGS="-I$(brew --prefix)/include" LDFLAGS="-L$(brew --prefix)/lib" pip install -e .`
-
-**Option A — quick mock node (no Tau build).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API without compiling tau-lang.
+**Option A — quick mock node (no Tau engine).** `--test` sets `TAU_ENV=test` + `TAU_FORCE_TEST=1` and implies `--miner --isolated`: a self-mining single node using the deterministic mock validator path. With a non-empty `TAU_BOOTSTRAP_PEERS` list in the shell, `--test` does not isolate the node, except with `--open-governance`. Great for trying the CLI/API.
 
 ```bash
 tau-testnet node run --test
 ```
 
-**Option B — real Tau engine.** Build the `tau-lang` native bindings once, then run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)):
+**Option B — real Tau engine.** Run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)):
 
 ```bash
-git clone https://github.com/IDNI/tau-lang.git ../tau-lang
-git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
-( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
-# set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
-
-# the node loads the engine that Python finds, so name the folder of the build:
-export PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind"
-
 tau-testnet node run --miner --isolated        # real-Tau isolated dev chain
 ```
 
 `tau-testnet node run` wraps `server.py` (you can also run `python server.py` directly with the same `TAU_*` env vars). Useful flags: `--miner/--no-miner`, `--isolated/--no-isolated`, `--listen <multiaddr|host:port>`, `--ephemeral-identity`, `--fresh`, `--open-governance` (isolated dev only), `--port`, `--host`. An `--isolated` node also does not dial the peers stored in its database.
+
+### The engine of a checkout
+
+- `requirements-engine.txt` is the one place that pins the Tau engine. Every node of a network must run the same engine, so use the pinned one to join a network.
+- Each checkout has its own environment in the folder `venv`, so two checkouts can have two engine versions at the same time.
+- `./scripts/engine_venv.sh --wheel <file>` installs the wheel of a local tau-lang build in place of the pinned engine.
+- An engine in a folder of `PYTHONPATH` wins over the installed engine.
+- The start line `Tau engine: version …, file …` of the node log names the engine that runs.
+- Do not start the node from a folder that has its own Python module `tau`. The workers of the node find that module in place of the engine and stop.
+
+### Build the engine from source
+
+Do this to work on tau-lang, or when the pinned engine does not run on your system. You need Python 3.15, as above, and these tools:
+
+- **Debian/Ubuntu:** `sudo apt-get install build-essential ca-certificates cmake curl git libcurl4-openssl-dev libffi-dev libgmp-dev ninja-build pkg-config`. The options `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER` below must name GCC 13.3 or later, for example `gcc-13` and `g++-13` on Ubuntu 22.04.
+- **macOS:** `xcode-select --install` and `brew install cmake gmp ninja`. Keep the two compiler options: there, `gcc` and `g++` are Apple clang.
+
+```bash
+# 1. get tau-lang at the commit that requirements-engine.txt names
+git clone https://github.com/IDNI/tau-lang.git ../tau-lang
+git -C ../tau-lang checkout "$(sed -n 's/^# .* commit \([0-9a-f]\{40\}\)\.$/\1/p' requirements-engine.txt)"
+
+# 2. build the engine and its wheel (the first build can take more than 30 minutes)
+( cd ../tau-lang && ./dev dep-python-venv -DTAU_PYTHON_VERSION=3.15 \
+  && PATH="$HOME/.tau/py315/bin:$PATH" TAU_PYTHON="$HOME/.tau/py315/bin/python3" \
+     ./dev build Release --target tau_wheel \
+       -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+       -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
+
+# 3. make venv/ with this engine
+./scripts/engine_venv.sh --wheel ../tau-lang/build-Release/bindings/python/nanobind/wheel/tau_nanobind-*.whl
+```
+
+To try a new build without an install, activate an environment that `engine_venv.sh` or the commands under "Without an engine" made. Then name the folder of the build:
+
+```bash
+export PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind"
+```
 
 ---
 
@@ -140,10 +180,10 @@ Pick the path for your machine. **Docker is the quickest** and works the same on
 
 ### Option 1 — Docker · Windows / macOS / Linux (no toolchain to build)
 
-Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows, macOS) or Docker Engine (Linux). The image compiles `tau-lang` for you — nothing else to set up.
+Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows, macOS) or Docker Engine (Linux). The image holds the pinned Tau engine — nothing else to set up.
 
 ```bash
-# 1. clone, then build the image once (slow: compiles tau-lang inside the image)
+# 1. clone, then build the image once (a few minutes)
 git clone https://github.com/IDNI/tau-testnet.git && cd tau-testnet
 docker build -f Dockerfile.standalone -t tau-testnet-standalone .
 
@@ -166,21 +206,12 @@ RPC is exposed on `localhost:65432`, WebSocket on `65433`.
 For development, or to run without Docker. **On Windows, run these inside [WSL2](#windows)** — the node is Unix-only.
 
 ```bash
-# 1. clone + install the CLI (Python 3.15+; build prerequisites: see "Run from source")
+# 1. clone, then install the packages, the CLI and the pinned Tau engine (prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-testnet.git && cd tau-testnet
-python3 -m venv venv && source venv/bin/activate
-./scripts/install_coincurve.sh
-pip install -e .
+./scripts/engine_venv.sh
+source venv/bin/activate
 
-# 2. build the tau-lang native engine once (prerequisites: see "Run from source")
-git clone https://github.com/IDNI/tau-lang.git ../tau-lang
-git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
-( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
-# the node loads the engine that Python finds, so name the folder of the build:
-export PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind"
-
-# 3. join — copies the genesis profile into data/, loads the network env, starts the node
+# 2. join — copies the genesis profile into data/, loads the network env, starts the node
 ./networks/tau-testnet-v2/join.sh
 ```
 
@@ -203,7 +234,7 @@ tau-testnet status                       # node started from source
 tau-testnet --host localhost status      # node started via Docker (CLI installed on the host)
 ```
 
-> The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no `tau-lang` build needed — the CLI is a thin RPC client), or just read the container's foreground logs.
+> The Docker image ships only the node, not the `tau-testnet` CLI. To query a Docker node, install the client on the host with `pip install -e .` (no Tau engine needed — the CLI is a thin RPC client), or just read the container's foreground logs.
 
 A rising `head_number` means you are syncing. If it stays at 0, the handshake was rejected — confirm `TAU_NETWORK_ID=tau-testnet-v2` and that `data/genesis.json` matches the committed profile (`block_0.hash` = `03f96531…7f77`). The node logs the exact reason for any mismatch.
 
@@ -234,6 +265,8 @@ export TAU_ANNOUNCE_ADDRS='/ip4/<YOUR_PUBLIC_IP>/tcp/4001'   # Docker: -e TAU_AN
 
 ### Rebuilding the Docker image against a specific tau-lang
 
+By default, the image installs the engine wheel that `requirements-engine.txt` pins, and its build takes a few minutes. `TAU_LANG_REF` builds the engine from source instead, which can take more than 30 minutes:
+
 ```bash
 TAU_LANG_REF=$(git ls-remote https://github.com/IDNI/tau-lang.git refs/heads/main | awk '{print $1}')
 docker build --pull -f Dockerfile.standalone \
@@ -241,9 +274,9 @@ docker build --pull -f Dockerfile.standalone \
   -t tau-testnet-standalone:latest .
 ```
 
-The image is pinned to the SHA in `Dockerfile.standalone` (`TAU_LANG_REF`); overriding it (e.g. to tau-lang main as above) builds an untested engine, and every node on a network must run the same engine.
+Another ref than the pinned commit (e.g. tau-lang main as above) gives an untested engine, and every node on a network must run the same engine.
 
-`TAU_LANG_REF` accepts a branch, tag, or commit SHA. Keep `TAU_BUILD_JOBS` ≥ 1.
+`TAU_LANG_REF` accepts a branch, tag, or commit SHA. To build from a fork, add `--build-arg TAU_LANG_REPO=<url>`; it needs `TAU_LANG_REF` too. Keep `TAU_BUILD_JOBS` ≥ 1; a lower value uses less memory.
 
 ---
 
@@ -830,12 +863,13 @@ A block header carries `block_number` (0-indexed height), `previous_hash`, `time
 # fast unit suite (Trio; disable the asyncio plugin)
 ./venv/bin/python3 -m pytest -p no:asyncio
 
-# with the real Tau engine, point at the native bindings
-PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind" \
-  ./venv/bin/python3 -m pytest -p no:asyncio
+# one test file with the real Tau engine of venv/
+TAU_FORCE_TEST=0 ./venv/bin/python3 -m pytest -p no:asyncio tests/test_engine_loader.py
 ```
 
-CI builds tau-lang and runs the consensus suite against the real engine ([.github/workflows/ci.yml](.github/workflows/ci.yml)). The full suite in a single process can hit a known pre-existing native segfault under sustained Tau use; run per-file if you see it.
+Make the folder `venv` with `./scripts/engine_venv.sh`. The tests that need the real engine are skipped when no engine is installed. To test a local tau-lang build, see [Build the engine from source](#build-the-engine-from-source).
+
+CI installs the pinned engine in the Docker image and runs the consensus suite against it ([.github/workflows/ci.yml](.github/workflows/ci.yml)). The full suite in a single process can hit a known pre-existing native segfault under sustained Tau use; run per-file if you see it.
 
 **Key components:** `server.py` (TCP/WS server), `tau_manager.py` + `tau_native.py` (Tau engine lifecycle/IPC), `commands/` (RPC handlers incl. `sendtx`, `createblock`), `consensus/` (engine, governance, fees, admission), `chain_state.py` (balances/sequences/rebuild), `network/` (libp2p service, DHT, gossip), `db.py` (SQLite), `block.py`, `config.py`, `rules/` (built-in transfer-validation Tau rules), `scripts/gen_genesis.py`, `tests/`.
 

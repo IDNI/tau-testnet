@@ -40,7 +40,8 @@ USAGE
 `provision` exports the working tree twice (nodeA, nodeB), writes keys.json and a
 genesis with approval slots active from block 0. `run` starts both nodes on free
 local ports, drives the scenarios, and stops exactly the processes it started.
-The native binding comes from $TAU_NATIVE_PATH.
+The nodes run the installed Tau engine. TAU_NATIVE_PATH names the folder of
+another one, for example of a local tau-lang build.
 """
 from __future__ import annotations
 
@@ -58,10 +59,9 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(REPO, "tests"))
-os.environ.setdefault(
-    "TAU_NATIVE_PATH", "/Users/ak/idni/tau-lang/build/release/bindings/python/nanobind")
 
 import e2e_authority as base  # noqa: E402
+from engine_env import engine_env  # noqa: E402
 
 base.NETWORK_ID = "tau-e2e-rule-changes"
 ACTORS = ("miner", "alice", "xavier", "yuri", "zoe")
@@ -268,8 +268,7 @@ class Rig:
             approvers=approvers or {}, part=part)
 
     def cli(self, *args):
-        env = dict(os.environ)
-        env["PYTHONPATH"] = base.NATIVE + os.pathsep + self.tree_a
+        env = engine_env(os.environ, self.tree_a)
         proc = subprocess.run(
             [base.PYTHON, "-m", "tau_testnet_cli", "--port", str(self.a.rpc_port),
              "--timeout", "120", *args],

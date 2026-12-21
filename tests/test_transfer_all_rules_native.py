@@ -24,7 +24,7 @@ bv[384] while the interpreter runs the narrowed (shrunk) spec.
 The native engine has process-global per-stream bv-width typing, so the engine
 work runs in a FRESH SUBPROCESS (a sibling real-engine test in the same process
 can poison the shared type table). Auto-skips unless the native tau module is
-importable (set PYTHONPATH to the tau-lang nanobind build).
+importable (scripts/engine_venv.sh installs it).
 """
 import json
 import os

@@ -27,12 +27,11 @@ USAGE
     python scripts/e2e_rule_sharing.py run --dir /tmp/tau-e2e --port 65500
 
 NATIVE ENGINE NOTE
-    The node needs `tau.cpython-3XX-*.so` on PYTHONPATH matching the
-    interpreter running it. If ../tau-lang was built against a different Python
-    than your venv, the module is simply unimportable and the node silently
-    falls back to a non-native path. Only two translation units depend on the
-    Python version, so rebuilding just those against your venv is enough --
-    libTAU.a can be reused.
+    The node runs the Tau engine of the Python that starts it. Install the
+    pinned one with scripts/engine_venv.sh, or name the folder of a tau-lang
+    build in PYTHONPATH. That build must be for the same Python version, or the
+    engine does not load. The line "Tau engine: version" of the node log names
+    the engine that runs.
 """
 import argparse
 import hashlib

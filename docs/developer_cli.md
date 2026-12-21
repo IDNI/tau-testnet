@@ -15,6 +15,10 @@ tau-testnet --help
 
 `python -m tau_testnet_cli --help` is equivalent.
 
+This installs no Tau engine. To run a node with the real engine, make the
+environment with `./scripts/engine_venv.sh`: it also installs the CLI. See "Run
+from source" in [`README.md`](../README.md#run-from-source).
+
 `pip install -e .` is recommended during development. Wheel/sdist builds and
 the GHCR release workflow are documented in [packaging.md](packaging.md).
 
@@ -786,10 +790,14 @@ variables you set on the CLI are visible to `config` at module-import time.
 
 ```bash
 tau-testnet node docker-build                       # default tag: tau-testnet-standalone:latest
-tau-testnet node docker-build --jobs 8              # propagate to TAU_BUILD_JOBS
-tau-testnet node docker-build --tau-lang-ref my-fork
 tau-testnet node docker-build --image foo:dev --pull
+tau-testnet node docker-build --tau-lang-ref my-branch   # build the engine from source at this ref
+tau-testnet node docker-build --tau-lang-ref my-branch --jobs 8   # propagate to TAU_BUILD_JOBS
 ```
+
+Without `--tau-lang-ref`, the image installs the engine wheel that
+`requirements-engine.txt` pins, and the build takes a few minutes. A build from
+source can take more than 30 minutes.
 
 This is a thin wrapper around
 `docker build -f Dockerfile.standalone -t <image> [--build-arg …] .`

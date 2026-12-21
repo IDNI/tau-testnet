@@ -39,9 +39,13 @@ Build args:
 
 | Arg | Default | Purpose |
 |---|---|---|
-| `TAU_LANG_REPO` | `https://github.com/IDNI/tau-lang.git` | tau-lang git remote |
-| `TAU_LANG_REF`  | `0cfd91ba33fe18dea006c3196131216fff1f81e1` | tau-lang git ref to check out |
-| `TAU_BUILD_JOBS`| `4` | parallel make/cmake jobs for cvc5/boost/tau-lang |
+| `TAU_LANG_REF`  | empty | empty: install the engine wheel that `requirements-engine.txt` pins. A branch, tag or commit of tau-lang: build the engine from source at that ref |
+| `TAU_LANG_REPO` | `https://github.com/IDNI/tau-lang.git` | tau-lang git remote for the build from source. Another remote needs `TAU_LANG_REF` too |
+| `TAU_BUILD_JOBS`| `4` | parallel jobs of the builds from source: tau-lang with its libraries, and `py_arkworks_bls12381` on a platform with no wheel on PyPI |
+
+The build takes a few minutes with the wheel. The build of the engine from
+source can take more than 30 minutes. Both ways install the engine as a wheel
+in `/opt/venv`.
 
 The image carries OCI labels (`org.opencontainers.image.title`,
 `description`, `source`, `licenses`) so it shows correctly on the GHCR UI.
@@ -55,7 +59,7 @@ fresh checkout:
 # Fast path: install + --help + version + key generation (~30s)
 bash scripts/package_smoke_test.sh
 
-# Thorough: also runs the standalone Docker build (5-15 min)
+# Thorough: also runs the standalone Docker build (about 5 min)
 SMOKE_DOCKER=1 bash scripts/package_smoke_test.sh
 ```
 

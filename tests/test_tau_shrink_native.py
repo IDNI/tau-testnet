@@ -1,7 +1,7 @@
 """Real-engine end-to-end test for the shrink layer.
 
-Auto-skips unless the native tau module is importable (set PYTHONPATH to the
-tau-lang nanobind build). Proves that a SHRUNK spec + production-style wrapped
+Auto-skips unless the native tau module is importable (scripts/engine_venv.sh
+installs it). Proves that a SHRUNK spec + production-style wrapped
 i12 input, driven through tau_manager against the REAL interpreter, yields the
 correct equality verdicts, and that the persisted spec stays full-width.
 

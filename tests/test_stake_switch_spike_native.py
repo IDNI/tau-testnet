@@ -19,8 +19,8 @@ that on the real engine before any host code is written.
 
 Each spike runs in a FRESH SUBPROCESS with its own temp DB: the native engine
 has process-global per-stream bv-width typing, so two cases sharing a process
-poison each other. Auto-skips unless the native tau module is importable (set
-PYTHONPATH to the tau-lang nanobind build).
+poison each other. Auto-skips unless the native tau module is importable
+(scripts/engine_venv.sh installs it).
 
 Notes recorded during Phase 0 verification:
 - S4 uses the decimal literal `{ 100000 }:bv[64]`. If a future engine build
