@@ -54,7 +54,7 @@ def test_process_new_block_falls_back_to_replay_when_dht_snapshot_missing(monkey
         monkeypatch.setattr(chain_state.db, "get_chain_path", lambda *args: [block.block_hash])
         monkeypatch.setattr(chain_state.db, "get_canonical_blocks_at_or_after_height", lambda *args: [block_dict] if block_added else [])
         # The extending path commits the block and the canonical rows together.
-        # Ingest and a reorg's Phase 4 still call the two older functions.
+        # Ingest calls add_block. A reorg swaps its rows in at one time.
         monkeypatch.setattr(chain_state.db, "commit_block_and_canonical_state", mock_commit)
         monkeypatch.setattr(chain_state.db, "add_block", mock_add_block)
         monkeypatch.setattr(chain_state.db, "save_canonical_state_atomically", lambda *args, **kwargs: None)

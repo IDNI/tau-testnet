@@ -116,8 +116,7 @@ def replay(db_copy, genesis_path, tip=None):
             blocks = db.get_canonical_blocks_at_or_after_height(0)
             hashes = [b["block_hash"] for b in blocks
                       if int(b["header"]["block_number"]) <= int(tip)]
-            result = chain_state._rebuild_state_from_blockchain_internal(
-                0, path_hashes=hashes)
+            result = chain_state.rebuild_state_from_blockchain(0, path_hashes=hashes)
     registry = chain_state._lifecycle_manager.rule_offers.accepted_clauses
     return result, {key: body for key, body in registry.items()}
 
