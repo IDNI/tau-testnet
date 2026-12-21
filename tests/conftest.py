@@ -371,6 +371,7 @@ def node_state(tmp_path, monkeypatch, fake_engine):
         chain_state._sequence_numbers,
         chain_state._application_rules_state,
         chain_state._lifecycle_manager,
+        chain_state._refused_blocks,
     )
 
     config.set_database_path(str(tmp_path / "node_state.sqlite"))
@@ -386,6 +387,7 @@ def node_state(tmp_path, monkeypatch, fake_engine):
     chain_state._balances = {}
     chain_state._sequence_numbers = {}
     chain_state._application_rules_state = ""
+    chain_state._refused_blocks = {}
     # A prior test that loaded genesis leaves active_validators populated, which
     # makes the PoA gate refuse to propose for our dummy miner.
     chain_state._lifecycle_manager = ConsensusLifecycleManager()
@@ -404,6 +406,7 @@ def node_state(tmp_path, monkeypatch, fake_engine):
         chain_state._sequence_numbers,
         chain_state._application_rules_state,
         chain_state._lifecycle_manager,
+        chain_state._refused_blocks,
     ) = prev_chain_globals
 
 
