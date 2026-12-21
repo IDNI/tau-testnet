@@ -6,12 +6,17 @@ import importlib.util
 import pathlib
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
+import chain_state
 import config
 import db
+import tau_authority
 import tau_defs
+import tau_shrink
+import tau_speculation
 from block import Block
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -180,6 +185,66 @@ def test_a_mock_replay_is_refused(node_db, tmp_path, monkeypatch):
     copy = audit.copy_database(node_db, tmp_path / "work")
     with pytest.raises(audit.AuditError, match="TAU_FORCE_TEST"):
         audit.replay(copy, tmp_path / "genesis.json")
+
+
+@pytest.fixture
+def stopped_start(node_db, tmp_path, monkeypatch):
+    """Replay a copy whose start stops with this error, or call the tool on it."""
+    original, conn = config.STRING_DB_PATH, db._db_conn
+
+    def run(error, tip=None, *, tool=False):
+        def initialize(**_kwargs):
+            raise error
+
+        monkeypatch.setattr(audit, "require_native", lambda: None)
+        monkeypatch.setattr(chain_state, "load_genesis", lambda *a, **k: None)
+        monkeypatch.setattr(tau_authority, "owner",
+                            lambda: SimpleNamespace(initialize=initialize))
+        if tool:
+            return audit.main([str(node_db), "--work-dir", str(tmp_path / "work"),
+                               "--genesis", str(tmp_path / "genesis.json")])
+        copy = audit.copy_database(node_db, tmp_path / "work")
+        return audit.replay(copy, tmp_path / "genesis.json", tip)[0]
+
+    yield run
+    if db._db_conn is not None:
+        db._db_conn.close()
+    db._db_conn = conn
+    config.set_database_path(original)
+
+
+@pytest.mark.parametrize("tip", [None, 3])
+def test_a_rebuild_that_stops_at_no_known_block_is_the_result_of_the_replay(stopped_start, tip):
+    result = chain_state.RebuildResult(ok=False, reason="unexpected")
+    error = tau_authority.AuthorityMismatch("journal rebuild stopped", rebuild=result)
+    assert stopped_start(error, tip) is result
+
+
+def test_a_start_that_stops_with_no_rebuild_is_no_result(stopped_start):
+    error = tau_authority.AuthorityMismatch("committed anchors disagree")
+    with pytest.raises(tau_authority.AuthorityMismatch) as stop:
+        stopped_start(error, None)
+    assert stop.value is error
+
+
+@pytest.mark.parametrize("error", [
+    tau_authority.AuthorityMismatch("committed anchors disagree"),
+    tau_authority.AuthorityUnavailable("no program baseline"),
+    tau_speculation.WorkerLost("the worker is gone"),
+    tau_shrink.ShrinkAuditFailure("a wrong edit"),
+    MemoryError("no memory"),
+    sqlite3.OperationalError("database is locked"),
+], ids=lambda error: type(error).__name__)
+def test_the_tool_gives_no_result_when_its_node_does_not_start(stopped_start, capsys, error):
+    assert stopped_start(error, tool=True) == 1
+    captured = capsys.readouterr()
+    assert captured.err.splitlines()[-1] == f"audit cannot run: {error}"
+    assert captured.out == ""
+
+
+def test_the_tool_does_not_hide_a_fault_of_its_code(stopped_start):
+    with pytest.raises(KeyError):
+        stopped_start(KeyError("a fault"), tool=True)
 
 
 def test_main_refuses_a_mock_replay_without_touching_the_source(

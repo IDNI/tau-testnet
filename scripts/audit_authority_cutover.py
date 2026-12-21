@@ -106,11 +106,20 @@ def replay(db_copy, genesis_path, tip=None):
     # The narration would bury the result lines and must keep --json stdout clean.
     with replay_log(Path(db_copy).parent / "replay.log"):
         chain_state.load_genesis(str(genesis_path), authority=True)
-        owner = tau_authority.owner()
-        owner.initialize(
-            baseline=tau_authority.program_baseline(),
-            rebuild=tau_authority.REBUILD_DISCARD)
-        if tip is None:
+        stopped = None
+        try:
+            tau_authority.owner().initialize(
+                baseline=tau_authority.program_baseline(),
+                rebuild=tau_authority.REBUILD_DISCARD)
+        except tau_authority.AuthorityMismatch as exc:
+            if exc.rebuild is None:
+                raise
+            stopped = exc.rebuild
+        # A chain can stop past the tip of the audit and still be ok through it.
+        if stopped is not None and (tip is None or stopped.stopped_at_block is None
+                                    or stopped.stopped_at_block <= int(tip)):
+            result = stopped
+        elif tip is None:
             result = chain_state.rebuild_state_from_blockchain()
         else:
             blocks = db.get_canonical_blocks_at_or_after_height(0)
@@ -353,12 +362,22 @@ def get_args(argv=None):
     return parser.parse_args(argv)
 
 
+def node_errors():
+    """Errors that stop the node of the replay and say nothing about the chain."""
+    import tau_authority
+    import tau_speculation
+    from consensus.local_errors import local_apply_errors
+
+    return (tau_authority.AuthorityMismatch, tau_authority.AuthorityUnavailable,
+            tau_speculation.WorkerLost, *local_apply_errors())
+
+
 def main(argv=None):
     args = get_args(argv)
     try:
         report = run_audit(args.db_path, args.work_dir, args.genesis, args.tip,
                            pool=args.pool)
-    except (AuditError, sqlite3.Error, OSError) as exc:
+    except (AuditError, sqlite3.Error, OSError, *node_errors()) as exc:
         print(f"audit cannot run: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2) if args.json else render(report))

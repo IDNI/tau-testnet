@@ -65,6 +65,11 @@ class AuthorityMismatch(RuntimeError):
     different histories cannot know which one the chain believes.
     """
 
+    def __init__(self, message, *, rebuild=None):
+        super().__init__(message)
+        #: The RebuildResult of a journal rebuild that stopped, else None.
+        self.rebuild = rebuild
+
 
 #: What an operator may ask of startup (`TAU_REBUILD_JOURNAL`).
 REBUILD_MISSING = "missing"      # =1: a chain from before the journal existed
@@ -296,6 +301,11 @@ class AuthoritativeTauOwner:
             # alone can differ from the one that actually ran -- and the stored
             # contents must hash to the id they were recorded under.
             plan = self._committed_plan(store, journal)
+            try:
+                self._check_journal_plan(plan, journal)
+            except Exception as exc:
+                self.mark_unavailable(f"the check of the committed journal stopped: {exc}")
+                raise
 
             snapshot = tau_allocator.DbMappingSnapshot(store=self.store)
             try:
@@ -327,6 +337,43 @@ class AuthoritativeTauOwner:
             logger.info("authoritative evaluator reconstructed from %d committed "
                         "journal entries", len(journal))
             return session
+
+    @staticmethod
+    def _check_journal_plan(plan, journal) -> None:
+        """Refuse a journal with a rule that its stored plan does not serve.
+
+        The worker ran that rule in another form, so its recorded outputs can
+        differ from those of another node. A replay under the same plan repeats
+        them and cannot find it.
+        """
+        import tau_allocator
+        import tau_journal
+        import tau_manager
+        import tau_reconstruction
+        import tau_shrink
+
+        entries = journal.entries()
+        # The answer does not depend on the ids. With no read of the id table, a
+        # locked table cannot look like a rule that the plan does not serve.
+        scratch = tau_allocator.Allocator(
+            tau_allocator.MappingSnapshot(epoch="", committed={}),
+            width=tau_shrink.allocator_width(plan), label="journal check")
+        for entry in entries[tau_journal.last_reset_index(entries) or 0:]:
+            if entry.kind == tau_journal.RESET:
+                rules = [text for text, _persist in entry.units]
+            else:
+                rules = [entry.rule_text] if entry.kind == tau_journal.REVISION else []
+            for rule in rules:
+                with tau_manager.reexec_on_width_overflow():
+                    wrong = tau_reconstruction.unserved_streams(
+                        plan, tau_reconstruction.engine_text(rule), scratch, strict=True)
+                if wrong:
+                    raise AuthorityMismatch(
+                        f"the stored plan does not serve the rule of entry {entry.seq}: "
+                        f"input streams {sorted(wrong)}. This node ran the rule in a wrong "
+                        "form when it wrote the journal. A rebuild of the journal checks each "
+                        "stored block and stops at a block with a wrong result. Make a copy "
+                        "of the database first")
 
     def _committed_plan(self, store, journal):
         import tau_journal
@@ -639,7 +686,7 @@ class AuthoritativeTauOwner:
                 f"journal rebuild stopped at block {result.stopped_at_block}: "
                 f"{result.reason}"
             )
-            raise AuthorityMismatch(self.reason)
+            raise AuthorityMismatch(self.reason, rebuild=result)
         self.verify_committed_anchors()
         return self._session
 

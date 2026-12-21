@@ -115,6 +115,14 @@ def test_authority_committed_plan(temp_database, overflow):
     _assert_reexec(overflow, lambda: owner._committed_plan(store, tj.Journal()))
 
 
+def test_authority_journal_check(overflow, monkeypatch):
+    monkeypatch.setattr(ts, "prepare_rule", tr.serves)
+    journal = tj.Journal()
+    journal.record(tj.REVISION, phase="apply", rule_text=RULE)
+    plan = tr.RepresentationPlan(width=8, interned=frozenset({4}), widths=((4, 384),))
+    _assert_reexec(overflow, lambda: _owner()._check_journal_plan(plan, journal))
+
+
 def test_authority_proposal(temp_database, overflow):
     store = SimpleNamespace(committed_journal_entries=lambda: [])
     owner = _owner(store)

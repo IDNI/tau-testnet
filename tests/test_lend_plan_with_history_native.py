@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -17,12 +18,14 @@ from unittest.mock import patch
 import pytest
 
 import chain_state
+import config
 import db
 import tau_admission
 import tau_allocator
 import tau_authority as auth
 import tau_commit
 import tau_journal
+import tau_proposal
 import tau_reconstruction
 import tau_session
 import tau_shrink
@@ -33,6 +36,7 @@ from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
 from consensus.rule_fragment import one_spelling, parse_rule_unit
 from consensus.state import TauStateSnapshot
+from scripts import audit_authority_cutover as audit
 from test_incomplete_rule_native import (  # noqa: F401
     I12_EQUAL,
     I12_IS_I3,
@@ -1129,6 +1133,218 @@ def test_an_engine_that_stops_in_the_replay_keeps_the_journal(node):
     assert db.committed_journal_head() == head
     _start_again(node)
     assert auth.owner().active
+
+
+def _loan_check_of_the_new_rules_alone(plan, rules):
+    needs = tau_reconstruction.plan_representation(candidate_rules=list(rules))
+    return not needs.plain & plan.interned
+
+
+@contextlib.contextmanager
+def _node_with_the_loan_check_of_the_new_rules_alone():
+    """A node that keeps the plan of its worker for a rule that the plan does not serve."""
+    with patch.object(tau_reconstruction, "serves", _loan_check_of_the_new_rules_alone), \
+            patch.object(tau_proposal.ProposalContext, "serve", lambda self, rules: None):
+        yield
+
+
+def _o36_rule():
+    """The fee rule, with an output that no block holds."""
+    return _fee_rule(_KEYS["lend_fee"][1]).replace("o8[t]", "o36[t]")
+
+
+def _mine_empty():
+    made = createblock.create_block_from_mempool(allow_empty=True)
+    assert "error" not in made, made
+
+
+def _write_an_unserved_rule(activates, entry):
+    """The plan keeps i12 short, and the rule needs it at full width. The chain is good."""
+    _chain_with_a_refused_rule()
+    with _node_with_the_loan_check_of_the_new_rules_alone():
+        if entry == "reset":
+            activates(_o36_rule())
+            _mine_empty()
+        else:
+            _send("lend_fee", {"0": _o36_rule()})
+            assert len(_mine()["transactions"]) == 1
+
+
+def _write_a_block_with_a_wrong_fee():
+    """The output of the unserved rule is the fee, so block 2 has a wrong result."""
+    _chain_with_a_refused_rule()
+    with _node_with_the_loan_check_of_the_new_rules_alone():
+        _mine_fee_rule()
+
+
+def _committed_kinds():
+    return [e.kind for e in tau_journal.journal_from_rows(db.committed_journal_entries()).entries()]
+
+
+def _start_refuses_the_journal(owner, rebuild=None):
+    journal = db.committed_journal_head()
+    with pytest.raises(auth.AuthorityMismatch) as start:
+        _start_again(owner, rebuild=rebuild)
+    text = str(start.value)
+    for part in ("the stored plan does not serve the rule of entry ", "input streams [12]",
+                 "A rebuild of the journal checks each stored block and stops at a block "
+                 "with a wrong result. Make a copy of the database first. ",
+                 "start once with TAU_REBUILD_JOURNAL=discard"):
+        assert part in text
+    assert not re.search(r"[a-z][A-Z]", text)
+    assert not auth.owner().active and not auth.owner()._ready.is_set()
+    assert db.committed_journal_head() == journal
+
+
+@pytest.mark.parametrize("entry", ["rule", "reset"])
+def test_a_journal_with_an_unserved_rule_refuses_to_serve_and_discard_rebuilds_it(
+        node, activates, entry):
+    _write_an_unserved_rule(activates, entry)
+    assert (_committed_kinds()[-1] == tau_journal.RESET) == (entry == "reset")
+    head = db.get_canonical_head_block()
+    for mode in (None, auth.REBUILD_MISSING):
+        _start_refuses_the_journal(node, rebuild=mode)
+    _start_again(node, rebuild=auth.REBUILD_DISCARD)
+    assert auth.owner().active
+    assert db.get_canonical_head_block() == head
+    assert chain_state._tau_engine_state_hash == head["header"]["state_hash"]
+    with patch.object(auth.AuthoritativeTauOwner, "_rebuild_journal", side_effect=AssertionError):
+        _start_again(node)
+    assert auth.owner().active
+
+
+def test_a_rebuild_names_the_block_with_a_wrong_result_and_no_later_start_serves(node):
+    _write_a_block_with_a_wrong_fee()
+    assert db.get_canonical_head_block()["header"]["block_number"] == 2
+    journal = db.committed_journal_head()
+    _start_refuses_the_journal(node)
+    for _ in range(2):
+        with pytest.raises(auth.AuthorityMismatch,
+                           match="rebuild stopped at block 2: state_hash invariant"):
+            _start_again(node, rebuild=auth.REBUILD_DISCARD)
+        assert not auth.owner().active
+        # A failed rebuild writes nothing, so the old journal stays.
+        assert db.committed_journal_head() == journal
+        _start_refuses_the_journal(node)
+
+
+def test_a_later_reset_drops_the_unserved_rule_from_the_check(node, activates):
+    _write_an_unserved_rule(activates, "reset")
+    activates(I42_IS_I43)
+    with _node_with_the_loan_check_of_the_new_rules_alone():
+        _mine_empty()
+    assert _committed_kinds().count(tau_journal.RESET) == 2
+    _start_again(node)
+    assert auth.owner().active
+
+
+@pytest.mark.parametrize("chain", ["genesis", "rules", "reset"])
+def test_a_good_journal_starts_with_one_worker_and_no_rebuild(node, activates, chain):
+    if chain != "genesis":
+        _send("lend_first", {"0": I40_EQUAL})
+        _mine()
+    if chain == "reset":
+        activates(I40_IS_I41)
+        _mine_empty()
+        _send("lend_later", {"0": NARROW})
+        _mine()
+    journal, spawned, reads = db.committed_journal_head(), [], []
+    spawn, epoch = tau_session.WorkerSession.spawn.__func__, db.shrink_mapping_epoch
+
+    def count(cls, *a, **k):
+        spawned.append(k["plan"])
+        return spawn(cls, *a, **k)
+
+    with patch.object(tau_session.WorkerSession, "spawn", classmethod(count)), \
+            patch.object(db, "shrink_mapping_epoch", lambda: reads.append(1) or epoch()), \
+            patch.object(auth.AuthoritativeTauOwner, "_rebuild_journal",
+                         side_effect=AssertionError):
+        _start_again(node, rebuild=auth.REBUILD_DISCARD)
+    assert auth.owner().active
+    assert (len(spawned), len(reads)) == (1, 1)
+    assert db.committed_journal_head() == journal
+
+
+CHECK_STOPPED = "the check of the committed journal stopped: "
+
+
+@pytest.mark.parametrize("module, name, fault, reason", [
+    (db, "committed_journal_entries", sqlite3.OperationalError("database is locked"), None),
+    (tau_shrink, "prepare_rule", MemoryError("no memory"), CHECK_STOPPED + "no memory"),
+    (tau_shrink, "prepare_rule", tau_shrink.ShrinkAuditFailure("a wrong edit"),
+     CHECK_STOPPED + "a wrong edit"),
+], ids=["locked_database", "no_memory", "audit"])
+def test_a_fault_of_the_node_in_the_check_keeps_the_journal(node, module, name, fault, reason):
+    """It is no contradiction, so the start does not offer to discard the journal."""
+    _send("lend_first", {"0": I40_EQUAL})
+    _mine()
+    journal = db.committed_journal_head()
+    with patch.object(module, name, side_effect=fault), \
+            patch.object(tau_session.WorkerSession, "reconstruct", side_effect=AssertionError), \
+            pytest.raises(type(fault)) as start:
+        _start_again(node, rebuild=auth.REBUILD_DISCARD)
+    assert start.value is fault
+    assert auth.owner().reason == reason
+    assert not auth.owner().active
+    assert db.committed_journal_head() == journal
+    _start_again(node)
+    assert auth.owner().active
+
+
+# --- the replay tool on a stored chain ----------------------------------------
+
+def _genesis_file(path):
+    with open(os.path.join(REPO, "data", "genesis.json")) as fh:
+        genesis = json.load(fh)
+    genesis["accounts_state"] = dict(chain_state._genesis_accounts_state)
+    meta = genesis["consensus_meta"]
+    meta["active_validators"] = []
+    meta["mechanism_specific_metadata"].update(
+        vote_quorum=chain_state._genesis_vote_quorum,
+        eligibility_mode=chain_state._genesis_eligibility_mode,
+        fee_beneficiary=chain_state._genesis_fee_beneficiary,
+        faucet_amount=chain_state._genesis_faucet_amount)
+    path.write_text(json.dumps(genesis))
+    return path
+
+
+@pytest.mark.parametrize("chain, tip, stop", [
+    ("unserved_rule", None, None),
+    ("wrong_fee", None, 2),
+    ("refused_value", None, 2),
+    ("refused_value", 2, 2),
+    # The chain is good through the tip of the audit.
+    ("refused_value", 1, None),
+])
+def test_the_replay_tool_ends_with_a_result_line(node, activates, tmp_path, capsys, chain, tip,
+                                                 stop):
+    if chain == "refused_value":
+        block = _block_with_a_value_that_does_not_fit(node)
+        with _no_value_check():
+            _use(node, LENT)
+            assert chain_state.process_new_block(block)
+    elif chain == "wrong_fee":
+        _write_a_block_with_a_wrong_fee()
+    else:
+        _write_an_unserved_rule(activates, "rule")
+    stored = db.get_canonical_head_block()["header"]["state_hash"]
+    genesis = _genesis_file(tmp_path / "genesis.json")
+    auth.reset(None)
+    # The tool puts its copy in the place of this database, with no close.
+    db._db_conn.close()
+    db._db_conn = None
+    capsys.readouterr()
+    code = audit.main([config.STRING_DB_PATH, "--work-dir", str(tmp_path / "work"),
+                       "--genesis", str(genesis), *(["--tip", str(tip)] if tip else [])])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == ("result: FAIL" if stop else "result: PASS")
+    assert code == (1 if stop else 0)
+    if stop:
+        assert lines[0].startswith(
+            f"replay: FAILED at block {stop}: state_hash invariant mismatch (computed ")
+        assert lines[0].endswith(f", stored {stored})")
+    else:
+        assert lines[0] == f"replay: ok through block {tip or 2}"
 
 
 # The engine reads more in a value than the rule screen admits in a rule.

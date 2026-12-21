@@ -197,11 +197,12 @@ def serves(plan, rules) -> bool:
     return not any(unserved_streams(plan, engine_text(rule), scratch) for rule in rules)
 
 
-def unserved_streams(plan, text, scratch) -> frozenset:
+def unserved_streams(plan, text, scratch, *, strict=False) -> frozenset:
     """Input streams of the rule that `plan` feeds in another form than the rule reads.
 
     `text` is an `engine_text`. A rule that nobody can prepare gives each stream
-    that it names and the plan interns. The ids go into the allocator `scratch`.
+    that it names and the plan interns. With `strict`, it raises the error of the
+    preparation instead. The ids go into the allocator `scratch`.
     Raises ShrinkWidthOverflow when the process width is too small.
     """
     import tau_shrink
@@ -216,6 +217,8 @@ def unserved_streams(plan, text, scratch) -> frozenset:
     except tau_shrink.ShrinkWidthOverflow:
         raise
     except Exception:
+        if strict:
+            raise
         return held
     declared = tau_shrink.declared_input_widths(text)
     widths = plan.declared_widths()
