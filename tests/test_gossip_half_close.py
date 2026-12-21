@@ -46,13 +46,16 @@ async def two_nodes(request):
             await svc.stop()
 
 
+@pytest.mark.parametrize("subscriptions", ["none", "before", "same_time"])
 async def test_send_gossip_half_close_reads_ack_and_closes_stream(
-    two_nodes, monkeypatch
+    two_nodes, monkeypatch, subscriptions
 ):
     svc1, svc2 = two_nodes
     topic = "tau/half-close/1.0.0"
     received: List[Dict[str, Any]] = []
     arrived = trio.Event()
+    payload_written = trio.Event()
+    payload_streams: List[object] = []
     ack_bytes: List[bytes] = []
     closed_streams: List[object] = []
 
@@ -74,37 +77,59 @@ async def test_send_gossip_half_close_reads_ack_and_closes_stream(
     ).encode()
 
     real_read = NetStream.read
-    orig_new_stream = svc1.host.new_stream
+    real_write = NetStream.write
 
-    async def marking_new_stream(peer_id, protos):
-        stream = await orig_new_stream(peer_id, protos)
-        stream._half_close_sender = True
-        return stream
+    # The node also opens gossip streams of its own, as for its subscriptions.
+    async def write_marking_payload(self, data: bytes) -> None:
+        if data == payload:
+            self._half_close_payload = True
+            payload_streams.append(self)
+            payload_written.set()
+        await real_write(self, data)
 
-    async def read_sender_only(self, n: int) -> bytes:
+    async def read_payload_stream_only(self, n: int) -> bytes:
         data = await real_read(self, n)
-        if data and getattr(self, "_half_close_sender", False):
+        if data and getattr(self, "_half_close_payload", False):
             ack_bytes.append(data)
         return data
 
     async def close_record(stream) -> None:
-        closed_streams.append(stream)
+        if getattr(stream, "_half_close_payload", False):
+            closed_streams.append(stream)
         await close_stream_safely(stream)
 
-    monkeypatch.setattr(svc1.host, "new_stream", marking_new_stream)
-    monkeypatch.setattr(NetStream, "read", read_sender_only)
+    monkeypatch.setattr(NetStream, "write", write_marking_payload)
+    monkeypatch.setattr(NetStream, "read", read_payload_stream_only)
     monkeypatch.setattr(
         "network.gossip.close_stream_safely",
         close_record,
     )
 
-    await svc1._gossip_manager._send_gossip(svc2.host.get_id(), payload)
+    gossip = svc1._gossip_manager
+    subs = [{"topic": "tau/half-close-subs/1.0.0", "subscribe": True}]
 
-    assert ack_bytes
-    ack = json.loads(ack_bytes[-1].decode())
-    assert ack.get("ok") is True
-    assert closed_streams
-    assert all(getattr(s, "is_closed", False) for s in closed_streams)
+    async def send_subscriptions_during_payload() -> None:
+        await payload_written.wait()
+        await gossip.send_subscriptions(svc2.host.get_id(), subs)
+
+    async with trio.open_nursery() as nursery:
+        if subscriptions == "before":
+            await gossip.send_subscriptions(svc2.host.get_id(), subs)
+        elif subscriptions == "same_time":
+            nursery.start_soon(send_subscriptions_during_payload)
+        await gossip._send_gossip(svc2.host.get_id(), payload)
+        assert len(payload_streams) == 1
+        assert closed_streams == payload_streams
+        assert getattr(payload_streams[0], "is_closed", False)
+        assert ack_bytes
+        ack_at_return = b"".join(ack_bytes)
+        ack = json.loads(ack_at_return.decode())
+        assert ack.get("ok") is True
+        assert ack.get("messages") == [{"message_id": "hc-1", "duplicate": False}]
+
+    # The subscription send has ended here, so its stream could add an entry.
+    assert b"".join(ack_bytes) == ack_at_return
+    assert closed_streams == payload_streams
 
     with trio.move_on_after(5):
         await arrived.wait()
