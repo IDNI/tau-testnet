@@ -67,16 +67,16 @@ jobs:
           push: false
           load: true
           tags: tau-node:ci
-          # Cold builds with 4 compile jobs get the hosted runner killed mid-compile.
+          # For py_arkworks_bls12381 on a platform with no wheel on PyPI.
           build-args: |
             TAU_BUILD_JOBS=2
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Native preflight (fail if tau module silently missing)
+      - name: Native preflight (show the engine, fail if tau module silently missing)
         run: >
           docker run --rm -w /app/tau-testnet tau-node:ci
-          python -c "import tau_native; tau_native.load_tau_module()"
+          python -c "import logging; logging.basicConfig(level=logging.INFO); import tau_native; tau_native.load_tau_module()"
 
       - name: Run real-Tau consensus suite
         run: >

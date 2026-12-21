@@ -72,7 +72,7 @@ def test_pin_file_has_one_line_for_each_platform():
     assert not any(r.marker.evaluate({"sys_platform": "win32", "platform_machine": "AMD64"}) for r in parsed)
 
 
-def test_pin_file_names_one_version_and_the_commit_of_the_docker_files():
+def test_pin_file_names_one_version_and_its_commit():
     text, lines = _pin_lines()
     urls = [Requirement(line.partition(" --hash=")[0]).url for line in lines]
     versions = {str(parse_wheel_filename(_wheel_name(url))[1]) for url in urls}
@@ -82,11 +82,28 @@ def test_pin_file_names_one_version_and_the_commit_of_the_docker_files():
     assert all(url == prefix + _wheel_name(url) for url in urls)
     commit = re.search(rf"version {re.escape(version)}, commit ([0-9a-f]{{40}})\.", text)
     assert commit, "the comment names the version and the commit"
-    for name, pattern in (
-        ("Dockerfile.standalone", r"^ARG TAU_LANG_REF=(\S+)"),
-        ("docker-compose.standalone.yml", r"^\s*TAU_LANG_REF: (\S+)"),
-    ):
-        assert re.findall(pattern, (ROOT / name).read_text(), re.M) == [commit[1]], name
+
+
+def test_docker_and_ci_take_the_engine_from_the_pin_file():
+    commit = re.search(r"commit ([0-9a-f]{40})", _pin_lines()[0])[1]
+    docker = (ROOT / "Dockerfile.standalone").read_text()
+    compose = (ROOT / "docker-compose.standalone.yml").read_text()
+    # An empty TAU_LANG_REF chooses the pinned wheel.
+    assert re.findall(r"^ARG TAU_LANG_REF=(.*)$", docker, re.M) == [""]
+    assert re.findall(r"^\s*TAU_LANG_REF: (.*)$", compose, re.M) == ["${TAU_LANG_REF:-}"]
+    workflows = {path.name: path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml")}
+    assert {"ci.yml", "release.yml"} <= workflows.keys()
+    for name, text in workflows.items():
+        assert "TAU_LANG_REF" not in text, name
+    for name, text in {"Dockerfile.standalone": docker, "docker-compose.standalone.yml": compose, **workflows}.items():
+        assert commit[:7] not in text and "tau_nanobind-0" not in text, name
+    assert "!requirements-engine.txt" in (ROOT / ".dockerignore").read_text().splitlines()
+
+
+def test_no_folder_of_the_image_hides_the_engine_wheel():
+    lines = (ROOT / "Dockerfile.standalone").read_text().splitlines()
+    for name in ("PYTHONPATH", "LD_LIBRARY_PATH"):
+        assert not [line for line in lines if re.search(rf"\b{name}\b", line)], name
 
 
 class Checkout:

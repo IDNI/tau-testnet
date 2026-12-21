@@ -1,11 +1,33 @@
 # syntax=docker/dockerfile:1.7
 
+# Empty: the image installs the engine wheel that requirements-engine.txt pins.
+# A branch, a tag or a commit: the image builds that tau-lang ref from source.
+ARG TAU_LANG_REF=
+ARG TAU_LANG_REPO=https://github.com/IDNI/tau-lang.git
+
 # Digest-pinned so an upstream tag move cannot silently invalidate the CI layer cache.
-FROM python:3.15-trixie@sha256:3d1658e01618252971a86afa386e04d9ec4128d65815a685f51d8b885c8e59f7 AS tau-builder
+FROM python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS engine-wheel
+
+ARG TAU_LANG_REPO
+
+COPY requirements-engine.txt /tmp/requirements-engine.txt
+RUN set -eu; \
+    if ! grep -qF "@ ${TAU_LANG_REPO%.git}/releases/" /tmp/requirements-engine.txt; then \
+      echo "TAU_LANG_REPO needs TAU_LANG_REF: the pinned engine wheel does not come from that repository." >&2; \
+      exit 1; \
+    fi; \
+    pip download --no-cache-dir --no-deps --require-hashes --dest /engine -r /tmp/requirements-engine.txt; \
+    if ! ls /engine/tau_nanobind-*.whl; then \
+      echo "requirements-engine.txt has no engine wheel for this platform. Set TAU_LANG_REF to build the engine from source." >&2; \
+      exit 1; \
+    fi
+
+
+FROM python:3.15-trixie@sha256:3d1658e01618252971a86afa386e04d9ec4128d65815a685f51d8b885c8e59f7 AS engine-wheel-from-source
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG TAU_LANG_REPO=https://github.com/IDNI/tau-lang.git
-ARG TAU_LANG_REF=0cfd91ba33fe18dea006c3196131216fff1f81e1
+ARG TAU_LANG_REPO
+ARG TAU_LANG_REF
 ARG TAU_BUILD_JOBS=4
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -26,7 +48,7 @@ RUN python3 -m venv /opt/tau-build-venv
 ENV PATH=/opt/tau-build-venv/bin:$PATH
 
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir nanobind auditwheel
+    pip install --no-cache-dir nanobind auditwheel patchelf
 
 WORKDIR /app
 RUN set -eux; \
@@ -45,11 +67,35 @@ RUN set -eux; \
       -DTAU_BUILD_JOBS="${TAU_JOBS}" \
       -DCMAKE_C_COMPILER=gcc \
       -DCMAKE_CXX_COMPILER=g++ \
-      -DTAU_BUILD_EXECUTABLE=ON \
       -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON \
       -DTAU_PYTHON_VERSION=3.15 \
       -DPython_EXECUTABLE=/opt/tau-build-venv/bin/python \
       -DTAU_BUILD_TESTS=OFF
+
+# The tau_wheel target of tau-lang gives each commit the version of its release,
+# so the wheel is packed here, with the commit in its version.
+RUN set -eux; \
+    version="$(sed -n 's/^\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' VERSION)+$(git rev-parse --short=8 HEAD)"; \
+    cvc5="$(sed -n 's|^cvc5_DIR:PATH=\(.*\)/lib/cmake/cvc5$|\1|p' build-Release/CMakeCache.txt)"; \
+    cmake --install build-Release --component Python --prefix /tmp/module; \
+    module="$(find /tmp/module -name 'tau.*.so' -printf '%h')"; \
+    licenses="LICENSE.md|NOTICE.txt|bindings/python/licenses|build-Release/licenses-cvc5"; \
+    for folder in /root/.tau/store/parser-sdk/*/prefix/share/licenses \
+        /root/.tau/store/boost/*/prefix/share/licenses \
+        /root/.tau/store/unordered_dense/*/prefix/share/licenses; do \
+      licenses="${licenses}|${folder}"; \
+    done; \
+    SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+    TAU_WHEEL_PLATFORM=linux \
+    TAU_WHEEL_PYTHON=/opt/tau-build-venv/bin/python \
+    TAU_WHEEL_REPAIR_PYTHON=/opt/tau-build-venv/bin/python \
+    TAU_WHEEL_LICENSES="${licenses}" \
+      bash bindings/python/nanobind/pack-wheel.sh "${module}" "${cvc5}" /tmp/pack "${version}"; \
+    mkdir /engine; \
+    cp /tmp/pack/wheel/tau_nanobind-*.whl /engine/
+
+
+FROM engine-wheel${TAU_LANG_REF:+-from-source} AS engine
 
 
 # py_arkworks_bls12381 ships no cp315 linux-aarch64 wheel; building it here keeps Rust out of the runtime image.
@@ -81,7 +127,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libcurl4t64 \
     libffi-dev \
-    libboost-all-dev \
     libgmp-dev \
     libsodium-dev \
     pkg-config \
@@ -98,14 +143,13 @@ RUN --mount=type=cache,target=/root/.cache/coincurve-wheels \
     --mount=type=bind,from=py-wheels,source=/wheels,target=/tmp/py-wheels \
     pip install --no-cache-dir --upgrade pip setuptools wheel && \
     COINCURVE_WHEEL_DIR=/root/.cache/coincurve-wheels sh /tmp/install_coincurve.sh && rm /tmp/install_coincurve.sh && \
-    pip install --no-cache-dir --find-links /tmp/py-wheels -r requirements.txt && \
-    pip install --no-cache-dir nanobind
+    pip install --no-cache-dir --find-links /tmp/py-wheels -r requirements.txt
+
+RUN --mount=type=bind,from=engine,source=/engine,target=/tmp/engine \
+    pip install --no-cache-dir --no-deps /tmp/engine/tau_nanobind-*.whl
 
 COPY . /app/tau-testnet
 COPY docker/entrypoint.sh /usr/local/bin/tau-node-entrypoint
-
-COPY --from=tau-builder /app/tau-lang /app/tau-lang
-COPY --from=tau-builder /root/.tau /root/.tau
 
 RUN chmod +x /usr/local/bin/tau-node-entrypoint && \
     mkdir -p /data
@@ -123,9 +167,7 @@ ENV PYTHONUNBUFFERED=1 \
     TAU_IDENTITY_KEY_PATH=/data/identity.key \
     TAU_MINING_ENABLED=false \
     TAU_MINER_PRIVKEY_PATH=/data/test_miner.key \
-    TAU_MINER_PUBKEY_PATH=/data/test_miner.pub \
-    PYTHONPATH=/app/tau-lang/build-Release/bindings/python/nanobind \
-    LD_LIBRARY_PATH=/root/.tau/cvc5/dist/lib:/root/.tau/cvc5/dist/lib64:/root/.tau/boost/dist/lib:/root/.tau/boost/dist/lib64:/app/tau-lang/build-Release
+    TAU_MINER_PUBKEY_PATH=/data/test_miner.pub
 
 RUN python -c "import tau_native; tau_native.load_tau_module()"
 

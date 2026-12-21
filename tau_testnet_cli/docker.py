@@ -59,6 +59,9 @@ def docker_build(
 ) -> int:
     """Build the standalone tau-testnet Docker image.
 
+    ``tau_lang_ref`` builds the engine from source at that ref. Without it, the
+    image installs the wheel that ``requirements-engine.txt`` pins.
+
     Equivalent shell command (with all options expanded)::
 
         docker build -f Dockerfile.standalone -t <image> \
