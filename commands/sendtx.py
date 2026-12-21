@@ -105,11 +105,6 @@ def _qt_err(code: str, message: str, **details) -> dict:
         out["details"] = details
     return out
 
-# Matches the width the shipped rules actually declare for i1/i2 (bv[24]), not
-# the 64 the host used to check against — a value in between was accepted here
-# and then truncated mod 2^24 inside Tau. See tau_defs.TRANSFER_VALUE_BV_WIDTH.
-_MAX_TAU_BV_VALUE = tau_defs.MAX_TRANSFER_VALUE
-
 
 def _estimate_busy(message: str = "Another fee estimate is running on this node; please retry.") -> dict:
     return _qt_err("ESTIMATE_BUSY", message)
@@ -141,14 +136,6 @@ def _admission_i2(address: str) -> str:
     except (TypeError, ValueError):
         value = 0
     return str(max(0, min(value, tau_defs.MAX_TRANSFER_VALUE)))
-
-
-def _validate_tau_bv_range(value: int, name: str) -> None:
-    if value < 0 or value > _MAX_TAU_BV_VALUE:
-        raise ValueError(
-            f"{name} exceeds Tau bitvector width {tau_defs.TRANSFER_VALUE_BV_WIDTH} "
-            f"(max {_MAX_TAU_BV_VALUE})."
-        )
 
 
 def _canonicalize_transaction(payload: dict) -> str:
@@ -192,7 +179,6 @@ def _prepare_transfer_inputs(transfer_entry, sender_pubkey, sender_balance: int)
 
     if not isinstance(sender_balance, int) or sender_balance < 0:
         raise ValueError(f"Invalid sender balance: {sender_balance}")
-    _validate_tau_bv_range(sender_balance, "Sender balance")
 
     return {
         'amount': amount,
