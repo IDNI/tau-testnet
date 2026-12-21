@@ -94,6 +94,7 @@ jobs:
           tests/test_consensus_time.py
           tests/test_web_wallet_examples.py
           tests/test_state_reconstruction.py
+          tests/test_active_consensus_id_rebuild.py
           tests/test_custom_inputs.py
           tests/test_fee_model_native.py
           tests/test_rule_scoping_native.py
