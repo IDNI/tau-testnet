@@ -449,11 +449,10 @@ class ProposalContext:
     def replan(self, required_plain) -> None:
         """Extend the representation and rebuild, keeping the accepted prefix.
 
-        A rule discovered DURING apply -- an accepted offer, an activated
-        governance revision -- can need a representation the
-        current worker cannot express. That is not a transaction rejection: the
-        accepted journal and allocation plan are retained, the plan is widened,
-        and the accepted prefix is replayed.
+        A rule discovered DURING apply -- an accepted offer -- can need a
+        representation the current worker cannot express. That is not a
+        transaction rejection: the accepted journal and allocation plan are
+        retained, the plan is widened, and the accepted prefix is replayed.
         """
         self._check_usable()
         self._retries += 1

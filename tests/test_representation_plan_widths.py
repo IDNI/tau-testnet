@@ -59,6 +59,13 @@ def test_a_plan_does_not_serve_a_rule_that_reads_a_stream_in_another_form(
     assert unserved(WIDE) == {13}
 
 
+def test_a_stream_that_only_the_preparation_shrinks_is_not_served(temp_database):
+    prepared = ts.prepare_rule(WIDE)
+    assert prepared.shrunk_streams == {13}
+    plan = tr.RepresentationPlan.no_shrink(8)
+    assert tr.unserved_streams(plan, tr.engine_text(WIDE), prepared=prepared) == {13}
+
+
 def _wide_rules(count):
     """`count` rules on i13, each with a constant of its own."""
     return ["always ( i13[t]:bv[384] = { #x" + f"{n:02x}" * 48 + " }:bv[384]"

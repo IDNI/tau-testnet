@@ -483,23 +483,24 @@ class WorkerSession(EvaluatorSession):
         # representations: a granted sender's full-width literal never matches its
         # interned input value, and the simulation rejects transfers the
         # authoritative path accepts.
-        import tau_native
+        import tau_reconstruction
         import tau_shrink
         # The engine rejects comments and a missing trailing period; the
         # recorded text stays the caller's, as in the in-process session.
-        engine_text = tau_native.TauInterface.preprocess_spec_text(rule_text)
+        engine_text = tau_reconstruction.engine_text(rule_text)
         exclude = self._excluded_streams(engine_text)
         with self._allocating():
             prepared = tau_shrink.prepare_rule(engine_text, exclude_streams=exclude)
-            if self.plan is not None and not (
-                    set(prepared.shrunk_streams) <= set(self.plan.interned)):
-                import tau_reconstruction
-                raise tau_reconstruction.RepresentationConflict(
-                    "prepared text shrinks "
-                    f"{sorted(set(prepared.shrunk_streams) - set(self.plan.interned))}, "
-                    "which this session feeds plain",
-                    plan=self.plan,
-                )
+            if self.plan is not None:
+                unserved = tau_reconstruction.unserved_streams(
+                    self.plan, engine_text, prepared=prepared)
+                if unserved:
+                    # Another node could get another verdict for it.
+                    raise tau_reconstruction.RepresentationConflict(
+                        "the plan of this session feeds the input streams "
+                        f"{sorted(unserved)} in another form than the rule reads",
+                        required_plain=unserved, plan=self.plan,
+                    )
             runtime_text = prepared.runtime_text
             receipt = self._spec.revise(runtime_text, "apply",
                                         timeout=self.request_budget)

@@ -7,11 +7,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import db
 import tau_allocator
 import tau_journal
 import tau_reconstruction
 import tau_session as ts
 import tau_shrink
+from consensus.local_errors import is_local_apply_error
 
 
 class _Manager:
@@ -247,10 +249,11 @@ class _Engine:
     """Accepts each rule but `refused`, and keeps the inputs of each step."""
 
     def __init__(self, refused=None, answer=None):
-        self.refused, self.steps = refused, []
+        self.refused, self.steps, self.rules = refused, [], []
         self.answer = answer or {"ok": True, "outputs": {}}
 
     def revise(self, text, cid, **kwargs):
+        self.rules.append(text)
         return {"outcome": "REJECTED" if text == self.refused else "ACCEPTED_CHANGED"}
 
     def step(self, inputs, **kwargs):
@@ -310,6 +313,81 @@ def test_a_fork_keeps_the_widths_of_the_rules_and_adds_its_own():
         with pytest.raises(ts.ValueRefused):
             fork.evaluate({stream: "65536"})
     session.evaluate({14: "65536"})
+
+
+# --- the guard of a rule -----------------------------------------------------
+
+def _plan(stream, *plain):
+    """A plan that feeds `stream` as a short id and `plain` at full width."""
+    return tau_reconstruction.RepresentationPlan(
+        width=8, interned=frozenset({stream}), plain=frozenset(plain), widths=((stream, 384),))
+
+
+def _rule_with(condition):
+    return f"always ( {condition} -> o9[t]:bv[24] = {{ 1 }}:bv[24] )."
+
+
+UNSERVED = {
+    "partner_at_full_width": (_plan(12, 3), "i12[t]:bv[384] = i3[t]:bv[384]"),
+    "partner_not_in_the_plan": (_plan(40), "i40[t]:bv[384] = i41[t]:bv[384]"),
+    "second_width": (_plan(40), "i40[t]:bv[256] = { 5 }:bv[256]"),
+    "zero_at_another_width": (_plan(40), "i40[t]:bv[384] = { 0 }:bv[256]"),
+    "no_width": (_plan(40), "i40[t] = ({ 5 }:bv[384])"),
+}
+unserved = pytest.mark.parametrize("plan, condition", UNSERVED.values(), ids=UNSERVED)
+
+
+@unserved
+def test_a_rule_that_the_plan_does_not_serve_stops_before_the_engine(plan, condition):
+    engine = _Engine()
+    session = _session(engine, plan=plan)
+    with pytest.raises(tau_reconstruction.RepresentationConflict) as stop:
+        session.apply_rule(_rule_with(condition))
+    assert is_local_apply_error(stop.value)
+    assert (stop.value.required_plain, stop.value.plan) == (plan.interned, plan)
+    assert "discard" not in str(stop.value)
+    assert engine.rules == [] and len(session.journal) == 0 and session.last_receipt() is None
+
+
+@unserved
+def test_a_worker_at_full_width_gets_each_rule_as_it_is(plan, condition):
+    rule, engine = _rule_with(condition), _Engine()
+    _session(engine, rule, plan=tau_reconstruction.RepresentationPlan.no_shrink(8))
+    assert engine.rules == [rule]
+
+
+def test_a_failed_intern_stops_the_rule_before_the_engine(monkeypatch):
+    """The preparation then gives the text at full width, and the plan feeds short ids."""
+    def locked(*_args):
+        raise tau_shrink.ShrinkUnavailable("database is locked")
+
+    engine = _Engine()
+    session = _session(engine, plan=_plan(13))
+    with monkeypatch.context() as patched:
+        patched.setattr(tau_shrink, "intern_value", locked)
+        with pytest.raises(tau_reconstruction.RepresentationConflict):
+            session.apply_rule(KEY_13)
+    assert engine.rules == []
+    session.apply_rule(KEY_13)
+    assert len(engine.rules) == 1 and "i13[t]:bv[8]" in engine.rules[0]
+
+
+def test_the_guard_prepares_a_rule_once_and_reads_no_database(monkeypatch):
+    prepare, prepared = tau_shrink.prepare_rule, []
+
+    def count(text, **kwargs):
+        prepared.append(text)
+        return prepare(text, **kwargs)
+
+    def read(*_args):
+        raise AssertionError("a read of the id table")
+
+    monkeypatch.setattr(tau_shrink, "prepare_rule", count)
+    for name in ("shrink_mapping_epoch", "get_max_shrink_id", "lookup_shrink_id"):
+        monkeypatch.setattr(db, name, read)
+    engine = _Engine()
+    _session(engine, KEY_13, plan=_plan(13))
+    assert prepared == [KEY_13] and len(engine.rules) == 1
 
 
 def test_the_encoder_takes_the_width_of_the_rules_when_the_plan_has_none():

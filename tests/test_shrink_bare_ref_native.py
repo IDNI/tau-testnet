@@ -5,6 +5,7 @@ Each case runs in a fresh process: the engine types a stream once per process.
 import os
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -124,6 +125,29 @@ SHRINKS_I13 = ("always ( i13[t]:bv[384] = { #x" + CUSTOM_KEY + " }:bv[384]"
                " -> o5[t]:bv[24] = { #x000001 }:bv[24] ).")
 
 
+def no_guard():
+    """A worker that gives the engine also a rule that its plan does not serve."""
+    import tau_reconstruction
+
+    check = tau_reconstruction.unserved_streams
+
+    def without(plan, text, scratch=None, *, prepared=None, strict=False):
+        return frozenset() if prepared is not None else check(plan, text, scratch, strict=strict)
+
+    return patch.object(tau_reconstruction, "unserved_streams", without)
+
+
+def _apply_after_the_guard(session, candidate):
+    """The guard stops the candidate, and the engine then gets it with no guard."""
+    import tau_reconstruction
+
+    with pytest.raises(tau_reconstruction.RepresentationConflict) as stop:
+        session.apply_rule(candidate, record=False)
+    assert stop.value.required_plain == {13}
+    with no_guard():
+        session.apply_rule(candidate, record=False)
+
+
 def _worker_after_shrinking_i13(candidate):
     """A worker whose plan interns i13 before the candidate arrives. A plan over
     the candidate makes i13 plain, so only such a worker meets the hint."""
@@ -151,7 +175,7 @@ def test_a_bare_ref_of_a_shrunk_custom_stream_gets_a_clear_error(temp_database):
                  " -> o6[t]:bv[24] = { #x000001 }:bv[24] ).")
     session = _worker_after_shrinking_i13(candidate)
     try:
-        session.apply_rule(candidate, record=False)
+        _apply_after_the_guard(session, candidate)
         receipt = session.last_receipt()
     finally:
         session.dispose()
@@ -168,7 +192,7 @@ def test_the_error_never_turns_an_accepted_bare_ref_into_a_refusal(temp_database
     candidate = "always ( i13[t] = i14[t] -> o6[t]:bv[24] = { #x000001 }:bv[24] )."
     session = _worker_after_shrinking_i13(candidate)
     try:
-        session.apply_rule(candidate, record=False)
+        _apply_after_the_guard(session, candidate)
         receipt = session.last_receipt()
     finally:
         session.dispose()
@@ -185,7 +209,7 @@ def test_a_bare_ref_rule_refused_for_another_reason_keeps_its_cause(temp_databas
                  " && o6[t]:bv[24] = { #x000002 }:bv[24] ).")
     session = _worker_after_shrinking_i13(candidate)
     try:
-        session.apply_rule(candidate, record=False)
+        _apply_after_the_guard(session, candidate)
         receipt = session.last_receipt()
     finally:
         session.dispose()

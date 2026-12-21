@@ -52,6 +52,7 @@ from test_incomplete_rule_native import (  # noqa: F401
     authority,
     mining,
 )
+from test_shrink_bare_ref_native import no_guard
 
 pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau module not built")
 
@@ -1142,9 +1143,12 @@ def _loan_check_of_the_new_rules_alone(plan, rules):
 
 @contextlib.contextmanager
 def _node_with_the_loan_check_of_the_new_rules_alone():
-    """A node that keeps the plan of its worker for a rule that the plan does not serve."""
+    """A node that keeps the plan of its worker for a rule that the plan does not serve.
+
+    With no guard, its worker runs the rule in a wrong form."""
     with patch.object(tau_reconstruction, "serves", _loan_check_of_the_new_rules_alone), \
-            patch.object(tau_proposal.ProposalContext, "serve", lambda self, rules: None):
+            patch.object(tau_proposal.ProposalContext, "serve", lambda self, rules: None), \
+            no_guard():
         yield
 
 
@@ -1289,6 +1293,155 @@ def test_a_fault_of_the_node_in_the_check_keeps_the_journal(node, module, name, 
     assert db.committed_journal_head() == journal
     _start_again(node)
     assert auth.owner().active
+
+
+# --- the guard of the worker --------------------------------------------------
+
+def _chain_with_a_plan_that_does_not_serve(owner, case):
+    """The rule that the plan of the committed head does not serve."""
+    if case == "typed_by_no_rule":
+        _chain_with_a_refused_rule()
+        return _fee_rule(_KEYS["lend_fee"][1])
+    first, later, rule, _ = CASES[case]
+    for tag, older in (("lend_first", first), ("lend_later", later)):
+        if older is not None:
+            _send(tag, {"0": older})
+            _use(owner, OWN)
+            _mine()
+    return rule
+
+
+@contextlib.contextmanager
+def _wrong_loans():
+    """Each check says that the plan serves the rules. Only the guard is left."""
+    with patch.object(tau_reconstruction, "serves", lambda plan, rules: True), \
+            patch.object(tau_proposal.ProposalContext, "serve", lambda self, rules: None):
+        yield
+
+
+@pytest.mark.parametrize("case", ["ordered_partner", "new_partner", "typed_by_no_rule", *REFUSED])
+def test_a_lent_worker_with_a_wrong_plan_stops_and_the_next_one_is_clean(node, case):
+    rule = _chain_with_a_plan_that_does_not_serve(node, case)
+    _use(node, LENT)
+    with _wrong_loans():
+        proposal = node.build_proposal(candidate_rules=[rule], cwd=REPO, env=_env())
+    assert node.state == auth.LENT
+    try:
+        with patch.object(proposal.session._spec, "revise", side_effect=AssertionError), \
+                pytest.raises(tau_reconstruction.RepresentationConflict):
+            proposal.session.apply_rule(rule)
+        # The collapse of an activation starts a worker under the same plan.
+        with pytest.raises(tau_reconstruction.RepresentationConflict):
+            proposal.reset([(rule, True)])
+        assert len(proposal.journal) == 0
+    finally:
+        proposal.dispose()
+    assert not node.active
+    node.reconstruct_from_committed()
+    proposal = node.build_proposal(candidate_rules=[rule], cwd=REPO, env=_env())
+    try:
+        proposal.session.apply_rule(rule)
+        assert proposal.session.last_receipt()["accepted"] == (case not in REFUSED)
+    finally:
+        proposal.dispose()
+
+
+NO_VERDICT = "Node-local error in the rule step"
+
+
+def test_a_received_block_that_meets_a_wrong_plan_gets_no_verdict(node, caplog):
+    _wait_for_block(node, "ordered_partner")
+    block = _make(node, OWN)
+    assert len(block.transactions) == 1
+    head = db.get_canonical_head_block()
+    _use(node, LENT)
+    with _wrong_loans():
+        assert not chain_state.process_new_block(block)
+    assert NO_VERDICT in caplog.text and "RepresentationConflict" in caplog.text
+    assert db.get_canonical_head_block() == head and not node.active
+    # The refusal dropped the lent worker, so the block now gets a clean one.
+    assert chain_state.process_new_block(block)
+    assert db.get_canonical_head()["block_hash"] == block.block_hash
+
+
+def test_a_miner_that_meets_a_wrong_plan_keeps_the_transaction(node, caplog):
+    _wait_for_block(node, "ordered_partner")
+    head = db.get_canonical_head_block()
+    _use(node, LENT)
+    with _wrong_loans():
+        assert "in another form than the rule reads" in (
+            createblock.create_block_from_mempool()["error"])
+    assert NO_VERDICT in caplog.text
+    assert db.get_canonical_head_block() == head and db.count_mempool_txs() == 1
+    # The transaction waits DEFER_BASE_SECONDS (60 seconds) before the next try.
+    assert len(createblock._deferred) == 1
+    createblock._deferred.clear()
+    assert len(_make(node, LENT).transactions) == 1
+
+
+def test_an_activation_that_meets_a_wrong_plan_gets_no_verdict(node, activates, caplog):
+    _chain_before_activation(activates, I40_IS_I41)
+    _apply_chain_again(node, LENT)
+    block = _make(node, LENT)
+    _apply_chain_again(node, OWN)
+    _use(node, LENT)
+    with _wrong_loans():
+        assert not chain_state.process_new_block(block)
+    assert "could not evaluate block" in caplog.text
+    assert "in another form than the rule reads" in caplog.text
+    assert "Fee rule failure" not in caplog.text
+    assert chain_state.process_new_block(block)
+
+
+def test_sendtx_gives_no_verdict_under_a_wrong_plan(node):
+    rule = _chain_with_a_plan_that_does_not_serve(node, "ordered_partner")
+    with _wrong_loans():
+        assert _quote("lend_quote", {"0": rule})[:2] == (False, "ADMISSION_UNAVAILABLE")
+    assert _quote("lend_quote", {"0": rule})[0]
+
+
+def test_a_restore_tries_again_after_a_locked_id_table(node):
+    """The worker stops at the rule, and this says nothing about the transaction."""
+    _send("lend_first", {"0": I40_EQUAL})
+    _use(node, OWN)
+    _mine()
+    _use(node, LENT)
+    sk, pk = _KEYS["lend_waiting"]
+    rule = _rule("i40[t]:bv[384] = { #x" + "c3" * 48 + " }:bv[384]", 38)
+    revise = tau_admission.AdmissionContext.revise
+
+    def locked(context, text):
+        with patch.object(db, "lookup_shrink_id",
+                          side_effect=sqlite3.OperationalError("database is locked")):
+            return revise(context, text)
+
+    with patch.object(tau_admission.AdmissionContext, "revise", locked):
+        out = sendtx.readmit_orphaned_transactions([_signed(sk, pk, {"0": rule}, 0)])
+    assert (out["restored"], out["dropped"]) == ([], {})
+    (entry,) = out["deferred"]
+    assert (entry.last[0], entry.tries) == ("ADMISSION_UNAVAILABLE", 1)
+    entry.due = 0
+    assert sendtx.readmit_orphaned_transactions([entry])["restored"] == [entry.tx_hash]
+
+
+def test_a_locked_id_table_in_the_replay_stops_the_start_and_keeps_the_journal(node):
+    """With the text at full width, the rule would never see the short id of the key."""
+    _send("lend_first", {"0": I40_EQUAL})
+    _use(node, OWN)
+    _mine()
+    journal = db.committed_journal_head()
+    with patch.object(db, "lookup_shrink_id",
+                      side_effect=sqlite3.OperationalError("database is locked")), \
+            pytest.raises(tau_reconstruction.RepresentationConflict) as start:
+        _start_again(node, rebuild=auth.REBUILD_DISCARD)
+    for text in (str(start.value), auth.owner().reason):
+        assert "in another form than the rule reads" in text and "discard" not in text
+    assert not auth.owner().active and db.committed_journal_head() == journal
+    _start_again(node)
+    session = auth.owner().current()
+    out = session.evaluate({40: "{ #x" + KEY_40 + " }:bv[384]", 5: "1790000900"},
+                           multi=True, record=False)
+    assert out[36] == "1"
 
 
 # --- the replay tool on a stored chain ----------------------------------------
@@ -1440,3 +1593,30 @@ def test_a_new_plan_serves_each_rule_of_its_set(temp_database):
     assert sum(bool(p.interned) for p in plans) > 1000
     assert [rules for rules, plan in zip(sets, plans)
             if not all(_served(plan, text) for text in rules)] == []
+
+
+def test_the_worker_stops_a_rule_if_and_only_if_the_loan_check_refuses_it(temp_database):
+    """Each rule of a user passes the loan check or gets a new plan before the worker
+    sees it. So no rule can stop a node."""
+    def stops(plan, rule):
+        engine = SimpleNamespace(revise=lambda *a, **k: {"outcome": "ACCEPTED_CHANGED"})
+        session = tau_session.WorkerSession(engine, allocation=_scratch_ids(), plan=plan)
+        try:
+            session.apply_rule(rule)
+        except tau_reconstruction.RepresentationConflict:
+            return True
+        return False
+
+    rng = random.Random(20261229)
+    seen = {True: 0, False: 0}
+    for _ in range(400):
+        own, other = _random_set(rng), _random_set(rng)
+        # A transaction can have spaces around its rule, and apply removes them.
+        plan = tau_reconstruction.plan_representation(
+            candidate_rules=[f"\n {rule}\n " for rule in own])
+        assert not any(stops(plan, rule) for rule in own), own
+        for rule in other:
+            stopped = stops(plan, rule)
+            assert stopped != tau_reconstruction.serves(plan, [rule]), (own, rule)
+            seen[stopped] += 1
+    assert min(seen.values()) > 50, seen

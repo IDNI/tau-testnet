@@ -264,12 +264,12 @@ class AdmissionContext:
     # --- evaluation ---------------------------------------------------------------
 
     def _operational(self, exc):
-        import tau_reconstruction
         import tau_shrink
         if self._deadline is not None and self._deadline.expired:
             return AdmissionTimeout(f"{self.label}: the admission budget ran out")
-        if isinstance(exc, (tau_reconstruction.RepresentationConflict,
-                            tau_shrink.ShrinkTypeConflict)):
+        # No RepresentationConflict: the plan of a context serves its rule, so
+        # only a passing fault such as a locked id table causes one.
+        if isinstance(exc, tau_shrink.ShrinkTypeConflict):
             return NodeCannotJudge(f"{self.label}: the plan cannot represent the rule: {exc}")
         return AdmissionUnavailable(f"{self.label}: {exc}")
 

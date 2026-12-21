@@ -197,29 +197,33 @@ def serves(plan, rules) -> bool:
     return not any(unserved_streams(plan, engine_text(rule), scratch) for rule in rules)
 
 
-def unserved_streams(plan, text, scratch, *, strict=False) -> frozenset:
+def unserved_streams(plan, text, scratch=None, *, prepared=None, strict=False) -> frozenset:
     """Input streams of the rule that `plan` feeds in another form than the rule reads.
 
-    `text` is an `engine_text`. A rule that nobody can prepare gives each stream
-    that it names and the plan interns. With `strict`, it raises the error of the
-    preparation instead. The ids go into the allocator `scratch`.
+    `text` is an `engine_text`. `prepared` is its preparation under
+    `plan.excludes_for(text)`. Without it, this makes one with the allocator
+    `scratch`. A rule that nobody can prepare then gives each stream that it
+    names and the plan interns. With `strict`, it raises the error of the
+    preparation instead.
     Raises ShrinkWidthOverflow when the process width is too small.
     """
     import tau_shrink
 
     held = tau_shrink.input_streams(text) & plan.interned
-    if not held:
-        # The preparation shrinks no stream that the plan does not intern.
-        return frozenset()
-    try:
-        with tau_shrink.speculative_allocation(allocator=scratch):
-            prepared = tau_shrink.prepare_rule(text, exclude_streams=plan.excludes_for(text))
-    except tau_shrink.ShrinkWidthOverflow:
-        raise
-    except Exception:
-        if strict:
+    if prepared is None:
+        if not held:
+            # The preparation shrinks no stream that the plan does not intern.
+            return frozenset()
+        try:
+            with tau_shrink.speculative_allocation(allocator=scratch):
+                prepared = tau_shrink.prepare_rule(
+                    text, exclude_streams=plan.excludes_for(text))
+        except tau_shrink.ShrinkWidthOverflow:
             raise
-        return held
+        except Exception:
+            if strict:
+                raise
+            return held
     declared = tau_shrink.declared_input_widths(text)
     widths = plan.declared_widths()
     wrong = {s for s in held if s not in prepared.shrunk_streams
