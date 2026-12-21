@@ -1,4 +1,5 @@
 import ctypes
+import importlib.metadata
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import tempfile
 import sys
 import threading
 from collections import deque
+from pathlib import Path
 
 from errors import (
     TauEngineBug,
@@ -57,21 +59,102 @@ def get_memory_rss_mb() -> float:
     except Exception:
         return 0.0
 
-_native_tau_dir: "str | None" = None
+# The engine file that a node hands to its workers, as _stamp() gives it.
+_ENGINE_VARIABLE = "TAU_WORKER_ENGINE"
+_engine_stamp: "str | None" = None
+# An engine in PYTHONPATH hides the installed one, also after a new install.
+_USE_THE_PIN = ("remove the folder of this engine from PYTHONPATH, if it is there, "
+                "and run scripts/engine_venv.sh")
 
 
-def native_tau_dir() -> "str | None":
-    """Directory the native `tau` module was actually imported from (the dir
-    holding tau*.so), or None if not yet loaded / found via a non-file path.
-    Propagated to the isolated-compile subprocess via PYTHONPATH so the child
-    imports the SAME module instead of re-discovering it (which fails when the
-    parent found tau via a runtime sys.path insert the child cannot inherit)."""
-    return _native_tau_dir
+def engine_file(module) -> "str | None":
+    """The extension file of an imported engine. The wheel has the extension
+    inside the package `tau`, and a build folder has it as `tau` itself."""
+    if hasattr(module, "__path__"):
+        module = sys.modules.get("tau.tau", module)
+    return getattr(module, "__file__", None)
+
+
+def _stamp(path) -> str:
+    try:
+        stat = os.stat(path)
+    except OSError as e:
+        raise ImportError(f"Cannot read the file of the loaded Tau engine: {e}. Install the engine "
+                          "again with scripts/engine_venv.sh, or build it again.") from e
+    return f"{stat.st_size} {stat.st_mtime_ns} {os.path.realpath(path)}"
+
+
+def worker_environment(env=None) -> dict:
+    """The environment of a child process that must load the engine of this one."""
+    env = dict(os.environ if env is None else env)
+    if env.get("PYTHONPATH"):
+        # A worker can start in another folder.
+        env["PYTHONPATH"] = os.pathsep.join(
+            os.path.abspath(p) for p in env["PYTHONPATH"].split(os.pathsep))
+    if _engine_stamp:
+        env[_ENGINE_VARIABLE] = _engine_stamp
+    return env
+
+
+def _import_tau_module():
+    missing = (f"No Tau engine is installed for {sys.executable}. Run scripts/engine_venv.sh, "
+               "or name the folder of a tau-lang build in PYTHONPATH.")
+    try:
+        import tau as module
+    except ImportError as e:
+        # Python does not see an extension file with the tag of another Python.
+        files = [str(f) for folder in sys.path for pattern in ("tau.*.so", "tau/tau.*.so")
+                 for f in Path(folder).glob(pattern)]
+        if e.name == "tau" and isinstance(e, ModuleNotFoundError) and not files:
+            raise ImportError(missing) from e
+        raise ImportError(
+            f"The Tau engine does not load: {e} (engine files: {', '.join(files) or 'none'}). "
+            f"The engine is for another Python than {sys.version_info.major}.{sys.version_info.minor}, "
+            f"or a system library is missing. Install the library, or {_USE_THE_PIN}.") from e
+    if getattr(module, "__file__", None) is None:
+        raise ImportError(missing)
+    return module
+
+
+def _check_worker_engine(stamp):
+    """Another engine can give another verdict, so a worker must not use it."""
+    expected = os.environ.get(_ENGINE_VARIABLE)
+    if expected and expected != stamp:
+        raise ImportError(f"The Tau engine {stamp} is not the engine of the node, which {_ENGINE_VARIABLE} "
+                          f"names: {expected}. If this process is a worker, restart the node. If it is "
+                          f"the node, remove {_ENGINE_VARIABLE} from its environment.")
+
+
+def _loaded_cvc5_file() -> "str | None":
+    try:
+        with open("/proc/self/maps", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                path = line.rstrip("\n").split(None, 5)[5:]
+                if path and os.path.basename(path[0]).startswith("libcvc5.so"):
+                    return path[0]
+    except OSError:
+        pass  # only Linux has this file
+    return None
+
+
+def _log_engine(module):
+    version = "unknown"
+    try:
+        wheel = importlib.metadata.distribution("tau-nanobind")
+        # A build in PYTHONPATH can hide the installed wheel.
+        if os.path.samefile(wheel.locate_file("tau/__init__.py"), module.__file__):
+            version = wheel.version
+    except (ImportError, OSError):
+        pass
+    cvc5 = _loaded_cvc5_file()
+    logger.info("Tau engine: version %s, file %s%s", version, engine_file(module),
+                f", cvc5 {cvc5}" if cvc5 else "")
 
 
 def _checked_tau_module(module):
     if not hasattr(module, "result"):
-        raise ImportError("native tau binding predates tau.result")
+        raise ImportError(f"The Tau engine {engine_file(module)} is too old for this node: it has no "
+                          f"tau.result. To use the pinned engine, {_USE_THE_PIN}.")
     init = module.init_report()
     if init.has_error:
         raise ImportError(f"native tau module failed to initialise: {report_errors(init)}")
@@ -79,82 +162,25 @@ def _checked_tau_module(module):
 
 
 def load_tau_module():
-    """
-    Attempts to locate and import the native `tau` module.
-    It searches in likely build directories within a sibling `tau-lang` repository.
-    """
-    global tau, _native_tau_dir
+    """Import the engine that this Python finds: the installed wheel, or a build in PYTHONPATH."""
+    global tau, _engine_stamp
     if tau is not None:
         return tau
 
-    # Common build patterns in tau-lang
-    # Assuming we are in <workspace>/tau-testnet and tau-lang is in <workspace>/tau-lang
-    workspace_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tau_lang_dir = os.path.join(workspace_dir, "tau-lang")
-    
-    # Candidate build paths relative to tau-lang root
-    # Lowercase entries are the CMake preset layout (./dev preset
-    # release-binding-python -> build/release); the rest are the legacy
-    # ./dev build layout. Both are in use, so both are searched.
-    candidate_paths = [
-        "build/release/bindings/python/nanobind",
-        "build/bindings/python/nanobind",
-        "build/release/bindings/python/nanobind",
-        "build/Release/bindings/python/nanobind",
-        "build-Release/bindings/python/nanobind",
-        "build/devel/bindings/python/nanobind",
-        "build/relwithdebinfo/bindings/python/nanobind",
-        "build/debug/bindings/python/nanobind",
-        "build/Debug/bindings/python/nanobind",
-        "build-Debug/bindings/python/nanobind",
-    ]
-
-    found_path = None
-    for rel_path in candidate_paths:
-        full_path = os.path.join(tau_lang_dir, rel_path)
-        if os.path.exists(full_path):
-            found_path = full_path
-            break
-    
-    if found_path:
-        logger.info(f"Found native tau module at: {found_path}")
-        sys.path.insert(0, found_path)
-        try:
-            tau_engine_profile.prepare_environment()
-            import tau as tau_module
-            _checked_tau_module(tau_module)
-            tau_engine_profile.apply(tau_module)
-            tau = tau_module
-            _native_tau_dir = found_path
-            return tau
-        except ImportError as e:
-            import glob
-            so_files = glob.glob(os.path.join(found_path, "tau*.so"))
-            
-            logger.error(f"Failed to import native tau module from {found_path}: {e}")
-            if so_files:
-                logger.error(f"Found extension modules in directory: {[os.path.basename(f) for f in so_files]}")
-                logger.error(f"Current Python version running server: {sys.version_info.major}.{sys.version_info.minor}")
-                logger.error(f"Current Python executable: {sys.executable}")
-                logger.error("Hint: There may be a Python version mismatch between the compiled module and your runtime. "
-                             "Try activating your virtual environment before running CMake in tau-lang.")
-            raise
-    else:
-        # Fallback: check if it's already in pythonpath
-        tau_engine_profile.prepare_environment()
-        try:
-            import tau as tau_module
-        except ImportError:
-            logger.error("Could not find native tau module in candidates or PYTHONPATH")
-            raise ImportError("Native tau module not found. Ensure tau-lang is built and accessible.")
+    tau_engine_profile.prepare_environment()
+    try:
+        tau_module = _import_tau_module()
+        stamp = _stamp(engine_file(tau_module))
+        _check_worker_engine(stamp)
         _checked_tau_module(tau_module)
-        tau_engine_profile.apply(tau_module)
-        tau = tau_module
-        mod_file = getattr(tau_module, "__file__", None)
-        if mod_file:
-            _native_tau_dir = os.path.dirname(os.path.abspath(mod_file))
-        logger.info("Found native tau module in PYTHONPATH")
-        return tau
+    except ImportError as e:
+        logger.error("%s", e)
+        raise
+    _log_engine(tau_module)
+    tau_engine_profile.apply(tau_module)
+    tau = tau_module
+    _engine_stamp = stamp
+    return tau
 
 # FD 1 is process-global, so StdOutCapture's save/redirect/restore cycle is a
 # process-wide critical section: two threads inside it at once leak each other's
@@ -1115,18 +1141,13 @@ def compile_revisions_isolated_subprocess(
         }
     )
 
-    # The child re-imports the native tau module via load_tau_module(). The parent
-    # may have loaded it from a runtime sys.path insert (sibling tau-lang build)
-    # the child cannot inherit, so it would report "native tau unavailable" and the
-    # caller would fall back to the (slower, mutating) live validation path on every
-    # rule. Propagate the parent's resolved native dir + repo root via PYTHONPATH so
-    # the child imports the SAME module deterministically.
+    # worker_environment() names the engine of this process only after its load.
     try:
         load_tau_module()
     except Exception:
-        pass  # leave PYTHONPATH augmentation best-effort; worker still falls back
-    child_env = dict(os.environ)
-    extra_paths = [p for p in (native_tau_dir(), repo_root) if p]
+        pass  # the worker reports the engine as unavailable
+    child_env = worker_environment()
+    extra_paths = [repo_root]
     existing_pp = child_env.get("PYTHONPATH", "")
     child_env["PYTHONPATH"] = os.pathsep.join(
         extra_paths + ([existing_pp] if existing_pp else [])

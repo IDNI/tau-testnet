@@ -120,8 +120,8 @@ def _run_child(tmp_path):
     env = dict(os.environ)
     env["SHRINK_DB"] = str(tmp_path / "transfer_all_rules.db")
     # The spawned subprocess does not inherit sys.path; put the repo root on
-    # PYTHONPATH so it can import tau_manager/chain_state (native tau auto-
-    # discovers the sibling tau-lang build, or honors an already-set PYTHONPATH).
+    # PYTHONPATH so it can import tau_manager/chain_state. An engine in
+    # PYTHONPATH stays there.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(

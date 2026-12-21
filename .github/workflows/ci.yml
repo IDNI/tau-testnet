@@ -130,5 +130,6 @@ jobs:
           tests/test_staged_reorg.py
           tests/test_replay_state_isolation.py
           tests/test_refused_branch_fork_choice.py
+          tests/test_engine_loader.py
           -p no:asyncio -v
           "

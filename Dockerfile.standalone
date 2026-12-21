@@ -124,6 +124,7 @@ ENV PYTHONUNBUFFERED=1 \
     TAU_MINING_ENABLED=false \
     TAU_MINER_PRIVKEY_PATH=/data/test_miner.key \
     TAU_MINER_PUBKEY_PATH=/data/test_miner.pub \
+    PYTHONPATH=/app/tau-lang/build-Release/bindings/python/nanobind \
     LD_LIBRARY_PATH=/root/.tau/cvc5/dist/lib:/root/.tau/cvc5/dist/lib64:/root/.tau/boost/dist/lib:/root/.tau/boost/dist/lib64:/app/tau-lang/build-Release
 
 RUN python -c "import tau_native; tau_native.load_tau_module()"

@@ -139,8 +139,7 @@ def _run_child(tmp_path, name, body):
     env = dict(os.environ)
     env["SPIKE_DB"] = str(tmp_path / (name + ".db"))
     # The child does not inherit sys.path; put the repo root on PYTHONPATH so it
-    # can import config/db/tau_native (native tau auto-discovers the sibling
-    # tau-lang build, or honors an already-set PYTHONPATH).
+    # can import config/db/tau_native. An engine in PYTHONPATH stays there.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(

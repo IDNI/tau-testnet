@@ -27,6 +27,8 @@ import sys
 import threading
 import time
 
+import tau_native
+
 _HDR = struct.Struct("!I")
 
 # A per-call `timeout` left unset, or None, takes the deadline of the session.
@@ -139,7 +141,7 @@ class SpeculationSession:
         self._closed = False
         self._lock = threading.Lock()
         read_fd, write_fd = os.pipe()
-        child_env = dict(env or os.environ)
+        child_env = tau_native.worker_environment(env or os.environ)
         # `pass_fds` does NOT renumber: the child sees the fd at its original
         # number, so tell it which one rather than assuming 3.
         child_env["TAU_WORKER_RESULT_FD"] = str(write_fd)

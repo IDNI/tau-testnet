@@ -30,10 +30,8 @@ pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau modu
 
 
 def _child_pythonpath(repo_root):
-    """The child imports the same native module as this process, also when
-    this process found it in the sibling tau-lang build."""
-    import tau_native
-    parts = [repo_root, tau_native.native_tau_dir(), os.environ.get("PYTHONPATH")]
+    """The child imports the same native module as this process."""
+    parts = [repo_root, os.environ.get("PYTHONPATH")]
     return os.pathsep.join(p for p in parts if p)
 
 HEX = "ab" * 48

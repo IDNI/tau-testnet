@@ -114,15 +114,14 @@ tau-testnet node run --test
 **Option B — real Tau engine.** Build the `tau-lang` native bindings once, then run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)):
 
 ```bash
-# clone tau-lang as a SIBLING of this repo (../tau-lang is auto-discovered)
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
   && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
 # set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
 
-# only needed if auto-discovery of ../tau-lang fails:
-export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
+# the node loads the engine that Python finds, so name the folder of the build:
+export PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind"
 
 tau-testnet node run --miner --isolated        # real-Tau isolated dev chain
 ```
@@ -178,8 +177,8 @@ git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
 ( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
   && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
-# only if auto-discovery of ../tau-lang fails:
-# export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
+# the node loads the engine that Python finds, so name the folder of the build:
+export PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind"
 
 # 3. join — copies the genesis profile into data/, loads the network env, starts the node
 ./networks/tau-testnet-v2/join.sh
@@ -832,7 +831,7 @@ A block header carries `block_number` (0-indexed height), `previous_hash`, `time
 ./venv/bin/python3 -m pytest -p no:asyncio
 
 # with the real Tau engine, point at the native bindings
-PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind \
+PYTHONPATH="$(cd ../tau-lang && pwd)/build-Release/bindings/python/nanobind" \
   ./venv/bin/python3 -m pytest -p no:asyncio
 ```
 
