@@ -34,11 +34,12 @@ def _router():
 
 def test_the_recheck_passes_what_a_hand_built_plan_with_no_widths_refuses(
         temp_database):
-    """The encoder interns each custom value since the plan has declared widths, so
-    a shrink-only refusal needs a plan built by hand without them."""
+    """The session interns each custom value at the width of its rules, so a
+    shrink-only refusal needs a value that is encoded already."""
     import tau_authority
     import tau_reconstruction
     import tau_session
+    import tau_shrink
 
     owner = tau_authority.AuthoritativeTauOwner(program_baseline=_router())
     proposal = owner.build_proposal(candidate_rules=[WIDE], cwd=REPO, env=_env(),
@@ -53,12 +54,13 @@ def test_the_recheck_passes_what_a_hand_built_plan_with_no_widths_refuses(
         branch = proposal.transaction("tx1")
         proposal.session.apply_rule(WIDE)
         assert proposal.session.last_receipt()["accepted"]
+        only_short = {13: tau_shrink.RuntimeEncoded("300")}
         with pytest.raises(tau_session.StepRefused):
-            proposal.session.evaluate({13: "300"}, multi=True)
+            proposal.session.evaluate(only_short, multi=True)
         session, entries = proposal.session, len(proposal.journal)
         delta = proposal.allocator.delta()
 
-        assert proposal.recheck_step({13: "300"}, branch=branch).get(5) == "0"
+        assert proposal.recheck_step(only_short, branch=branch).get(5) == "0"
         # The rule is only in the branch journal, so this o5 shows its replay.
         key = "{ #x" + KEY + " }:bv[384]"
         assert proposal.recheck_step({13: key}, branch=branch).get(5) == "1"

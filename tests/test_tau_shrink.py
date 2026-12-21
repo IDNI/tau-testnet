@@ -344,6 +344,26 @@ def test_a_custom_value_with_no_declared_width_stays_as_it_is(temp_database):
     assert ts.shrink_stream_value("{ #x01ff }:bv[16]", 13, frozenset({13})) == "{ #x01ff }:bv[16]"
 
 
+def test_the_encoder_reads_a_number_as_the_engine_does(temp_database):
+    wide = str(ts.intern_value("1ff", 384))
+    assert ts.shrink_stream_value("0x1ff", 13, frozenset({13}), {13: 384}) == wide
+    # The engine refuses these two, so they stay as they are.
+    for text in ("#X1ff", "\u0668"):
+        assert ts.shrink_stream_value(text, 13, frozenset({13}), {13: 384}) == text
+
+
+@pytest.mark.parametrize("text, number", [
+    ("16", 16), ("016", 16), ("0X1f", 31), ("0B11", 3), ("#x1F", 31), ("#b11", 3),
+    ("{ 0x8 }", 8), ("{ 8 }.", 8), ("{ 8 }:bv", 8), ("{ 8 }: b v [ 2 4 ]\v.", 8),
+    ("0" * 300 + "8", 8), (str(2 ** 24 - 1), 2 ** 24 - 1),
+    (str(2 ** 24), None), ("9" * 5000, None), ("#X10", None), ("#B11", None), ("1_0", None),
+    ("+5", None), ("\u0668", None), ("", None), ("abc", None), ("{ 8", None), ("{ 8 } x", None),
+    ("{ 8 }: bv[024]", None), ("{ 8 }: bv[8]", None), ("{ 8 }: bv[24]..", None),
+], ids=lambda value: ascii(value)[:20])
+def test_stream_number(text, number):
+    assert ts.stream_number(text, 24) == number
+
+
 def test_declared_input_widths_skips_a_stream_with_two_widths():
     text = _rule("i13[t]:bv[384] = i14[t]:bv[384] && i13[t-1]:bv[256] = { #x01 }:bv[256]")
     assert ts.declared_input_widths(text) == {14: 384}

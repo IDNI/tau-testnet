@@ -680,6 +680,7 @@ def test_the_recheck_at_admission_forks_the_warm_worker(owner):
 @needs_worker_fork
 def test_a_recheck_at_admission_past_its_deadline_kills_only_the_fork(owner):
     import tau_admission
+    import tau_shrink
 
     _ready_warm(owner)
     parent, head, seq = _warm(8)
@@ -708,7 +709,8 @@ def test_a_recheck_at_admission_past_its_deadline_kills_only_the_fork(owner):
         with patch.object(tau_admission, "warm_recheck_fork", fork):
             began = time.monotonic()
             with pytest.raises(tau_admission.AdmissionUnavailable) as info:
-                ctx.step(dict(REFUSED), recheck=True)
+                # Only a worker with a short i13 refuses this encoded value.
+                ctx.step({1: "5", 13: tau_shrink.RuntimeEncoded("300")}, recheck=True)
             took = time.monotonic() - began
     finally:
         ctx.dispose()

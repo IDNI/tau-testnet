@@ -7,7 +7,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import tau_allocator
+import tau_journal
+import tau_reconstruction
 import tau_session as ts
+import tau_shrink
 
 
 class _Manager:
@@ -230,3 +234,109 @@ def test_a_reset_replay_does_not_check_the_unit_outputs():
             None, [entry], respawn=lambda: _ResetSession(outputs),
             expected=[(entry.seq, entry.result_fingerprint)])
         assert session.last_outcome["outputs"] == outputs["rule-A"]
+
+
+# --- the values of a step ----------------------------------------------------
+
+I13_AT_16 = "always ( o9[t]:bv[16] = i13[t]:bv[16] )."
+I14_AT_16 = "always ( o9[t]:bv[16] = i14[t]:bv[16] )."
+KEY_13 = "always ( i13[t]:bv[384] = { 5 }:bv[384] -> o9[t]:bv[24] = { 1 }:bv[24] )."
+
+
+class _Engine:
+    """Accepts each rule but `refused`, and keeps the inputs of each step."""
+
+    def __init__(self, refused=None, answer=None):
+        self.refused, self.steps = refused, []
+        self.answer = answer or {"ok": True, "outputs": {}}
+
+    def revise(self, text, cid, **kwargs):
+        return {"outcome": "REJECTED" if text == self.refused else "ACCEPTED_CHANGED"}
+
+    def step(self, inputs, **kwargs):
+        self.steps.append(inputs)
+        return self.answer
+
+    def fork(self):
+        return _Engine(self.refused, self.answer)
+
+    def kill(self):
+        pass
+
+
+def _session(engine, *rules, plan=None):
+    ids = tau_allocator.Allocator(tau_allocator.MappingSnapshot(epoch="e0"), width=8, label="test")
+    session = ts.WorkerSession(engine, allocation=ids, plan=plan)
+    for rule in rules:
+        session.apply_rule(rule)
+    return session
+
+
+def test_the_engine_gets_the_number_of_a_value_on_a_stream_of_a_rule():
+    engine = _Engine()
+    session = _session(engine, I13_AT_16)
+    session.evaluate({13: "{ 0x10 }:bv[16", 14: "{ 0x10 }:bv[16"})
+    session.evaluate({"i13": ["#x10"]})
+    encoded = tau_shrink.RuntimeEncoded("70000")
+    session.evaluate({13: encoded})
+    assert engine.steps == [{"i13": "16", "i14": "0x10"}, {"i13": "16"}, {"i13": "70000"}]
+
+
+def test_a_value_that_its_stream_cannot_hold_is_refused_before_the_engine():
+    engine = _Engine(refused=I14_AT_16)
+    session = _session(engine, I13_AT_16, I14_AT_16)
+    before = len(session.journal)
+    for key in (13, "13", "i13"):
+        with pytest.raises(ts.ValueRefused, match=r"the value of i13 is no bv\[16\] constant"):
+            session.evaluate({14: "5", key: "65536"})
+    assert engine.steps == [] and len(session.journal) == before
+    # A refused rule gives its stream no width.
+    session.evaluate({14: "65536"})
+    assert engine.steps == [{"i14": "65536"}]
+
+
+@pytest.mark.parametrize("key", ["i013", "i1_3", "i 13", "013", "1_3", "foo"])
+def test_a_key_that_is_no_stream_gets_no_value_check(key):
+    engine = _Engine()
+    _session(engine, I13_AT_16).evaluate({key: "65536"})
+    assert list(engine.steps[0].values()) == ["65536"]
+
+
+def test_a_fork_keeps_the_widths_of_the_rules_and_adds_its_own():
+    session = _session(_Engine(), I13_AT_16)
+    fork = session.fork(allocation=session.allocation)
+    fork.apply_rule(I14_AT_16)
+    for stream in (13, 14):
+        with pytest.raises(ts.ValueRefused):
+            fork.evaluate({stream: "65536"})
+    session.evaluate({14: "65536"})
+
+
+def test_the_encoder_takes_the_width_of_the_rules_when_the_plan_has_none():
+    engine = _Engine()
+    plan = tau_reconstruction.RepresentationPlan(width=8, interned=frozenset({13}))
+    session = _session(engine, KEY_13, plan=plan)
+    session.evaluate({13: "300"})
+    session.evaluate({13: "5"})
+    # The rule has the first id for 5, and 300 gets the next one.
+    assert engine.steps == [{"i13": "2"}, {"i13": "1"}]
+
+
+def _replay_one_step(engine, value):
+    journal = tau_journal.Journal(authoritative=False)
+    journal.record(tau_journal.STEP, phase=tau_journal.PHASE_SPECULATIVE,
+                   inputs={13: value}, result={})
+    ts.replay_entries(_session(engine, I13_AT_16), journal.entries(), respawn=None)
+
+
+def test_a_value_that_the_replay_refuses_contradicts_the_journal():
+    with pytest.raises(tau_journal.DivergenceError,
+                       match="replay refused a recorded step, entry .* the value of i13"):
+        _replay_one_step(_Engine(), "65536")
+
+
+def test_an_engine_refusal_in_the_replay_is_local():
+    limit = {"ok": False, "diagnostics": "(Error) time limit reached"}
+    with pytest.raises(ts.StepRefusedLocally, match="did not repeat .* time limit") as info:
+        _replay_one_step(_Engine(answer=limit), "5")
+    assert "discard" not in str(info.value)

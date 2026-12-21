@@ -1094,6 +1094,40 @@ class RuntimeEncoded(str):
 
 _STREAM_LITERAL_RE = re.compile(r"^\{\s*([^{}]*?)\s*\}\s*:\s*bv\[\s*(\d+)\s*\]$")
 
+# The engine reads more in an input value than the rule screen admits in a rule:
+# 0x in braces, spaces inside a type, a type with no width, a final period, \v
+# and \f. It refuses #X and #B.
+_NUMBER_RE = re.compile(
+    r"(?P<dec>[0-9]+)|(?:#x|0[xX])(?P<hex>[0-9a-fA-F]+)|(?:#b|0[bB])(?P<bin>[01]+)")
+_VALUE_WS = " \t\r\n\v\f"
+#: Decimal digits of a number, with no leading zero. A stream of 384 bits needs
+#: 116, and int() has a limit that is a setting of the process.
+_MAX_DECIMAL_DIGITS = 200
+
+
+def _number(text: str):
+    """The number that the engine reads from `text`, a constant with no braces, or None."""
+    m = _NUMBER_RE.fullmatch(text)
+    if m is None:
+        return None
+    digits = m.group(m.lastgroup).lstrip("0") or "0"
+    if m.lastgroup == "dec" and len(digits) > _MAX_DECIMAL_DIGITS:
+        return None
+    return int(digits, {"dec": 10, "hex": 16, "bin": 2}[m.lastgroup])
+
+
+def stream_number(text: str, width: int):
+    """The number that the engine reads from the input value `text` on a stream of
+    `width` bits, or None when the engine refuses the value."""
+    if text.startswith("{"):
+        text, closed, tail = text[1:].partition("}")
+        tail = tail.translate(dict.fromkeys(map(ord, _VALUE_WS))).removesuffix(".")
+        if not closed or tail not in ("", ":bv", f":bv[{width}]"):
+            return None
+        text = text.strip(_VALUE_WS)
+    number = _number(text)
+    return None if number is None or number >> width else number
+
 
 def shrink_stream_value(value, stream_index: int, shrunk_streams,
                         declared_widths=None) -> str:
@@ -1109,8 +1143,9 @@ def shrink_stream_value(value, stream_index: int, shrunk_streams,
     `RuntimeEncoded` when the value is genuinely already encoded.
 
     `declared_widths` maps a stream to the width its rules declare. With a known
-    width, every numeric form is interned at that width, and a value that does
-    not fit it stays as it is, so the engine refuses it as a full-width stream does.
+    width, each form of a number that the engine reads is interned at that width,
+    and a value that does not fit it stays as it is, so the engine refuses it as a
+    full-width stream does.
 
     Raises ShrinkUnavailable if a value that MUST shrink cannot be interned --
     callers fail closed rather than feed a mixed-width convention.
@@ -1134,27 +1169,12 @@ def shrink_stream_value(value, stream_index: int, shrunk_streams,
         inner = text
         width = declared
 
-    low = inner.lower()
-    if low.startswith("#x"):
-        hex_digits = low[2:]
-        if not hex_digits or any(c not in "0123456789abcdef" for c in hex_digits):
-            return text
-    elif low.startswith("#b"):
-        bits = low[2:]
-        if not bits or any(c not in "01" for c in bits):
-            return text
-        hex_digits = format(int(bits, 2), "x")
-    elif low.isdigit():
-        hex_digits = format(int(low), "x")
-    else:
+    number = _number(inner)
+    if number is None or width is None:
         return text
 
-    if width is None:
-        return text
-
-    if _hex_is_zero(hex_digits):
+    if number == 0:
         return "0"
-    number = int(hex_digits, 16)
     if number >> width:
         return text
     # Extra leading zeros must not give a second key for the same value.

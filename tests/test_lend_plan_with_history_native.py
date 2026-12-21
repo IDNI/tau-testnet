@@ -25,6 +25,7 @@ import tau_journal
 import tau_reconstruction
 import tau_session
 import tau_shrink
+import tau_speculation
 from block import compute_tx_hash
 from commands import createblock, sendtx
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
@@ -280,9 +281,9 @@ def test_a_restart_serves_the_chain(node, case):
     assert db.get_canonical_head()["block_hash"] == block.block_hash
 
 
-def _quote(tag, ops):
+def _quote(tag, ops, seq=0):
     sk, pk = _KEYS[tag]
-    out = sendtx.queue_transaction(json.dumps(_signed(sk, pk, ops, 0)), propagate=False,
+    out = sendtx.queue_transaction(json.dumps(_signed(sk, pk, ops, seq)), propagate=False,
                                    dry_run=True)
     return out["ok"], out.get("code"), out.get("estimated_fee")
 
@@ -640,14 +641,16 @@ def _sized_rule(rng):
 
 
 def _steps(streams):
-    """Values of i40 to i42 at the width of each stream, each of them fits."""
+    """Values of i40 to i42 at the width of each stream. In the last step, i40
+    cannot hold its value."""
     def at(stream, digits):
         width = streams.get(stream, 384)
         return f"{{ #x{(digits * (width // 8))[-(width // 4):]} }}:bv[{width}]"
 
     steps = [{40: at(40, a), 41: at(41, b), 42: at(42, c)} for a, b, c in (
         ("a1", "a1", "b2"), ("00", "b2", "a1"), ("b2", "00", "00"), ("0c", "0c", "0c"))]
-    return [*steps, {s: f"{{ 1 }}:bv[{streams.get(s, 384)}]" for s in (40, 41, 42)}]
+    ones = {s: f"{{ 1 }}:bv[{streams.get(s, 384)}]" for s in (40, 41, 42)}
+    return [*steps, ones, {**ones, 40: str(2 ** streams.get(40, 384))}]
 
 
 def _scratch_ids():
@@ -684,7 +687,6 @@ def full_width(temp_database):
     worker.dispose()
 
 
-# A value that its stream cannot hold is case G, which the value check closes.
 @pytest.mark.parametrize("make, seed, count", [
     pytest.param(_spelled_rule, 20261221, 400, id="spellings"),
     pytest.param(_sized_rule, 20261223, 1200, id="widths"),
@@ -704,6 +706,163 @@ def test_random_rules_give_the_result_of_a_full_width_worker(full_width, make, s
         differ += [(worker, text, full, out) for worker, out in got.items() if out != full]
     assert not differ, f"{len(differ)} results differ, the first: {differ[:3]}"
     assert short > count // 4
+
+
+# No value makes this condition true, so the engine needs no value of i40.
+I40_NEVER = _rule("i40[t]:bv[256] = { 1 }:bv[256] && i40[t]:bv[256] = { 0 }:bv[256]", 36)
+I40_IS_I40 = _rule("i40[t]:bv[256] = i40[t]:bv[256]", 36)
+TOO_WIDE = str(2 ** 256)
+
+
+def test_sendtx_gives_one_verdict_for_a_value_that_does_not_fit(node):
+    _send("lend_first", {"0": I40_NEVER})
+    _mine()
+    sent = {}
+    for history in (LENT, OWN):
+        _apply_chain_again(node, history)
+        assert _quote("lend_quote", {"40": str(2 ** 256 - 1)})[0]
+        sent[history] = _quote("lend_quote", {"40": TOO_WIDE})[:2]
+    if sent[LENT] != sent[OWN]:
+        raise NodesDiffer(sent)
+    assert sent[LENT] == (False, "TX_REJECTED")
+
+
+@pytest.mark.parametrize("condition", ["i5[t]:bv[8] = i5[t]:bv[8]", "i12[t]:bv[8] = i12[t]:bv[8]"])
+def test_sendtx_refuses_a_rule_whose_stream_cannot_hold_the_value_of_the_node(node, condition):
+    assert _quote("lend_quote", {"0": _rule(condition, 38)})[:2] == (False, "TX_REJECTED")
+
+
+def test_each_text_of_a_value_gives_one_fee_on_two_nodes(node):
+    pk = _KEYS["lend_fee"][1]
+    _send("lend_fee", {"0": (
+        "always ( (i12[t]:bv[384] = { #x" + pk + " }:bv[384]) -> "
+        "( (i40[t]:bv[384] = { 8 }:bv[384]) ? (o8[t]:bv[24] = { #x000005 }:bv[24])"
+        " : (o8[t]:bv[24] = { #x000007 }:bv[24]) ) ).")})
+    _mine()
+    read_as = {"8": "8", "1": "1", "{ 8 }:bv[384": "8", "{ 1 }:bv[384": "1", "0x8": "8",
+               "{ 8 }:bv[384] x": "8", "{ 8 }:bv[n]": "8", "{ 8 }:bv[384] { 9 }:bv[384]": "8"}
+    fees = {}
+    for history in (LENT, OWN):
+        _apply_chain_again(node, history)
+        for text in read_as:
+            ok, _code, fee = _quote("lend_fee", {"40": text}, seq=1)
+            fees.setdefault(text, set()).add(fee if ok else "refused")
+    if any(len(both) > 1 for both in fees.values()):
+        raise NodesDiffer(fees)
+    assert fees["8"] != fees["1"]
+    assert {text: fees[text] for text in read_as} == {t: fees[n] for t, n in read_as.items()}
+
+
+def _no_value_check():
+    """A miner and a node that give the engine each value as it is."""
+    return patch.object(tau_session.WorkerSession, "_read_value",
+                        lambda self, key, value: value, create=True)
+
+
+def _block_with_a_value_that_does_not_fit(owner):
+    _send("lend_first", {"0": I40_IS_I40})
+    _mine()
+    with _no_value_check():
+        _send("lend_later", {"40": TOO_WIDE})
+        block = _make(owner, LENT)
+    db.clear_mempool()
+    assert len(block.transactions) == 1
+    return block
+
+
+def test_each_worker_refuses_a_block_with_a_value_that_does_not_fit(node):
+    block = _block_with_a_value_that_does_not_fit(node)
+    for worker in (LENT, OWN):
+        _use(node, worker)
+        assert not chain_state.process_new_block(block), worker
+
+
+def _start_again(owner, rebuild=None):
+    owner.dispose()
+    again = auth.AuthoritativeTauOwner(ready=threading.Event(), program_baseline=owner._baseline)
+    auth.reset(again)
+    again.initialize(cwd=REPO, env=_env(), rebuild=rebuild)
+
+
+def test_a_journal_with_a_refused_value_names_discard_and_discard_names_the_block(node):
+    block = _block_with_a_value_that_does_not_fit(node)
+    with _no_value_check():
+        _use(node, LENT)
+        assert chain_state.process_new_block(block)
+    with pytest.raises(auth.AuthorityMismatch) as start:
+        _start_again(node)
+    for part in ("the replay refused a recorded step, entry ",
+                 "the value of i40 is no bv[256] constant", "TAU_REBUILD_JOURNAL=discard"):
+        assert part in str(start.value)
+    with pytest.raises(auth.AuthorityMismatch,
+                       match="rebuild stopped at block 2: state_hash invariant mismatch"):
+        _start_again(node, rebuild=auth.REBUILD_DISCARD)
+
+
+def test_an_engine_that_stops_in_the_replay_keeps_the_journal(node):
+    _send("lend_first", {"0": NARROW})
+    _mine()
+    head = db.committed_journal_head()
+    limit = {"ok": False, "outputs": None, "diagnostics": "(Error) time limit reached"}
+    with patch.object(tau_speculation.SpeculationSession, "step", lambda *a, **k: dict(limit)), \
+            pytest.raises(tau_session.StepRefusedLocally,
+                          match="did not repeat the step of entry .*time limit reached") as start:
+        _start_again(node, rebuild=auth.REBUILD_DISCARD)
+    assert "discard" not in str(start.value)
+    assert db.committed_journal_head() == head
+    _start_again(node)
+    assert auth.owner().active
+
+
+# The engine reads more in a value than the rule screen admits in a rule.
+# W is the width of the stream, TOP the first number that does not fit.
+VALUE_FORMS = """16|016|0x10|0X1f|0b11|0B1|#x1F|#b11|#X10|#B11|#x|0x|1_0|+5|-1|1'|1 6|5 + 3
+{16}|{ 0x8 }|{ #b11 }|{ #X10 }|{ 1 6 }|{ }|{ 8|8 }|{{ 8 }}|{ 8 } { 9 }|{ 8 }.|{ 8 } .|{ 8. }
+{ 8 }:|{ 8 }:.|{ 8 }:bv|{ 8 }: bv|{ 8 }: bv .|{ 8 }: b v|{ 8 }: b\vv [ W ]\f|{ 8 }: vb
+{ 8 }: bv[W]|{ 8 }: bv[W].|{ 8 }: bv[W]..|{ 8 }: bv[0W]|{ 8 }: bv[8]|{ 8 }: bv[W|{ 8 }: bv[n]
+{ 8 }: bv[2 4]|{ 8 }: bv[2 56]|{ 8 }: bv[W] x|{ 8 }: BV[W]|{ 8 }: sbf|{ 8 }:bv[W|{ 8 }:bv[n]
+{ 8 }:bv[W] x|{ 8 }:bv[8]|{ 8 }:bv[W] { 9 }:bv[W]|W:bv[W]|{\t8\r}|T|abc|0 x8|{ # x8 }
+TOP|{ TOP }|{ TOP }: bv[W]|#x100000000000000000000000000000000000000000000000000000000000000000"""
+PIECES = ["{", "}", "8", "0", "300", "#x10", "0x1F", "#b11", "0B1", "#X1", ":", "bv", "b", "v",
+          "[", "]", "W", ".", "'", "-", "+", "#", "x", "n", "(", ")", " ", "\t", "\n", "\v", "\f",
+          "\x1c", ",", "_"]
+
+
+def _value_text(rng):
+    """A form that the engine reads, with up to two changed parts, or some random parts."""
+    if rng.random() < 0.3:
+        parts = [rng.choice(PIECES) for _ in range(rng.randint(1, 8))]
+    else:
+        number = rng.choice(["8", "0", "016", "#x10", "0x1F", "#b11", "0B1", "TOP"])
+        parts = ["{", number, "}", ":", "bv", "[", "W", "]", "."][:rng.choice([3, 5, 8, 8, 9])]
+        for _ in range(rng.choice([0, 0, 1, 1, 2])):
+            place = rng.randrange(len(parts))
+            parts[place:place + rng.choice([0, 1])] = rng.choice([[], [rng.choice(PIECES)]])
+    return rng.choice(["", "", " ", "\t", "\v"]).join(parts)
+
+
+@pytest.mark.parametrize("width", [24, 256])
+def test_the_session_reads_the_number_that_the_engine_reads(full_width, width):
+    full_width.apply_rule(f"always ( o37[t]:bv[{width}] = i40[t]:bv[{width}] ).", record=False)
+    assert full_width.last_receipt()["accepted"]
+    rng = random.Random(20261225)
+    forms = re.split(r"[|\n]", VALUE_FORMS) + ["0" * 300 + "8", "9" * 5000, ""]
+    texts = [t.replace("TOP", str(2 ** width)).replace("W", str(width))
+             for t in forms + [_value_text(rng) for _ in range(800)]]
+    differ, numbers = [], 0
+    for text in dict.fromkeys(tau_session.WorkerSession._bare(t) for t in texts):
+        fork = full_width._spec.fork()
+        try:
+            result = fork.step({"i40": text})
+        finally:
+            fork.kill()
+        engine = result["outputs"]["o37"] if result["ok"] else None
+        number = tau_shrink.stream_number(text, width)
+        numbers += engine is not None
+        if engine != (None if number is None else str(number)):
+            differ.append((text, engine, number))
+    assert differ == []
+    assert numbers > 100
 
 
 def _random_set(rng):
