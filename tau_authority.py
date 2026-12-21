@@ -394,15 +394,15 @@ class AuthoritativeTauOwner:
         history = [e.rule_text for e in committed.entries()
                    if e.kind == tau_journal.REVISION and e.rule_text]
 
-        lent = self._try_lend(committed, candidate_rules, label) if lend else None
-        if lent is not None:
-            plan = lent.plan
-        else:
+        def _plan_with(rules):
             import tau_manager
             with tau_manager.reexec_on_width_overflow():
-                plan = tau_reconstruction.plan_representation(
-                    history_rules=history, candidate_rules=list(candidate_rules),
+                return tau_reconstruction.plan_representation(
+                    history_rules=history, candidate_rules=list(rules),
                 )
+
+        lent = self._try_lend(committed, candidate_rules, label) if lend else None
+        plan = lent.plan if lent is not None else _plan_with(candidate_rules)
         snapshot = tau_allocator.DbMappingSnapshot(store=self.store)
         allocator = tau_allocator.Allocator(snapshot, width=tau_shrink.allocator_width(plan),
                                             label="proposal")
@@ -458,6 +458,7 @@ class AuthoritativeTauOwner:
                 journal=_continuation(),
                 allocator=allocator,
                 plan=plan, rebuild=rebuild, label=label, respawn=_respawn,
+                planner=_plan_with,
             )
             proposal.on_abandon = self._lent_abandoned
             with self._lock:
@@ -470,6 +471,7 @@ class AuthoritativeTauOwner:
             journal=_continuation(),
             allocator=allocator,
             plan=plan, rebuild=rebuild, label=label, respawn=_respawn,
+            planner=_plan_with,
         )
 
     def _try_lend(self, committed, candidate_rules, label):

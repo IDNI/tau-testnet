@@ -18,8 +18,9 @@ import tau_defs
 import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
+import tau_speculation
 from block import Block
-from consensus import sender_policy
+from consensus import local_errors, sender_policy
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.fees import FeeRuleError
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
@@ -249,6 +250,19 @@ def test_an_activation_ends_the_block_with_one_reset(temp_database):
     assert proposal.session is not session, "the evaluator was not re-initialized"
 
 
+def test_the_plan_is_checked_once_before_the_first_revision(temp_database, monkeypatch):
+    checked = []
+
+    def serve(self, rules):
+        assert self.session.rules_seen == []
+        checked.append(list(rules))
+
+    monkeypatch.setattr(tp.ProposalContext, "serve", serve)
+    _, session, result = _run([], lm=_lifecycle(update=_update()))
+    assert checked == [[ACTIVATION_RULE, *(text for text, _ in _expected_units(result))]]
+    assert session.rules_seen[0][0] == ACTIVATION_RULE
+
+
 def test_the_collapse_after_an_activation_carries_no_clause(temp_database):
     proposal, session, result = _run(
         _accepted_offer_txs(), lm=_lifecycle(update=_update()),
@@ -322,6 +336,36 @@ def test_a_clause_that_does_not_build_is_rejected_and_leaves_the_evaluator_alone
 def test_a_refused_collapse_after_an_activation_fails_the_block(temp_database):
     with pytest.raises(FeeRuleError, match="governance activation"):
         _run([], lm=_lifecycle(update=_update()), reset_accepted=False)
+
+
+def test_a_refused_unit_is_a_verdict_also_when_a_poisoned_proposal_is_local(
+        temp_database, monkeypatch):
+    known = local_errors.local_apply_errors()
+    monkeypatch.setattr(local_errors, "local_apply_errors",
+                        lambda: (*known, tp.ProposalPoisoned))
+    with pytest.raises(FeeRuleError, match="governance activation"):
+        _run([], lm=_lifecycle(update=_update()), reset_accepted=False)
+
+
+@pytest.mark.parametrize("fault", [
+    tau_speculation.SpeculationError("the worker did not start"),
+    tr.RepresentationConflict("the plan does not fit"),
+    OSError(28, "No space left on device"),
+    tau_speculation.WorkerLost("the worker died"),
+], ids=lambda e: type(e).__name__)
+def test_a_local_error_in_the_collapse_is_no_verdict(temp_database, monkeypatch, fault):
+    disposed = []
+
+    def fail(self, rule_text, *, record=True, **_):
+        if not record:
+            raise fault
+
+    monkeypatch.setattr(_Session, "apply_rule", fail)
+    monkeypatch.setattr(_Session, "dispose", lambda self: disposed.append(self))
+    with pytest.raises(type(fault)) as stop:
+        _run([], lm=_lifecycle(update=_update()))
+    assert stop.value is fault
+    assert len(disposed) == 1, "the new worker was not disposed"
 
 
 # --- the advisory mirror ------------------------------------------------------

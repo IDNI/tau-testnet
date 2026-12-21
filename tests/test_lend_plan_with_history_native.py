@@ -11,6 +11,7 @@ import random
 import re
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -26,10 +27,12 @@ import tau_reconstruction
 import tau_session
 import tau_shrink
 import tau_speculation
-from block import compute_tx_hash
+from block import Block, compute_tx_hash
 from commands import createblock, sendtx
+from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
 from consensus.rule_fragment import one_spelling, parse_rule_unit
+from consensus.state import TauStateSnapshot
 from test_incomplete_rule_native import (  # noqa: F401
     I12_EQUAL,
     I12_IS_I3,
@@ -53,10 +56,6 @@ LENT, OWN = "lent", "own"
 
 class NodesDiffer(AssertionError):
     """Two nodes with the same chain give two results."""
-
-
-def _differs(reason):
-    return pytest.mark.xfail(raises=NodesDiffer, strict=True, reason=reason)
 
 
 def _rule(condition, out):
@@ -429,7 +428,6 @@ def _node_before_activation(owner, history):
     manager.scheduled_updates = [(height, update.update_id)]
 
 
-@_differs("the plan of the node decides if the activation passes")
 def test_each_node_can_make_the_activation_block(node):
     _send("lend_first", {"0": I40_EQUAL})
     _mine()
@@ -443,7 +441,6 @@ def test_each_node_can_make_the_activation_block(node):
     assert all(made.values())
 
 
-@_differs("the plan of the node decides if the activation passes")
 def test_each_node_accepts_the_activation_block(node):
     _send("lend_first", {"0": I40_EQUAL})
     _mine()
@@ -459,6 +456,326 @@ def test_each_node_accepts_the_activation_block(node):
         assert db.get_canonical_head()["block_hash"] != block.block_hash
     else:
         raise NodesDiffer("the node refuses the block with each kind of worker")
+
+
+I40_ORDER = _rule("i40[t]:bv[384] > { #x" + KEY_40 + " }:bv[384]", 35)
+I42_IS_I43 = _rule("i42[t]:bv[384] = i43[t]:bv[384]", 34)
+BOTH = [(history, worker) for history in (LENT, OWN) for worker in (LENT, OWN)]
+
+
+@pytest.fixture
+def activates(monkeypatch):
+    """Each apply of the block at the next height activates these updates, also a rebuild."""
+    process = ConsensusLifecycleManager.process_height_transitions
+
+    def schedule(*revisions):
+        height = db.get_canonical_head_block()["header"]["block_number"] + 1
+        updates = [ConsensusRuleUpdate(rule_revisions=[text], activate_at_height=height,
+                                       proposer_pubkey="d4" * 48) for text in revisions]
+
+        def scheduled(manager, current_height, **kw):
+            if current_height == height:
+                manager.update_payloads.update((u.update_id, u) for u in updates)
+                manager.scheduled_updates = [(height, u.update_id) for u in updates]
+            return process(manager, current_height, **kw)
+
+        monkeypatch.setattr(ConsensusLifecycleManager, "process_height_transitions", scheduled)
+
+    return schedule
+
+
+def _chain_before_activation(activates, *revisions):
+    """i40 is short on a node with own workers, and a user rule waits for the next block."""
+    _send("lend_first", {"0": I40_EQUAL})
+    _mine()
+    activates(*revisions)
+    _send("lend_later", {"0": NARROW})
+
+
+def _activation_blocks(owner):
+    made = {}
+    for history, worker in BOTH:
+        _apply_chain_again(owner, history)
+        block = _make(owner, worker)
+        made[history, worker] = block and (len(block.transactions), block.header.state_hash)
+    return made
+
+
+@pytest.mark.parametrize("revisions", [
+    (I40_IS_I41,),
+    # The collapse holds only the last update. Only the first one names i40.
+    (I40_IS_I41, I42_IS_I43),
+], ids=["one_update", "two_updates"])
+def test_each_node_makes_the_same_activation_block_after_a_user_rule(node, activates, revisions):
+    _chain_before_activation(activates, *revisions)
+    made = _activation_blocks(node)
+    assert len(set(made.values())) == 1, made
+    assert made[LENT, LENT][0] == 1
+
+
+def test_each_node_refuses_an_activation_with_a_second_width(node, activates, capsys):
+    _chain_before_activation(activates, I40_AT_256)
+    made = _activation_blocks(node)
+    assert set(made.values()) == {None}, made
+    refusal = "revision rejected by the proposal evaluator: REJECTED_RULE"
+    assert capsys.readouterr().out.count(refusal) == len(BOTH)
+
+
+@pytest.mark.parametrize("history,worker", BOTH)
+def test_a_rebuild_over_an_activation_gives_the_same_head(node, activates, history, worker):
+    _chain_before_activation(activates, I40_IS_I41)
+    _apply_chain_again(node, LENT)
+    block = _make(node, LENT)
+    _apply_chain_again(node, history)
+    _use(node, worker)
+    assert chain_state.process_new_block(block)
+    for again in (LENT, OWN):
+        _apply_chain_again(node, again)
+        assert db.get_canonical_head()["block_hash"] == block.block_hash
+        assert node.active
+
+
+@pytest.mark.parametrize("history,workers", [(LENT, 1), (OWN, 2)])
+def test_an_activation_starts_a_second_worker_only_for_a_new_plan(node, activates, history,
+                                                                   workers):
+    """The collapse always starts one worker."""
+    _chain_before_activation(activates, I40_IS_I41)
+    _apply_chain_again(node, history)
+    spawn = tau_session.WorkerSession.spawn.__func__
+    spawned = []
+
+    def count(cls, *a, **k):
+        spawned.append(k["plan"])
+        return spawn(cls, *a, **k)
+
+    _use(node, LENT)
+    proposal = node.build_proposal(cwd=REPO, env=_env())
+    block = _make_with(proposal, count)
+    assert len(block.transactions) == 1
+    assert len(spawned) == workers
+
+
+# A refused transaction gives o30 a width of 16 bits, and each revision here
+# gives it 24. A worker that still holds the refused rule refuses the revision.
+AFTER_A_REFUSED_RULE = {
+    "each_plan_serves": "always (o30[t]:bv[24] = { #x000001 }:bv[24]).",
+    # The plan of a node with own workers keeps i40 short and does not name i41.
+    "one_plan_does_not_serve": _rule("i40[t]:bv[384] = i41[t]:bv[384]", 30),
+    # The built-in rules make i3 short in each plan.
+    "no_plan_serves": _rule("i3[t]:bv[384] > { #x" + KEY_40 + " }:bv[384]", 30),
+}
+
+
+def _refused_after_its_rule():
+    """The rule steps the worker, and then the transfer has no funds."""
+    sk, pk = _KEYS["lend_waiting"]
+    return _signed(sk, pk, {"0": NARROW, "1": [[pk, _recipient("no_funds_to"), "2000000"]]}, 0)
+
+
+def _wait_in_mempool(tx):
+    db.add_mempool_tx(json.dumps(tx), compute_tx_hash(tx), int(time.time() * 1000),
+                      fee_limit=int(tx["fee_limit"]))
+
+
+STEPPED = "rejected after stepping the evaluator"
+
+
+@pytest.mark.parametrize("history,worker", BOTH)
+@pytest.mark.parametrize("revision", list(AFTER_A_REFUSED_RULE))
+def test_a_refused_last_transaction_has_no_effect_on_a_received_activation(
+        node, activates, caplog, revision, history, worker):
+    _send("lend_first", {"0": I40_EQUAL})
+    _mine()
+    activates(AFTER_A_REFUSED_RULE[revision])
+    _send("lend_later", {"0": I42_IS_I43})
+    _apply_chain_again(node, OWN)
+    # No refused transaction, so a clean worker gives this verdict and state.
+    clean = _make(node, OWN)
+    assert len(clean.transactions) == 1
+    db.clear_mempool()
+    head = clean.header
+    block = Block.create(
+        block_number=head.block_number, previous_hash=head.previous_hash,
+        transactions=[*clean.transactions, _refused_after_its_rule()],
+        proposer_pubkey=head.proposer_pubkey, timestamp=head.timestamp,
+        state_hash=head.state_hash)
+    _apply_chain_again(node, history)
+    plan = node.current().plan
+    assert tau_reconstruction.serves(plan, [AFTER_A_REFUSED_RULE[revision]]) == (
+        revision == "each_plan_serves"
+        or (revision == "one_plan_does_not_serve" and history == LENT))
+    _use(node, worker)
+    with caplog.at_level("INFO", logger="tau_proposal"):
+        assert chain_state.process_new_block(block)
+    assert STEPPED in caplog.text
+    assert db.get_canonical_head()["block_hash"] == block.block_hash
+
+
+@pytest.mark.parametrize("revision", [*AFTER_A_REFUSED_RULE, "each_node_refuses"])
+def test_a_refused_transaction_in_the_mempool_has_no_effect_on_the_activation_block(
+        node, activates, caplog, revision):
+    _send("lend_first", {"0": I40_EQUAL})
+    _mine()
+    activates(AFTER_A_REFUSED_RULE.get(revision, I40_AT_256))
+    refused, made = _refused_after_its_rule(), {}
+    for history, worker in BOTH:
+        _apply_chain_again(node, history)
+        for waiting in ([], [refused]):
+            db.clear_mempool()
+            for tx in waiting:
+                _wait_in_mempool(tx)
+            caplog.clear()
+            with caplog.at_level("INFO", logger="tau_proposal"):
+                block = _make(node, worker, allow_empty=True)
+            assert (STEPPED in caplog.text) == bool(waiting)
+            made[history, worker, len(waiting)] = block and (
+                len(block.transactions), block.header.state_hash)
+    assert len(set(made.values())) == 1, made
+    assert (made[LENT, LENT, 0] is None) == (revision == "each_node_refuses")
+
+
+@pytest.mark.parametrize("history", [LENT, OWN])
+def test_a_refused_last_transaction_costs_one_replay_at_an_activation(node, activates, history):
+    """One worker for the replay before the activation, and one for the collapse."""
+    _send("lend_first", {"0": I40_EQUAL})
+    _mine()
+    activates(I42_IS_I43)
+    _apply_chain_again(node, history)
+    _wait_in_mempool(_refused_after_its_rule())
+    spawn = tau_session.WorkerSession.spawn.__func__
+    spawned = []
+
+    def count(cls, *a, **k):
+        spawned.append(k["plan"])
+        return spawn(cls, *a, **k)
+
+    _use(node, LENT)
+    proposal = node.build_proposal(cwd=REPO, env=_env())
+    assert _make_with(proposal, count).transactions == []
+    assert len(spawned) == 2
+
+
+def _make_with(proposal, spawn):
+    held = []
+    with patch.object(createblock, "_speculative_proposal", lambda **k: proposal), \
+            patch.object(tau_session.WorkerSession, "spawn", classmethod(spawn)), \
+            patch.object(chain_state, "process_new_block", lambda b: held.append(b) or False):
+        createblock.create_block_from_mempool()
+    tau_commit.registry().discard()
+    return held[0]
+
+
+def _fails_once(name, when):
+    """The first call of this method of a worker that `when` picks meets a fault of the node."""
+    real = getattr(tau_session.WorkerSession, name)
+    real = getattr(real, "__func__", real)
+    failed = []
+
+    def fail(self, *a, **k):
+        if not failed and when(k):
+            failed.append(name)
+            raise tau_speculation.SpeculationError("a fault of this node")
+        return real(self, *a, **k)
+
+    wrapped = classmethod(fail) if name == "spawn" else fail
+    return patch.object(tau_session.WorkerSession, name, wrapped), failed
+
+
+@pytest.mark.parametrize("history,method,when", [
+    # The plan serves the activation, so only the collapse records no rule.
+    (LENT, "apply_rule", lambda k: k.get("record") is False),
+    # The first new worker of a lent block is the one of the new plan.
+    (OWN, "spawn", lambda k: True),
+], ids=["collapse", "replay_under_the_new_plan"])
+def test_a_fault_of_the_node_at_an_activation_gives_no_verdict(node, activates, history,
+                                                                method, when, caplog):
+    _chain_before_activation(activates, I40_IS_I41)
+    _apply_chain_again(node, LENT)
+    block = _make(node, LENT)
+    _apply_chain_again(node, history)
+    head = db.get_canonical_head()["block_hash"]
+    _use(node, LENT)
+    broken, failed = _fails_once(method, when)
+    with broken:
+        assert not chain_state.process_new_block(block)
+    assert failed
+    assert "a fault of this node" in caplog.text
+    assert "Fee rule failure" not in caplog.text
+    assert db.get_canonical_head()["block_hash"] == head
+    _use(node, LENT)
+    assert chain_state.process_new_block(block)
+
+
+@contextlib.contextmanager
+def _fallback_proposal(history, candidates):
+    """The proposal of a miner whose authority is no worker."""
+    units = [{"text": text} for text in history]
+    with patch.object(auth, "owner", lambda: SimpleNamespace(enabled=False)), \
+            patch("tau_manager.tau_test_mode", False), \
+            patch("tau_manager.tau_direct_interface", object()), \
+            patch.object(chain_state, "get_tau_restore_plan", lambda: units):
+        proposal = createblock._speculative_proposal(candidate_rules=candidates)
+    assert proposal is not None
+    try:
+        yield proposal
+    finally:
+        proposal.dispose()
+
+
+@contextlib.contextmanager
+def _owner_proposal(owner, history, candidates):
+    _commit_block(owner, rules=history)
+    proposal = owner.build_proposal(candidate_rules=candidates, cwd=REPO, env=_env(), lend=False)
+    try:
+        yield proposal
+    finally:
+        proposal.dispose()
+
+
+@pytest.mark.parametrize("kind", ["owner", "fallback"])
+def test_a_value_keeps_its_id_under_the_new_plan(node, kind):
+    """i40 leaves the plan, so a replay that gave new ids would move the id of the other key."""
+    other = "c3" * 48
+    prefix = [_rule("i40[t]:bv[384] = { #x" + "b2" * 48 + " }:bv[384]", 33),
+              _rule("i12[t]:bv[384] = { #x" + other + " }:bv[384]", 32)]
+    opened = (_owner_proposal(node, [I40_EQUAL], prefix) if kind == "owner"
+              else _fallback_proposal([I40_EQUAL], prefix))
+    step = {12: "{ #x" + other + " }:bv[384]", 40: "{ #x" + "b2" * 48 + " }:bv[384]"}
+    with opened as proposal:
+        branch = proposal.transaction("prefix")
+        for rule in prefix:
+            proposal.session.apply_rule(rule)
+            assert proposal.session.last_receipt()["accepted"]
+        before = proposal.session.evaluate(step, multi=True)
+        branch.accept()
+        assert (before[32], before[33]) == ("1", "1")
+        ids = proposal.allocator.delta()
+        assert 40 in proposal.plan.interned
+        proposal.serve([I40_ORDER])
+        assert 40 not in proposal.plan.interned and 12 in proposal.plan.interned
+        assert ids.items() <= proposal.allocator.delta().items()
+        after = proposal.session.evaluate(step, multi=True)
+        assert (after[32], after[33]) == ("1", "1")
+
+
+def test_the_fallback_proposal_of_the_miner_takes_an_activation(node, activates):
+    activates(I40_IS_I41)
+    sk, pk = _KEYS["lend_later"]
+    height = db.get_canonical_head_block()["header"]["block_number"] + 1
+    tx = _signed(sk, pk, {"0": NARROW}, 0)
+    parent = TauStateSnapshot(state_hash="0" * 64, tau_bytes=I40_EQUAL.encode(), metadata={
+        "balances": {pk: 1_000_000}, "sequence_numbers": {}, "last_transfer_ts": {},
+        "lifecycle_manager": ConsensusLifecycleManager(), "active_consensus_id": ""})
+    view = ActiveConsensusView(target_height=height, consensus_rules="", active_validators=[])
+    block = Block.create(block_number=height, previous_hash="0" * 64, transactions=[tx],
+                         proposer_pubkey="d4" * 48, timestamp=1_790_000_100)
+    with _fallback_proposal([I40_EQUAL], [NARROW]) as proposal:
+        assert not tau_reconstruction.serves(proposal.plan, [I40_IS_I41])
+        result = TauConsensusEngine().apply_block(view, block, parent,
+                                                  session=proposal.session, proposal=proposal)
+        assert len(result.accepted_tx_ids) == 1, result.outcomes
+        assert proposal.journal.entries()[-1].kind == tau_journal.RESET
+        assert tau_reconstruction.serves(proposal.plan, [I40_IS_I41, I40_EQUAL])
 
 
 def test_a_type_after_an_operand_keeps_the_stream_in_a_text_that_the_screen_refuses(

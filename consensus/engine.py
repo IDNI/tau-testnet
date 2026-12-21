@@ -1055,6 +1055,19 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         next_cons_rules = active_view.consensus_rules
         next_active_consensus_id = parent_snapshot.metadata.get("active_consensus_id", "")
         if newly_active:
+            last_update = newly_active[-1]
+            # Provenance tag used by `compute_consensus_state_hash`. Every node
+            # derives this string deterministically from `last_update.rule_revisions`,
+            # so the resulting state hash is independent of the live interpreter.
+            next_cons_rules = "\n".join(last_update.rule_revisions)
+            next_active_consensus_id = last_update.update_id_hex[:16]
+            if proposal is not None:
+                units = chain_state.restore_plan_for(next_cons_rules, next_app_rules)
+                # The plan covers only the rules of the transactions.
+                proposal.serve([
+                    *(rev for update in newly_active for rev in update.rule_revisions),
+                    *(unit["text"] for unit in units),
+                ])
             # Route every activated revision through `i0` in declaration order.
             # The genesis `i0 -> u` routing advances the interpreter's
             # spec revision, so the live spec advances exactly the same way it
@@ -1112,20 +1125,15 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             f"Governance rule activation rejected by live Tau interpreter "
                             f"at height {block.header.block_number}: {e}"
                         )
-            last_update = newly_active[-1]
-            # Provenance tag used by `compute_consensus_state_hash`. Every node
-            # derives this string deterministically from `last_update.rule_revisions`,
-            # so the resulting state hash is independent of the live interpreter.
-            next_cons_rules = "\n".join(last_update.rule_revisions)
-            next_active_consensus_id = last_update.update_id_hex[:16]
 
         if proposal is not None and newly_active:
             # Activations are fed through i0 and layer instead of replacing;
             # collapsing to the hashed state matches a restart and bounds apply cost.
-            units = chain_state.restore_plan_for(next_cons_rules, next_app_rules)
             try:
                 proposal.reset(units)
             except Exception as exc:
+                if _stops_apply(exc, "governance collapse"):
+                    raise
                 # Deterministic: every node composes the same plan from the same hashed state.
                 raise FeeRuleError(
                     f"Block #{block.header.block_number} (governance activation) "
