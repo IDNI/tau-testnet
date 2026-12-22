@@ -286,3 +286,17 @@ class TestTransferValueCeiling(unittest.TestCase):
         self.assertEqual(wallet.MAX_TAU_TRANSFER_AMOUNT, tau_defs.MAX_TRANSFER_VALUE)
         with self.assertRaises(ValueError):
             wallet._validate_transfer_amount(tau_defs.MAX_TRANSFER_VALUE + 1)
+
+    def test_wallet_client_refuses_an_amount_the_node_refuses(self):
+        import wallet
+        from consensus.tx_checks import check_transfer
+        for amount in (-1, 0, wallet.MAX_TAU_TRANSFER_AMOUNT + 1):
+            with self.subTest(amount=amount):
+                self.assertIn("amount must be positive",
+                              check_transfer([SENDER, ADDR_A, amount], SENDER))
+                with self.assertRaisesRegex(ValueError, "between 1 and 16777215"):
+                    wallet._validate_transfer_amount(amount)
+        for amount in (1, wallet.MAX_TAU_TRANSFER_AMOUNT):
+            with self.subTest(amount=amount):
+                self.assertIsNone(check_transfer([SENDER, ADDR_A, amount], SENDER))
+                wallet._validate_transfer_amount(amount)
