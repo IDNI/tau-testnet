@@ -367,3 +367,57 @@ def test_a_staged_block_extends_only_the_tip_of_the_last_record(temp_database):
     assert vars(store) == before
     assert _commit(store, 3, parent=None)['committed'] is True
     assert _commit(store, 4)['committed'] is True
+
+
+def _anchor(head, sequence, high_water, plan_id):
+    from consensus.admission_view import JournalAnchor
+    return JournalAnchor(journal_head=head, journal_sequence=sequence, high_water=high_water,
+                         epoch=db.shrink_mapping_epoch(), plan_id=plan_id, plan_json='{}')
+
+
+def test_a_commit_returns_the_anchor_that_its_transaction_wrote(temp_database):
+    _seed()
+    outcome = _commit(db, 1)
+    assert outcome['anchor'] == _anchor('link-1', 2, 2, 'plan-1')
+    assert _commit(db, 1)['committed'] is False
+
+
+def test_a_swap_returns_the_anchor_of_the_swapped_journal(temp_database):
+    _seed()
+    anchor = _staged().swap(_canonical('tip-2'))
+    assert anchor == _anchor('link-2', 2, 3, 'plan-2')
+    assert db.head_anchor('tip-2') == anchor
+
+
+def test_a_swap_with_no_owner_returns_no_anchor(temp_database):
+    _seed()
+    store = StagedStore()
+    assert store.swap(_canonical('mock'), has_owner=False) is None
+
+
+def test_the_head_anchor_is_the_last_commit_record_with_the_tip_of_the_head(temp_database):
+    from dataclasses import FrozenInstanceError
+
+    _seed()
+    anchor = db.head_anchor('tip-0')
+    assert anchor == _anchor('link-0', 1, 1, 'plan-0')
+    with pytest.raises(FrozenInstanceError):
+        anchor.high_water = 0
+    assert db.head_anchor('old') is None
+    assert db.head_anchor('') is None
+    _commit(db, 1)
+    assert db.head_anchor('tip-0') is None
+    assert db.head_anchor('tip-1') == _anchor('link-1', 2, 2, 'plan-1')
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute('DELETE FROM block_commits_v1')
+    assert db.head_anchor('tip-1') is None
+
+
+def test_an_empty_head_has_no_anchor_also_with_an_empty_tip(temp_database):
+    _seed()
+    _commit(db, 1, tip='')
+    db._db_conn.close()
+    db._db_conn = None
+    assert db.head_anchor('') is None
+    assert db._db_conn is not None
+    assert db.head_anchor('tip-0') is None

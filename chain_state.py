@@ -772,9 +772,9 @@ def _sweep_settled_block(block) -> Optional[Exception]:
     return None
 
 
-def _publish_block_state(next_snapshot, block) -> Optional[Exception]:
+def _publish_block_state(next_snapshot, block, anchor=None) -> Optional[Exception]:
     """Publish accounts and remove settled rows before admission can insert."""
-    view = _view_of_block(next_snapshot, block)
+    view = _view_of_block(next_snapshot, block, anchor)
     with admission_window():
         # The block is durable, so its view goes first: a failed memory swap
         # leaves admission at the durable head, and its rows still leave.
@@ -805,7 +805,7 @@ def _publish_admission_view(view: AdmissionView) -> None:
     _admission_view = view
 
 
-def _view_of_block(next_snapshot, block) -> AdmissionView:
+def _view_of_block(next_snapshot, block, anchor=None) -> AdmissionView:
     meta = next_snapshot.metadata
     return AdmissionView.build(
         block.block_hash, block.header.block_number, block.header.timestamp,
@@ -813,22 +813,24 @@ def _view_of_block(next_snapshot, block) -> AdmissionView:
         next_snapshot.tau_bytes.decode('utf-8', errors='ignore'),
         meta["consensus_rules_state"],
         meta.get("active_consensus_id", _active_consensus_id),
+        anchor=anchor,
     )
 
 
-def _view_of_replay(state) -> AdmissionView:
+def _view_of_replay(state, anchor=None) -> AdmissionView:
     return AdmissionView.build(
         state.canonical_head_hash, state.head_number, state.head_timestamp,
         state.balances, state.sequence_numbers, state.lifecycle_manager,
         state.application_rules, state.consensus_rules, state.active_consensus_id,
+        anchor=anchor,
     )
 
 
-def _logged_view_of_replay(state) -> Optional[AdmissionView]:
+def _logged_view_of_replay(state, anchor=None) -> Optional[AdmissionView]:
     """The view of a replay state, or None after a logged failure. A caller
     keeps the old view then, and still publishes memory."""
     try:
-        return _view_of_replay(state)
+        return _view_of_replay(state, anchor)
     except Exception:
         logger.exception(
             "[chain_state] No admission view of head %s...: admission stays at the "
@@ -840,7 +842,7 @@ def publish_memory_view() -> None:
     """Publish the view of the module memory, after a start step changed it.
 
     The copy runs inside the section, so no block publish comes between the
-    copy and the publish."""
+    copy and the publish. The anchor is the stored one of the memory head."""
     with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
         head_hash = _canonical_head_hash
         head = db.get_block_by_hash(head_hash) if head_hash else None
@@ -849,6 +851,7 @@ def publish_memory_view() -> None:
             head_hash, header.get("block_number", 0), header.get("timestamp", 0),
             _balances, _sequence_numbers, _lifecycle_manager,
             _application_rules_state, _consensus_rules_state, _active_consensus_id,
+            anchor=db.head_anchor(head_hash),
         ))
 
 
@@ -1291,7 +1294,8 @@ def _process_new_block_locked(block: Block) -> bool:
                     return False
 
                 if _commit_outcome.get("committed"):
-                    _sweep_error = _publish_block_state(next_snapshot, block)
+                    _sweep_error = _publish_block_state(
+                        next_snapshot, block, _commit_outcome.get("anchor"))
                     # The previous evaluator is obsolete the instant persistence
                     # succeeds, so it goes out of service BEFORE promotion can
                     # fail. Otherwise a failed promotion leaves the node serving a
@@ -1875,7 +1879,7 @@ def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -
         canonical = _replay_canonical_kwargs(
             st, head_hash=head["block_hash"], head_num=int(head["header"]["block_number"]))
         try:
-            staged.swap(canonical, has_owner=True)
+            anchor = staged.swap(canonical, has_owner=True)
         except Exception as exc:
             return RebuildResult(ok=False, stopped_at_block=result.stopped_at_block,
                                  reason=f"the swap failed: {exc}")
@@ -1886,7 +1890,7 @@ def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -
     # The swap committed: a failure from here on needs a restart, not an abort.
     try:
         db._confirm_rule_clauses(canonical)
-        view = _view_of_replay(st)
+        view = _view_of_replay(st, anchor)
         with admission_window():
             _publish_admission_view(view)
             _publish_replay_state(st)
@@ -3614,7 +3618,7 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
                 if swapped:
                     # From the replay state: a failed memory publish after the
                     # swap does not keep admission at the old head.
-                    view = _logged_view_of_replay(swapped)
+                    view = _logged_view_of_replay(*swapped)
             finally:
                 # Hold the window through publication and eviction.
                 publication.enter_context(admission_window())
@@ -3724,10 +3728,9 @@ def _switch_after_swap(st, canonical, replay_owner, new_head_hash) -> None:
 
 
 def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix):
-    """Replay `new_path` on a staged store, then swap it in (phases 3 and 4 of
-    `reorg_to`). Returns the swapped replay state, or False after an abort,
-    which drops the new side.
-    A block of `new_suffix` that the replay refuses on its verdict is recorded."""
+    """Replay `new_path` on a staged store and swap it in (phases 3 and 4 of `reorg_to`).
+    Returns (replay state, swap anchor), or None after an abort, which drops the
+    new side. A block of `new_suffix` that the replay refuses is recorded."""
     import db
     import tau_staging
 
@@ -3758,14 +3761,14 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix):
         if refused and refused in new_suffix:
             _record_refused_block(refused)
         _abort_reorg(replay_owner)
-        return False
+        return None
 
     # Phase 4: one transaction swaps the staged state and the canonical rows in.
     st = rebuild.state
     try:
         head_num = db.get_block_by_hash(new_head_hash)['header']['block_number']
         canonical = _replay_canonical_kwargs(st, head_hash=new_head_hash, head_num=head_num)
-        staged.swap(canonical, has_owner=replay_owner is not None)
+        anchor = staged.swap(canonical, has_owner=replay_owner is not None)
     except Exception as exc:
         logger.error(
             "[chain_state] Reorg to %s... ABORTED: the swap failed (%s). Canonical "
@@ -3773,7 +3776,7 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix):
             new_head_hash[:16], exc, (old_head_hash or '')[:16],
         )
         _abort_reorg(replay_owner)
-        return False
+        return None
     _switch_after_swap(st, canonical, replay_owner, new_head_hash)
-    return st
+    return st, anchor
 

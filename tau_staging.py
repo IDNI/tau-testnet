@@ -142,7 +142,9 @@ class StagedStore:
                 'journal_head': journal_head, 'allocator_digest': allocator_digest}
 
     def swap(self, canonical, *, has_owner=True):
-        """Publish the replay atomically. The caller handles all work after the commit."""
+        """Publish the replay atomically. The caller handles all work after the commit.
+        Returns the anchor of the swapped journal, or None with no owner, because
+        then the swap does not write the journal."""
         if db._db_conn is None:
             db.init_db()
         with db._db_lock:
@@ -183,3 +185,4 @@ class StagedStore:
                     cur.execute('INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
                                 ('full_tau_spec', self.full_tau_spec))
                 db._write_canonical_state_rows(**canonical)
+                return db._journal_anchor(cur) if has_owner else None

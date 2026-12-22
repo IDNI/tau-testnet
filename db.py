@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 import config
 import block as block_module
-from consensus.admission_view import ChainPath
+from consensus.admission_view import ChainPath, JournalAnchor
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
 from consensus.state import GENESIS_CONSENSUS_ID
 from errors import DatabaseError
@@ -878,33 +878,53 @@ def committed_anchor(rows: bool = True) -> dict:
         init_db()
     with _db_lock:
         cur = _db_conn.cursor()
-        if rows:
-            entries = _journal_rows(cur)
-            head = entries[-1]["link"] if entries else None
-            sequence = entries[-1]["seq"] if entries else 0
-        else:
-            entries = None
-            cur.execute('SELECT link, seq FROM tau_journal_v1 ORDER BY seq DESC LIMIT 1')
-            row = cur.fetchone()
-            head, sequence = (row[0], int(row[1])) if row else (None, 0)
-        epoch = _mapping_epoch(cur)
-        cur.execute('SELECT MAX(id) FROM tau_shrink_ids')
-        row = cur.fetchone()
-        high_water = int(row[0]) if row and row[0] is not None else 0
-        cur.execute('SELECT plan_id, plan_json FROM block_commits_v1 '
-                    'ORDER BY rowid DESC LIMIT 1')
-        row = cur.fetchone()
-        plan_id, plan_json = (row[0], row[1]) if row else (None, None)
+        entries = _journal_rows(cur) if rows else None
+        anchor = _journal_anchor(cur)
     return {
         "rows": entries,
-        "journal_head": head,
-        "journal_sequence": sequence,
-        "epoch": epoch,
-        "high_water": high_water,
+        "journal_head": anchor.journal_head,
+        "journal_sequence": anchor.journal_sequence,
+        "epoch": anchor.epoch,
+        "high_water": anchor.high_water,
         # the representation the committed journal was executed under
-        "plan_id": plan_id,
-        "plan_json": plan_json,
+        "plan_id": anchor.plan_id,
+        "plan_json": anchor.plan_json,
     }
+
+
+def _journal_anchor(cur) -> JournalAnchor:
+    """The committed journal anchor, on a cursor the caller already holds the lock for."""
+    cur.execute('SELECT link, seq FROM tau_journal_v1 ORDER BY seq DESC LIMIT 1')
+    row = cur.fetchone()
+    head, sequence = (row[0], int(row[1])) if row else (None, 0)
+    epoch = _mapping_epoch(cur)
+    cur.execute('SELECT MAX(id) FROM tau_shrink_ids')
+    row = cur.fetchone()
+    high_water = int(row[0]) if row and row[0] is not None else 0
+    cur.execute('SELECT plan_id, plan_json FROM block_commits_v1 '
+                'ORDER BY rowid DESC LIMIT 1')
+    row = cur.fetchone()
+    plan_id, plan_json = (row[0], row[1]) if row else (None, None)
+    return JournalAnchor(journal_head=head, journal_sequence=sequence,
+                         high_water=high_water, epoch=epoch,
+                         plan_id=plan_id, plan_json=plan_json)
+
+
+def head_anchor(head_hash) -> Optional[JournalAnchor]:
+    """The journal anchor of `head_hash`, or None when the last commit record
+    names another tip: then the journal does not describe that head."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    if not head_hash:
+        return None
+    with _db_lock:
+        cur = _db_conn.cursor()
+        cur.execute('SELECT tip FROM block_commits_v1 ORDER BY rowid DESC LIMIT 1')
+        row = cur.fetchone()
+        if row is None or row[0] != head_hash:
+            return None
+        return _journal_anchor(cur)
 
 
 def find_block_commit(execution_id: str):
@@ -1068,11 +1088,13 @@ def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
                  plan_id, plan_json, spec_revision, time_point,
                  int(timestamp if timestamp is not None else _time.time())),
             )
+            anchor = _journal_anchor(cur)
 
         _confirm_rule_clauses(canonical)
 
     return {"committed": True, "execution_id": execution_id, "tip": tip,
-            "journal_head": journal_head, "allocator_digest": allocator_digest}
+            "journal_head": journal_head, "allocator_digest": allocator_digest,
+            "anchor": anchor}
 
 
 def commit_block_and_canonical_state(block, canonical: dict) -> None:
