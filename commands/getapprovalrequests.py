@@ -9,6 +9,10 @@ the feature working, not a failure.
 Reads the persisted tables (the same view every node has at this tip) and
 additionally surfaces requests still sitting in the local mempool, so a wallet
 can show a just-submitted request before it is mined.
+
+Anybody can name any account as an approver, so the list has no bound. The
+answer is one page: `incoming` first, then `outgoing`, and `next` names the
+place where the next page starts.
 """
 import json
 
@@ -26,6 +30,16 @@ from consensus.approvals import (
 
 _CMD = "getapprovalrequests"
 _ROLES = ("in", "out", "all")
+_USAGE = (f"Usage: {_CMD} <address> [in|out|all] [after=<next>] "
+          "[sender=<address>] [known]")
+
+# A page stays far below the WebSocket answer limit (server.py), also with the
+# waiting transactions beside it.
+PAGE_ROWS = 50
+PAGE_BYTES = 400_000
+MEMPOOL_ROWS = 100
+
+_SECTIONS = ("in", "out")
 
 
 def _inactive_response():
@@ -48,6 +62,7 @@ def _row_view(row: dict) -> dict:
         "recipient_pubkey": row["recipient_pubkey"],
         "amount": row["amount"],
         "expire_at_height": row["expire_at_height"],
+        "created_height": int(row.get("created_height") or 0),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),
         # slot -> {approver, state}. `state` is what a bot polls on: "awaiting"
         # means this slot is the one still holding the transfer up.
@@ -153,8 +168,12 @@ def request_view(row: dict) -> dict:
     return _rule_change_view(row) if "kind" in row else _row_view(row)
 
 
-def _mempool_requests(address: str) -> list:
-    """Requests and votes from or about this address, queued but not yet mined."""
+def _mempool_requests(address: str, keep_sender=None) -> list:
+    """Requests and votes from or about this address, queued but not yet mined.
+
+    `keep_sender`, when given, decides on the sender of each row that names this
+    address as an approver. The own requests and votes of the address stay.
+    """
     pending = []
     try:
         payloads = db.get_mempool_txs()
@@ -172,9 +191,11 @@ def _mempool_requests(address: str) -> list:
             APPROVAL_TX_TYPES | RULE_CHANGE_TX_TYPES
         ):
             continue
-        parties = {str(tx.get("sender_pubkey", "")).lower()}
-        parties.update(str(v).lower() for v in (tx.get("approvers") or {}).values())
-        if address in parties:
+        sender = str(tx.get("sender_pubkey", "")).lower()
+        approvers = {str(v).lower() for v in (tx.get("approvers") or {}).values()}
+        if sender != address and keep_sender is not None and not keep_sender(sender):
+            continue
+        if address == sender or address in approvers:
             pending.append({
                 "tx_type": tx.get("tx_type"),
                 "sender_pubkey": tx.get("sender_pubkey"),
@@ -187,23 +208,78 @@ def _mempool_requests(address: str) -> list:
     return pending
 
 
+class _ParamsError(ValueError):
+    pass
+
+
+def _cursor(section: int, key: tuple) -> str:
+    height, request_id = key
+    return f"{_SECTIONS[section]}.{height}.{request_id}"
+
+
+def _parse_cursor(text: str, role: str) -> tuple:
+    fields = text.split(".")
+    if len(fields) != 3 or fields[0] not in _SECTIONS:
+        raise _ParamsError("after must be the `next` value of an earlier page")
+    section = _SECTIONS.index(fields[0])
+    if role != "all" and fields[0] != role:
+        raise _ParamsError(f"after names the list `{fields[0]}`, not `{role}`")
+    height, request_id = fields[1:]
+    if not height.isdigit() or not height.isascii() \
+            or len(request_id) != 64 \
+            or any(c not in "0123456789abcdef" for c in request_id):
+        raise _ParamsError("after must be the `next` value of an earlier page")
+    return (section, (int(height), request_id))
+
+
+def _parse_options(tokens: list) -> dict:
+    opts = {"role": None, "after": None, "sender": None, "known": False}
+    for token in tokens:
+        lowered = token.lower()
+        name, sep, value = token.partition("=")
+        if not sep and lowered in _ROLES and opts["role"] is None:
+            opts["role"] = lowered
+        elif not sep and lowered == "known" and not opts["known"]:
+            opts["known"] = True
+        elif sep and name.lower() == "after" and opts["after"] is None:
+            opts["after"] = value
+        elif sep and name.lower() == "sender" and opts["sender"] is None:
+            try:
+                opts["sender"] = _normalize_pubkey(value)
+            except ApprovalShapeError as exc:
+                raise _ParamsError(f"sender: {exc}") from exc
+        else:
+            raise _ParamsError(f"unknown or repeated option {token!r}. {_USAGE}")
+    opts["role"] = opts["role"] or "all"
+    if opts["after"] is not None:
+        opts["after"] = _parse_cursor(opts["after"], opts["role"])
+    return opts
+
+
+def _entries(section: int, keys: list, keep_sender=None) -> list:
+    """((section, (start height, request id)), is_rule_change) for each kept key."""
+    return [
+        ((section, (height, request_id)), is_rule_change)
+        for height, request_id, sender, is_rule_change in keys
+        if keep_sender is None or keep_sender(sender)
+    ]
+
+
 def execute(raw_command: str, container):
     parts = raw_command.split()
     if len(parts) < 2:
-        return api_response.error_response(
-            _CMD, f"Usage: {_CMD} <address> [in|out|all]", "INVALID_PARAMS"
-        )
+        return api_response.error_response(_CMD, _USAGE, "INVALID_PARAMS")
 
     try:
         address = _normalize_pubkey(parts[1])
     except ApprovalShapeError as exc:
         return api_response.error_response(_CMD, str(exc), "INVALID_PARAMS")
 
-    role = parts[2].lower() if len(parts) > 2 else "all"
-    if role not in _ROLES:
-        return api_response.error_response(
-            _CMD, f"role must be one of {', '.join(_ROLES)}", "INVALID_PARAMS"
-        )
+    try:
+        opts = _parse_options(parts[2:])
+    except _ParamsError as exc:
+        return api_response.error_response(_CMD, str(exc), "INVALID_PARAMS")
+    role = opts["role"]
 
     from consensus.facade import TipAdmissionView
 
@@ -211,37 +287,59 @@ def execute(raw_command: str, container):
     if not tip.approval_slots_active:
         return _inactive_response()
 
-    incoming = [_row_view(r) for r in tip.open_requests_naming(address)]
-    incoming += [_rule_change_view(r) for r in tip.open_rule_changes_naming(address)]
+    known = tip.senders_approved_by(address) if opts["known"] else None
 
-    outgoing = []
-    try:
-        for row in db.load_approval_requests() or []:
-            if str(row.get("sender_pubkey", "")).lower() != address:
-                continue
-            full = tip.get_approval_request(row["request_id"])
-            if full:
-                outgoing.append(_row_view(full))
-    except Exception:
-        pass
-    try:
-        for row in db.load_rule_change_requests() or []:
-            if str(row.get("sender_pubkey", "")).lower() != address:
-                continue
-            full = tip.get_rule_change_request(row["request_id"])
-            if full:
-                outgoing.append(_rule_change_view(full))
-    except Exception:
-        pass
+    def keep_sender(sender: str) -> bool:
+        if opts["sender"] is not None and sender != opts["sender"]:
+            return False
+        return known is None or sender in known
 
+    # The keys carry no request body, so a page reads only its own full rows.
+    entries = []
+    if role in ("in", "all"):
+        entries += _entries(0, tip.request_keys_naming(address), keep_sender)
+    if role in ("out", "all"):
+        entries += _entries(1, tip.request_keys_sent_by(address))
+    entries.sort(key=lambda entry: entry[0])
+    if opts["after"] is not None:
+        entries = [entry for entry in entries if entry[0] > opts["after"]]
+
+    lists = ([], [])
+    used_bytes = 0
+    last = None
+    more = False
+    for place, is_rule_change in entries:
+        used_rows = len(lists[0]) + len(lists[1])
+        if used_rows >= PAGE_ROWS:
+            more = True
+            break
+        request_id = place[1][1]
+        row = (tip.get_rule_change_request(request_id) if is_rule_change
+               else tip.get_approval_request(request_id))
+        if not row:
+            continue
+        view = request_view(row)
+        size = len(json.dumps(view, separators=(",", ":")))
+        if used_rows and used_bytes + size > PAGE_BYTES:
+            more = True
+            break
+        lists[place[0]].append(view)
+        used_bytes += size
+        last = place
+
+    mempool = _mempool_requests(
+        address, keep_sender if (opts["sender"] or known is not None) else None)
     data = {
         "address": address,
-        "mempool": _mempool_requests(address),
+        "mempool": mempool[:MEMPOOL_ROWS],
+        "mempool_more": len(mempool) > MEMPOOL_ROWS,
     }
     if role in ("in", "all"):
         # Requests awaiting THIS account's signature. Empty means nothing needs
         # you, which for an amount below the sender's first tier is correct.
-        data["incoming"] = incoming
+        data["incoming"] = lists[0]
     if role in ("out", "all"):
-        data["outgoing"] = outgoing
+        data["outgoing"] = lists[1]
+    data["more"] = more
+    data["next"] = _cursor(*last) if more else None
     return api_response.success_response(_CMD, data)

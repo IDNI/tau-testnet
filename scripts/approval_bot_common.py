@@ -34,6 +34,11 @@ VOTE_EXPIRY_BLOCKS = 500
 # its effect under a wall of text the approver will not read.
 BODY_INLINE_LIMIT = 500
 
+# One poll reads at most this many pages of each inbox walk, 10 000 rows at 50
+# rows a page. Strangers can name any approver, so the inbox has no bound, and a
+# poll must end to cast its votes. A cut walk goes on at the next poll.
+MAX_PAGES_PER_POLL = 200
+
 
 def is_rule_change(request: dict) -> bool:
     return request.get("request_type") == "rule_change"
@@ -80,7 +85,9 @@ def describe_rule_change(request: dict) -> str:
 
 
 class RpcError(RuntimeError):
-    pass
+    def __init__(self, message: str, code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 class NodeClient:
@@ -115,7 +122,10 @@ class NodeClient:
     def data(self, command: str):
         res = self.rpc(command)
         if res.get("status") != "ok":
-            raise RpcError(json.dumps(res.get("error") or res)[:400])
+            error = res.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            raise RpcError(json.dumps(error or res)[:400],
+                           code=code if isinstance(code, str) else None)
         return res.get("data") or {}
 
 
@@ -155,6 +165,9 @@ class ApproverBot:
         # submit (the node would reject it, but the log noise hides real issues).
         self._acted: set[str] = set()
         self._shown: set[str] = set()
+        # Where each inbox walk goes on at the next poll.
+        # None starts at the oldest row.
+        self._cursors = {"known": None, "all": None}
 
     # -- to implement -------------------------------------------------------
 
@@ -185,8 +198,41 @@ class ApproverBot:
     # -- machinery ----------------------------------------------------------
 
     def inbox(self) -> list:
-        data = self.client.data(f"getapprovalrequests {self.signer.pubkey} in")
-        return data.get("incoming") or []
+        """The open requests that name this bot: known senders first.
+
+        `known` rows are the requests of senders that this bot approved before.
+        Strangers can fill the list, so they come after the known senders. Each
+        group keeps the order of the node, the oldest first.
+        """
+        try:
+            known, known_next = self._read_pages("known", self._cursors["known"])
+            rest, rest_next = self._read_pages("all", self._cursors["all"])
+        except RpcError as exc:
+            # A cursor that the node refuses must not stop the bot for ever.
+            # A busy node keeps the place of the walk.
+            if exc.code == "INVALID_PARAMS":
+                self._cursors = {"known": None, "all": None}
+            raise
+        self._cursors = {"known": known_next, "all": rest_next}
+        seen = {row.get("request_id") for row in known}
+        return known + [row for row in rest if row.get("request_id") not in seen]
+
+    def _read_pages(self, group: str, after):
+        """(rows, cursor of the next poll) of at most MAX_PAGES_PER_POLL pages."""
+        base = f"getapprovalrequests {self.signer.pubkey} in"
+        if group == "known":
+            base += " known"
+        rows = []
+        for _ in range(MAX_PAGES_PER_POLL):
+            command = base if after is None else f"{base} after={after}"
+            data = self.client.data(command)
+            rows += data.get("incoming") or []
+            after = data.get("next")
+            if not data.get("more") or not after:
+                return rows, None
+        logger.info("%s inbox: %d pages read, the walk goes on at the next poll",
+                    group, MAX_PAGES_PER_POLL)
+        return rows, after
 
     def my_slot(self, request: dict):
         for slot, info in (request.get("approvers") or {}).items():

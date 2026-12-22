@@ -40,7 +40,6 @@ from consensus.clause_registry import clause_corpus_label
 from consensus.approvals import (
     MAX_APPROVAL_WINDOW_BLOCKS,
     audit_stream_collisions,
-    MAX_PENDING_REQUESTS_PER_APPROVER,
     approval_slots_active,
     screen_input_width,
     MAX_PENDING_REQUESTS_PER_SENDER,
@@ -1383,13 +1382,6 @@ def validate_approval_request_payload(
             "requests.",
             code="TOO_MANY_REQUESTS",
         )
-    for approver in sorted(request.approvers.values()):
-        if tip_view.open_requests_for_approver(approver) >= MAX_PENDING_REQUESTS_PER_APPROVER:
-            return format_error(
-                f"Approver {approver[:10]}... already has "
-                f"{MAX_PENDING_REQUESTS_PER_APPROVER} open approval requests.",
-                code="TOO_MANY_REQUESTS",
-            )
 
     return success({
         "request_id": request_id_hex,
@@ -1561,13 +1553,6 @@ def validate_rule_change_request_payload(
             f"Sender already has {MAX_PENDING_REQUESTS_PER_SENDER} open requests.",
             code="TOO_MANY_REQUESTS",
         )
-    for approver in sorted(request.approvers.values()):
-        if tip_view.open_requests_for_approver(approver) >= MAX_PENDING_REQUESTS_PER_APPROVER:
-            return format_error(
-                f"Approver {approver[:10]}... already has "
-                f"{MAX_PENDING_REQUESTS_PER_APPROVER} open requests.",
-                code="TOO_MANY_REQUESTS",
-            )
 
     data = {
         "request_id": request_id_hex,

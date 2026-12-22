@@ -127,7 +127,10 @@ or more answers are declines, and stays `open` when every approver approved. See
 ## Voting
 
 ```bash
-tau-testnet approval list --key bot --role in      # the inbox
+tau-testnet approval list --key bot --role in      # the inbox, first page
+tau-testnet approval list --key bot --role in --after <next>       # the next page
+tau-testnet approval list --key bot --role in --known              # senders you approved before
+tau-testnet approval list --key bot --role in --sender <pubkey>    # one sender only
 tau-testnet approval show <request_id>
 tau-testnet approval approve <request_id> --key bot
 tau-testnet approval decline <request_id> --key bot --reason "not this quarter"
@@ -226,6 +229,21 @@ cannot be replayed onto a second request inside its own validity window.
 Hardening is default-on: loopback bind (`--bind` widens it, with a startup
 warning), a per-source token bucket, and a `0600` secrets file inside a `0700`
 directory that the bot refuses to start on looser modes.
+
+`approval list` prints one page of at most 50 rows. When the answer holds a
+rule-change row, the readable form ends with `more: true` or `more: false`, and
+with the `next` value when more rows follow. Else the CLI prints the answer as
+JSON, with the keys `more` and `next`. Give the `next` value to `--after` to get
+the next page. With `--json`, the keys `more` and `next` are in the answer.
+
+Each poll of a bot reads the inbox in two walks over the pages. The first walk
+uses `known` and gets the requests of the senders that the bot approved before.
+The second walk gets all other requests. Each walk keeps the order of the node,
+the oldest first. A poll reads at most 200 pages of each walk (10 000 rows),
+because strangers can name any approver and a poll must end to cast its votes.
+The next poll goes on at the place where the walk stopped. When the node refuses
+a place as a bad parameter, the next poll starts at the oldest row again. After
+another error, the next poll goes on at the same place.
 
 Each bot treats rule-change requests differently from transfers; see
 [Bots and rule changes](#bots-and-rule-changes).
@@ -358,9 +376,12 @@ decline can be the vote that releases a change. A request that every approver
 approved and the guard still blocks stays `open`, because nobody refused it.
 
 A ready request is written by the **end-of-block release sweep**, in the block that
-made it ready. The sweep releases ready requests in id order, at most
+made it ready. The sweep releases ready requests by age: the lowest
+`created_height` first, then the lowest request id. It writes at most
 `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` (8) per block; the rest wait for the next
-block. Each release re-screens the body, builds the clause, and writes the registry.
+block. A sender chooses its request id, but not the age of an older request, so
+new requests cannot delay a request that is ready already. Each release re-screens
+the body, builds the clause, and writes the registry.
 The guard that judges a vote is the one in force at that vote, so replacing the
 guard changes what an existing request needs.
 
@@ -414,13 +435,36 @@ builds it again, and a failure there fails the request without failing the block
 
 A sender's open transfer requests and open rule-change requests share the cap of
 `MAX_PENDING_REQUESTS_PER_SENDER` (8); more is refused with `TOO_MANY_REQUESTS`.
-The release sweep writes at most `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` (8) requests
-per block, and a request that fails counts toward that cap.
+An approver has no limit of its own: any account can name any approver, so a
+common limit would let strangers block the requests of the owner. The release
+sweep writes at most `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` (8) requests per block,
+and a request that fails counts toward that cap.
 
 ### Inspecting
 
-- `getapprovalrequests <address> [in|out|all]` and `getapprovalrequest <id>` return
-  rule-change requests alongside transfer requests. A rule-change row has
+- `getapprovalrequests <address> [in|out|all] [after=<next>] [sender=<address>] [known]`
+  returns one page. A page has at most 50 rows and 400 KB of rows, `incoming` first,
+  then `outgoing`. Each list holds transfer rows and rule-change rows together, by
+  `created_height`, the height of the block that accepted the request: the oldest
+  first. The request id decides between equal heights. `more` is true when more
+  rows follow, and `next` is the value to give as `after=` for the next page (null
+  on the last page). A call with no `after` gives the first page, with the keys of
+  a call of earlier versions.
+  - A walk over the pages shows each row at most one time. A row that is new
+    during a walk can have a place before the current page. Then it comes on the
+    next walk. A reorg can move a row to another place in the order, because the
+    block that accepts it on the new branch can have another height. Then a walk
+    can show the row two times, or skip it.
+  - `sender=<address>` keeps only the incoming rows of that sender.
+  - `known` keeps only the incoming rows of senders that this account approved
+    before, with a yes vote on any of their requests.
+  - Both filters also apply to the rows of `mempool`, the waiting transactions,
+    that name this account as an approver. The own requests and votes of this
+    account in `mempool` stay. `mempool` has at most 100 rows, and `mempool_more`
+    is true when the node holds more.
+- `getapprovalrequests` and `getapprovalrequest <id>` return
+  rule-change requests alongside transfer requests. A transfer row has
+  `created_height` too. A rule-change row has
   `request_type: "rule_change"`, `kind`, `kind_name`, `body` (for kind 3, the exact
   offered text), `body_hash`, `offer_id`, `approvers` with each slot's state
   (`awaiting`, `approved`, `declined`), `voted`, `declined`, `ready`,
@@ -518,7 +562,12 @@ A rule change is never decided by a transfer criterion:
 
 The web wallet's Policy Change Request panel and the guard templates in its
 editor menu cover four guards. The panel has a Policy part selector, shown for
-kinds 1 to 3, and each request row shows its part. Replace each placeholder key
+kinds 1 to 3, and each request row shows its part. A refresh of the request list
+reads every page of the own requests, because the open requests are the newest
+and come last. It stops after 200 pages and then says so. A new refresh, a switch
+of the key or a closed connection ends the walk. When the node refuses a page for
+its command rate, the wallet sends the page again after one second, at most five
+times. Replace each placeholder key
 with the co-signer's 96-character public key hex and declare the approvers for
 the slots shown.
 

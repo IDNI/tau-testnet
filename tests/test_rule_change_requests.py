@@ -238,7 +238,6 @@ def _view(lm, height=50):
     view.get_offer.side_effect = _offer_row
     view.get_approval_request.return_value = None
     view.open_requests_for_sender.side_effect = approvals.pending_count_for_sender
-    view.open_requests_for_approver.side_effect = approvals.pending_count_for_approver
     return view
 
 
@@ -510,12 +509,12 @@ def test_a_transfer_request_is_refused_by_the_shared_cap_at_admission():
     assert result.code == "TOO_MANY_REQUESTS"
 
 
-def test_the_approver_cap_counts_both_kinds():
+def test_an_approver_has_no_common_limit_over_both_kinds():
     lm = _lm()
     approvals = lm.approval_requests
     approvals.submit_request(_transfer_req(0))
     approvals.submit_rule_change(_request(seq=1, approvers={18: BOB}), HEIGHT)
-    assert approvals.pending_count_for_approver(BOB) == 2
+    assert approvals.can_admit_request(_transfer_req(1), HEIGHT) == (True, "")
     assert [rid for rid, _ in approvals.inbox_for(BOB)] == [_transfer_req(0).request_id]
 
 
@@ -1055,7 +1054,6 @@ def test_the_admission_view_reads_rule_change_rows_and_counts_them(
     assert row["approvers"] == {18: BOB} and row["created_height"] == 12
     assert view.get_rule_change_request("00" * 32) is None
     assert view.open_requests_for_sender(ALICE) == 2
-    assert view.open_requests_for_approver(BOB) == 2
     assert view.get_approval_request(req.request_id_hex) is None
 
 

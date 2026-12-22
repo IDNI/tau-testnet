@@ -21,7 +21,6 @@ from consensus.admission import (
     validate_user_tx_reserved_domains,
 )
 from consensus.approvals import (
-    MAX_PENDING_REQUESTS_PER_APPROVER,
     MAX_PENDING_REQUESTS_PER_SENDER,
     STATUS_EXECUTED,
     STATUS_OPEN,
@@ -51,7 +50,6 @@ def tip_view():
     view.approval_slots_active = True
     view.get_approval_request.return_value = None
     view.open_requests_for_sender.return_value = 0
-    view.open_requests_for_approver.return_value = 0
     return view
 
 
@@ -220,10 +218,11 @@ def test_per_sender_cap_is_enforced(tip_view):
     assert result.is_valid is False and result.code == "TOO_MANY_REQUESTS"
 
 
-def test_per_approver_cap_is_enforced(tip_view):
-    tip_view.open_requests_for_approver.return_value = MAX_PENDING_REQUESTS_PER_APPROVER
+def test_an_approver_has_no_common_limit(tip_view):
+    """Only the open requests of the sender itself count."""
+    tip_view.open_requests_for_sender.return_value = MAX_PENDING_REQUESTS_PER_SENDER - 1
     result = validate_mempool_admission(request_tx(), tip_view)
-    assert result.is_valid is False and result.code == "TOO_MANY_REQUESTS"
+    assert result.is_valid is True, result.error
 
 
 # --- vote admission ---------------------------------------------------------

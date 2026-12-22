@@ -155,7 +155,6 @@ def _approval_tip_view():
     view.approval_slots_active = True
     view.get_approval_request.return_value = None
     view.open_requests_for_sender.return_value = 0
-    view.open_requests_for_approver.return_value = 0
     return view
 
 

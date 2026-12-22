@@ -282,8 +282,8 @@ def test_transfer_rows_keep_every_existing_field():
     row = _data(getapprovalrequests.execute(
         "getapprovalrequests " + CAROL + " in", None))["incoming"][0]
     assert set(row) == {"request_type", "request_id", "sender_pubkey",
-                        "recipient_pubkey", "amount", "expire_at_height", "status",
-                        "approvers", "custom_inputs"}
+                        "recipient_pubkey", "amount", "expire_at_height",
+                        "created_height", "status", "approvers", "custom_inputs"}
     assert row["request_type"] == "transfer"
 
 

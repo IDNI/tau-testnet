@@ -408,9 +408,19 @@ def init_db():
                     custom_inputs_json TEXT NOT NULL DEFAULT '{}',
                     voted_json         TEXT NOT NULL DEFAULT '{}',
                     declined_json      TEXT NOT NULL DEFAULT '[]',
-                    status             INTEGER NOT NULL DEFAULT 0
+                    status             INTEGER NOT NULL DEFAULT 0,
+                    created_height     INTEGER NOT NULL DEFAULT 0
                 );
             ''')
+            approval_request_cols = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(approval_requests_v1);").fetchall()
+            }
+            if "created_height" not in approval_request_cols:
+                conn.execute(
+                    "ALTER TABLE approval_requests_v1 "
+                    "ADD COLUMN created_height INTEGER NOT NULL DEFAULT 0;"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_approval_requests_sender_status "
                 "ON approval_requests_v1(sender_pubkey, status);"
@@ -2728,8 +2738,8 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO approval_requests_v1 '
                 '(request_id, sender_pubkey, recipient_pubkey, amount, '
                 'expire_at_height, approvers_json, custom_inputs_json, '
-                'voted_json, declined_json, status) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'voted_json, declined_json, status, created_height) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     req['request_id'],
                     req.get('sender_pubkey', ''),
@@ -2741,6 +2751,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                     req.get('voted_json', '{}'),
                     req.get('declined_json', '[]'),
                     int(req.get('status', 0)),
+                    int(req.get('created_height', 0)),
                 )
             )
 
@@ -2965,7 +2976,8 @@ def load_approval_requests() -> List[Dict]:
         cur = _db_conn.execute(
             'SELECT request_id, sender_pubkey, recipient_pubkey, amount, '
             'expire_at_height, approvers_json, custom_inputs_json, voted_json, '
-            'declined_json, status FROM approval_requests_v1 ORDER BY request_id'
+            'declined_json, status, created_height '
+            'FROM approval_requests_v1 ORDER BY request_id'
         )
         return [
             {
@@ -2979,6 +2991,7 @@ def load_approval_requests() -> List[Dict]:
                 "voted_json": r[7],
                 "declined_json": r[8],
                 "status": int(r[9]),
+                "created_height": int(r[10]),
             }
             for r in cur.fetchall()
         ]
