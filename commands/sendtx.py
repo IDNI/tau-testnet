@@ -422,16 +422,14 @@ def _preflight_prepared_rule(rule_text: str):
     return None
 
 
-def _admission_timestamp() -> int:
-    """Advisory block timestamp for i5 at admission.
+def _admission_timestamp(tip_view) -> int:
+    """Advisory block timestamp for i5 at admission, at the head of `tip_view`.
 
     Apply re-checks against the AUTHORITATIVE block timestamp, so this is a soft
     pre-check only: a tx may pass admission yet be rejected at inclusion near a
     time threshold (and vice versa).
     """
-    from consensus.facade import TipAdmissionView
-
-    return TipAdmissionView().next_block_timestamp
+    return tip_view.next_block_timestamp
 
 
 class _TauFacts:
@@ -1038,7 +1036,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
     # Advisory block timestamp for i5 at admission (see _admission_timestamp).
     # Read once: every step of one request is judged at the same moment.
-    admission_ts = _admission_timestamp()
+    admission_ts = _admission_timestamp(tip_view)
 
     try:
         if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RULE_OFFER_ACCEPT):

@@ -108,6 +108,8 @@ def _genesis_sender(tag, balance=1_000_000):
     chain_state._balances[pk] = balance
     chain_state._genesis_accounts_state[pk] = balance
     chain_state._sequence_numbers.setdefault(pk, 0)
+    # Admission reads the published head, so it must hold the new account.
+    chain_state.publish_memory_view()
     return sk, pk
 
 

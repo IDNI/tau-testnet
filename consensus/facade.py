@@ -120,12 +120,13 @@ class TipAdmissionView:
     Shared read facade for mempool admission representing the canonical-tip context.
     Encapsulates all governance lookups so sendtx.py is thin and purely dispatch-driven.
 
-    With an `AdmissionView`, each read comes from that one head. Without one,
-    the reads go to the committed state and the canonical tables.
+    Each read comes from one head: the given `AdmissionView`, else the view
+    published at construction. Before the first publish, the reads go to the
+    committed state and the canonical tables.
     """
 
     def __init__(self, view=None):
-        self._view = view
+        self._view = view if view is not None else chain_state.admission_view()
 
     def _lifecycle(self):
         if self._view is not None:

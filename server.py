@@ -967,6 +967,12 @@ def _run_server(container: ServiceContainer):
                 f"The authoritative evaluator could not be initialized: {exc}"
             ) from exc
         logger.info("Authoritative evaluator ready (%s).", tau_authority.owner().state)
+
+    # The start steps above changed the memory in place. Admission reads the
+    # head that they reached.
+    chain_state_module.publish_memory_view()
+
+    if authority_enabled:
         # One admission context kept pre-built at the committed head, so a
         # request does not wait for a replay of the journal (see tau_admission).
         import tau_admission
@@ -1022,6 +1028,7 @@ def _run_server(container: ServiceContainer):
                         header = latest.get("header") or {}
                         latest_num = int(latest.get("block_number", header.get("block_number", 0)) or 0)
                     chain_state_module.commit_state_to_db(latest_hash, latest_num)
+                    chain_state_module.publish_memory_view()
                     logger.info("Persisted replayed Tau application rules (last_block_hash=%s).", latest_hash[:16] if latest_hash else "")
             else:
                 logger.info("No Tau rule updates to replay after bootstrap.")

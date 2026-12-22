@@ -130,5 +130,9 @@ jobs:
           tests/test_replay_state_isolation.py
           tests/test_refused_branch_fork_choice.py
           tests/test_admission_head_mix_native.py
+          tests/test_admission_view_native.py
+          tests/test_admission_isolation_native.py
+          tests/test_authority_cutover_native.py
+          tests/test_boot_state_under_authority_native.py
           -p no:asyncio -v
           "
