@@ -360,3 +360,15 @@ def test_a_step_fingerprint_covers_output_values_not_just_presence():
     tj.compare(expected, {"o5": "0", "o9": "10"}, seq=seq)    # same, named
     with pytest.raises(tj.DivergenceError):
         tj.compare(expected, {5: "1", 9: "10"}, seq=seq)
+
+
+def test_two_resets_with_one_unit_count_share_one_fingerprint():
+    """The RESET fingerprint holds the unit count only. The units themselves are
+    bound by the link."""
+    journal = tj.Journal(authoritative=False)
+    a = journal.record(tj.RESET, phase=tj.PHASE_SPECULATIVE,
+                       units=[("rule-A", True)], outcome="RESET:1")
+    b = journal.record(tj.RESET, phase=tj.PHASE_SPECULATIVE,
+                       units=[("rule-B", False)], outcome="RESET:1")
+    assert a.result_fingerprint == b.result_fingerprint
+    assert a.content_digest() != b.content_digest()
