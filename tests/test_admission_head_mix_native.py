@@ -84,10 +84,10 @@ def test_admission_between_the_journal_write_and_the_publish_reads_one_head(auth
     entered, release = threading.Event(), threading.Event()
     real_publish = chain_state._publish_block_state
 
-    def held_publish(next_snapshot, block):
+    def held_publish(*args):
         entered.set()
         release.wait(WINDOW_SECONDS)
-        return real_publish(next_snapshot, block)
+        return real_publish(*args)
 
     mined, errors = [], []
 

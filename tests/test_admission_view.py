@@ -402,7 +402,7 @@ def test_a_failed_swap_keeps_view_n(engine):
     assert probe.of("publish") == []
 
 
-def _failing_view_build(_state):
+def _failing_view_build(*_args):
     raise RuntimeError("view build fault")
 
 
@@ -461,3 +461,21 @@ def test_a_rebuild_with_no_owner_publishes_the_reached_head_once(engine):
     [publish] = probe.of("publish")
     assert publish[1] is not None and publish[2] == chain["o1"].block_hash
     _assert_view_is_memory(chain_state.admission_view())
+
+
+# -- anchors with no Tau worker ------------------------------------------------
+
+@MOCK
+def test_a_node_with_no_tau_worker_publishes_no_anchor(engine, monkeypatch):
+    commits = []
+    real = db.commit_block_and_canonical_state
+    monkeypatch.setattr(db, "commit_block_and_canonical_state",
+                        lambda *a, **k: commits.append(real(*a, **k)))
+    chain = _fork()
+    assert commits and db.latest_block_commit() is None
+    assert chain_state.admission_view().anchor is None
+    assert chain_state.maybe_update_canonical_head() is True
+    assert chain_state.admission_view().head_hash == chain["n2"].block_hash
+    assert chain_state.admission_view().anchor is None
+    chain_state.publish_memory_view()
+    assert chain_state.admission_view().anchor is None

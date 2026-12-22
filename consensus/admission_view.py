@@ -72,6 +72,19 @@ def _by_id(rows: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]:
     return list(out.values())
 
 
+@dataclass(frozen=True)
+class JournalAnchor:
+    """The committed journal head, the shrink mapping and the plan that
+    describe the durable state of one head."""
+    journal_head: Optional[str]
+    journal_sequence: int
+    # MAX(id) of the shrink ids; `epoch` is the digest of the ids up to it.
+    high_water: int
+    epoch: str
+    plan_id: Optional[str]
+    plan_json: Optional[str]
+
+
 # eq=False: the mappings are not hashable, and each view is its own copy.
 @dataclass(frozen=True, eq=False)
 class AdmissionView:
@@ -86,7 +99,8 @@ class AdmissionView:
     application_rules: str
     consensus_rules: str
     active_consensus_id: str
-    anchor: Any = None
+    # None with no Tau worker, or when the head has no commit record.
+    anchor: Optional[JournalAnchor] = None
     # The stored blocks of the chain of the head do not change, so the walk is
     # kept for each later read at this view.
     chain_path: ChainPath = field(init=False, repr=False)
@@ -98,7 +112,8 @@ class AdmissionView:
     def build(cls, head_hash: str, head_number: int, head_timestamp: int,
               balances: Mapping[str, int], sequences: Mapping[str, int],
               lifecycle_manager: Any, application_rules: str, consensus_rules: str,
-              active_consensus_id: str, anchor: Any = None) -> "AdmissionView":
+              active_consensus_id: str,
+              anchor: Optional[JournalAnchor] = None) -> "AdmissionView":
         # The module dicts are cleared and filled again in place, so copy them.
         return cls(
             head_hash=head_hash or "",

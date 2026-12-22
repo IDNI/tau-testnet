@@ -571,7 +571,8 @@ class AuthoritativeTauOwner:
                         "record describes them"
                     )
                 elif not tip or tip == genesis:
-                    return self._commit_genesis(genesis, cwd=cwd, env=env)
+                    self._commit_genesis(genesis, cwd=cwd, env=env)
+                    return self._session
                 elif rebuild in (REBUILD_MISSING, REBUILD_DISCARD):
                     logger.warning("the chain predates the committed journal; "
                                    "rebuilding it from the stored blocks")
@@ -654,8 +655,8 @@ class AuthoritativeTauOwner:
         with self._lock:
             self.enabled = True
             self.mark_unavailable("rebuilding from genesis")
-            return self._commit_genesis(genesis_hash, cwd=cwd, env=env,
-                                        persist_canonical=False)
+            self._commit_genesis(genesis_hash, cwd=cwd, env=env, persist_canonical=False)
+            return self._session
 
     def _commit_genesis(self, genesis_hash, *, cwd=None, env=None,
                         persist_canonical=True):
@@ -669,6 +670,9 @@ class AuthoritativeTauOwner:
         Accumulation first, commit record second. Both are idempotent (the
         accumulation dedups exact units, the record is keyed on the execution),
         so a crash between them simply redoes this on the next start.
+
+        Returns the journal anchor of the commit, or None from a store that
+        gives none (a staged replay).
         """
         import chain_state
         import tau_allocator
@@ -741,7 +745,7 @@ class AuthoritativeTauOwner:
 
         entries = journal.entries()
         delta = dict(allocator.delta())
-        store.commit_prepared_block(
+        outcome = store.commit_prepared_block(
             execution_id=f"genesis:{genesis_hash or ''}",
             tip=genesis_hash or "",
             parent=None,
@@ -773,7 +777,7 @@ class AuthoritativeTauOwner:
             except Exception:
                 pass
         logger.info("genesis committed to the journal: %d rule(s)", len(entries))
-        return session
+        return (outcome or {}).get("anchor")
 
     # --- anchors --------------------------------------------------------------
 
