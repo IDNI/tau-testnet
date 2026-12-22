@@ -2,9 +2,11 @@
 
 A clause body reads the current step only, so its verdict is a pure function of
 (body, inputs). The evaluator owns a worker process holding a cache of built
-interpreters and replaces it on loss, on a build failure that a fresh process
+interpreters and replaces it on loss (also when it reports an internal error,
+which marks its session broken), on a build failure that a fresh process
 might not share, on a refused step that a fresh process might not share, and
-when it has served enough builds, steps or memory.
+when it has served enough builds, steps or memory. It drops the worker after a
+clause that does not build.
 """
 from __future__ import annotations
 
@@ -321,6 +323,10 @@ class PolicyEvaluator:
                 self._replace()
                 resp, worker, _ = self._exchange(payload, timeout)
             self._tally(worker, resp)
+            if resp.get("phase") == "build" and not resp.get("ok") and not resp.get("built"):
+                # A failed build keeps the stream widths it typed in the
+                # process, so a later build of another width fails here.
+                self._retire()
             return resp
 
 
