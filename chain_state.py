@@ -1542,13 +1542,14 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
             # o6/o7 still run.
             # Under worker-backed authority they run on the advisory evaluator, so a down interpreter is no reason to skip.
             try:
+                # Genesis has no proof. Its identity anchors it.
+                # This check needs no evaluator, so it runs in each mode.
+                if block_number == 0 and block.block_hash != db.get_genesis_hash():
+                    print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
+                    return RebuildResult(ok=False, stopped_at_block=0,
+                                         reason="block 0 does not match the genesis hash")
                 if _enabled:
                     if block_number == 0:
-                        # Genesis has no proof. Its identity anchors it.
-                        if block.block_hash != db.get_genesis_hash():
-                            print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
-                            return RebuildResult(ok=False, stopped_at_block=0,
-                                                 reason="block 0 does not match the genesis hash")
                         # rebuild_genesis committed its record.
                         state.canonical_head_hash = block_data['block_hash']
                         last_block_number = 0
@@ -1559,13 +1560,8 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                                              reason="header verification failed",
                                              refused_block=refused)
                 elif tau_manager.tau_ready.is_set():
-                    if block_number == 0:
-                        # Genesis has no proof. Its identity anchors it.
-                        if block.block_hash != db.get_genesis_hash():
-                            print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
-                            return RebuildResult(ok=False, stopped_at_block=0,
-                                                 reason="block 0 does not match the genesis hash")
-                    elif (refused := _replay_header_refusal(engine, active_view, block)) is not None:
+                    if block_number != 0 and (
+                            refused := _replay_header_refusal(engine, active_view, block)) is not None:
                         print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
                         return RebuildResult(ok=False, stopped_at_block=block_number,
                                              reason="header verification failed",
@@ -2992,6 +2988,12 @@ def initialize_persistent_state(genesis_json_path: str = "data/genesis.json",
             print(f"[DEBUG][chain_state] Rebuild complete. Committing state with latest block hash: '{latest_hash[:16]}...'")
             commit_state_to_db(latest_hash, latest_num)
         else:
+            if not _canonical_head_hash:
+                raise ValueError(
+                    f"FATAL: The startup rebuild refused block #{rebuild.stopped_at_block} "
+                    f"({rebuild.reason}) and replayed no block. "
+                    f"Check the reason, then restore the database or resync the node."
+                )
             # Do not advertise a head we never applied (Bug B). Commit the head
             # we actually replayed to keep advertised head == applied state.
             good = db.get_block_by_hash(_canonical_head_hash) if _canonical_head_hash else None
