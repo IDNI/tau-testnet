@@ -12,6 +12,7 @@ import pytest
 
 import chain_state
 import db
+import tau_defs
 from consensus.admission import TipAdmissionView
 from consensus.rule_offers import RuleOffer
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
@@ -150,6 +151,42 @@ def test_an_approval_request_is_priced_on_its_parked_transfer(node):
     assert SENDER in inputs[3] and RECIPIENT in inputs[4]
     assert inputs[18] == "0"
     assert list(inputs)[-1] == 5
+
+
+def _queue_request_on_slot_reads(sendtx, first, later):
+    reads = []
+
+    def read_slots():
+        reads.append(True)
+        return first if len(reads) == 1 else later
+
+    with patch.object(TipAdmissionView, "approval_slots_active",
+                      new_callable=PropertyMock, side_effect=read_slots):
+        result = _queue(sendtx, _payload("approval_request", "1000"))
+    return result, len(reads)
+
+
+def test_an_approval_request_uses_the_one_tip_read_of_the_slot_mode(node):
+    """A block that ends the slots during the call does not change the answer."""
+    sendtx, script = node
+    result, reads = _queue_request_on_slot_reads(sendtx, True, False)
+    assert result["ok"], result
+    assert reads == 1
+    inputs = script["calls"][0]["input_stream_values"]
+    for slot in tau_defs.approval_slot_indices():
+        assert inputs[slot] == "0"
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_an_approval_request_on_inactive_slots_is_refused(node, later):
+    """Slots that turn active during the call give the answer of the inactive tip."""
+    sendtx, script = node
+    result, reads = _queue_request_on_slot_reads(sendtx, False, later)
+    assert result["ok"] is False, result
+    assert result["code"] == "FEATURE_INACTIVE", result
+    assert reads == 1
+    assert script["calls"] == []
+    assert _mempool_fees() == []
 
 
 def test_sendtx_refuses_a_request_the_policy_does_not_gate(node):

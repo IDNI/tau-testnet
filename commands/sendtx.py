@@ -28,7 +28,6 @@ from consensus.rule_offers import (
 from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER, RETRACTABLE_TX_TYPES
 from consensus.approvals import (
     APPROVAL_TX_TYPES,
-    approval_slots_active,
     RULE_CHANGE_TX_TYPES,
     TX_TYPE_APPROVAL_REQUEST,
     TX_TYPE_RULE_CHANGE_REQUEST,
@@ -232,18 +231,19 @@ def _decode_single_transfer_output(output_bv_str: str, expected_amount_int: int)
     return False
 
 
-def _approval_slot_feed(tip_view) -> tuple:
+def _approval_slot_feed(slots_active: bool) -> tuple:
     """Approval slot indices to feed, or empty while the feature is inactive.
 
     Feeding them only when active keeps a pre-activation node byte-identical:
     nothing references the slots, so nothing is fed, so no evaluation changes.
+    The caller gives its own read of the tip: a block can commit between two reads.
     """
-    if not approval_slots_active(tip_view):
+    if not slots_active:
         return ()
     return tau_defs.approval_slot_indices()
 
 
-def _parked_transfer_inputs(sender_pubkey: str, request: dict, tip_view,
+def _parked_transfer_inputs(sender_pubkey: str, request: dict, slots_active: bool,
                             admission_ts: int) -> dict:
     """Tau inputs of the step that prices an approval_request.
 
@@ -259,7 +259,7 @@ def _parked_transfer_inputs(sender_pubkey: str, request: dict, tip_view,
     }
     for k, v in (request.get("custom_inputs") or {}).items():
         values[int(k)] = str(v)
-    for slot in _approval_slot_feed(tip_view):
+    for slot in _approval_slot_feed(slots_active):
         values[slot] = "0"
     values[5] = str(admission_ts)
     return values
@@ -893,12 +893,14 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     estimated_fee_total = 0
     
     # 1. Structural Dispatch & Thin Admission Validations
-    from consensus.admission import validate_mempool_admission
+    from consensus.admission import TipKeyModes, validate_mempool_admission
     from consensus.facade import TipAdmissionView
     tip_view = TipAdmissionView()
-    
+    # The custom input parse refuses exactly the keys that admission refuses.
+    key_modes = TipKeyModes.read(tip_view)
+
     try:
-        admission_eval = validate_mempool_admission(payload, tip_view)
+        admission_eval = validate_mempool_admission(payload, tip_view, key_modes=key_modes)
     except tau_admission.AdmissionTimeout as e:
         logger.warning("Admission evaluation timed out: %s", e)
         return _qt_err("ADMISSION_TIMEOUT", "Transaction evaluation timed out and was rejected.")
@@ -966,6 +968,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     # --- Custom Input Parsing ---
     custom_tau_inputs: dict[int, list[str]] = {}
     if tx_type == "user_tx":
+        reserved_ops = key_modes.reserved_operation_keys()
         for key, value in operations.items():
             if key.isdigit():
                 idx = int(key)
@@ -986,11 +989,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 # operations["14"/"15"] cannot pin a conflicting bv width process-wide.
                 # i18-i25 join under approval-slot activation: only the node may
                 # write a co-signature slot, or a sender forges their own approval.
-                if idx in tau_defs.RESERVED_STREAMS \
-                        or idx in tau_defs.reserved_operation_keys(
-                            tip_view.eligibility_mode,
-                            approval_slots_active=approval_slots_active(tip_view),
-                        ):
+                if idx in tau_defs.RESERVED_STREAMS or idx in reserved_ops:
                     return _qt_err(
                         "TX_INVALID",
                         f"Invalid operation key '{key}'. Stream {idx} is reserved.",
@@ -1305,7 +1304,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         # parked-request path supplies real votes. Fed after the
                         # custom merge and before i5, byte-identically at apply.
                         # Reserved upstream, so a sender cannot pre-fill one.
-                        for slot in _approval_slot_feed(tip_view):
+                        for slot in _approval_slot_feed(key_modes.slots_active):
                             tau_input_stream_values[slot] = "0"
                         # i5: advisory block timestamp (see admission_ts above) so
                         # time-lock o5 rules pre-check at admission; apply is
@@ -1397,7 +1396,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
             try:
                 if tx_type == TX_TYPE_APPROVAL_REQUEST:
                     fee_query_inputs = _parked_transfer_inputs(
-                        sender_pubkey, admission_eval.data, tip_view, admission_ts,
+                        sender_pubkey, admission_eval.data, key_modes.slots_active,
+                        admission_ts,
                     )
                 else:
                     # i2 is the sender's head balance here too, matching the

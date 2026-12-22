@@ -114,6 +114,25 @@ def test_oversized_custom_input_is_refused():
     assert ok is False and "exceeds" in reason
 
 
+_BELOW = "is below i26; lower streams are reserved or are approval slots"
+
+
+@pytest.mark.parametrize("customs,reason", [
+    ({26 + i: "x" for i in range(9)}, "more than 8 custom inputs"),
+    ({3: "x", **{26 + i: "x" for i in range(8)}, 99: "x"}, "more than 8 custom inputs"),
+    ({13: "x"}, f"custom input i13 {_BELOW}"),
+    ({-3: "x"}, f"custom input i-3 {_BELOW}"),
+    ({26: "x" * 257, 13: "x"}, f"custom input i13 {_BELOW}"),
+    ({26: "x", 27: "é" * 129}, "custom input i27 exceeds 256 bytes"),
+    ({26: "x" * 256, **{27 + i: "x" for i in range(7)}}, None),
+])
+def test_the_request_custom_input_texts(customs, reason):
+    """The texts and the order of the checks, byte for byte, at admission and apply."""
+    from consensus.approvals import validate_request_shape
+
+    assert validate_request_shape(_req(customs=customs), next_height=100) == reason
+
+
 @pytest.mark.parametrize("expire,ok_expected", [
     (100, False), (101, True), (100 + MAX_APPROVAL_WINDOW_BLOCKS, True),
     (101 + MAX_APPROVAL_WINDOW_BLOCKS, False),
@@ -287,6 +306,33 @@ def test_request_parser_normalizes_numeric_keys_and_string_amount():
     assert r is not None
     assert list(r.approvers) == [18, 19], "ascending NUMERIC order, not string order"
     assert r.amount == 50000 and isinstance(r.amount, int)
+
+
+@pytest.mark.parametrize("customs,parsed", [
+    ({"26": True}, None), ({"26": False}, None), ({"26": None}, None),
+    ({"26": 1.5}, None), ({"26": [1]}, None), ({"26": {"x": 1}}, None),
+    ({"27": "7", "26": None}, None),
+    ({"26": 7}, {26: "7"}), ({"26": -7}, {26: "-7"}), ({"26": "7"}, {26: "7"}),
+    ({"26": ""}, {26: ""}),
+    ({"26": "x" * 257}, {26: "x" * 257}),
+    ({"27": "b", "026": "a"}, {26: "a", 27: "b"}),
+    ({"10": "b", "9": "a"}, {9: "a", 10: "b"}),
+    ({"-3": "x"}, {-3: "x"}),
+    ({"26": "a", "026": "b"}, None), ({"x": "1"}, None), ({"1.5": "1"}, None),
+    ({True: "1"}, None), ({26.0: "1"}, None),
+    ({}, {}), (None, {}), ([], None), ([["26", "1"]], None), ("26", None),
+])
+def test_the_request_parser_custom_inputs(customs, parsed):
+    """Block apply runs this parse, so each verdict here is consensus data."""
+    tx = {"tx_type": "approval_request", "sender_pubkey": A, "sequence_number": 4,
+          "recipient_pubkey": B, "amount": 50000, "expire_at_height": 900,
+          "approvers": {"18": AUTH}, "custom_inputs": customs}
+    r = parse_approval_request(tx)
+    if parsed is None:
+        assert r is None
+    else:
+        assert r is not None and r.custom_inputs == parsed
+        assert list(r.custom_inputs) == list(parsed)
 
 
 def test_vote_parser_requires_a_real_bool():

@@ -150,7 +150,7 @@ def _request(amount=5000):
     )
 
 
-def _request_tx(request, fee_limit="100"):
+def _request_tx(request, fee_limit="100", custom_inputs=None):
     tx = {
         "tx_id": f"req-{next(_TX_SEQ)}",
         "tx_type": "approval_request",
@@ -162,7 +162,7 @@ def _request_tx(request, fee_limit="100"):
         "amount": request.amount,
         "expire_at_height": request.expire_at_height,
         "approvers": {str(k): v for k, v in request.approvers.items()},
-        "custom_inputs": {},
+        "custom_inputs": custom_inputs if custom_inputs is not None else {},
     }
     return _sign(tx, SK_ALICE)
 
@@ -207,6 +207,24 @@ def test_an_affordable_request_still_parks(temp_database):
     assert result.accepted_transactions, f"expected acceptance: {result.receipts}"
     assert request.request_id in lifecycle.approval_requests.open_requests, \
         "an accepted request was not parked"
+
+
+@pytest.mark.parametrize("value,parks", [
+    (True, False), (None, False), (1.5, False), ([1], False),
+    (7, True), ("7", True),
+])
+def test_block_apply_takes_only_an_integer_or_a_string_custom_input(
+        temp_database, value, parks):
+    lifecycle = _lifecycle()
+    request = _request()
+    request.custom_inputs = {26: str(value)}
+    tx = _request_tx(request, fee_limit="10000", custom_inputs={"26": value})
+    proposal, result, session = _run([tx], lifecycle)
+
+    assert bool(result.accepted_transactions) is parks, result.receipts
+    assert (request.request_id in lifecycle.approval_requests.open_requests) is parks
+    if not parks:
+        assert "Invalid approval request format" in str(result.receipts)
 
 
 # --- family 5: rule offer -----------------------------------------------------

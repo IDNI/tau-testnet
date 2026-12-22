@@ -23,6 +23,8 @@ from consensus.approvals import (
     ApprovalShapeError,
     _normalize_index_map,
     _normalize_pubkey,
+    normalize_request_custom_inputs,
+    request_custom_inputs_error,
 )
 from consensus import sender_policy
 
@@ -287,8 +289,7 @@ def execute(raw_command: str, container):
         amount = int(draft.get("amount"))
         candidates = {idx: _normalize_pubkey(pk) for idx, pk in
                       _normalize_index_map(draft.get("approvers"), "approvers").items()}
-        customs = {idx: str(v) for idx, v in
-                   _normalize_index_map(draft.get("custom_inputs"), "custom_inputs").items()}
+        customs = normalize_request_custom_inputs(draft.get("custom_inputs"))
     except (ApprovalShapeError, TypeError, ValueError) as exc:
         return api_response.error_response(_CMD, str(exc), "INVALID_PARAMS")
 
@@ -300,6 +301,10 @@ def execute(raw_command: str, container):
             _CMD, "Co-signature approvals are not active on this chain.",
             "FEATURE_INACTIVE",
         )
+
+    customs_error = request_custom_inputs_error(customs)
+    if customs_error:
+        return api_response.error_response(_CMD, customs_error, "INVALID_PARAMS")
 
     if len(candidates) > MAX_PREVIEW_SLOTS:
         return api_response.success_response(_CMD, {

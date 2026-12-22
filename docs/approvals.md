@@ -197,6 +197,14 @@ broken by lowest slot index; a greedy `1 + N` probe is unsound for a rule that i
 not monotone in approvals. Above `MAX_PREVIEW_SLOTS` it returns `unavailable`
 rather than a wrong answer.
 
+The preview checks `custom_inputs` as an approval request does. It refuses a
+value that is not an integer or a string, a key below `i26`, more than
+`MAX_CUSTOM_INPUTS_PER_REQUEST` entries, and an entry longer than
+`MAX_CUSTOM_INPUT_BYTES`. The answer is `INVALID_PARAMS`. For a key, the count
+and the length, its text is the same reason text as request admission, without
+its prefix. For a value type, its text names the stream. Request admission
+gives one general `Malformed approval_request` text for that case.
+
 ## Approver bots
 
 Three reference approvers ship in `scripts/`, sharing a poll/sign/submit client
