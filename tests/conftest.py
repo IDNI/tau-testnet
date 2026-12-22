@@ -257,15 +257,17 @@ def restore_lifecycle_manager() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def no_published_view() -> Iterator[None]:
-    """Each test starts with no published head, as a node before its start.
+    """Each test starts with no published head and no owed sweep, as a node
+    before its start.
 
-    Without it, the getters of one test read the view of an earlier test."""
+    Without it, the getters of one test read the view of an earlier test, and
+    a sweep owed by an earlier test stops the blocks of a fresh database."""
     import chain_state
 
-    view = chain_state._admission_view
-    chain_state._admission_view = None
+    view, owed = chain_state._admission_view, chain_state._sweep_owed
+    chain_state._admission_view, chain_state._sweep_owed = None, False
     yield
-    chain_state._admission_view = view
+    chain_state._admission_view, chain_state._sweep_owed = view, owed
 
 
 @pytest.fixture(autouse=True)

@@ -777,9 +777,18 @@ def _publish_block_state(next_snapshot, block) -> Optional[Exception]:
     view = _view_of_block(next_snapshot, block)
     with admission_window():
         # The block is durable, so its view goes first: a failed memory swap
-        # leaves admission at the durable head.
+        # leaves admission at the durable head, and its rows still leave.
         _publish_admission_view(view)
-        _swap_in_memory_state(next_snapshot, block)
+        try:
+            _swap_in_memory_state(next_snapshot, block)
+        except BaseException:
+            sweep_error = _sweep_settled_block(block)
+            if sweep_error is not None:
+                # The swap error leaves; this one would be lost.
+                logger.error(
+                    "[BLOCKCHAIN] the sweep of block #%s failed after a failed memory swap",
+                    block.header.block_number, exc_info=sweep_error)
+            raise
         return _sweep_settled_block(block)
 
 
@@ -3432,37 +3441,78 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
     return applied == len(new_suffix)
 
 
-def _evict_settled_from_mempool(tx_hashes) -> None:
-    """Remove the mempool rows that the applied chain settles: the transactions
-    it holds, and each row whose sequence number its sender already used."""
+def _evict_settled_from_mempool(tx_hashes) -> bool:
+    """Remove the mempool rows that the current view settles: the transactions
+    that a block of its chain holds, and each row whose sequence number its
+    sender already used at the view. `tx_hashes` count only when a block of
+    that chain holds them. Call inside `admission_window`.
+
+    Returns False when no view is published: then no row is settled, and the
+    sweep stays owed."""
     global _sweep_owed
     import db
-    hashes = set(tx_hashes)
+    view = _admission_view
     owed, _sweep_owed = _sweep_owed, True
+    if view is None or not view.head_hash:
+        return False
+    at = view.chain_path
+    hashes = db.settled_hashes(tx_hashes, at=at)
     if owed:
-        hashes.update(db.get_settled_mempool_hashes())
+        hashes.update(db.get_settled_mempool_hashes(at=at))
     db.remove_mempool_by_hashes(list(hashes))
-    with _sequence_lock:
-        sequences = dict(_sequence_numbers)
-    db.remove_mempool_stale_sequences(sequences)
+    db.remove_mempool_stale_sequences(view.sequences, at=at)
     _sweep_owed = False
+    return True
 
 
 def settle_owed_sweep() -> bool:
-    """Repeat an owed sweep. Returns False while the sweep stays owed. Call
-    inside `admission_window`."""
+    """Repeat an owed sweep at the current view. Returns False while the sweep
+    stays owed. Call inside `admission_window`."""
     if not _sweep_owed:
         return True
     with _sequence_lock:
-        # The sequences and the stored chain can name different heads.
+        # While the hold is open, a reader drops the settled rows with
+        # `settled_rows`.
         if _committed_state is not None:
             return False
     try:
-        _evict_settled_from_mempool(())
+        return _evict_settled_from_mempool(())
     except Exception:
         logger.warning("Sweep of the settled mempool rows failed again", exc_info=True)
         return False
-    return True
+
+
+def _row_sender_and_sequence(row):
+    """The sender and the sequence number of a mempool row of a reader: a row
+    with a `payload`, or a row with `sender_pubkey` and `sequence_number`."""
+    if "payload" in row:
+        try:
+            data = json.loads(row["payload"])
+        except (ValueError, TypeError):
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        return data.get("sender_pubkey"), data.get("sequence_number")
+    return row.get("sender_pubkey"), row.get("sequence_number")
+
+
+def settled_rows(view, rows) -> set:
+    """The hashes of the mempool rows of a reader that `view` settles, with the
+    rule of the sweep. Writes nothing.
+
+    Reads only the stored blocks of the chain of the view, not the mempool, so
+    a sweep after the section of the reader does not change the answer."""
+    import db
+    if view is None or not view.head_hash:
+        return set()
+    rows = list(rows)
+    settled = db.settled_hashes((row["tx_hash"] for row in rows), at=view.chain_path)
+    for row in rows:
+        sender, sequence = _row_sender_and_sequence(row)
+        if (isinstance(sender, str) and isinstance(sequence, int)
+                and sequence < view.sequence(sender)):
+            settled.add(row["tx_hash"])
+    return settled
 
 
 def reorg_to(new_head_hash: str) -> Optional[bool]:

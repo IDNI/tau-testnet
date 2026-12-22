@@ -6,11 +6,12 @@ Each read returns the rows that the canonical tables hold at that head.
 from __future__ import annotations
 
 import re
+import threading
 import types
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from consensus import faucet
 from consensus.approvals import approvers_json
@@ -23,6 +24,43 @@ _PUBKEY_RE = re.compile(r"[0-9a-f]{96}")
 
 def _is_pubkey(value: Any) -> bool:
     return isinstance(value, str) and _PUBKEY_RE.fullmatch(value) is not None
+
+
+class ChainPath:
+    """{height: block hash} of the chain of one head, walked down only as far as
+    a caller asks. Each height is read at most once."""
+
+    def __init__(self, head_hash: str, head_number: int) -> None:
+        self.head_hash = head_hash or ""
+        self.head_number = int(head_number)
+        self._lock = threading.Lock()
+        self._heights: Dict[int, str] = {}
+        self._seen: Set[str] = set()
+        self._ended = not self.head_hash
+        if self.head_hash:
+            self._heights[self.head_number] = self.head_hash
+            self._seen.add(self.head_hash)
+        self._lowest = self.head_number
+
+    def down_to(self, lowest: int,
+                previous_hash: Callable[[str], Optional[str]]) -> Mapping[int, str]:
+        """The path from the head down to `lowest`, or to the first height whose
+        parent is unknown. `previous_hash(block_hash)` gives the parent hash, or
+        None for a block that the store does not hold."""
+        with self._lock:
+            while not self._ended and self._lowest > lowest:
+                parent = previous_hash(self._heights[self._lowest])
+                if parent is None:
+                    self._ended = True
+                    break
+                self._lowest -= 1
+                self._heights[self._lowest] = parent
+                if not parent or parent in self._seen:
+                    self._ended = True
+                    break
+                self._seen.add(parent)
+        # Heights are only added, so a reader of a lower walk sees no change.
+        return types.MappingProxyType(self._heights)
 
 
 def _by_id(rows: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]:
@@ -49,6 +87,12 @@ class AdmissionView:
     consensus_rules: str
     active_consensus_id: str
     anchor: Any = None
+    # The stored blocks of the chain of the head do not change, so the walk is
+    # kept for each later read at this view.
+    chain_path: ChainPath = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "chain_path", ChainPath(self.head_hash, self.head_number))
 
     @classmethod
     def build(cls, head_hash: str, head_number: int, head_timestamp: int,
