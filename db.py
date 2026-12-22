@@ -1006,6 +1006,18 @@ def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
                     f"found {current_seq}"
                 )
 
+            # A block extends only the tip of the last commit record. Block 0
+            # has no parent. The rowid gives the write order, not the clock.
+            if parent is not None:
+                row = cur.execute(
+                    'SELECT tip FROM block_commits_v1 ORDER BY rowid DESC LIMIT 1'
+                ).fetchone()
+                if row is not None and row[0] != parent:
+                    raise ValueError(
+                        f"parent {parent} is not the tip of the last commit "
+                        f"record ({row[0]})"
+                    )
+
             for entry in journal_entries:
                 current_seq += 1
                 # The entry's own sequence number is part of its hashed content,
