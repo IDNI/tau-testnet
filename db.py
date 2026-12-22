@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import threading
+from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 from contextlib import contextmanager
 
@@ -19,6 +20,12 @@ logger = logging.getLogger(__name__)
 # Internal SQLite connection and lock for thread-safety
 _db_conn = None
 _db_lock = threading.Lock()
+
+# Results of is_canonical_block for one connection and one head hash, oldest
+# first. A peer can send the same fork block many times. Guarded by _db_lock.
+CANONICAL_RESULTS_MAX = 1024
+_canonical_results: "OrderedDict[str, bool]" = OrderedDict()
+_canonical_results_owner: tuple = (None, "")
 
 # Expected on-disk schema version. Bump only with an explicit migration path;
 # init_db refuses to start on mismatch instead of silently dropping tables.
@@ -126,6 +133,8 @@ def normalize_genesis_hash(old_hash: str, canonical_hash: str, block_payload: di
         changed = _rewrite_genesis_hash(_db_conn, old_hash, canonical_hash, block_payload)
         if changed:
             _db_conn.commit()
+            # The rewrite can change the chain below an unchanged head.
+            _drop_canonical_results()
             logger.info("Normalized legacy genesis hash %s to %s", old_hash, canonical_hash)
         return changed
 
@@ -1697,7 +1706,58 @@ def _canonical_tx_location_locked(cur, tx_hash: str) -> Optional[Dict]:
     return None
 
 
-def _canonical_confirmation_locked(cur, block_hash: str, block_number: int) -> tuple[bool, int]:
+def is_canonical_block(block_hash: str) -> bool:
+    """True when the stored block `block_hash` is on the canonical chain."""
+    if _db_conn is None:
+        init_db()
+    global _canonical_results_owner
+    with _db_lock:
+        cur = _db_conn.cursor()
+        row = cur.execute(
+            "SELECT block_number FROM blocks WHERE block_hash = ? LIMIT 1", (block_hash,)
+        ).fetchone()
+        if row is None:
+            return False
+        head_hash, head_number = _canonical_head_locked(cur)
+        if not head_hash:
+            return False
+        owner_conn, owner_head = _canonical_results_owner
+        if owner_conn is not _db_conn or owner_head != head_hash:
+            _canonical_results.clear()
+            _canonical_results_owner = (_db_conn, head_hash)
+        kept = _canonical_results.get(block_hash)
+        if kept is not None:
+            return kept
+        result = _is_canonical_stored_block_locked(cur, block_hash, row[0], head_number)
+        _canonical_results[block_hash] = result
+        while len(_canonical_results) > CANONICAL_RESULTS_MAX:
+            _canonical_results.popitem(last=False)
+        return result
+
+
+def _is_canonical_stored_block_locked(cur, block_hash: str, block_number: int,
+                                      head_number: int) -> bool:
+    if block_number > head_number:
+        return False
+    stored_at_height = cur.execute(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM blocks WHERE block_number = ? LIMIT 2)",
+        (block_number,),
+    ).fetchone()[0]
+    if stored_at_height == 1:
+        # The canonical chain stores a block at each height up to its head.
+        return True
+    return _canonical_confirmation_locked(cur, block_hash, block_number)[0]
+
+
+def _drop_canonical_results() -> None:
+    """Call under _db_lock."""
+    global _canonical_results_owner
+    _canonical_results.clear()
+    _canonical_results_owner = (None, "")
+
+
+def _canonical_head_locked(cur) -> tuple[str, int]:
+    """(canonical head hash, its number). ("", -1) with no head."""
     head_hash_row = cur.execute(
         "SELECT value FROM chain_state WHERE key = 'canonical_head_hash'"
     ).fetchone()
@@ -1705,12 +1765,18 @@ def _canonical_confirmation_locked(cur, block_hash: str, block_number: int) -> t
         "SELECT value FROM chain_state WHERE key = 'canonical_head_number'"
     ).fetchone()
     if not head_hash_row or not head_hash_row[0]:
-        return (False, -1)
-    head_hash = head_hash_row[0]
+        return ("", -1)
     try:
         head_number = int(head_num_row[0]) if head_num_row else -1
     except (ValueError, TypeError):
         head_number = -1
+    return (head_hash_row[0], head_number)
+
+
+def _canonical_confirmation_locked(cur, block_hash: str, block_number: int) -> tuple[bool, int]:
+    head_hash, head_number = _canonical_head_locked(cur)
+    if not head_hash:
+        return (False, -1)
     if head_number < block_number:
         return (False, head_number)
     # Walk back from the head to the target height.

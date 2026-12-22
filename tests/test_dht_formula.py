@@ -122,35 +122,56 @@ class TestDHTFormula(unittest.TestCase):
 
         self.assertFalse(self.dht_manager._validate_tx_record(key, canonical_json))
 
+    def _canonical_block_with_accounts(self, balances, sequences):
+        """A stored canonical block whose state has these accounts, and its state record."""
+        from block import Block
+        from chain_state import compute_accounts_hash
+        from consensus.state import compute_consensus_state_hash
+
+        acc_hash = compute_accounts_hash(balances, sequences)
+        state_hash = compute_consensus_state_hash(b"cons", b"app", acc_hash, bytes(32))
+        block = Block.create(1, "0" * 64, [], "", state_hash=state_hash, timestamp=1)
+        self.dht_manager.set_committed_accounts_hash_source(
+            lambda s: acc_hash if s == state_hash else None)
+        for name, value in (("get_block_by_hash", lambda h: block.to_dict() if h == block.block_hash else None),
+                            ("is_canonical_block", lambda h: h == block.block_hash)):
+            patcher = patch(f"db.{name}", side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        accounts = {addr: {"balance": balances.get(addr, 0), "sequence": sequences.get(addr, 0)}
+                    for addr in set(balances) | set(sequences)}
+        record = json.dumps({"block_hash": block.block_hash, "accounts": accounts},
+                            sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return block.block_hash, record
+
     def test_tau_state_storage_and_retrieval(self):
-        """
-        Tau/rules snapshots are stored under `state:<blake3>` with the raw spec bytes as value.
-        """
-        from consensus.state import compute_state_hash
+        """A state record whose accounts fit its canonical block is stored and read back."""
+        block_hash, record = self._canonical_block_with_accounts({"alice": 7}, {"alice": 1})
+        key = f"state:{block_hash}".encode("ascii")
 
-        tau_spec = b"always (o5[t] = { 1 }:bv)."
-        state_hash = compute_state_hash(tau_spec)
-        key = f"state:{state_hash}".encode("ascii")
-
-        ok = self.dht_manager.put_record_sync(key, tau_spec)
+        ok = self.dht_manager.put_record_sync(key, record)
         self.assertTrue(ok)
 
         retrieved = self.dht_manager.get_record_sync(key)
-        self.assertEqual(retrieved, tau_spec)
+        self.assertEqual(retrieved, record)
 
     def test_tau_state_rejects_hash_mismatch(self):
-        from consensus.state import compute_state_hash
-
-        tau_spec = b"always (o6[t] = { 0 }:bv)."
-        correct_hash = compute_state_hash(tau_spec)
+        block_hash, record = self._canonical_block_with_accounts({"alice": 7}, {"alice": 1})
         wrong_key = f"state:{'0'*64}".encode("ascii")
-        self.assertNotEqual(wrong_key, f"state:{correct_hash}".encode("ascii"))
+        self.assertNotEqual(wrong_key, f"state:{block_hash}".encode("ascii"))
 
-        ok = self.dht_manager.put_record_sync(wrong_key, tau_spec)
+        ok = self.dht_manager.put_record_sync(wrong_key, record)
         self.assertFalse(ok, "Expected DHTManager.put_record_sync to reject mismatched state hash")
 
         # And it should not be retrievable under the wrong key.
         self.assertIsNone(self.dht_manager.get_record_sync(wrong_key))
+
+        # Under the right key, accounts that do not fit fail too.
+        key = f"state:{block_hash}".encode("ascii")
+        forged = record.replace(b'"balance":7', b'"balance":8')
+        self.assertNotEqual(forged, record)
+        self.assertFalse(self.dht_manager.put_record_sync(key, forged))
+        self.assertIsNone(self.dht_manager.get_record_sync(key))
 
     def test_validator_registration(self):
         # Check if formula and state validators are registered
@@ -176,11 +197,17 @@ class TestDHTFormula(unittest.TestCase):
         self.dht_manager._host.get_id.return_value = "self-peer"
         self.dht_manager._dht.peer_id = "self-peer"
 
+        from chain_state import compute_accounts_hash
+
         state_hash = "fallback-head"
         key = f"state:{state_hash}".encode("ascii")
-        payload = json.dumps({"block_hash": state_hash, "accounts": {}}).encode("utf-8")
+        payload = json.dumps({"block_hash": state_hash, "accounts": {}},
+                             sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.dht_manager.set_committed_accounts_hash_source(lambda _s: compute_accounts_hash({}, {}))
 
-        with patch("trio.from_thread.run", side_effect=ValueError("simulated network failure")):
+        with patch.object(self.dht_manager, "_stored_block_state_hash", return_value="1" * 64), \
+             patch("db.is_canonical_block", return_value=True), \
+             patch("trio.from_thread.run", side_effect=ValueError("simulated network failure")):
             ok = self.dht_manager.put_record_sync(key, payload)
 
         self.assertTrue(ok)

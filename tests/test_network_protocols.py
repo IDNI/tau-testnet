@@ -21,6 +21,19 @@ pytestmark = [pytest.mark.trio, pytest.mark.usefixtures("isolate_db")]
 from conftest import wait_for_addrs as _wait_for_addrs  # noqa: E402
 
 
+def _put_own_head_state_record(svc, key: bytes, block_hash: str) -> bytes:
+    """Store the state record of the own head, as the node publishes it, and return it."""
+    import chain_state
+
+    svc._dht_manager.set_committed_accounts_hash_source(chain_state.committed_accounts_hash)
+    with chain_state._balance_lock, chain_state._sequence_lock:
+        accounts = chain_state._accounts_table_locked()
+    payload = json.dumps({"block_hash": block_hash, "accounts": accounts},
+                         sort_keys=True, separators=(",", ":")).encode("utf-8")
+    svc._dht.value_store.put(key, payload)
+    return payload
+
+
 @pytest.fixture
 async def two_nodes():
     from network.config import NetworkConfig
@@ -346,21 +359,30 @@ async def test_dht_value_validators(two_nodes):
 
     state_hash = "statehash"
     state_payload = json.dumps({"block_hash": state_hash, "accounts": {}}).encode()
-    dht.value_store.put(f"state:{state_hash}".encode(), state_payload)
+    # The node has no such block, so it cannot check the accounts.
+    with pytest.raises(ValueError):
+        dht.value_store.put(f"state:{state_hash}".encode(), state_payload)
     with pytest.raises(ValueError):
         dht.value_store.put(
             f"state:{state_hash}".encode(),
             json.dumps({"block_hash": "other", "accounts": {}}).encode(),
         )
 
-    # New mode: raw Tau/rules snapshot bytes stored under state:<blake3>.
-    from consensus.state import compute_state_hash
+    # The own head record is stored. Other bytes under its key fail.
+    import db
 
-    tau_snapshot = b"always (o5[t] = { 1 }:bv)."
-    tau_hash = compute_state_hash(tau_snapshot)
-    dht.value_store.put(f"state:{tau_hash}".encode(), tau_snapshot)
+    head_hash = db.get_canonical_head_block()["block_hash"]
+    head_key = f"state:{head_hash}".encode()
+    head_record = _put_own_head_state_record(svc1, head_key, head_hash)
+    stored = dht.value_store.get(head_key)
+    assert getattr(stored, "value", stored) == head_record
+    forged = json.loads(head_record)
+    forged["accounts"]["mallory"] = {"balance": 1, "sequence": 0}
     with pytest.raises(ValueError):
-        dht.value_store.put(f"state:{tau_hash}".encode(), b"mismatched-bytes")
+        dht.value_store.put(head_key, json.dumps(forged, sort_keys=True,
+                                                 separators=(",", ":")).encode("utf-8"))
+    with pytest.raises(ValueError):
+        dht.value_store.put(head_key, b"mismatched-bytes")
 
     peer_info = PeerInfo(svc1.host.get_id(), svc1.host.get_addrs())
     with pytest.raises(ValueError):
@@ -825,9 +847,7 @@ async def test_handshake_exchanges_peer_snapshot(monkeypatch):
         # Note: chain_state keys are now slash-prefixed.
         provider_key = f"/state/{cfg.genesis_hash}"
         # Also ensure we have the value locally so has_local_data returns true
-        # Must be valid state record (JSON with block_hash matching suffix)
-        state_payload = json.dumps({"block_hash": cfg.genesis_hash}).encode("utf-8")
-        svc_a._dht.value_store.put(provider_key.encode(), state_payload)
+        _put_own_head_state_record(svc_a, provider_key.encode(), cfg.genesis_hash)
         svc_a._dht.provider_store.add_provider(provider_key.encode(), peer_info_c)
 
         original_payload = svc_a._build_handshake_payload
@@ -915,10 +935,7 @@ async def test_peer_advertisement_gossip(monkeypatch):
         provider_key_bytes = provider_key.encode("utf-8")
         
         # We must put a valid value so has_local_data returns True
-        # And strict validation requires valid JSON payload for 'state' namespace
-        import json
-        state_payload = json.dumps({"block_hash": cfg.genesis_hash}).encode("utf-8")
-        svc_a._dht.value_store.put(provider_key_bytes, state_payload)
+        _put_own_head_state_record(svc_a, provider_key_bytes, cfg.genesis_hash)
         
         svc_a._dht.provider_store.add_provider(provider_key_bytes, peer_info_c)
 

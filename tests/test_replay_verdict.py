@@ -487,3 +487,26 @@ def test_a_rebuild_without_an_evaluator_keeps_the_state(node):
         tau_manager.tau_ready.set()
     assert result.ok, result.reason
     assert _state() == before
+
+
+def test_the_committed_head_hashes_come_from_the_apply_and_match_memory(node, monkeypatch):
+    applied = []
+    note = chain_state._note_committed_head_locked
+    monkeypatch.setattr(chain_state, "_note_committed_head_locked",
+                        lambda pair=None: applied.append(pair) or note(pair))
+
+    def memory_pair():
+        with chain_state._balance_lock, chain_state._sequence_lock, chain_state._rules_lock:
+            snapshot = _parent_snapshot()
+            return snapshot.state_hash, chain_state.compute_accounts_hash(
+                chain_state._balances, chain_state._sequence_numbers)
+
+    ts = int(time.time()) - 1000
+    blk, _ = _commit([_node_pay(5)], ts)
+    assert applied[-1] == memory_pair() == chain_state._committed_head_hashes
+    assert applied[-1][0] == blk.header.state_hash
+
+    applied.clear()
+    result = chain_state.rebuild_state_from_blockchain(0)
+    assert result.ok, result.reason
+    assert applied[-1] == memory_pair() == chain_state._committed_head_hashes
