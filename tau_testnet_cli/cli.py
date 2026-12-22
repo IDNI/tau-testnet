@@ -1707,6 +1707,24 @@ def _block_count(text: str) -> int:
     return value
 
 
+def _page_cursor(text: str) -> str:
+    """argparse type for --after: one word, because the node splits the command
+    at white space."""
+    if not text or any(c.isspace() for c in text):
+        raise argparse.ArgumentTypeError(f"must be the `next` value of a page, got {text!r}")
+    return text
+
+
+def _pubkey_arg(text: str) -> str:
+    """argparse type for an address option, with the check of the node."""
+    from consensus.approvals import ApprovalShapeError, _normalize_pubkey
+
+    try:
+        return _normalize_pubkey(text)
+    except ApprovalShapeError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def _resolve_expire_at_height(args, *, tip: int | None = None) -> int:
     """--expire-at-height wins; otherwise next height + --expire-in.
 
@@ -1884,7 +1902,14 @@ def cmd_approval_list(args: argparse.Namespace) -> int:
         print_error(str(exc))
         return EXIT_LOCAL
     role = getattr(args, "role", "all")
-    return _approval_query(args, f"getapprovalrequests {address} {role}")
+    command = f"getapprovalrequests {address} {role}"
+    if getattr(args, "after", None):
+        command += f" after={args.after}"
+    if getattr(args, "sender", None):
+        command += f" sender={args.sender}"
+    if getattr(args, "known", False):
+        command += " known"
+    return _approval_query(args, command)
 
 
 def cmd_approval_show(args: argparse.Namespace) -> int:
@@ -1992,6 +2017,15 @@ def _approval_query(args: argparse.Namespace, command: str) -> int:
                 print("\n".join(render_rule_change_row(row, "  ")))
             else:
                 print(json.dumps(row, indent=2, default=str))
+    if isinstance(data.get("mempool"), list):
+        print(f"mempool: {len(data['mempool'])}"
+              + (" (the node holds more)" if data.get("mempool_more") else ""))
+        for row in data["mempool"]:
+            print(json.dumps(row, indent=2, default=str))
+    if "more" in data:
+        print(f"more: {'true' if data['more'] else 'false'}")
+        if data.get("next"):
+            print(f"next: {data['next']} (give it as --after for the next page)")
     return EXIT_OK
 
 
@@ -2132,6 +2166,12 @@ def _add_approval_subparsers(sub) -> None:
     p_list.add_argument("address", nargs="?", help="Address (default: your key's)")
     _key_group(p_list, required=False)
     p_list.add_argument("--role", choices=["in", "out", "all"], default="all")
+    p_list.add_argument("--after", type=_page_cursor, metavar="NEXT",
+                        help="Start after this place: the `next` value of the page before")
+    p_list.add_argument("--sender", type=_pubkey_arg, metavar="ADDRESS",
+                        help="Only the incoming requests of this sender")
+    p_list.add_argument("--known", action="store_true",
+                        help="Only the incoming requests of senders that this account approved before")
     p_list.set_defaults(func=cmd_approval_list)
 
     p_show = asub.add_parser("show", parents=common, help="One request in full")

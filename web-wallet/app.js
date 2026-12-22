@@ -16,6 +16,20 @@ let tipHeight = null;
 // Blocks a transaction stays includable for. Mirrors tau_defs.DEFAULT_TX_EXPIRY_BLOCKS.
 const DEFAULT_EXPIRY_BLOCKS = 1000; // Track local sequence to prevent 'expected 1 got 0' on rapid sends
 let _pendingPolicyTx = null; // { seq } while a policy-change tx awaits the node's answer
+let _policyWalk = null; // { address, rows, pages, retries, command, waiting } while the request view reads its pages
+// The node answers the commands of one socket in order, one answer each.
+// So the oldest entry is the command of the next answer.
+let _rpcPending = [];
+// 10 000 rows at 50 rows a page: a bound for one refresh of the request view.
+const POLICY_REQUEST_MAX_PAGES = 200;
+// The node lets one connection send 5 commands a second.
+// The rest is for the other panels.
+const POLICY_REQUEST_PAGE_DELAY_MS = 250;
+// A RATE_LIMITED answer names the command `rate_limit`, not the page.
+// The walk sends the refused page again after this wait,
+// at most this many times.
+const POLICY_REQUEST_RETRY_DELAY_MS = 1000;
+const POLICY_REQUEST_MAX_RETRIES = 5;
 let _pendingGovTx = null; // { seq, activeTab } — set during gov tx send, consumed on SUCCESS/FAILURE
 let _pendingPreview = null; // { nonce, sentFingerprint } — tracks in-flight preview request
 
@@ -381,6 +395,7 @@ function attemptConnection() {
         };
 
         socket.onclose = () => {
+            forgetPendingAnswers();
             if (!isConnected) {
                 log(`Connection to ${url} closed/failed.`);
                 connectionIndex++;
@@ -426,17 +441,26 @@ function enablePanels(enabled) {
     checkGovPanelState();
 }
 
-async function sendRpc(command) {
+// Returns the entry of the send, which the answer to it matches, or null.
+function sendRpc(command) {
     if (!socket || !isConnected) {
         log("Not connected.", "error");
-        return;
+        return null;
     }
     log(`SEND: ${command}`, 'sent');
+    const sent = { command };
+    _rpcPending.push(sent);
     socket.send(command);
-    // Simple wait/lock mechanism could be added here if we wanted request/response matching
+    return sent;
+}
+
+function forgetPendingAnswers() {
+    _rpcPending = [];
+    _policyWalk = null;
 }
 
 function handleServerResponse(msg) {
+    const sent = _rpcPending.shift();
     // All blockchain command responses use the standard JSON envelope:
     //   {"status":"ok","command":"<name>","data":{...}}
     //   {"status":"error","command":"<name>","error":{"code","message","details"?}}
@@ -454,6 +478,11 @@ function handleServerResponse(msg) {
     const ok = env.status === 'ok';
     const data = (env.data && typeof env.data === 'object') ? env.data : {};
     const errMsg = (env.error && env.error.message) ? env.error.message : 'Request failed.';
+
+    if (_policyWalk && sent && sent === _policyWalk.waiting) {
+        onPolicyRequestsAnswer(env.command, ok, data, errMsg);
+        return;
+    }
 
     switch (env.command) {
         case 'getbalance':
@@ -516,8 +545,9 @@ function handleServerResponse(msg) {
             break;
 
         case 'getapprovalrequests':
-            if (ok) renderPolicyRequests(data);
-            else log(`getapprovalrequests: ${errMsg}`, 'error');
+            // The answer of a walk that a new walk, a key switch or a close
+            // ended.
+            if (!ok) log(`getapprovalrequests: ${errMsg}`, 'error');
             break;
 
         case 'sendtx':
@@ -697,6 +727,7 @@ function setWallet(privKey, pubKey) {
 
     // Reset pending sequence when switching wallets
     pendingSequence = null;
+    _policyWalk = null;
 
     checkGovPanelState();
     if (isConnected) refreshInfo();
@@ -2336,8 +2367,14 @@ function renderPolicyRequests(data) {
     if (!list) return;
     list.textContent = '';
     const rows = (data.outgoing || []).filter((r) => r.request_type === 'rule_change');
+    if (data.more) {
+        const cut = document.createElement('div');
+        cut.className = 'small';
+        cut.textContent = `Only the oldest ${POLICY_REQUEST_MAX_PAGES} pages of requests are shown. Use the CLI for the rest.`;
+        list.appendChild(cut);
+    }
     if (!rows.length) {
-        list.textContent = 'No rule-change requests from this account.';
+        if (!data.more) list.textContent = 'No rule-change requests from this account.';
         return;
     }
     for (const row of rows) {
@@ -2389,7 +2426,49 @@ function refreshPolicyRequests() {
         log("No wallet loaded.", "error");
         return;
     }
-    sendRpc(`getapprovalrequests ${bytesToHex(currentKeyPair.pub)} out`);
+    // A new walk replaces the old one.
+    // The answers of the old walk match no page of it.
+    const address = bytesToHex(currentKeyPair.pub);
+    const walk = { address, rows: [], pages: 0, retries: 0, command: null, waiting: null };
+    _policyWalk = walk;
+    sendPolicyPage(walk, `getapprovalrequests ${address} out`);
+}
+
+function sendPolicyPage(walk, command) {
+    walk.command = command;
+    walk.waiting = sendRpc(command);
+    if (!walk.waiting && _policyWalk === walk) _policyWalk = null;
+}
+
+// The list is oldest first, so the open requests come on the last pages.
+// Only the own requests fill this list, and each costs the account a fee.
+function onPolicyRequestsAnswer(command, ok, data, errMsg) {
+    const walk = _policyWalk;
+    walk.waiting = null;
+    if (command === 'rate_limit' && walk.retries < POLICY_REQUEST_MAX_RETRIES) {
+        walk.retries += 1;
+        setTimeout(() => {
+            if (_policyWalk === walk) sendPolicyPage(walk, walk.command);
+        }, POLICY_REQUEST_RETRY_DELAY_MS);
+        return;
+    }
+    if (!ok || command !== 'getapprovalrequests') {
+        _policyWalk = null;
+        log(`getapprovalrequests: ${ok ? `the node answered ${command}` : errMsg}`, 'error');
+        return;
+    }
+    walk.retries = 0;
+    walk.rows.push(...(data.outgoing || []).filter((r) => r.request_type === 'rule_change'));
+    walk.pages += 1;
+    const more = Boolean(data.more && data.next);
+    if (more && walk.pages < POLICY_REQUEST_MAX_PAGES) {
+        setTimeout(() => {
+            if (_policyWalk === walk) sendPolicyPage(walk, `getapprovalrequests ${walk.address} out after=${data.next}`);
+        }, POLICY_REQUEST_PAGE_DELAY_MS);
+        return;
+    }
+    _policyWalk = null;
+    renderPolicyRequests({ outgoing: walk.rows, more });
 }
 
 function updatePolicyKindFields() {

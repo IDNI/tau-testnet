@@ -127,7 +127,10 @@ or more answers are declines, and stays `open` when every approver approved. See
 ## Voting
 
 ```bash
-tau-testnet approval list --key bot --role in      # the inbox
+tau-testnet approval list --key bot --role in      # the inbox, first page
+tau-testnet approval list --key bot --role in --after <next>       # the next page
+tau-testnet approval list --key bot --role in --known              # senders you approved before
+tau-testnet approval list --key bot --role in --sender <pubkey>    # one sender only
 tau-testnet approval show <request_id>
 tau-testnet approval approve <request_id> --key bot
 tau-testnet approval decline <request_id> --key bot --reason "not this quarter"
@@ -226,6 +229,21 @@ cannot be replayed onto a second request inside its own validity window.
 Hardening is default-on: loopback bind (`--bind` widens it, with a startup
 warning), a per-source token bucket, and a `0600` secrets file inside a `0700`
 directory that the bot refuses to start on looser modes.
+
+`approval list` prints one page of at most 50 rows. When the answer holds a
+rule-change row, the readable form ends with `more: true` or `more: false`, and
+with the `next` value when more rows follow. Else the CLI prints the answer as
+JSON, with the keys `more` and `next`. Give the `next` value to `--after` to get
+the next page. With `--json`, the keys `more` and `next` are in the answer.
+
+Each poll of a bot reads the inbox in two walks over the pages. The first walk
+uses `known` and gets the requests of the senders that the bot approved before.
+The second walk gets all other requests. Each walk keeps the order of the node,
+the oldest first. A poll reads at most 200 pages of each walk (10 000 rows),
+because strangers can name any approver and a poll must end to cast its votes.
+The next poll goes on at the place where the walk stopped. When the node refuses
+a place as a bad parameter, the next poll starts at the oldest row again. After
+another error, the next poll goes on at the same place.
 
 Each bot treats rule-change requests differently from transfers; see
 [Bots and rule changes](#bots-and-rule-changes).
@@ -544,7 +562,12 @@ A rule change is never decided by a transfer criterion:
 
 The web wallet's Policy Change Request panel and the guard templates in its
 editor menu cover four guards. The panel has a Policy part selector, shown for
-kinds 1 to 3, and each request row shows its part. Replace each placeholder key
+kinds 1 to 3, and each request row shows its part. A refresh of the request list
+reads every page of the own requests, because the open requests are the newest
+and come last. It stops after 200 pages and then says so. A new refresh, a switch
+of the key or a closed connection ends the walk. When the node refuses a page for
+its command rate, the wallet sends the page again after one second, at most five
+times. Replace each placeholder key
 with the co-signer's 96-character public key hex and declare the approvers for
 the slots shown.
 
