@@ -251,12 +251,6 @@ class TestSendTxValidation(unittest.TestCase):
             self.assertEqual(len(db.get_mempool_txs()), 1)
         self.assertEqual([step[2] for step in steps], [str(ceiling)] * 2)
 
-    def test_a_balance_that_is_no_amount_is_refused(self):
-        for balance in (-1, "10", None, 1.5):
-            with self.subTest(balance=balance):
-                with self.assertRaisesRegex(ValueError, "Invalid sender balance"):
-                    sendtx._prepare_transfer_inputs([SENDER, ADDR_A, "10"], SENDER, balance)
-
 
 class TestTransferValueCeiling(unittest.TestCase):
     """The host must not accept a transfer value the shipped rules cannot hold.

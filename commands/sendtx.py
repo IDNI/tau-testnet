@@ -162,7 +162,7 @@ def _parse_bitvector_string(bv_str: str) -> int:
         return int(bv_str)
 
 
-def _prepare_transfer_inputs(transfer_entry, sender_pubkey, sender_balance: int) -> dict:
+def _prepare_transfer_inputs(transfer_entry, sender_pubkey) -> dict:
     """Tau inputs for one transfer. Raises ValueError for a transfer that block apply refuses."""
     transfer_error = check_transfer(transfer_entry, sender_pubkey)
     if transfer_error:
@@ -176,9 +176,6 @@ def _prepare_transfer_inputs(transfer_entry, sender_pubkey, sender_balance: int)
     to_addr_hex = to_addr_key.lower()
 
     amount = int(amount_value)
-
-    if not isinstance(sender_balance, int) or sender_balance < 0:
-        raise ValueError(f"Invalid sender balance: {sender_balance}")
 
     return {
         'amount': amount,
@@ -273,24 +270,17 @@ def _process_transfers_operation(transfers, sender_pubkey):
     
     validated_transfers = []
     tau_inputs = []
-    remaining_balances: dict[str, int] = {}
-    
+
     logger.info("Processing %s transfers...", len(transfers))
     for i, transfer_entry in enumerate(transfers):
         logger.debug("Processing transfer #%s: %s", i + 1, transfer_entry)
-        if sender_pubkey not in remaining_balances:
-            remaining_balances[sender_pubkey] = chain_state.get_committed_spendable_balance(sender_pubkey)
-        available_balance = remaining_balances[sender_pubkey]
-        logger.debug("Available balance for %s: %s", sender_pubkey, available_balance)
         try:
-            transfer_input_dict = _prepare_transfer_inputs(
-                transfer_entry, sender_pubkey, available_balance)
+            transfer_input_dict = _prepare_transfer_inputs(transfer_entry, sender_pubkey)
             logger.debug("Transfer input dictionary: %s", transfer_input_dict)
             # Store the full integer amount for post-validation balance updates
             amount_int = transfer_input_dict['amount']
             validated_transfers.append((sender_pubkey, transfer_entry[1], amount_int))
             tau_inputs.append(transfer_input_dict)
-            remaining_balances[sender_pubkey] = max(available_balance - amount_int, 0)
         except ValueError as e:
             return False, None, f"Error processing transfer #{i+1}: {e}"
         except Exception as e:
@@ -1259,13 +1249,13 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         # for every transfer in this tx — matching the engine,
                         # which feeds the parent-block snapshot frozen for the
                         # whole block (issue #20). Deliberately NOT the intra-tx
-                        # decremented `remaining_balances` value: that is more
+                        # decremented balance: that is more
                         # accurate locally but diverges from what apply will feed,
                         # and agreeing with apply is what makes a balance-reading
                         # rule deterministic. Advisory in the same sense as i5 —
                         # the tx may land a few blocks later; apply is
-                        # authoritative. `remaining_balances` still drives the
-                        # affordability pre-check below.
+                        # authoritative. The affordability pre-check below uses
+                        # `sum_amounts`, the sum of the transfers of this tx.
                         tau_input_stream_values[2] = _admission_i2(sender_pubkey)
                         # i3/i4: full 384-bit from/to pubkeys. The bv-shrink layer
                         # interns these equality-only address streams to a small bv

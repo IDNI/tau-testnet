@@ -24,10 +24,6 @@ from tau_testnet_cli import rpc as rpc_mod
 
 MAX_TAU_TRANSFER_AMOUNT = tau_defs.MAX_TRANSFER_VALUE
 DEFAULT_EXPIRY_SECONDS = 600
-# Blocks, not seconds: the height deadline every transaction carries. Mirrors
-# tau_defs.DEFAULT_TX_EXPIRY_BLOCKS, kept here so the CLI has no import of the
-# node package.
-DEFAULT_EXPIRY_BLOCKS = 1_000
 
 
 def _check_expire_at_height(expire_at_height: Any) -> int:

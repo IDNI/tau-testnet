@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+import tau_defs
 from tau_testnet_cli import cli
 from tau_testnet_cli import tx as tx_mod
 
@@ -280,4 +281,4 @@ def test_a_send_counts_the_expiry_from_a_readable_tip(json_mode, getsequence_ans
     assert ("getblocks 1" in recorded) == reads_blocks
     assert len(sent) == 1 and sent[0].startswith("sendtx '")
     payload = json.loads(sent[0][len("sendtx '"):-1])
-    assert payload["expire_at_height"] == tip + 1 + tx_mod.DEFAULT_EXPIRY_BLOCKS
+    assert payload["expire_at_height"] == tip + 1 + tau_defs.DEFAULT_TX_EXPIRY_BLOCKS
