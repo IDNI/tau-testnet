@@ -547,10 +547,10 @@ def _policy_call(call):
 
 
 def _sender_clause_blocks(tip_view, sender_pubkey, values, budget):
-    """(blocked, detail) for the sender's own o5 clause on one transfer's inputs."""
-    body = tip_view.clause_for(sender_pubkey, tau_defs.USER_POLICY_STREAM_INDEX)
-    return _policy_call(lambda: sender_policy.clause_blocks(
-        body, values, pool="admission", timeout=budget
+    """(blocked, detail) for the sender's own policy parts on one transfer's inputs."""
+    parts = sender_policy.policy_parts(tip_view.clause_for, sender_pubkey)
+    return _policy_call(lambda: sender_policy.policy_blocks(
+        parts, values, pool="admission", timeout=budget
     ))
 
 
@@ -695,6 +695,8 @@ def _check_tx_envelope(payload: dict) -> dict | None:
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
             return _qt_err("INVALID_PARAMS", "Missing or invalid 'operations' in user_tx.")
+    elif 'operations' in payload:
+        return _qt_err("INVALID_PARAMS", f"A {tx_type} carries no 'operations'; only a user_tx does.")
 
     if 'signature' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'signature' in transaction.")

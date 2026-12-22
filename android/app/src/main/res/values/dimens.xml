@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="page_padding">16dp</dimen>
+    <dimen name="section_spacing">16dp</dimen>
+    <dimen name="field_spacing">12dp</dimen>
+    <dimen name="card_radius">16dp</dimen>
+</resources>

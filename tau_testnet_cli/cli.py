@@ -16,11 +16,13 @@ from typing import Any, Callable
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 logging.getLogger().setLevel(logging.WARNING)
 
+from errors import ConfigurationError
 from tau_testnet_cli import __version__
 from tau_testnet_cli import docker as docker_mod
 from tau_testnet_cli import keys as keys_mod
 from tau_testnet_cli import rpc as rpc_mod
 from tau_testnet_cli import tx as tx_mod
+from tau_testnet_cli.entry import report_config_error
 from tau_testnet_cli.formatting import (
     parse_json_response,
     print_error,
@@ -915,6 +917,41 @@ def cmd_rule_check(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleconflict {args.offer_id}")
 
 
+# The verdicts of commands/getruleconflict.py. The CLI does not import that
+# module, because it loads the node state.
+_VERDICT_CLEAN = "clean"
+_CONFLICT_VERDICTS = (_VERDICT_CLEAN, "warn", "conflict")
+
+
+class _NoConflictVerdict(Exception):
+    """The conflict check gave no verdict that the CLI can trust."""
+
+
+def _rule_conflict_report(response: str) -> tuple[str, list]:
+    """The verdict and the layers of a `getruleconflict` answer."""
+    try:
+        report = tx_mod._ok_answer_data("getruleconflict", response)
+    except RuntimeError as exc:
+        raise _NoConflictVerdict(str(exc)) from None
+    verdict = report.get("verdict")
+    if verdict is None:
+        raise _NoConflictVerdict("the answer has no verdict")
+    if not isinstance(verdict, str):
+        raise _NoConflictVerdict(f"the verdict is not text ({type(verdict).__name__})")
+    if verdict not in _CONFLICT_VERDICTS:
+        raise _NoConflictVerdict(f"unknown verdict '{tx_mod._printable(verdict)}'")
+    layers = report.get("layers", [])
+    if not isinstance(layers, list) or not all(
+        isinstance(layer, dict)
+        and isinstance(layer.get("layer"), str)
+        and isinstance(layer.get("status"), str)
+        and isinstance(layer.get("detail", ""), (str, type(None)))
+        for layer in layers
+    ):
+        raise _NoConflictVerdict("unreadable layers")
+    return verdict, layers
+
+
 def cmd_rule_accept(args: argparse.Namespace) -> int:
     """Accept an offer, after showing its conflict report.
 
@@ -946,27 +983,28 @@ def cmd_rule_accept(args: argparse.Namespace) -> int:
             print_error(str(exc))
             return EXIT_LOCAL
 
-    verdict = None
-    conflict_raw = _send(args, f"getruleconflict {args.offer_id}")
-    if not rpc_mod.is_error_response(conflict_raw):
-        try:
-            report = parse_json_response(conflict_raw)["data"]
-            verdict = report.get("verdict")
-            if not args.json:
-                print(f"conflict check: {verdict}")
-                for layer in report.get("layers", []):
-                    line = f"  {layer['layer']}: {layer['status']}"
-                    if layer.get("detail"):
-                        line += f" -- {layer['detail']}"
-                    print(line)
-        except Exception:
-            verdict = None
-
-    if verdict in ("warn", "conflict") and not args.yes:
-        print_error(
-            f"conflict check returned '{verdict}'; re-run with --yes to accept anyway"
-        )
-        return EXIT_APP_ERROR
+    try:
+        verdict, layers = _rule_conflict_report(_send(args, f"getruleconflict {args.offer_id}"))
+    except _NoConflictVerdict as exc:
+        if not args.yes:
+            print_error(
+                f"conflict check gave no verdict ({exc}); re-run with --yes to accept anyway"
+            )
+            return EXIT_APP_ERROR
+        print_error(f"conflict check gave no verdict ({exc}); accepting because of --yes")
+    else:
+        if not args.json:
+            print(f"conflict check: {verdict}")
+            for layer in layers:
+                line = f"  {layer['layer']}: {layer['status']}"
+                if layer.get("detail"):
+                    line += f" -- {layer['detail']}"
+                print(line)
+        if verdict != _VERDICT_CLEAN and not args.yes:
+            print_error(
+                f"conflict check returned '{verdict}'; re-run with --yes to accept anyway"
+            )
+            return EXIT_APP_ERROR
 
     return _submit_rule_tx(
         args,
@@ -1315,7 +1353,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # history
     p_history = sub.add_parser(
-        "history", parents=common, help="Query account transaction history"
+        "history", parents=common, help="List the queued (mempool) transactions of an account"
     )
     p_history.add_argument("address", help="Account public key (hex)")
     p_history.set_defaults(func=cmd_history)
@@ -1733,6 +1771,16 @@ def _resolve_expire_at_height(args, *, tip: int | None = None) -> int:
     return tip + 1 + expire_in
 
 
+def _slot_conflict_text(conflicts) -> str:
+    """One sentence naming each slot that two policy parts give to different accounts."""
+    named = "; ".join(
+        f"slot {c['slot']} (parts "
+        + ", ".join(sorted(c.get("approvers", {}), key=int)) + ")"
+        for c in conflicts
+    )
+    return f"Policy parts give different approvers to the same slot: {named}."
+
+
 def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
     """Ask the node which approvers this amount actually needs.
 
@@ -1745,6 +1793,11 @@ def _auto_discover_approvers(args, sender_pubkey, amount, recipient) -> dict:
         host=args.host, port=args.port, timeout=args.timeout,
     )
     slots_data = ((parse_json_response(slots_resp) or {}).get("data") or {})
+    if slots_data.get("slot_conflicts"):
+        raise _PayloadError(
+            _slot_conflict_text(slots_data["slot_conflicts"])
+            + " Declare approvers explicitly with --approver <slot>=<pubkey>."
+        )
     candidates = slots_data.get("slots") or {}
     if not candidates:
         raise _PayloadError(
@@ -1888,6 +1941,7 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
     lines = [
         f"{indent}rule change {row.get('request_id', '?')}",
         f"{indent}  kind: {row.get('kind_name', '?')} ({row.get('kind', '?')})",
+        *([f"{indent}  part: {row['part']}"] if row.get("part") is not None else []),
         f"{indent}  requester: {row.get('sender_pubkey') or row.get('sender', '?')}",
         f"{indent}  status: {row.get('status', '?')}"
         + (" (ready to release)" if row.get("ready") else ""),
@@ -1994,8 +2048,11 @@ def cmd_approval_preview(args: argparse.Namespace) -> int:
         f"getapprovalslots {address}",
         host=args.host, port=args.port, timeout=args.timeout,
     )
-    candidates = (((parse_json_response(slots_resp) or {}).get("data") or {})
-                  .get("slots") or {})
+    slots_data = (parse_json_response(slots_resp) or {}).get("data") or {}
+    candidates = slots_data.get("slots") or {}
+    if slots_data.get("slot_conflicts"):
+        print(_slot_conflict_text(slots_data["slot_conflicts"])
+              + " The preview leaves them out.", file=sys.stderr)
     draft = json.dumps({
         "sender_pubkey": address,
         "recipient_pubkey": args.to,
@@ -2158,6 +2215,19 @@ def _guard_kind(op: str, args: argparse.Namespace) -> int:
     return tau_defs.authority_kind(op, getattr(args, "level", 1))
 
 
+def _policy_part(text: str) -> int:
+    import tau_defs
+
+    try:
+        part = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid part: {text!r}")
+    if not 1 <= part <= tau_defs.MAX_POLICY_PARTS:
+        raise argparse.ArgumentTypeError(
+            f"part must be 1 to {tau_defs.MAX_POLICY_PARTS}")
+    return part
+
+
 def _authority_level(text: str) -> int:
     import tau_defs
 
@@ -2241,11 +2311,13 @@ def _print_rule_change_preview(data: dict) -> None:
             print("  none readable")
 
 
-def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> int:
+def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers,
+                         part=1) -> int:
     draft = {
         "request_type": "rule_change",
         "sender_pubkey": sender,
         "kind": kind,
+        "part": part,
         "rule_text": rule_text,
         "offer_id": offer_id,
         "approvers": {str(k): v for k, v in approvers.items()},
@@ -2266,7 +2338,7 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> 
 
 
 def _submit_rule_change(
-    args: argparse.Namespace, kind: int, rule_text: str, offer_id: str
+    args: argparse.Namespace, kind: int, rule_text: str, offer_id: str, part: int = 1
 ) -> int:
     import tau_defs
     from consensus.approvals import (
@@ -2286,7 +2358,8 @@ def _submit_rule_change(
         except _PayloadError as exc:
             print_error(str(exc))
             return EXIT_LOCAL
-        return _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers)
+        return _preview_rule_change(
+            args, sender, kind, rule_text, offer_id, approvers, part)
 
     created = {}
 
@@ -2313,6 +2386,7 @@ def _submit_rule_change(
             rule_text=rule_text,
             offer_id=offer_id,
             approvers=approvers,
+            part=part,
         )
         request, why = parse_rule_change_request_checked(payload)
         if request is None:
@@ -2365,6 +2439,62 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_policy_parts(args: argparse.Namespace) -> int:
+    try:
+        address = _address_or_key(args)
+    except _PayloadError as exc:
+        print_error(str(exc))
+        return EXIT_LOCAL
+    raw = _send(args, f"getruleoffers {address} all")
+    if rpc_mod.is_error_response(raw):
+        if args.json:
+            print_result({"error": raw}, json_mode=True)
+        else:
+            print(raw)
+        return EXIT_APP_ERROR
+    bodies = ((parse_json_response(raw) or {}).get("data") or {}).get("policy_parts") or []
+    slots_raw = _send(args, f"getapprovalslots {address}")
+    slots_data = {}
+    if not rpc_mod.is_error_response(slots_raw):
+        slots_data = (parse_json_response(slots_raw) or {}).get("data") or {}
+    by_part = {p.get("part"): p for p in slots_data.get("parts") or []}
+    parts = []
+    for entry in bodies:
+        extra = by_part.get(entry["part"]) or {}
+        parts.append({
+            "part": entry["part"],
+            "body": entry["body"],
+            "clause_sha256": extra.get("clause_sha256"),
+            "slots": extra.get("slots") or {},
+        })
+    conflicts = slots_data.get("slot_conflicts") or []
+    if args.json:
+        print_result(
+            {"address": address, "parts": parts, "slot_conflicts": conflicts},
+            json_mode=True)
+        return EXIT_OK
+    if not parts:
+        print(f"no policy parts on {address}")
+        return EXIT_OK
+    for entry in parts:
+        body = entry["body"]
+        print(f"part {entry['part']} for {address}:")
+        if len(body) <= BODY_INLINE_LIMIT:
+            print(f"  body: {body}")
+        else:
+            print(f"  body: {len(body)} chars, sha256 {entry['clause_sha256']}")
+        if entry["slots"]:
+            for slot, pubkey in entry["slots"].items():
+                print(f"  slot {slot}: {pubkey}")
+        else:
+            print("  slots: none readable")
+    for conflict in conflicts:
+        print(f"slot {conflict['slot']} conflict:")
+        for part, pubkey in sorted(conflict["approvers"].items(), key=lambda kv: int(kv[0])):
+            print(f"  part {part}: {pubkey}")
+    return EXIT_OK
+
+
 def cmd_policy_change_request(args: argparse.Namespace) -> int:
     kind = _KIND_BY_NAME[args.kind]
     rule_text, offer_id = "", ""
@@ -2384,7 +2514,8 @@ def cmd_policy_change_request(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    return _submit_rule_change(args, kind, rule_text, offer_id)
+    return _submit_rule_change(
+        args, kind, rule_text, offer_id, getattr(args, "part", 1))
 
 
 def cmd_policy_change_cancel(args: argparse.Namespace) -> int:
@@ -2485,6 +2616,12 @@ def _add_policy_subparsers(sub) -> None:
     _key_group(p_gshow, required=False)
     p_gshow.set_defaults(func=cmd_policy_guard_show)
 
+    p_parts = psub.add_parser("parts", parents=common,
+                              help="The policy parts on an account, with their approvers")
+    p_parts.add_argument("address", nargs="?", help="Address (default: your key's)")
+    _key_group(p_parts, required=False)
+    p_parts.set_defaults(func=cmd_policy_parts)
+
     p_change = psub.add_parser("change", parents=common,
                                help="Request or cancel a policy change")
     csub = p_change.add_subparsers(dest="change_command", required=True)
@@ -2497,6 +2634,9 @@ def _add_policy_subparsers(sub) -> None:
     p_creq.add_argument("--kind", required=True, choices=sorted(_KIND_BY_NAME),
                         help="set (kind 1), revoke (kind 2) or accept an offer (kind 3)")
     _body_flags(p_creq, required=False)
+    p_creq.add_argument(
+        "--part", type=_policy_part, default=1,
+        help=f"Policy part 1 to {tau_defs.MAX_POLICY_PARTS} (default: %(default)s)")
     p_creq.add_argument("--offer-id", help="Offer to accept (64 hex), for --kind accept")
     _request_flags(p_creq)
     p_creq.set_defaults(func=cmd_policy_change_request)
@@ -2798,7 +2938,7 @@ def _add_rule_subparsers(sub) -> None:
     )
     p_accept.add_argument(
         "--yes", action="store_true",
-        help="Accept even when the conflict check reports warn or conflict",
+        help="Accept even when the conflict check reports warn or conflict, or gives no verdict",
     )
     _tx_flags(p_accept)
     p_accept.set_defaults(func=cmd_rule_accept)
@@ -2910,6 +3050,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.verbose:
             raise
         return EXIT_NETWORK
+    except ConfigurationError as exc:
+        if args.verbose:
+            raise
+        return report_config_error(exc)
     except FileNotFoundError as exc:
         print_error(f"file not found: {exc}")
         if args.verbose:

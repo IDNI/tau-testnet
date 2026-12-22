@@ -22,6 +22,17 @@ def _rows():
         }, sort_keys=True, default=str)
 
 
+def test_a_head_row_with_no_stored_state_refuses_instead_of_rebuilding(node_state):
+    before = _rows()
+    with patch.object(chain_state, "load_state_from_db", return_value=False), \
+         patch.object(chain_state, "rebuild_state_from_blockchain") as rebuild, \
+         patch.object(chain_state, "commit_state_to_db") as commit:
+        with pytest.raises(ValueError, match="head row and stored chain state disagree"):
+            chain_state.load_genesis(GENESIS)
+    assert not rebuild.called and not commit.called
+    assert _rows() == before
+
+
 @pytest.mark.parametrize("keep_accounts", [True, False])
 def test_a_missing_head_key_does_not_reprovision_genesis(node_state, keep_accounts):
     with db._db_lock:
@@ -52,11 +63,33 @@ def _stale_head(monkeypatch):
 def test_a_mismatch_still_rebuilds_without_authority(node_state, monkeypatch):
     genesis = db.get_canonical_head_block()["block_hash"]
     _stale_head(monkeypatch)
-    with patch.object(chain_state, "_rebuild_state_from_blockchain_internal",
-                      wraps=chain_state._rebuild_state_from_blockchain_internal) as rebuild:
-        chain_state.initialize_persistent_state(GENESIS)
-    assert rebuild.called
+    results = _rebuild_results(lambda: chain_state.initialize_persistent_state(GENESIS))
+    assert len(results) == 1 and results[0].ok, results
+    assert chain_state._canonical_head_hash == genesis
     assert db.get_chain_state_value("canonical_head_hash", "") == genesis
+
+
+def _rebuild_results(start):
+    results = []
+    real = chain_state._rebuild_state_from_blockchain_internal
+
+    def rebuild(*a, **k):
+        results.append(real(*a, **k))
+        return results[-1]
+
+    with patch.object(chain_state, "_rebuild_state_from_blockchain_internal", rebuild):
+        start()
+    return results
+
+
+def test_a_block_zero_that_is_not_the_genesis_stops_the_rebuild_without_authority(node_state):
+    genesis = db.get_block_by_hash(db.get_canonical_head_block()["block_hash"])
+    other = dict(genesis, block_hash="ef" * 32)
+    with patch.object(db, "get_canonical_blocks_at_or_after_height", lambda height: [other]):
+        results = _rebuild_results(lambda: chain_state.rebuild_state_from_blockchain(0))
+    assert len(results) == 1 and not results[0].ok
+    assert (results[0].stopped_at_block, results[0].reason) == \
+        (0, "block 0 does not match the genesis hash")
 
 
 def test_a_mismatch_fails_closed_under_authority(node_state, monkeypatch):

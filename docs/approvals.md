@@ -228,6 +228,35 @@ The scanner needs confirmed chain history, which no RPC serves today
 (`commands/history.py` walks mempool rows only), so it self-indexes by walking
 `getblocks` from its last-seen height and caching to disk.
 
+## Policy parts
+
+An account can hold up to `MAX_POLICY_PARTS` (4) policy parts. A **part** is one
+`o5` clause, written and read like the single policy described above. **Part 1** is
+the policy that a direct `o5` rule or an accepted offer writes; parts 2 to 4 sit in
+the same registry at their own reserved indices.
+
+A transfer passes only if **every** part allows it. The node tries the parts in
+ascending order and stops at the first that blocks, and the refusal names that part:
+the refusal message ends with `in policy part 2`. A block by part 1 carries no suffix.
+Each part costs one clause step per transfer, so an account with four parts costs
+four evaluations (see [Cost](#cost)).
+
+Parts 2 to 4 are set, revoked or accepted only through a `rule_change_request` that
+names the `part`. A direct `o5` rule and `rule_offer_accept` always write part 1.
+With no guard, a request for any part executes in the block that carries it.
+
+A write to any part fails the sender's open transfer requests, as a policy
+replacement does, and leaves the sender's open rule-change requests open.
+
+A guard judges each change by the part it names, so a different approver can hold
+each part: see [What the guard reads and writes](#what-the-guard-reads-and-writes)
+and the per-part guard template under [Wallet templates](#wallet-templates).
+
+```bash
+tau-testnet policy change request --key alice --kind set --part 2 --file cap.tau --approver 19=<ypub>
+tau-testnet policy parts [<address>]
+```
+
 ## Guarding policy changes
 
 A policy protects transfers, but whoever holds the key can replace the policy and
@@ -248,8 +277,12 @@ The guard writes `o5` (`0` blocks the change, `1` allows it) and reads only:
 | Stream | Meaning |
 |---|---|
 | `i1` | The kind of change, `bv[24]`, from the table below. |
+| `i2` | The policy part the change targets, `bv[24]`: 1 to 4 for kinds 1 to 3, and 0 for kinds 4 to 11. A guard that reads `i2` must type it `bv[24]` at every mention. |
 | `i5` | The timestamp of the block that carries the change, as for a transfer. |
 | `i18`–`i25` | The approval slots, `bv[384]`: the approver's public key once their signed vote is verified, `0` while empty. |
+
+In a guard `i2` is the part number. In a policy `i2` is the sender's balance, so a
+body must never be copied between a guard and a policy.
 
 Any other input, any output other than `o5`, a clause that does not write `o5`, or
 a step other than `[t]` is refused at admission. The usual clause screens for
@@ -283,6 +316,7 @@ slots, such as the weaker template below, therefore leaves those kinds open.
 | Field | Notes |
 |---|---|
 | `kind` | `1`–`5`, as above. |
+| `part` | The policy part, 1 to 4, default 1. Kinds 4 to 11 take part 1 only. It is signed when present, and it is part of the request id. |
 | `rule_text` | Required for kinds 1 and 4. For kind 3, the exact raw text of the offer. Absent for kinds 2 and 5. At most `MAX_RULE_CHANGE_TEXT_BYTES` (8192). The whole request in canonical JSON must also fit `TAU_MAX_RULE_CHANGE_REQUEST_BYTES` (24576), else admission gives `TX_TOO_LARGE`. A JSON escape makes a control or non-ASCII character longer. |
 | `offer_id` | Kind 3 only: the offer being accepted. |
 | `approvers` | Slot to public key, up to 8. A request that names approvers needs approval slots active. May be empty, which leaves the time escape as the only way out. |
@@ -347,7 +381,7 @@ change makes stale:
 
 | Kind released | Also fails (`failed`) |
 |---|---|
-| 1, 2, 3 | The sender's open transfer requests, as any policy replacement does. Rule-change requests are untouched. |
+| 1, 2, 3 | The sender's open transfer requests, as any policy replacement does. Rule-change requests are untouched. The release writes the part the request names. |
 | 4, 5 | The sender's other open rule-change requests, which were judged by a guard that no longer exists. Transfer requests are untouched. |
 
 A release can also fail: the body no longer passes the screen or does not build, a
@@ -393,6 +427,18 @@ per block, and a request that fails counts toward that cap.
 - `getruleoffers <address>` and `getapprovalslots <address>` return the account's
   guard as `authority_rules` (level 1); the guard is not listed with the account's
   `accepted_clauses`.
+- A rule-change row also carries `part`: the part a kind 1 to 3 request names, and
+  null for kinds 4 to 11.
+- `getapprovalslots <address>` returns `parts`, one entry per registered part with
+  its `part`, `clause_sha256`, `slots` and `unreadable`. `slots` is the union over
+  the parts. A slot that two parts give to different accounts is left out of it and
+  listed in `slot_conflicts` as `{"slot": N, "approvers": {"<part>": "<pubkey>"}}`.
+  `clause_sha256` is the SHA-256 of the part bodies in ascending part order, joined
+  by a newline, so an account with one part has the same value as before.
+- `getruleoffers <address>` lists the parts as `policy_parts`: `[{"part", "body"}]`
+  in ascending part order, part 1 included. `accepted_clauses` lists part 1 only.
+- `getruleconflict` states that accepting an offer replaces part 1 only, and lists
+  the other parts as `other_parts`.
 
 ### CLI
 
@@ -403,8 +449,16 @@ tau-testnet policy guard show   [<address>]
 tau-testnet policy change request --key alice --kind set    --file policy.tau --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind revoke --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind accept --offer-id <offer_id> --approver 18=<xpub>
+tau-testnet policy change request --key alice --kind set --part 2 --file policy.tau --approver 19=<ypub>
+tau-testnet policy parts [<address>] [--json]
 tau-testnet policy change cancel  --key alice --request-id <request_id>
 ```
+
+`--part N` (1 to 4, default 1) names the policy part of a `--kind set`, `revoke` or
+`accept` request. `policy parts` lists the parts of an address with their bodies and
+readable slots, and names any slot that two parts give to different accounts.
+`approval request --auto` refuses when the parts conflict on a slot and asks for
+`--approver SLOT=PUBKEY`; `approval preview` warns and leaves the slot out.
 
 `--body` takes the clause text inline instead of `--file`. Each request command
 accepts `--preview` (ask the node what it would need and send nothing),
@@ -433,14 +487,17 @@ A rule change is never decided by a transfer criterion:
 ### Wallet templates
 
 The web wallet's Policy Change Request panel and the guard templates in its
-editor menu cover three guards. Replace each placeholder key with the co-signer's
-96-character public key hex and declare the approvers for the slots shown.
+editor menu cover four guards. The panel has a Policy part selector, shown for
+kinds 1 to 3, and each request row shows its part. Replace each placeholder key
+with the co-signer's 96-character public key hex and declare the approvers for
+the slots shown.
 
 | Template | Slots | Effect |
 |---|---|---|
 | Any policy change needs co-signer X | `i18` | Every kind is blocked until X has voted. |
 | 2 of 3 co-signers for any policy change | `i18`, `i19`, `i20` | Every kind is blocked until any two of the three have voted. |
 | Revoking needs a co-signer (weaker) | `i18` | Setting a policy (kind 1), accepting an offer (kind 3) and replacing R1 (kind 4) are allowed with no approval; every other kind needs X. |
+| One approver per policy part, plus an account-wide one | `i18`, `i19`, `i20` | Every change needs Z (`i20`). A change of part 1 also needs X (`i18`), and a change of part 2 also needs Y (`i19`). Parts 3 and 4, and every change of the guard itself, need Z alone. |
 
 The weaker template does **not** stop a thief: they can replace the policy with a
 permissive one, or replace R1 itself, and then drain the account. Use it
@@ -690,6 +747,7 @@ replay's own output goes to `<work-dir>/replay.log`; stderr shows one line,
 | Stream | Width | Role |
 |---|---|---|
 | `i1` | `bv[24]` | transfer amount |
+| `i2` | `bv[24]` | sender balance in a policy; the policy part a change targets in a rule-change guard |
 | `i3` / `i4` | `bv[384]` | sender / recipient pubkey |
 | `i12` | `bv[384]` | sender pubkey — set by the node; a clause body must not reference it |
 | `i18`–`i25` | `bv[384]` | approval slots: node-written, clause-readable, `0` = no vote |
@@ -771,6 +829,7 @@ the width the clause declared for that stream, the transfer is blocked.
 | `RULE_CHANGE_DELAY_BLOCKS` | `1000` | Blocks after which an open rule-change request is ready with no approvals. |
 | `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` | `8` | Rule-change requests the end-of-block sweep writes per block. |
 | `RULE_CHANGE_GUARD_INDEX` | `0xFFFFFFFF` | Registry index of an account's rule-change guard. |
+| `MAX_POLICY_PARTS` | `4` | Policy parts an account can hold; a transfer must pass each one. |
 | `MAX_APPROVAL_WINDOW_BLOCKS` | `10_000` | CLI `--expire-in` defaults to `1000`. |
 | `MAX_CUSTOM_INPUTS_PER_REQUEST` | `8` | Indices ≥ 26. |
 | `MAX_CUSTOM_INPUT_BYTES` | `256` | Per entry. |
@@ -823,6 +882,12 @@ An `INVALID_RULE_CHANGE_REQUEST` that breaks the rules of an [authority chain](#
 - `there is no registered R{L} authority rule to revoke`: that level is not installed.
 - `there is no registered rule-change guard to revoke`: the same for R1.
 - `kind must be 1..11`: the kind is outside the table.
+
+A request that names a `part` can also be refused with one of these reasons:
+
+- `part must be an integer 1..4`: the part is not an integer in range.
+- `this kind carries no part`: kinds 4 to 11 take part 1 only.
+- `there is no registered policy part N to revoke`: that part is not registered.
 
 ## Activation
 
@@ -899,6 +964,8 @@ that it cannot check.
   it costs `C(M,N)` terms, so the 32-comparison clause limit and the 16384-byte
   `TAU_MAX_USER_TX_BYTES` gossip cap put the practical ceiling near `M<=5` at
   `N=3`. Nothing ships to help you write one.
+- **Per-part escape settings.** A part cannot be locked against the time escape, so
+  a lock on one part delays its owner by `RULE_CHANGE_DELAY_BLOCKS` and no more.
 - **Approvers attaching data**, beyond the decline reason.
 - **Real Google Identity / OAuth.** The bot is Google-Authenticator-compatible
   TOTP, which is the actual mechanism; no Google API is contacted.

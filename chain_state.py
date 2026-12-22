@@ -1,3 +1,4 @@
+import contextvars
 import copy
 import threading
 import json
@@ -14,15 +15,20 @@ import tau_proposal
 import config
 import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
-from consensus.lanes import TAU_EVALUATING_TX_TYPES
+from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
+from consensus.engine import count_steps_without_evaluator, note_step_without_evaluator
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError, MempoolSweepFailed
 from block import Block, block_validity_reason, compute_tx_hash, count_valid_block
 import hashlib
-from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
+from consensus.state import (
+    GENESIS_CONSENSUS_ID,
+    compute_state_hash as compute_rules_hash,
+    compute_consensus_state_hash,
+)
 
 def compute_accounts_hash(balances: Dict[str, int], sequences: Dict[str, int]) -> bytes:
     """
@@ -152,6 +158,9 @@ class RebuildResult:
     computed_hash: str = ""
     stored_hash: str = ""
     reason: str = ""
+    # Set only when the block itself fails (header, fee rule, state hash),
+    # never for a node-local stop.
+    refused_block: str = ""
 
 # Lock for thread-safe access to sequence numbers
 _sequence_lock = threading.Lock()
@@ -179,7 +188,7 @@ _rules_lock = threading.Lock()
 # In-memory rules state storage
 _application_rules_state = ""
 _consensus_rules_state = ""
-_active_consensus_id = "tau_poa_v1"
+_active_consensus_id = GENESIS_CONSENSUS_ID
 from consensus.governance import (
     ConsensusLifecycleManager,
     ConsensusRuleUpdate,
@@ -800,6 +809,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 "[BLOCKCHAIN] Block #%s rejected: its body does not match its header (%s).",
                 block.header.block_number, body_reason,
             )
+            _note_verdict_refusal(block)
             return False
 
         block_bytes, invalid_reason = count_valid_block(block)
@@ -868,6 +878,7 @@ def _process_new_block_locked(block: Block) -> bool:
 
             if not verify_ok:
                 logger.error(f"[BLOCKCHAIN] Block #{block.header.block_number} failed network verification.")
+                _note_verdict_refusal(block)
                 return False
 
             valid_ts, ts_reason = _validate_block_timestamp(block, parent_block_data)
@@ -967,12 +978,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 # from the committed anchor. For a received block this is THE
                 # verification -- the state hash check below compares the
                 # proposal's result against the block's claim.
-                _candidates = [
-                    (tx.get("operations") or {}).get("0")
-                    for tx in (block.transactions or [])
-                    if isinstance(tx, dict)
-                    and isinstance((tx.get("operations") or {}).get("0"), str)
-                ]
+                _candidates = rule_candidates(block.transactions)
                 _label = f"block-{block.header.block_number}"
                 try:
                     with tau_proposal.boundary(label=_label):
@@ -1012,6 +1018,8 @@ def _process_new_block_locked(block: Block) -> bool:
                         block.header.block_number, exc,
                     )
                     _dispose_quietly(_proposal)
+                    if exc.__cause__ is None and exc.__context__ is None:
+                        _note_verdict_refusal(block)
                     return False
                 except GovernanceActivationError as exc:
                     logger.error(
@@ -1124,6 +1132,7 @@ def _process_new_block_locked(block: Block) -> bool:
             if getattr(block.header, 'state_hash', "") and next_snapshot.state_hash != block.header.state_hash:
                  logger.error(f"[BLOCKCHAIN] State hash mismatch for extending block #{block.header.block_number}")
                  _dispose_quietly(_proposal)
+                 _note_verdict_refusal(block)
                  return False
 
             # 6. Persist.
@@ -1248,31 +1257,102 @@ def _process_new_block_locked(block: Block) -> bool:
         logger.error(f"[BLOCKCHAIN_BUG] Unhandled exception in process_new_block: {e}", exc_info=True)
         raise BlockchainBug(f"Unhandled exception in process_new_block: {e}") from e
 
-def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
-    """
-    Rebuilds or updates the chain state by replaying transactions from the database.
-    If start_block is 0, it clears existing state.
-    """
+class _ReplayState:
+    """The chain state a replay builds. It becomes the node's memory only by `_publish_replay_state`."""
+
+    def __init__(self):
+        with _balance_lock, _sequence_lock, _rules_lock:
+            self.balances = dict(_balances)
+            self.sequence_numbers = dict(_sequence_numbers)
+            self.last_transfer_ts = dict(_last_transfer_ts)
+            self.application_rules = _application_rules_state
+            self.consensus_rules = _consensus_rules_state
+            self.active_consensus_id = _active_consensus_id
+            self.lifecycle_manager = _lifecycle_manager
+            self.canonical_head_hash = _canonical_head_hash
+            self.tau_engine_state_hash = _tau_engine_state_hash
+        self.staged = None
+
+
+# The replay of this execution context. The rule accessors and the rules
+# handler use it, so other threads keep the committed memory.
+_replay_state: contextvars.ContextVar = contextvars.ContextVar("chain_state_replay", default=None)
+
+
+def _publish_replay_state(state: _ReplayState) -> None:
+    global _application_rules_state, _consensus_rules_state, _active_consensus_id
+    global _lifecycle_manager, _canonical_head_hash, _tau_engine_state_hash
+    with _balance_lock, _sequence_lock, _rules_lock:
+        _balances.clear()
+        _balances.update(state.balances)
+        _sequence_numbers.clear()
+        _sequence_numbers.update(state.sequence_numbers)
+        _last_transfer_ts.clear()
+        _last_transfer_ts.update(state.last_transfer_ts)
+        _application_rules_state = state.application_rules
+        _consensus_rules_state = state.consensus_rules
+        _active_consensus_id = state.active_consensus_id
+        _lifecycle_manager = state.lifecycle_manager
+        _canonical_head_hash = state.canonical_head_hash
+        _tau_engine_state_hash = state.tau_engine_state_hash
+
+
+def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, publish=True,
+                                            owner=None, staged=None):
+    """Replay the stored blocks into a replay state, from genesis when start_block is 0.
+
+    `publish=True` makes the reached state memory, also after a failure (a start
+    commits the last good head). `publish=False` leaves memory alone: see `result.state`.
+    With `staged`, the replay writes its `full_tau_spec` there, and `owner` commits there."""
+    state = _ReplayState()
+    state.staged = staged
+    token = _replay_state.set(state)
+    result = None
     with ExitStack() as publication:
-        with _committed_state_held():
-            try:
-                return _replay_chain(start_block, path_hashes)
-            finally:
-                publication.enter_context(admission_window())
+        try:
+            with _committed_state_held(), count_steps_without_evaluator() as unsure:
+                try:
+                    result = _replay_chain(start_block, path_hashes, state, owner=owner)
+                finally:
+                    if publish:
+                        publication.enter_context(admission_window())
+            if result is not None and unsure[0]:
+                # A step without a parent state evaluator can explain
+                # the refusal.
+                result.refused_block = ""
+        finally:
+            _replay_state.reset(token)
+            if publish:
+                _publish_replay_state(state)
+    if result is not None:
+        result.state = state
+    return result
 
 
-def _replay_chain(start_block, path_hashes):
+def _replay_header_refusal(engine, active_view, block):
+    """None when the header passes. Else the hash to record, or "" when the
+    verdict did not come from an evaluator of the parent state."""
+    with count_steps_without_evaluator() as unsure:
+        if engine.verify_block_header(active_view, block, {"proof_ok": True}):
+            return None
+    return "" if unsure[0] else block.block_hash
+
+
+def _replay_chain(start_block, path_hashes, state, owner=None):
     print(f"[INFO][chain_state] Starting blockchain state reconstruction from block {start_block}...")
-    global _canonical_head_hash, _tau_engine_state_hash, _application_rules_state, _consensus_rules_state
-    global _active_consensus_id, _lifecycle_manager
 
     # With worker-backed authority a rebuild goes through the SAME commit
     # protocol as live blocks: every replayed block is evaluated in a proposal,
     # its journal delta and commit record made durable, and its worker promoted.
     # Replaying on the in-process interpreter instead would quietly make that
     # interpreter the authority again -- the second source of truth.
-    _owner = tau_authority.owner()
-    _enabled = _owner.enabled
+    _enabled = owner is not None
+    _owner = owner
+    if not _enabled and tau_authority.owner().enabled:
+        return RebuildResult(
+            ok=False, stopped_at_block=start_block,
+            reason="a replay under worker-backed authority needs its own replay owner",
+        )
     if _enabled and start_block != 0:
         return RebuildResult(
             ok=False, stopped_at_block=start_block,
@@ -1281,38 +1361,35 @@ def _replay_chain(start_block, path_hashes):
         )
     
     if start_block == 0:
-        # Clear current state for a full rebuild
-        with _balance_lock, _sequence_lock, _rules_lock:
-            _balances.clear()
-            _sequence_numbers.clear()
-            _last_transfer_ts.clear()
-            # Re-seed genesis rule text (the reorg path replays only the new
-            # suffix, not the genesis block, so these would otherwise be lost
-            # and the replayed state hash would diverge from the mined chain).
-            _application_rules_state = _genesis_application_rules
-            _consensus_rules_state = _genesis_consensus_rules
-            _active_consensus_id = "tau_poa_v1"
-            # Re-seed the genesis validator set + quorum policy so a rebuilt
-            # node verifies blocks against the correct PoA set (governance
-            # updates in replayed blocks mutate from this baseline).
-            _lifecycle_manager = ConsensusLifecycleManager(
-                active_validators=list(_genesis_active_validators)
-            )
-            _lifecycle_manager.quorum_policy = _genesis_vote_quorum
-            _lifecycle_manager.eligibility_mode = _genesis_eligibility_mode
-            _lifecycle_manager.fee_beneficiary = _genesis_fee_beneficiary
-            _lifecycle_manager.faucet_amount = _genesis_faucet_amount
-            if _genesis_approval_slots_active:
-                _lifecycle_manager.activate_approval_slots()
-            _lifecycle_manager.recompute_approval_threshold()
-            _tau_engine_state_hash = ""
-            _canonical_head_hash = ''
+        # A full rebuild starts from the genesis state.
+        state.balances = {}
+        state.sequence_numbers = {}
+        state.last_transfer_ts = {}
+        # Re-seed genesis rule text (the reorg path replays only the new
+        # suffix, not the genesis block, so these would otherwise be lost
+        # and the replayed state hash would diverge from the mined chain).
+        state.application_rules = _genesis_application_rules
+        state.consensus_rules = _genesis_consensus_rules
+        state.active_consensus_id = GENESIS_CONSENSUS_ID
+        # Re-seed the genesis validator set + quorum policy so a rebuilt
+        # node verifies blocks against the correct PoA set (governance
+        # updates in replayed blocks mutate from this baseline).
+        lm = ConsensusLifecycleManager(active_validators=list(_genesis_active_validators))
+        lm.quorum_policy = _genesis_vote_quorum
+        lm.eligibility_mode = _genesis_eligibility_mode
+        lm.fee_beneficiary = _genesis_fee_beneficiary
+        lm.faucet_amount = _genesis_faucet_amount
+        if _genesis_approval_slots_active:
+            lm.activate_approval_slots()
+        lm.recompute_approval_threshold()
+        state.lifecycle_manager = lm
+        state.tau_engine_state_hash = ""
+        state.canonical_head_hash = ''
         print("[INFO][chain_state] Cleared existing in-memory state for full rebuild.")
 
         if _enabled:
             import db as _db
             try:
-                _db.reset_committed_journal()
                 _owner.rebuild_genesis(_db.get_genesis_hash() or None)
             except Exception as exc:
                 logger.error("[chain_state] rebuild could not re-commit genesis: %s", exc)
@@ -1325,22 +1402,15 @@ def _replay_chain(start_block, path_hashes):
         # an arbitrary current spec would stack revisions and produce a
         # divergent post-state. Reorgs always reach this branch via
         # `reorg_to -> _rebuild_state_from_blockchain_internal(0, ...)`.
-        if tau_manager.tau_ready.is_set():
+        reset_done = False
+        if tau_manager.tau_ready.is_set() and not _inprocess_out_of_service("the reset before the rebuild"):
             try:
                 with open(config.TAU_PROGRAM_FILE, "r", encoding="utf-8", errors="replace") as f:
                     genesis_spec_text = f.read()
                 tau_manager.restore_full_tau_spec(genesis_spec_text)
-                # `genesis.tau` is the application program only (o0..); it does
-                # NOT define the consensus streams o6/o7. Replay the genesis-
-                # derived restore plan (consensus rules first, then application
-                # units + builtin rules) so the replay interpreter matches a
-                # freshly-started node. Without this, `verify_block_header`'s
-                # `o6 = i10` query hits an undefined o6 -> 0 and every synced
-                # block is rejected ("Block #N rejected by Tau rules (o6: 0)").
-                # `_consensus_rules_state` / `_application_rules_state` were just
-                # re-seeded to their genesis values above, so use_persisted_state
-                # here yields exactly the genesis baseline (block-derived rule
-                # updates are re-applied by the per-block replay that follows).
+                # genesis.tau has no o6/o7, so the genesis restore plan follows,
+                # or each header check answers 0. The replay state holds the
+                # genesis rules here, so use_persisted_state gives that plan.
                 if tau_authority.owner().enabled:
                     replay_advisory_restore_plan(source_prefix="rebuild")
                 else:
@@ -1349,8 +1419,12 @@ def _replay_chain(start_block, path_hashes):
                         source_prefix="rebuild",
                     )
                 print(f"[INFO][chain_state] Reset live Tau interpreter to {config.TAU_PROGRAM_FILE} + genesis consensus/builtin rules for replay.")
+                reset_done = True
             except Exception:
                 logger.exception("Failed to reset Tau interpreter before rebuild; replay activation determinism is not guaranteed.")
+        if not _enabled and not reset_done:
+            # The replay then runs on a live interpreter with another spec.
+            note_step_without_evaluator()
 
         # Initialize genesis state from the loaded genesis artifact so rebuild
         # matches load_genesis exactly (multi-account aware). Fallbacks: read
@@ -1365,15 +1439,14 @@ def _replay_chain(start_block, path_hashes):
                     }
             except Exception:
                 seed_accounts = {}
-        with _balance_lock, _sequence_lock:
-            if seed_accounts:
-                _balances.update(seed_accounts)
-                for addr in seed_accounts:
-                    _sequence_numbers.setdefault(addr, 0)
-                print(f"[INFO][chain_state] Initialized {len(seed_accounts)} genesis account(s) from artifact.")
-            else:
-                _balances[GENESIS_ADDRESS] = GENESIS_BALANCE
-                print(f"[INFO][chain_state] Initialized genesis balance: {GENESIS_ADDRESS[:10]}... = {GENESIS_BALANCE}")
+        if seed_accounts:
+            state.balances.update(seed_accounts)
+            for addr in seed_accounts:
+                state.sequence_numbers.setdefault(addr, 0)
+            print(f"[INFO][chain_state] Initialized {len(seed_accounts)} genesis account(s) from artifact.")
+        else:
+            state.balances[GENESIS_ADDRESS] = GENESIS_BALANCE
+            print(f"[INFO][chain_state] Initialized genesis balance: {GENESIS_ADDRESS[:10]}... = {GENESIS_BALANCE}")
 
     import db
     if path_hashes is not None:
@@ -1391,7 +1464,8 @@ def _replay_chain(start_block, path_hashes):
 
     total_transactions_processed = 0
     last_block_number = start_block - 1
-    
+    _proposal = None
+
     # Process each block in chronological order
     # Process each block in chronological order
     for block_idx, block_data in enumerate(block_rows):
@@ -1411,24 +1485,23 @@ def _replay_chain(start_block, path_hashes):
             engine = TauConsensusEngine()
             
             # 1. Load Parent Snapshot
-            app_rules = (_application_rules_state or "").encode('utf-8')
-            cons_rules = (_consensus_rules_state or "").encode('utf-8')
-            acc_hash = compute_accounts_hash(_balances, _sequence_numbers)
-            meta_hash = _lifecycle_manager.consensus_meta_hash()
+            app_rules = (state.application_rules or "").encode('utf-8')
+            cons_rules = (state.consensus_rules or "").encode('utf-8')
+            acc_hash = compute_accounts_hash(state.balances, state.sequence_numbers)
+            meta_hash = state.lifecycle_manager.consensus_meta_hash()
             state_hash = compute_consensus_state_hash(cons_rules, app_rules, acc_hash, meta_hash)
-            
-            # Build input parent_snapshot natively utilizing runtime state
+
             parent_snapshot = TauStateSnapshot(
                 state_hash=state_hash,
                 tau_bytes=app_rules,
                 metadata={
                     "source": "chain_state",
-                    "balances": _balances,
-                    "sequence_numbers": _sequence_numbers,
-                    "last_transfer_ts": _last_transfer_ts,
-                    "lifecycle_manager": _lifecycle_manager,
-                    "active_consensus_id": _active_consensus_id,
-                    "consensus_rules_state": _consensus_rules_state,
+                    "balances": state.balances,
+                    "sequence_numbers": state.sequence_numbers,
+                    "last_transfer_ts": state.last_transfer_ts,
+                    "lifecycle_manager": state.lifecycle_manager,
+                    "active_consensus_id": state.active_consensus_id,
+                    "consensus_rules_state": state.consensus_rules,
                 }
             )
 
@@ -1447,17 +1520,30 @@ def _replay_chain(start_block, path_hashes):
                             print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
                             return RebuildResult(ok=False, stopped_at_block=0,
                                                  reason="block 0 does not match the genesis hash")
-                    elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                        # rebuild_genesis committed its record.
+                        state.canonical_head_hash = block_data['block_hash']
+                        last_block_number = 0
+                        continue
+                    elif (refused := _replay_header_refusal(engine, active_view, block)) is not None:
                         print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
                         return RebuildResult(ok=False, stopped_at_block=block_number,
-                                             reason="header verification failed")
+                                             reason="header verification failed",
+                                             refused_block=refused)
                 elif tau_manager.tau_ready.is_set():
-                    if not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                    if block_number == 0:
+                        # Genesis has no proof. Its identity anchors it.
+                        if block.block_hash != db.get_genesis_hash():
+                            print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
+                            return RebuildResult(ok=False, stopped_at_block=0,
+                                                 reason="block 0 does not match the genesis hash")
+                    elif (refused := _replay_header_refusal(engine, active_view, block)) is not None:
                         print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
                         return RebuildResult(ok=False, stopped_at_block=block_number,
-                                             reason="header verification failed")
+                                             reason="header verification failed",
+                                             refused_block=refused)
                 else:
                     print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+                    note_step_without_evaluator()
             except Exception as exc:
                 if not is_local_apply_error(exc):
                     raise
@@ -1470,12 +1556,7 @@ def _replay_chain(start_block, path_hashes):
             _proposal = None
             try:
                 if _enabled:
-                    _candidates = [
-                        (tx.get("operations") or {}).get("0")
-                        for tx in (block.transactions or [])
-                        if isinstance(tx, dict)
-                        and isinstance((tx.get("operations") or {}).get("0"), str)
-                    ]
+                    _candidates = rule_candidates(block.transactions)
                     _label = f"rebuild-{block_number}"
                     with tau_proposal.boundary(label=_label):
                         _proposal = _owner.build_proposal(
@@ -1496,7 +1577,11 @@ def _replay_chain(start_block, path_hashes):
                 _dispose_quietly(_proposal)
                 print(f"[ERROR][chain_state] Fee rule failure replaying block #{block_number}: {e}")
                 return RebuildResult(ok=False, stopped_at_block=block_number,
-                                     reason=f"fee rule failure: {e}")
+                                     reason=f"fee rule failure: {e}",
+                                     # A wrapped error can be node-local.
+                                     refused_block=(block.block_hash
+                                                    if e.__cause__ is None and e.__context__ is None
+                                                    else ""))
             except Exception as e:
                 if not _enabled:
                     raise
@@ -1524,7 +1609,8 @@ def _replay_chain(start_block, path_hashes):
                  return RebuildResult(ok=False, stopped_at_block=block_number,
                                       computed_hash=next_snapshot.state_hash,
                                       stored_hash=block.header.state_hash,
-                                      reason="state_hash invariant mismatch")
+                                      reason="state_hash invariant mismatch",
+                                      refused_block=block.block_hash)
 
             _record_retractable_events(block, next_snapshot)
 
@@ -1547,7 +1633,7 @@ def _replay_chain(start_block, path_hashes):
                             next_snapshot=next_snapshot,
                             parent_tip_id=block.header.previous_hash,
                         )
-                    db.commit_prepared_block(
+                    _owner.store.commit_prepared_block(
                         execution_id=_prepared.execution_id,
                         tip=block.block_hash,
                         parent=block.header.previous_hash,
@@ -1576,22 +1662,16 @@ def _replay_chain(start_block, path_hashes):
                     return RebuildResult(ok=False, stopped_at_block=block_number,
                                          reason=f"commit failed: {e}")
 
-            # 6. Atomically Replace In-Memory State
-            with _balance_lock, _sequence_lock, _rules_lock:
-                _balances.clear()
-                _balances.update(next_snapshot.metadata["balances"])
-                _sequence_numbers.clear()
-                _sequence_numbers.update(next_snapshot.metadata["sequence_numbers"])
-                _last_transfer_ts.update(next_snapshot.metadata.get("last_transfer_ts", {}) or {})
-                
-                _lifecycle_manager = next_snapshot.metadata["lifecycle_manager"]
-                
-                new_app_rules = next_snapshot.tau_bytes.decode('utf-8', errors='ignore')
-                if new_app_rules != _application_rules_state:
-                    _application_rules_state = new_app_rules
-                    
-                _consensus_rules_state = next_snapshot.metadata["consensus_rules_state"]
-                _tau_engine_state_hash = next_snapshot.state_hash
+            # 6. The block's result becomes the replay state.
+            state.balances = dict(next_snapshot.metadata["balances"])
+            state.sequence_numbers = dict(next_snapshot.metadata["sequence_numbers"])
+            state.last_transfer_ts.update(next_snapshot.metadata.get("last_transfer_ts", {}) or {})
+            state.lifecycle_manager = next_snapshot.metadata["lifecycle_manager"]
+            state.application_rules = next_snapshot.tau_bytes.decode('utf-8', errors='ignore')
+            state.consensus_rules = next_snapshot.metadata["consensus_rules_state"]
+            state.active_consensus_id = next_snapshot.metadata.get(
+                "active_consensus_id", state.active_consensus_id)
+            state.tau_engine_state_hash = next_snapshot.state_hash
 
             if _enabled:
                 _sync_inprocess_consensus(_prepared)
@@ -1617,31 +1697,77 @@ def _replay_chain(start_block, path_hashes):
             print(f"[ERROR][chain_state] Unexpected error processing block #{block_idx}: {e}")
             _bn = (block_data.get('header') or {}).get('block_number') if isinstance(block_data, dict) else None
             return RebuildResult(ok=False, stopped_at_block=_bn, reason=f"unexpected error: {e}")
+        finally:
+            # A promoted proposal holds no worker any more.
+            _dispose_quietly(_proposal)
 
         # Update the last processed block hash after successfully processing a block
-        _canonical_head_hash = block_data['block_hash']
-    
-    # Print final state summary
+        state.canonical_head_hash = block_data['block_hash']
+
     print(f"[INFO][chain_state] Blockchain state reconstruction completed!")
     print(f"[INFO][chain_state] - Processed {len(block_rows)} blocks")
     print(f"[INFO][chain_state] - Processed {total_transactions_processed} transactions")
-    
-    with _balance_lock:
-        non_zero_balances = {addr: bal for addr, bal in _balances.items() if bal > 0}
-        print(f"[INFO][chain_state] - Final state: {len(non_zero_balances)} accounts with non-zero balances")
-        for addr, balance in non_zero_balances.items():
-            print(f"[INFO][chain_state]   {addr[:10]}... = {balance}")
-    
-    with _sequence_lock:
-        active_sequences = {addr: seq for addr, seq in _sequence_numbers.items() if seq > 0}
-        print(f"[INFO][chain_state] - Final state: {len(active_sequences)} accounts with sequence numbers")
-        for addr, seq in active_sequences.items():
-            print(f"[INFO][chain_state]   {addr[:10]}... seq = {seq}")
+
+    non_zero_balances = {addr: bal for addr, bal in state.balances.items() if bal > 0}
+    print(f"[INFO][chain_state] - Final state: {len(non_zero_balances)} accounts with non-zero balances")
+    for addr, balance in non_zero_balances.items():
+        print(f"[INFO][chain_state]   {addr[:10]}... = {balance}")
+
+    active_sequences = {addr: seq for addr, seq in state.sequence_numbers.items() if seq > 0}
+    print(f"[INFO][chain_state] - Final state: {len(active_sequences)} accounts with sequence numbers")
+    for addr, seq in active_sequences.items():
+        print(f"[INFO][chain_state]   {addr[:10]}... seq = {seq}")
 
     return RebuildResult(ok=True, stopped_at_block=last_block_number)
 
-def rebuild_state_from_blockchain(start_block=0) -> RebuildResult:
-    return _rebuild_state_from_blockchain_internal(start_block)
+def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -> RebuildResult:
+    """Replay the canonical chain, or `path_hashes`, at a start or for an audit.
+
+    With worker-backed authority the replay runs on its own owner over a staged
+    store, and one swap makes it durable: a failed replay writes nothing and
+    leaves memory alone. After a good replay `owner` serves the replayed evaluator."""
+    import db
+    import tau_staging
+
+    serving = owner if owner is not None else tau_authority.owner()
+    if not serving.enabled and owner is None:
+        return _rebuild_state_from_blockchain_internal(start_block, path_hashes=path_hashes)
+    staged = tau_staging.StagedStore()
+    replay_owner = serving.for_replay(staged)
+    swapped = False
+    try:
+        result = _rebuild_state_from_blockchain_internal(
+            start_block, path_hashes=path_hashes, publish=False, owner=replay_owner,
+            staged=staged)
+        if result is None or not result.ok:
+            return result
+        st = result.state
+        head = db.get_block_by_hash(st.canonical_head_hash) if st.canonical_head_hash else None
+        if head is None:
+            return RebuildResult(ok=False, stopped_at_block=0, reason="no canonical head")
+        canonical = _replay_canonical_kwargs(
+            st, head_hash=head["block_hash"], head_num=int(head["header"]["block_number"]))
+        try:
+            staged.swap(canonical, has_owner=True)
+        except Exception as exc:
+            return RebuildResult(ok=False, stopped_at_block=result.stopped_at_block,
+                                 reason=f"the swap failed: {exc}")
+        swapped = True
+    finally:
+        if not swapped:
+            _dispose_quietly(replay_owner)
+    # The swap committed: a failure from here on needs a restart, not an abort.
+    try:
+        db._confirm_rule_clauses(canonical)
+        with admission_window():
+            _publish_replay_state(st)
+        serving.adopt(replay_owner)
+    except Exception as exc:
+        _dispose_quietly(replay_owner)
+        reason = f"the rebuild is committed, but the switch failed: {exc}"
+        serving.mark_unavailable(f"{reason}; restart the node")
+        return RebuildResult(ok=False, stopped_at_block=result.stopped_at_block, reason=reason)
+    return result
 
 def _hex_bytes(h: str) -> bytes:
     return bytes.fromhex(h)
@@ -1712,7 +1838,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
             global _application_rules_state, _consensus_rules_state, _active_consensus_id, _tau_engine_state_hash, _canonical_head_hash
             _application_rules_state = genesis_data["application_rules"]
             _consensus_rules_state = genesis_data["consensus_rules"]
-            _active_consensus_id = ""
+            _active_consensus_id = GENESIS_CONSENSUS_ID
             _canonical_head_hash = genesis_block.block_hash
             _tau_engine_state_hash = genesis_block.header.state_hash
             
@@ -1805,25 +1931,11 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 commit_state_to_db(_canonical_head_hash, latest["header"]["block_number"] if latest else 0)
         print(f"[INFO][chain_state] State loaded successfully. Last known block hash: '{_canonical_head_hash[:16]}...'")
     else:
-        print("[WARN][chain_state] DB has blocks but no canonical state! Rebuilding.")
-        rebuild = rebuild_state_from_blockchain(start_block=0)
-        latest = db.get_canonical_head_block()
-        if rebuild.ok and latest:
-            commit_state_to_db(latest["block_hash"], latest["header"]["block_number"])
-        elif not rebuild.ok:
-            # Preserve "advertised head == applied-state head": commit only the
-            # head we actually replayed (_canonical_head_hash), never the DB tip.
-            good = db.get_block_by_hash(_canonical_head_hash) if _canonical_head_hash else None
-            good_num = good['header']['block_number'] if good else 0
-            logger.error(
-                "[chain_state] Startup rebuild aborted at block #%s (reason=%s); "
-                "committing last-good head %s... (num %s) instead of DB tip.",
-                rebuild.stopped_at_block, rebuild.reason,
-                (_canonical_head_hash or '')[:16], good_num,
-            )
-            if _canonical_head_hash:
-                commit_state_to_db(_canonical_head_hash, good_num)
-        
+        raise ValueError(
+            "FATAL: Canonical head row and stored chain state disagree; "
+            "refusing to start. Restore the database or resync the node."
+        )
+
 def get_balance(address_hex: str) -> int:
     """The spendable balance: the stored balance, or the pending faucet grant
     of an address with no account record."""
@@ -2058,6 +2170,15 @@ def _load_tau_bootstrap_spec() -> str:
         return ""
 
 
+def _rule_states() -> tuple:
+    """(application rules, consensus rules) of the replay that runs here, else of memory."""
+    replay = _replay_state.get()
+    if replay is not None:
+        return replay.application_rules or "", replay.consensus_rules or ""
+    with _rules_lock:
+        return _application_rules_state or "", _consensus_rules_state or ""
+
+
 def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
     """
     Returns a Tau-native restoreable spec. The application rules natively encode the
@@ -2068,8 +2189,7 @@ def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
 
 
 def get_rules_state() -> str:
-    with _rules_lock:
-        return _restoreable_spec(_application_rules_state, _consensus_rules_state)
+    return _restoreable_spec(*_rule_states())
 
 
 def get_tau_restore_plan(use_persisted_state: bool = True) -> List[Dict[str, object]]:
@@ -2078,9 +2198,7 @@ def get_tau_restore_plan(use_persisted_state: bool = True) -> List[Dict[str, obj
     initialized with `config.TAU_PROGRAM_FILE` (normally `genesis.tau`).
     """
     if use_persisted_state:
-        with _rules_lock:
-            consensus_snapshot = _consensus_rules_state or ""
-            application_snapshot = _application_rules_state or ""
+        application_snapshot, consensus_snapshot = _rule_states()
         return restore_plan_for(consensus_snapshot, application_snapshot)
     genesis_path = os.path.join(os.path.dirname(__file__), "data", "genesis.json")
     try:
@@ -2192,12 +2310,12 @@ def replay_advisory_restore_plan(plan: Optional[List[Dict[str, object]]] = None,
 
 
 def _inprocess_consensus_stale() -> bool:
-    with _rules_lock:
-        wanted = _preprocess_tau_spec_text(_consensus_rules_state or "")
+    wanted = _preprocess_tau_spec_text(_rule_states()[1])
     return wanted != _inprocess_consensus_text
 
 
-def reload_consensus_interpreter_from_state(*, source_prefix: str = "activation") -> None:
+def reload_consensus_interpreter_from_state(*, source_prefix: str = "activation",
+                                            force: bool = False) -> bool:
     """Rebuild the live Tau interpreter from the CURRENT persisted rule state
     (single active consensus revision + application units + builtin rules),
     exactly as a freshly-started node does via the restore plan.
@@ -2211,12 +2329,15 @@ def reload_consensus_interpreter_from_state(*, source_prefix: str = "activation"
     interpreter to the single active revision makes the running node's o6/o7
     verdicts identical to a restarted node's -- the invariant every consensus
     read relies on. Must be called with NO rule/balance locks held (the restore
-    plan acquires `_rules_lock` itself)."""
+    plan acquires `_rules_lock` itself). `force` also reloads a current text, for an
+    aborted replay. Returns False when the reload failed."""
     if not tau_manager.tau_ready.is_set():
-        return
+        return True
+    if _inprocess_out_of_service(f"the {source_prefix} reload"):
+        return False
     authority_enabled = tau_authority.owner().enabled
-    if authority_enabled and not _inprocess_consensus_stale():
-        return
+    if authority_enabled and not force and not _inprocess_consensus_stale():
+        return True
     try:
         with open(config.TAU_PROGRAM_FILE, "r", encoding="utf-8", errors="replace") as f:
             genesis_spec_text = f.read()
@@ -2230,18 +2351,49 @@ def reload_consensus_interpreter_from_state(*, source_prefix: str = "activation"
             )
         logger.info("[chain_state] Reloaded live consensus interpreter to the single "
                     "active revision after governance activation.")
+        return True
     except Exception:
         logger.exception("[chain_state] Failed to reload consensus interpreter after "
                          "activation; live o6/o7 verdicts may diverge from a restart "
                          "until the node is restarted.")
+        return False
+
+
+def _inprocess_out_of_service(action: str) -> bool:
+    if not tau_manager.inprocess_out_of_service.is_set():
+        return False
+    logger.warning("[chain_state] %s does not run: the in-process interpreter is out of "
+                   "service until the node restarts", action)
+    return True
+
+
+def _reset_interpreter_after_abort() -> None:
+    """Load the rules of memory into the in-process interpreter after an aborted replay.
+
+    If that fails, the interpreter holds the dropped rules, so it goes out of service."""
+    if reload_consensus_interpreter_from_state(source_prefix="reorg-abort", force=True):
+        return
+    tau_manager.inprocess_out_of_service.set()
+    if tau_authority.owner().enabled:
+        logger.error("[chain_state] the in-process fallback interpreter is out of service "
+                     "after an aborted replay; restart the node to repair it")
+        return
+    # Without worker-backed authority it is the evaluator: no evaluation.
+    logger.error("[chain_state] the in-process interpreter is out of service after an "
+                 "aborted replay; the node evaluates nothing until a restart")
+    tau_manager.tau_ready.clear()
 
 
 def get_application_rules_state() -> str:
-    with _rules_lock:
-        return _application_rules_state
+    return _rule_states()[0]
+
 
 def save_application_rules_state(rules_content: str):
     global _application_rules_state
+    replay = _replay_state.get()
+    if replay is not None:
+        replay.application_rules = rules_content or ""
+        return
     with _rules_lock:
         _application_rules_state = rules_content or ""
 
@@ -2403,6 +2555,7 @@ def _restore_approvals(lm) -> None:
 def _restore_rule_change_requests(lm) -> None:
     """Rebuild the rule-change book, terminal requests included: their status is
     bound into the state root."""
+    import tau_defs
     from consensus.approvals import RuleChangeRequestEntry, STATUS_OPEN
 
     def _index_map(raw):
@@ -2438,6 +2591,7 @@ def _restore_rule_change_requests(lm) -> None:
         entries[request_id] = RuleChangeRequestEntry(
             sender_pubkey=row.get("sender_pubkey") or "",
             kind=int(row.get("kind") or 0),
+            part=int(row.get("part") or tau_defs.DEFAULT_POLICY_PART),
             body=row.get("body") or "",
             offer_id=row.get("offer_id") or "",
             approvers=_index_map(row.get("approvers_json")),
@@ -2477,12 +2631,20 @@ def save_effective_tau_spec(canonical_rule_text: str):
     unit = _preprocess_tau_spec_text(canonical_rule_text)
     if not unit:
         return
+    replay = _replay_state.get()
     with _rules_lock:
-        units = [u for u in (_application_rules_state or "").split("\n") if u.strip()]
+        current = replay.application_rules if replay is not None else _application_rules_state
+        units = [u for u in (current or "").split("\n") if u.strip()]
         if unit not in units:  # idempotent: dedup exact units (re-apply / replay)
             units.append(unit)
-        _application_rules_state = "\n".join(units)
-        snapshot = _application_rules_state
+        snapshot = "\n".join(units)
+        if replay is not None:
+            replay.application_rules = snapshot
+        else:
+            _application_rules_state = snapshot
+    if replay is not None and replay.staged is not None:
+        replay.staged.full_tau_spec = snapshot
+        return
     try:
         db.set_chain_state_value("full_tau_spec", snapshot)
     except Exception:
@@ -2490,6 +2652,10 @@ def save_effective_tau_spec(canonical_rule_text: str):
         
 def save_consensus_rules_state(rules_content: str):
     global _consensus_rules_state
+    replay = _replay_state.get()
+    if replay is not None:
+        replay.consensus_rules = rules_content or ""
+        return
     with _rules_lock:
         _consensus_rules_state = rules_content or ""
 
@@ -2499,7 +2665,8 @@ def load_state_from_db() -> bool:
     Returns True if accounts were found in the database, False if no state exists.
     """
     import db
-    
+
+    _refused_blocks.clear()
     balances, sequences, app_rules, cons_rules, cons_id, last_processed_block_hash, pending_updates, votes, scheduled, archival = db.load_chain_state()
     
     def _update_id_bytes(value):
@@ -2860,16 +3027,17 @@ def _resolve_fork(old_head_hash: str, new_head_hash: str,
     return genesis_hash, [], new_path
 
 
-def _connects_to_canonical_chain(cand_hash: str, head_hash: str, genesis_hash: str) -> bool:
-    """True if `cand_hash`'s lineage meets the chain ending at `head_hash`.
+def _branch_from_canonical_chain(cand_hash: str, head_hash: str,
+                                 genesis_hash: str) -> Optional[list[str]]:
+    """The blocks of `cand_hash`'s lineage after it meets the chain ending at
+    `head_hash`, or None when it does not meet it.
 
     A branch whose parent has not arrived yet is routine while syncing and is
     logged at DEBUG. A malformed or foreign lineage is logged at WARNING.
     """
     import db
     try:
-        _resolve_fork(head_hash, cand_hash, genesis_hash)
-        return True
+        return _resolve_fork(head_hash, cand_hash, genesis_hash)[2]
     except db.ChainAncestryError as exc:
         if exc.kind == "missing":
             logger.debug("[chain_state] Candidate head %s... is not connected yet: %s",
@@ -2877,7 +3045,37 @@ def _connects_to_canonical_chain(cand_hash: str, head_hash: str, genesis_hash: s
         else:
             logger.warning("[chain_state] Ignoring candidate head %s... (%s): %s",
                            cand_hash[:16], exc.kind, exc)
-        return False
+        return None
+
+
+# Blocks that a reorg replay refused on their own verdict, oldest first. A
+# verdict on a fixed parent state does not change, so a branch through such a
+# block is no candidate. Memory only: a restart checks each branch again.
+REFUSED_BLOCKS_MAX = 1024
+_refused_blocks: dict[str, None] = {}
+
+
+def _record_refused_block(block_hash: str) -> None:
+    _refused_blocks.pop(block_hash, None)
+    _refused_blocks[block_hash] = None
+    while len(_refused_blocks) > REFUSED_BLOCKS_MAX:
+        del _refused_blocks[next(iter(_refused_blocks))]
+
+
+def _holds_refused_block(suffix) -> bool:
+    return any(block_hash in _refused_blocks for block_hash in suffix)
+
+
+# The blocks that a commit refused on their own verdict, while an extension
+# collects them. Each other refusal of a commit can have a node-local cause.
+_verdict_refusals: contextvars.ContextVar = contextvars.ContextVar(
+    "verdict_refusals", default=None)
+
+
+def _note_verdict_refusal(block) -> None:
+    refused = _verdict_refusals.get()
+    if refused is not None:
+        refused.append(block.block_hash)
 
 
 def _head_rank(cand: tuple[str, int]):
@@ -2973,34 +3171,49 @@ def maybe_update_canonical_head() -> Optional[bool]:
     # best and comparing it against the head is a decision about the current
     # chain, and a writer landing a block mid-scan makes that decision stale.
     with _chain_lock:
-        candidates = db.get_candidate_heads()
-        if not candidates:
-            return None
+        verdict = None
+        # A second scan only after the reorg refused a block of its branch.
+        for _scan in range(2):
+            candidates = db.get_candidate_heads()
+            if not candidates:
+                return verdict
 
-        genesis_hash = db.get_genesis_hash()
-        current_head = db.get_canonical_head()
-        current_hash = current_head.get('block_hash') if current_head else ''
-        if current_hash and current_hash not in {h for h, _ in candidates}:
-            # Staying put is always an option. A head with a child is not
-            # childless, so without this a head whose only children are
-            # rejected below would lose to the tip of an old fork beneath it.
-            head_height = int((current_head.get('header') or {}).get('block_number', 0))
-            candidates = [*candidates, (current_hash, head_height)]
+            genesis_hash = db.get_genesis_hash()
+            current_head = db.get_canonical_head()
+            current_hash = current_head.get('block_hash') if current_head else ''
+            if current_hash and current_hash not in {h for h, _ in candidates}:
+                # Staying put is always an option. A head with a child is not
+                # childless, so without this a head whose only children are
+                # rejected below would lose to the tip of an old fork beneath it.
+                head_height = int((current_head.get('header') or {}).get('block_number', 0))
+                candidates = [*candidates, (current_hash, head_height)]
 
-        # Best first; the first candidate that connects is the best connected
-        # one, so nothing ranked below it is walked. The head connects by
-        # definition, so the tips of old forks below it -- walking one means
-        # walking the head down to its height -- are never reached.
-        best_hash = None
-        for cand_hash, _height in sorted(candidates, key=_head_rank):
-            if cand_hash == current_hash or _connects_to_canonical_chain(
-                    cand_hash, current_hash or genesis_hash, genesis_hash):
-                best_hash = cand_hash
+            # Best first; the first candidate that connects is the best connected
+            # one, so nothing ranked below it is walked. The head connects by
+            # definition, so the tips of old forks below it -- walking one means
+            # walking the head down to its height -- are never reached.
+            best_hash = best_suffix = None
+            for cand_hash, _height in sorted(candidates, key=_head_rank):
+                if cand_hash == current_hash:
+                    best_hash = cand_hash
+                    break
+                suffix = _branch_from_canonical_chain(
+                    cand_hash, current_hash or genesis_hash, genesis_hash)
+                if suffix is None:
+                    continue
+                if _holds_refused_block(suffix):
+                    logger.debug("[chain_state] Candidate head %s... is on a refused branch",
+                                 cand_hash[:16])
+                    continue
+                best_hash, best_suffix = cand_hash, suffix
                 break
 
-        if best_hash and best_hash != current_hash:
-            return reorg_to(best_hash)
-    return None
+            if not best_hash or best_hash == current_hash:
+                return verdict
+            verdict = reorg_to(best_hash)
+            if verdict is not False or not _holds_refused_block(best_suffix):
+                return verdict
+    return verdict
 
 def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
     """Commit blocks that extend the head, in order, through process_new_block.
@@ -3021,15 +3234,22 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
         except ValueError as exc:
             logger.error("[chain_state] stored block %s... is not a valid block: %s", block_hash[:16], exc)
             block = None
+        refused = []
+        token = _verdict_refusals.set(refused)
         try:
-            committed = block is not None and _process_new_block_locked(block)
+            with count_steps_without_evaluator() as unsure:
+                committed = block is not None and _process_new_block_locked(block)
         except MempoolSweepFailed as exc:
             # The stored blocks after it start no other head check. The owed
             # mark repeats the sweep.
             logger.warning("[chain_state] %s; the extension goes on", exc)
             sweep_error = sweep_error or exc
             committed = True
+        finally:
+            _verdict_refusals.reset(token)
         if not committed:
+            if block_hash in refused and not unsure[0]:
+                _record_refused_block(block_hash)
             logger.error(
                 "[chain_state] extension to %s... stopped at %s...: the block did "
                 "not commit", new_head_hash[:16], block_hash[:16],
@@ -3074,24 +3294,6 @@ def settle_owed_sweep() -> bool:
     return True
 
 
-def _restore_prior_head(old_path, old_head_hash) -> None:
-    """Replay `old_path` back into memory after a reorg abort.
-
-    `old_path == []` (the prior head was genesis, or its own ancestry was
-    broken) resets to the genesis baseline; a non-empty path replays the
-    known-good canonical chain. The canonical rows are left alone: they still
-    name the prior head.
-    """
-    restore = _rebuild_state_from_blockchain_internal(0, path_hashes=old_path)
-    if restore is None or not restore.ok:
-        logger.error(
-            "[chain_state] Reorg abort recovery FAILED to restore prior head "
-            "%s... (reason=%s). In-memory state may be inconsistent.",
-            (old_head_hash or '')[:16],
-            getattr(restore, 'reason', 'no result') if restore else 'no result',
-        )
-
-
 def reorg_to(new_head_hash: str) -> Optional[bool]:
     """Reorg the canonical head to `new_head_hash`.
 
@@ -3099,10 +3301,10 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     deliberately not asserted: tests drive `reorg_to` directly.
 
     Returns True if the head advanced (state rebuilt + committed), False if the
-    reorg was ABORTED (the rebuild replay failed, or the canonical save failed;
-    the canonical head is left unchanged and in-memory state is restored to the
-    prior head), or None for a no-op (already at target, or the target's
-    ancestry cannot be resolved -- logged at ERROR).
+    reorg was ABORTED (the rebuild replay failed, or the swap failed; the stored
+    state and memory stay at the prior head), or None for a no-op (already at
+    target, the target's ancestry cannot be resolved, or nothing can evaluate the
+    replay -- logged at ERROR).
     """
     import db, config
 
@@ -3111,6 +3313,15 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     old_head_hash = current_head.get('block_hash') if current_head else genesis_hash
 
     if old_head_hash == new_head_hash:
+        return None
+
+    if not tau_authority.owner().enabled and tau_manager.inprocess_out_of_service.is_set():
+        # This interpreter is the evaluator: a replay on it checks nothing.
+        logger.error(
+            "[chain_state] Reorg to %s... REFUSED: the in-process interpreter is out "
+            "of service until the node restarts. Canonical head stays at %s...",
+            new_head_hash[:16], (old_head_hash or '')[:16],
+        )
         return None
 
     # Walk the two heads back only to where they meet. Walking each back to
@@ -3173,13 +3384,12 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         )
         return None
     new_path = shared + new_suffix
-    old_path = shared + old_suffix
 
-    # The hold also covers the restore of the prior head after an abort.
+    # The hold also covers the swap and the publish after the replay.
     with ExitStack() as publication:
         with _committed_state_held():
             try:
-                committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
+                committed = _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix)
             finally:
                 # Hold the window through publication and eviction.
                 publication.enter_context(admission_window())
@@ -3208,21 +3418,98 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     return True
 
 
-def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> bool:
-    """Replay `new_path` and save it as the canonical state (phases 3 and 4 of
-    `reorg_to`). Returns False after an abort that restored the prior head."""
+def _replay_canonical_kwargs(st, *, head_hash, head_num) -> dict:
+    """The canonical rows of a replay state."""
+    lm = st.lifecycle_manager
+    return dict(
+        head_hash=head_hash,
+        head_num=head_num,
+        balances=dict(st.balances),
+        sequences=dict(st.sequence_numbers),
+        application_rules=st.application_rules,
+        consensus_rules=st.consensus_rules,
+        active_consensus_id=st.active_consensus_id,
+        pending_updates=_persistable_update_payloads(lm),
+        votes=[{"update_id": k.hex() if isinstance(k, bytes) else k,
+                "voter_pubkey": pub.hex() if isinstance(pub, bytes) else pub}
+               for k, v in lm.votes.items() for pub in v],
+        scheduled=[(h, uid.hex() if isinstance(uid, bytes) else uid)
+                   for h, uid in lm.scheduled_updates],
+        archival=[uid.hex() if isinstance(uid, bytes) else uid for uid in lm.archival_updates],
+        active_validators=sorted(normalize_validator_set(lm.active_validators)),
+        quorum_policy=lm.quorum_policy,
+        eligibility_mode=lm.eligibility_mode,
+        fee_beneficiary=lm.fee_beneficiary,
+        last_transfer_ts=dict(st.last_transfer_ts),
+        rule_offers=lm.rule_offers.snapshot_offers(),
+        rule_clauses=lm.rule_offers.clause_plan(),
+        max_rule_txs_per_block=lm.max_rule_txs_per_block,
+        shared_rule_budget=_shared_rule_budget_state(lm),
+        approval_requests=lm.approval_requests.snapshot_requests(),
+        rule_change_requests=lm.approval_requests.snapshot_rule_change_requests(),
+        approval_slots_active=lm.approval_slots_active,
+        retractable_transfers=_retractable_state(lm),
+    )
+
+
+def _abort_reorg(replay_owner) -> None:
+    """Drop the new side of a reorg. The stored state and memory never left the prior head."""
+    _dispose_quietly(replay_owner)
+    _reset_interpreter_after_abort()
+
+
+def _switch_after_swap(st, canonical, replay_owner, new_head_hash) -> None:
+    """Make the swapped state the node's state. Nothing here may undo the swap."""
     import db
 
-    rebuild = _rebuild_state_from_blockchain_internal(0, path_hashes=new_path)
+    published = False
+    try:
+        db._confirm_rule_clauses(canonical)
+        _publish_replay_state(st)
+        published = True
+        if replay_owner is not None:
+            tau_authority.switch_to(replay_owner)
+    except Exception as exc:
+        logger.error(
+            "[chain_state] Reorg to %s... is committed, but the node could not switch "
+            "to it (%s). Restart the node to repair it.", new_head_hash[:16], exc,
+        )
+        if not published:
+            try:
+                _publish_replay_state(st)
+            except Exception:
+                logger.exception("[chain_state] memory could not take the committed state")
+        serving = tau_authority.owner()
+        if replay_owner is not None and serving is not replay_owner:
+            _dispose_quietly(replay_owner)
+        if serving.enabled:
+            serving.mark_unavailable(f"the committed reorg could not switch: {exc}; "
+                                     "restart the node")
+        else:
+            # Without an owner the in-process interpreter is the evaluator.
+            tau_manager.inprocess_out_of_service.set()
+            tau_manager.tau_ready.clear()
 
-    # Phase 3b: Abort guard (Bug B). If the replay failed, the in-memory state
-    # is frozen at the last block it replayed successfully — NOT at new_head.
-    # Committing new_head here would advertise a head ahead of applied state
-    # (the exact silent inconsistency that masked the mine-vs-replay
-    # divergence). Instead: keep the DB canonical head where it was, restore
-    # in-memory + live-interpreter state to the (known-good) prior head by
-    # replaying it, and report failure. Mempool reservations were unreserved
-    # above; they stay pending (no chain change), so no txs are lost.
+
+def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> bool:
+    """Replay `new_path` on a staged store, then swap it in (phases 3 and 4 of
+    `reorg_to`). Returns False after an abort, which drops the new side.
+    A block of `new_suffix` that the replay refuses on its verdict is recorded."""
+    import db
+    import tau_staging
+
+    live = tau_authority.owner()
+    staged = tau_staging.StagedStore()
+    replay_owner = live.for_replay(staged) if live.enabled else None
+    try:
+        rebuild = _rebuild_state_from_blockchain_internal(
+            0, path_hashes=new_path, publish=False, owner=replay_owner, staged=staged)
+    except BaseException:
+        _abort_reorg(replay_owner)
+        raise
+
+    # Phase 3b: a failed replay never advertises new_head. Its state is
+    # dropped and memory keeps the prior head. Mempool rows stay pending.
     if rebuild is None or not rebuild.ok:
         stopped = getattr(rebuild, 'stopped_at_block', None)
         computed = getattr(rebuild, 'computed_hash', '') or ''
@@ -3230,69 +3517,32 @@ def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> boo
         reason = getattr(rebuild, 'reason', 'unknown') if rebuild else 'no result'
         logger.error(
             "[chain_state] Reorg to %s... ABORTED: rebuild failed at block #%s "
-            "(reason=%s, computed=%s..., stored=%s...). Canonical head NOT "
-            "advanced; restoring prior head %s...",
+            "(reason=%s, computed=%s..., stored=%s...). Canonical head stays at %s...",
             new_head_hash[:16], stopped, reason, computed[:16], stored[:16],
             (old_head_hash or '')[:16],
         )
-        _restore_prior_head(old_path, old_head_hash)
+        refused = rebuild.refused_block if rebuild else ''
+        if refused and refused in new_suffix:
+            _record_refused_block(refused)
+        _abort_reorg(replay_owner)
         return False
 
-    # Phase 4: Atomic Commit of Rebuilt State.
-    # The replay above has already published the new head into memory. If this
-    # save fails, disk is still the prior head, so memory has to go back there
-    # before the error is reported. The locks must be released first: the
-    # restore replays through the same locks, and they are not reentrant.
+    # Phase 4: one transaction swaps the staged state and the canonical rows in.
+    st = rebuild.state
     try:
-        with _balance_lock, _sequence_lock, _rules_lock:
-            b = dict(_balances)
-            s = dict(_sequence_numbers)
-            app_r = _application_rules_state
-            cons_r = _consensus_rules_state
-            cons_id = _active_consensus_id
-            pending_updates_list = _persistable_update_payloads(_lifecycle_manager)
-            votes_list = [{"update_id": k.hex() if isinstance(k, bytes) else k, "voter_pubkey": pub.hex() if isinstance(pub, bytes) else pub} for k, v in _lifecycle_manager.votes.items() for pub in v]
-            scheduled_list = [(h, uid.hex() if isinstance(uid, bytes) else uid) for h, uid in _lifecycle_manager.scheduled_updates]
-            archival_list = [uid.hex() if isinstance(uid, bytes) else uid for uid in _lifecycle_manager.archival_updates]
-            active_validators_list = sorted(normalize_validator_set(_lifecycle_manager.active_validators))
-            rule_offers_list = _lifecycle_manager.rule_offers.snapshot_offers()
-            rule_clauses_list = _lifecycle_manager.rule_offers.clause_plan()
-            head_num = db.get_block_by_hash(new_head_hash)['header']['block_number']
-            db.save_canonical_state_atomically(
-                new_head_hash,
-                head_num,
-                b,
-                s,
-                app_r,
-                cons_r,
-                cons_id,
-                pending_updates_list,
-                votes_list,
-                scheduled_list,
-                archival_list,
-                active_validators=active_validators_list,
-                quorum_policy=_lifecycle_manager.quorum_policy,
-                eligibility_mode=_lifecycle_manager.eligibility_mode,
-                fee_beneficiary=_lifecycle_manager.fee_beneficiary,
-                last_transfer_ts=dict(_last_transfer_ts),
-                rule_offers=rule_offers_list,
-                rule_clauses=rule_clauses_list,
-                max_rule_txs_per_block=_lifecycle_manager.max_rule_txs_per_block,
-                shared_rule_budget=_shared_rule_budget_state(_lifecycle_manager),
-                approval_requests=_lifecycle_manager.approval_requests.snapshot_requests(),
-                rule_change_requests=(
-                    _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
-                ),
-                approval_slots_active=_lifecycle_manager.approval_slots_active,
-                retractable_transfers=_retractable_state(_lifecycle_manager),
-            )
+        head_num = db.get_block_by_hash(new_head_hash)['header']['block_number']
+        canonical = _replay_canonical_kwargs(st, head_hash=new_head_hash, head_num=head_num)
+        staged.swap(canonical, has_owner=replay_owner is not None)
     except Exception as exc:
         logger.error(
-            "[chain_state] Reorg to %s... ABORTED: canonical state save failed "
-            "(%s). Canonical head NOT advanced; restoring prior head %s...",
+            "[chain_state] Reorg to %s... ABORTED: the swap failed (%s). Canonical "
+            "head stays at %s...",
             new_head_hash[:16], exc, (old_head_hash or '')[:16],
         )
-        _restore_prior_head(old_path, old_head_hash)
+        _abort_reorg(replay_owner)
         return False
+    _switch_after_swap(st, canonical, replay_owner, new_head_hash)
+    # A context pre-built for admission describes the state before the swap.
+    tau_admission.committed()
     return True
 

@@ -15,7 +15,11 @@ import json
 import pytest
 from unittest.mock import patch
 
+import block as block_mod
 import db
+import tau_commit as tc
+from tau_staging import StagedStore
+from tests.test_staged_store import _canonical
 
 
 def _entry(seq, prev=None, rule="always ( o5[t]:bv[24] = { #x000001 }:bv[24] ).",
@@ -214,6 +218,27 @@ def test_a_different_execution_is_not_a_retry(temp_database):
     assert db.find_block_commit("exec-2")["tip"] == "tip-2"
 
 
+def test_a_block_that_differs_only_in_a_sender_tx_id_is_persisted(temp_database):
+    tx = {"tx_type": "user_tx", "sender_pubkey": "a" * 96, "sequence_number": 0,
+          "operations": {"1": []}}
+    for number, tx_id in enumerate(("first", "second")):
+        blk = block_mod.Block.create(
+            block_number=1, previous_hash="0" * 64, timestamp=1_700_000_000,
+            transactions=[{**tx, "tx_id": tx_id}], proposer_pubkey="d4" * 48,
+            state_hash="e" * 64)
+        out = _commit(
+            execution_id=tc.block_execution_id(
+                parent=blk.header.previous_hash, height=blk.header.block_number,
+                timestamp=blk.header.timestamp, proposer=blk.header.proposer_pubkey,
+                transactions=blk.transactions),
+            tip=blk.block_hash, parent=blk.header.previous_hash, block=blk,
+            journal_entries=[], expected_journal_seq=0, allocation_delta={},
+            journal_head=None)
+        assert out["committed"] is True, f"block {number} was taken for a retry"
+        assert db.get_block_by_hash(blk.block_hash)["transactions"] == blk.transactions
+        assert db.latest_block_commit()["tip"] == blk.block_hash
+
+
 def _commit_second(timestamp):
     return _commit(execution_id="exec-0", tip="tip-2", parent="tip-1",
                    journal_entries=[_entry(3, prev="link2", link="link3")],
@@ -239,15 +264,20 @@ def test_the_committed_anchor_reads_the_last_plan_written(temp_database, second_
     assert (anchor["plan_id"], anchor["plan_json"]) == ("plan-2", '{"plan": 2}')
 
 
-def test_a_reset_starts_the_record_order_again(temp_database):
+def test_a_swap_starts_the_record_order_again(temp_database):
     _commit(timestamp=2_000)
     _commit_second(3_000)
-    db.reset_committed_journal()
-    assert db.latest_block_commit() is None
-    _commit(execution_id="exec-3", tip="tip-3", timestamp=1_000)
-    assert db.latest_block_commit()["execution_id"] == "exec-3"
-    _commit_second(500)
-    assert db.latest_block_commit()["execution_id"] == "exec-0"
+    store = StagedStore()
+    for seq, at in ((1, 1_000), (2, 500)):
+        store.commit_prepared_block(
+            execution_id=f"exec-{seq + 2}", tip=f"tip-{seq + 2}", parent=f"tip-{seq + 1}",
+            journal_entries=[_entry(seq, prev=f"link{seq - 1}" if seq > 1 else None)],
+            expected_journal_seq=seq - 1, allocation_delta={},
+            expected_epoch=store.shrink_mapping_epoch(), journal_head=f"link{seq}",
+            allocator_digest="digest-1", plan_id=f"plan-{seq + 2}", timestamp=at)
+    store.swap(_canonical("tip-4"))
+    assert db.latest_block_commit()["execution_id"] == "exec-4"
+    assert db.committed_journal_head() == ("link2", 2)
 
 
 def test_the_commit_record_survives_a_restart(temp_database):

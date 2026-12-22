@@ -631,6 +631,7 @@ def encode_rule_change_request(
     sender_pubkey: Any,
     sequence_number: int,
     kind: int,
+    part: int,
     body_hash: Any,
     offer_id: str,
     approvers: Dict[Any, Any],
@@ -642,6 +643,7 @@ def encode_rule_change_request(
     out.extend(encode_pubkey48(sender_pubkey))
     out.extend(encode_uint64(int(sequence_number)))
     out.extend(bytes([int(kind) & 0xFF]))
+    out.extend(bytes([int(part) & 0xFF]))
     out.extend(encode_hash32(body_hash))
     out.extend(encode_string(str(offer_id or "")))
     out.extend(_encode_index_map(approvers, encode_pubkey48))
@@ -658,6 +660,7 @@ def encode_rule_change_entry(
     request_id: Any,
     sender_pubkey: Any,
     kind: int,
+    part: int,
     body_hash: Any,
     offer_id: str,
     approvers: Dict[Any, Any],
@@ -678,6 +681,7 @@ def encode_rule_change_entry(
     out.extend(encode_hash32(request_id))
     out.extend(encode_pubkey48(sender_pubkey))
     out.extend(bytes([int(kind) & 0xFF]))
+    out.extend(bytes([int(part) & 0xFF]))
     out.extend(encode_hash32(body_hash))
     out.extend(encode_string(str(offer_id or "")))
     out.extend(_encode_index_map(approvers, encode_pubkey48))

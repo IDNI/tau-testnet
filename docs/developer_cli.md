@@ -349,7 +349,7 @@ tau-testnet rpc gettimestamp
 ```bash
 tau-testnet balance <pubkey-hex>
 tau-testnet sequence <pubkey-hex>
-tau-testnet history <pubkey-hex>
+tau-testnet history <pubkey-hex>      # queued (mempool) transactions only
 tau-testnet accounts
 ```
 
@@ -508,8 +508,9 @@ tau-testnet --json rule list <pubkey> | jq '.data.incoming'
 tau-testnet rule show <offer_id>          # full rule text
 tau-testnet rule check <offer_id>         # layered conflict report
 
-# Decide. `accept` prints the conflict report first and refuses on a
-# warn/conflict verdict unless --yes is given.
+# Decide. `accept` prints the conflict report first. It accepts with no --yes
+# only on a clean verdict. A warn or conflict verdict, or a check that gives no
+# verdict (an error, an unreadable answer), needs --yes.
 tau-testnet rule accept --key bob <offer_id>
 tau-testnet rule accept --key bob <offer_id> --yes
 tau-testnet rule reject --key bob <offer_id>
@@ -530,10 +531,10 @@ Underlying RPCs: `getruleoffers <address> [in|out|all]`, `getruleoffer <offer_id
 
 The conflict report is **advisory and node-local** and never gates a
 transaction. Its layers are `shape`, `reserved_domains`, `registry_collision`,
-`bv_widths`, `compile` (whether the clause builds) and `unrealizable`. It does
-not check satisfiability — tau-lang exposes
-`sat`/`unsat`/`valid`/`unrealizable` in C++ but not through its Python
-bindings — so a clean result means no conflict was *observed*. See the
+`bv_widths`, `compile` (whether the clause builds) and `unrealizable`. The
+`unrealizable` layer runs tau-lang's `unsat_core` on the clause: `clean` for no
+clash, `conflict` with the clashing conjuncts, `unknown` for no verdict, a lost
+or timed-out worker or a busy gate. See the
 [Rule sharing](../README.md#rule-sharing) section for the per-account clause
 registry and the screens a clause must pass.
 
@@ -549,6 +550,8 @@ tau-testnet policy guard show <address>
 tau-testnet policy change request --key alice --kind set --file policy.tau --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind revoke --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind accept --offer-id <offer_id>
+tau-testnet policy change request --key alice --kind set --part 2 --file policy.tau --approver 19=<ypub>
+tau-testnet policy parts <address>
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 

@@ -510,17 +510,31 @@ def _deep_merge(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, An
     return base
 
 
+def _coerce_env_value(env_key: str, raw: str, caster: Any) -> Any:
+    try:
+        return caster(raw)
+    except Exception as exc:
+        raise ConfigurationError(f"Failed to coerce environment variable {env_key}: {exc}") from exc
+
+
+def env_value(env_key: str, caster: Any, default: Any) -> Any:
+    """Return `default` when `env_key` is unset, else the value that `caster` gives.
+
+    Raises ConfigurationError that names `env_key` when `caster` refuses the value.
+    """
+    raw = os.environ.get(env_key)
+    if raw is None:
+        return default
+    return _coerce_env_value(env_key, raw, caster)
+
+
 def _overrides_from_env() -> Dict[str, Any]:
     overrides: Dict[str, Any] = {}
     for env_key, (section, key, caster) in _ENV_VALUE_CASTERS.items():
         raw = os.environ.get(env_key)
         if raw is None:
             continue
-        try:
-            parsed = caster(raw)
-        except Exception as exc:  # pragma: no cover - configuration error path
-            raise ConfigurationError(f"Failed to coerce environment variable {env_key}: {exc}") from exc
-        overrides.setdefault(section, {})[key] = parsed
+        overrides.setdefault(section, {})[key] = _coerce_env_value(env_key, raw, caster)
     return overrides
 
 
@@ -646,6 +660,7 @@ _sync_legacy_exports(settings)
 __all__ = [
     "settings",
     "reload_settings",
+    "env_value",
     "set_database_path",
     "Settings",
     "ServerSettings",
@@ -698,16 +713,16 @@ __all__ = [
     "CHAIN_INGEST_LOCK_TIMEOUT",
 ]
 
-MAX_BLOCK_FUTURE_DRIFT_SECONDS = int(os.environ.get('TAU_MAX_BLOCK_FUTURE_DRIFT', '120'))
+MAX_BLOCK_FUTURE_DRIFT_SECONDS = env_value('TAU_MAX_BLOCK_FUTURE_DRIFT', int, 120)
 
 # Seconds a block producer waits for chain_state._chain_lock before giving up.
 # 0 = try-lock. The server runs a thread per RPC connection, so queueing
 # producers would pin one thread each for a multi-second round, and a producer
 # that lost the race has nothing useful to contribute: it returns MINING_BUSY and
 # the caller (or the miner's next tick) retries against the new head.
-BLOCK_PRODUCTION_LOCK_TIMEOUT = float(os.environ.get('TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT', '0'))
+BLOCK_PRODUCTION_LOCK_TIMEOUT = env_value('TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT', float, 0.0)
 
 # Seconds the network sync ingest waits for the same lock. Bounded so a long
 # reorg cannot park trio's worker-thread pool; on timeout the batch is skipped
 # and the next gossip announce re-drives the sync.
-CHAIN_INGEST_LOCK_TIMEOUT = float(os.environ.get('TAU_CHAIN_INGEST_LOCK_TIMEOUT', '30'))
+CHAIN_INGEST_LOCK_TIMEOUT = env_value('TAU_CHAIN_INGEST_LOCK_TIMEOUT', float, 30.0)

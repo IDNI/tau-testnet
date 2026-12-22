@@ -151,7 +151,7 @@ def test_exit_code_is_zero_only_for_a_clean_audit():
 def test_render_states_the_single_timestamp_caveat():
     report = _report(verdicts=("SAFE",))
     report["replay"].update(stopped_at_block=3, reason="")
-    report["accounts"][0].update(account=ALICE, levels=[1], top=1, allowed=[], blocked=[1])
+    report["accounts"][0].update(account=ALICE, levels=[1], top=1, allowed=[], blocked=[{"kind": 1, "part": 1}])
     report["exit_code"] = audit.exit_code(report)
     text = audit.render(report)
     assert "one timestamp" in text and "result: PASS" in text

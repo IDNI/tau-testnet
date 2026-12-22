@@ -92,7 +92,9 @@ async def test_peer_without_fin_does_not_grow_stream_entries(two_nodes, monkeypa
     assert _muxer_stream_entries(sender.host, peer_id) <= 2
 
 
-async def test_slow_server_still_receives_full_request(two_nodes, monkeypatch):
+@pytest.mark.parametrize("first_stream", ["payload", "subscriptions", "reset"])
+async def test_slow_server_still_receives_full_request(two_nodes, monkeypatch, first_stream):
+    from libp2p.network.stream.exceptions import StreamReset
     from network.libp2p_compat import read_json_object
     from network.protocols import TAU_PROTOCOL_GOSSIP
 
@@ -100,17 +102,39 @@ async def test_slow_server_still_receives_full_request(two_nodes, monkeypatch):
     monkeypatch.setattr("network.gossip.REQUEST_READ_TIMEOUT", 5.0)
     received: List[bytes] = []
     reset_before_read: List[bool] = []
+    stream_arrived = trio.Event()
     done = trio.Event()
 
     async def slow_reader(stream) -> None:
+        stream_arrived.set()
         await trio.sleep(1.5)
         # yamux still gives the buffered request after a reset, so the data alone does not show it.
-        reset_before_read.append(_reset_by_peer(stream))
-        received.append(await read_json_object(stream, 1 << 20, read_timeout=5))
+        was_reset = _reset_by_peer(stream)
+        try:
+            request = await read_json_object(stream, 1 << 20, read_timeout=5)
+        except StreamReset:
+            # An error that leaves the handler stops the host.
+            return
         await stream.close()
-        done.set()
+        # A node also sends its subscriptions on a gossip stream.
+        if b'"pad"' in request:
+            reset_before_read.append(was_reset)
+            received.append(request)
+            done.set()
 
     slow.host.set_stream_handler(TAU_PROTOCOL_GOSSIP, slow_reader)
+    if first_stream == "subscriptions":
+        await sender._gossip_manager.send_subscriptions(
+            slow.host.get_id(), [{"topic": "tau/test/1.0.0", "subscribe": True}]
+        )
+        with trio.fail_after(10):
+            await stream_arrived.wait()
+    elif first_stream == "reset":
+        stream = await sender.host.new_stream(slow.host.get_id(), [TAU_PROTOCOL_GOSSIP])
+        await stream.write(b'{"peer_id": ')
+        with trio.fail_after(10):
+            await stream_arrived.wait()
+        await stream.reset()
     payload = json.dumps(
         {"peer_id": str(sender.host.get_id()), "rpc": {"messages": []}, "pad": "x" * 200_000}
     ).encode()

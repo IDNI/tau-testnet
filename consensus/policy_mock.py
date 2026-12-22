@@ -6,10 +6,13 @@ from typing import Any, Callable, Optional
 from tau_policy import (
     PolicyBuild,
     PolicyBuildError,
+    PolicyCore,
     PolicyStepError,
     PolicyVerdict,
     parse_o5,
 )
+
+MOCK_NO_VERDICT = "Mock evaluator: no engine, so no verdict."
 
 
 class MockPolicyEvaluator:
@@ -23,8 +26,11 @@ class MockPolicyEvaluator:
         self._failing: dict = {}
         self._refused: dict = {}
         self._by_body: dict = {}
+        self._cores: dict = {}
         self.validate_calls: list = []
         self.verdict_calls: list = []
+        self.core_calls: list = []
+        self.retire_calls = 0
         self.closed = False
 
     def fail_build(self, body: str, error: str = "mock build failure") -> None:
@@ -37,6 +43,24 @@ class MockPolicyEvaluator:
     def set_verdict(self, body: str, decide) -> None:
         """`decide` is a constant o5 value (or None) or a callable (inputs) -> o5."""
         self._by_body[body] = decide
+
+    def set_core(self, body: str, core, warnings=()) -> None:
+        """`core` is a list of conjuncts, empty for no clash, None for no verdict."""
+        self._cores[body] = (core, tuple(warnings))
+
+    def unsat_core(self, body: str, *, timeout=None) -> PolicyCore:
+        """A set result wins. Else no verdict: with no engine, `clean` is no claim
+        the mock can make."""
+        self.core_calls.append(body)
+        if body not in self._cores:
+            return PolicyCore(core=None,
+                              error=self._build_error(body) or MOCK_NO_VERDICT)
+        core, warnings = self._cores[body]
+        return PolicyCore(core=None if core is None else tuple(core),
+                          warnings=warnings)
+
+    def retire(self) -> None:
+        self.retire_calls += 1
 
     def validate(self, body: str, *, timeout=None) -> PolicyBuild:
         self.validate_calls.append(body)

@@ -16,7 +16,8 @@ python wallet.py balance --address <public_key_hex>
 python wallet.py balance --privkey <private_key>
 ```
 
-### Check transaction history
+### List the queued transactions
+`history` shows only the transactions in the mempool of the node, not the mined ones.
 ```bash
 python wallet.py history --address <public_key_hex>
 # or
@@ -256,7 +257,7 @@ tau-testnet rule show <offer_id>
 tau-testnet rule check <offer_id>
 
 # Bob accepts (the conflict report is printed first; --yes is required if it
-# reports warn or conflict) -- or rejects
+# reports warn or conflict, or if the check gives no verdict) -- or rejects
 tau-testnet rule accept --key bob <offer_id>
 tau-testnet rule reject --key bob <offer_id>
 ```
@@ -304,13 +305,14 @@ Practical consequences:
 
 `tau-testnet rule check <offer_id>` reports per layer: `shape`,
 `reserved_domains`, `registry_collision` (do you already have a clause on this
-stream, and who else does), `bv_widths`, and `compile` (does the clause build).
+stream, and who else does), `bv_widths`, `compile` (does the clause build), and
+`unrealizable` (do parts of the clause contradict each other).
 
-The report is **advisory and node-local** — it never gates a transaction. And
-satisfiability is **not** checked: tau-lang exposes `sat`/`unsat`/`valid` in C++
-but not through its Python bindings, so a logical contradiction cannot be
-detected at all. A clean report means *no conflict was observed*, not that none
-exists. Read the rule text before accepting it.
+The report is **advisory and node-local** — it never gates a transaction. The
+`unrealizable` layer uses tau-lang's `unsat_core`: `clean` means the engine
+found no conjuncts that cannot hold together, and `conflict` lists them. No
+verdict, a lost or timed-out worker or a busy gate gives `unknown`, never
+`clean`. Read the rule text before accepting it.
 
 ## Examples
 

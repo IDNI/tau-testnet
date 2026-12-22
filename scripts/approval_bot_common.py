@@ -53,6 +53,8 @@ def describe_rule_change(request: dict) -> str:
         f"  kind       {request.get('kind_name', '?')} ({request.get('kind', '?')})",
         f"  requester  {str(request.get('sender_pubkey', ''))[:24]}...",
     ]
+    if request.get("part") is not None:
+        lines.insert(2, f"  part       {request['part']}")
     if request.get("offer_id"):
         lines.append(f"  offer      {request['offer_id']}")
     if request.get("target_level") is not None:

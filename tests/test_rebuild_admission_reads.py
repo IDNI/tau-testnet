@@ -29,7 +29,7 @@ from consensus.governance import ConsensusRuleUpdate
 
 from test_reorg_mempool_restore import (
     ALICE, CAROL, FUNDING, MALLORY, PROPOSER_A, PROPOSER_B, SK_ALICE,
-    ReorgRestoreTestCase, quiet, transfer,
+    ReorgRestoreTestCase, _echo_multi, quiet, transfer,
 )
 
 
@@ -78,24 +78,28 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
             self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertEqual(self.head(), blk.block_hash)
 
-    def reorg_with_probe(self, probe, *, fail_first_replay=False):
+    def reorg_with_probe(self, probe, *, fail_after_probe=False):
         """(reorg result, new tip, probe result). `probe` runs once in a replay, before
-        the replay records ALICE. With `fail_first_replay`, the new branch fails at its
-        first block, so the probe runs while `reorg_to` restores the prior head."""
-        results, errors, calls = [], [], []
+        the replay records ALICE. With `fail_after_probe`, the replay fails at the
+        block after the probe."""
+        results, errors = [], []
         real_engine = chain_state.TauConsensusEngine
 
         def engine_after_probe(*args, **kwargs):
-            calls.append(1)
-            if fail_first_replay and len(calls) == 1:
+            if fail_after_probe and (results or errors):
                 raise RuntimeError("forced replay failure")
-            if not results and not errors and chain_state._rebuild_depth \
-                    and ALICE not in chain_state._balances:
-                # The replay turns an exception into an abort.
-                try:
-                    results.append(probe())
-                except Exception as exc:
-                    errors.append(exc)
+            replay = chain_state._replay_state.get()
+            if not results and not errors and replay is not None \
+                    and ALICE not in replay.balances:
+                # Another thread reads, as an admission request does.
+                def read():
+                    try:
+                        results.append(probe())
+                    except Exception as exc:
+                        errors.append(exc)
+                reader = threading.Thread(target=read)
+                reader.start()
+                reader.join(timeout=60)
             return real_engine(*args, **kwargs)
 
         b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)
@@ -121,6 +125,11 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
         self.assertEqual(resp["status"], "ok", resp)
         return resp["data"]
 
+    @staticmethod
+    def queue(tx):
+        with patch("tau_manager.communicate_with_tau_multi", side_effect=_echo_multi):
+            return sendtx.queue_transaction(json.dumps(tx), propagate=False)
+
     def estimate_error(self, tx):
         """The error of `checktx estimate`. A busy estimate slot stops the
         estimate right after its funds check, so no Tau context starts."""
@@ -134,8 +143,7 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
 class TestFundsCheckDuringRebuild(RebuildReadsTestCase):
     def test_funded_sender_that_the_replay_does_not_hold_is_admitted(self):
         tx = transfer(SK_ALICE, CAROL, 5, 0)
-        result = self.during_replay(
-            lambda: sendtx.queue_transaction(json.dumps(tx), propagate=False))
+        result = self.during_replay(lambda: self.queue(tx))
         self.assertTrue(result["ok"], result)
         self.assertTrue(self.in_mempool(tx))
 
@@ -154,8 +162,7 @@ class TestFaucetDuringRebuild(RebuildReadsTestCase):
         self.assertEqual(chain_state.get_balance(ALICE), 0)
 
         tx = transfer(SK_ALICE, MALLORY, 5, 1)
-        result = self.during_replay(
-            lambda: sendtx.queue_transaction(json.dumps(tx), propagate=False))
+        result = self.during_replay(lambda: self.queue(tx))
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["code"], "INSUFFICIENT_FUNDS")
         self.assertEqual(result["details"]["balance"], 0)
@@ -236,12 +243,12 @@ class TestPreviewDuringRebuild(RebuildReadsTestCase):
 
 
 class TestAbortRestore(RebuildReadsTestCase):
-    def test_reads_keep_the_committed_copy_while_the_prior_head_is_restored(self):
+    def test_reads_keep_the_committed_copy_in_a_replay_that_aborts(self):
         old_head = self.head()
         moved, _, (balance, sequence) = self.reorg_with_probe(lambda: (
             self.rpc(getbalance, f"getbalance {ALICE}"),
             self.rpc(getsequence, f"getsequence {ALICE}"),
-        ), fail_first_replay=True)
+        ), fail_after_probe=True)
         self.assertFalse(moved)
         self.assertEqual(self.head(), old_head)
         self.assertEqual(balance["balance"], str(FUNDING))

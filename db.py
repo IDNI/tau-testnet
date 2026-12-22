@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import config
 import block as block_module
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
+from consensus.state import GENESIS_CONSENSUS_ID
 from errors import DatabaseError
 
 
@@ -435,7 +436,8 @@ def init_db():
                     created_height   INTEGER NOT NULL DEFAULT 0,
                     expire_at_height INTEGER NOT NULL,
                     status           INTEGER NOT NULL DEFAULT 0,
-                    failure_reason   TEXT NOT NULL DEFAULT ''
+                    failure_reason   TEXT NOT NULL DEFAULT '',
+                    part             INTEGER NOT NULL DEFAULT 1
                 );
             ''')
             conn.execute(
@@ -450,6 +452,11 @@ def init_db():
                 conn.execute(
                     "ALTER TABLE rule_change_requests_v1 "
                     "ADD COLUMN failure_reason TEXT NOT NULL DEFAULT '';"
+                )
+            if "part" not in rule_change_cols:
+                conn.execute(
+                    "ALTER TABLE rule_change_requests_v1 "
+                    "ADD COLUMN part INTEGER NOT NULL DEFAULT 1;"
                 )
             # Retractable transfers: the open escrow book. Bound into
             # consensus_meta_hash, so written in the same transaction as accounts.
@@ -936,23 +943,6 @@ def latest_block_commit():
 def current_tip():
     """The canonical head hash, or None. Named for the commit protocol."""
     return get_chain_state_value("canonical_head_hash", "") or None
-
-
-def reset_committed_journal() -> None:
-    """Forget the committed journal and its commit records, in one transaction.
-
-    For a full rebuild from genesis only: the journal is about to be re-derived
-    by replaying the stored blocks through the commit protocol. The allocator's
-    exact-id bindings are deliberately KEPT -- an id is never recycled, and a
-    replay that needs a value finds it bound where it always was.
-    """
-    global _db_conn
-    if _db_conn is None:
-        init_db()
-    with _db_lock:
-        with _db_conn:
-            _db_conn.execute('DELETE FROM tau_journal_v1')
-            _db_conn.execute('DELETE FROM block_commits_v1')
 
 
 def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
@@ -1791,7 +1781,9 @@ def get_mempool_txs_for_address(address: str) -> List[Dict]:
         if isinstance(exp, int) and exp < now_s:
             continue  # expired but not yet pruned; excluded from pending view
         sender = data.get("sender_pubkey")
-        transfers = (data.get("operations") or {}).get("1") or []
+        # Apply reads `operations` for a user_tx only.
+        operations = data.get("operations") if data.get("tx_type", "user_tx") == "user_tx" else None
+        transfers = operations.get("1") if isinstance(operations, dict) else None
         amount_out = 0
         amount_in = 0
         touches = (sender == address)
@@ -2380,7 +2372,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
     sequences: Dict[str, int] = {}
     application_rules = ""
     consensus_rules = ""
-    active_consensus_id = ""
+    active_consensus_id = GENESIS_CONSENSUS_ID
     canonical_head_hash = ""
     pending_updates: List[Dict] = []
     votes: List[Dict] = []
@@ -2400,7 +2392,7 @@ def load_chain_state() -> tuple[Dict[str, int], Dict[str, int], str, str, str, s
         entries = dict(cur.fetchall())
         application_rules = entries.get('application_rules', entries.get('current_rules', ''))
         consensus_rules = entries.get('consensus_rules', '')
-        active_consensus_id = entries.get('active_consensus_id', 'tau_poa_v1')
+        active_consensus_id = entries.get('active_consensus_id', GENESIS_CONSENSUS_ID)
         canonical_head_hash = entries.get('canonical_head_hash', '')
         
         try:
@@ -2744,8 +2736,8 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                 'INSERT OR REPLACE INTO rule_change_requests_v1 '
                 '(request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
                 'voted_json, declined_json, ready, created_height, '
-                'expire_at_height, status, failure_reason) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'expire_at_height, status, failure_reason, part) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     req['request_id'],
                     req.get('sender_pubkey', ''),
@@ -2760,6 +2752,7 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
                     int(req.get('expire_at_height', 0)),
                     int(req.get('status', 0)),
                     req.get('failure_reason', '') or '',
+                    int(req.get('part', 1)),
                 )
             )
 
@@ -2983,7 +2976,7 @@ def load_rule_change_requests() -> List[Dict]:
         cur = _db_conn.execute(
             'SELECT request_id, sender_pubkey, kind, body, offer_id, approvers_json, '
             'voted_json, declined_json, ready, created_height, '
-            'expire_at_height, status, failure_reason '
+            'expire_at_height, status, failure_reason, part '
             'FROM rule_change_requests_v1 ORDER BY request_id'
         )
         return [
@@ -3001,6 +2994,7 @@ def load_rule_change_requests() -> List[Dict]:
                 "expire_at_height": int(r[10]),
                 "status": int(r[11]),
                 "failure_reason": r[12] or "",
+                "part": int(r[13]),
             }
             for r in cur.fetchall()
         ]

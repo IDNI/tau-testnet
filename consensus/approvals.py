@@ -272,6 +272,24 @@ _STREAM_MENTION_RE = re.compile(r"\b([io])(\d+)\b")
 _STREAM_TYPED_TAIL_RE = re.compile(r"\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*(\d+)\s*\]")
 
 
+def screen_input_width(body: str, index: int, width: int) -> Optional[str]:
+    """None when every mention of input stream `index` is written
+    i<index>[t]:bv[<width>], else the reason."""
+    from consensus.rule_offers import strip_clause_comments
+
+    scrubbed = strip_clause_comments(body or "")
+    for match in _STREAM_MENTION_RE.finditer(scrubbed):
+        if match.group(1) != "i" or int(match.group(2)) != index:
+            continue
+        typed = _STREAM_TYPED_TAIL_RE.match(scrubbed, match.end())
+        if typed is None or int(typed.group(1)) != width:
+            return (
+                f"every mention of i{index} must be written "
+                f"i{index}[t]:bv[{width}]"
+            )
+    return None
+
+
 def screen_stream_widths(body: str) -> Optional[str]:
     """None when every input/output mention carries one explicit width, else the reason.
 
@@ -525,6 +543,7 @@ class RuleChangeRequest:
     sender_pubkey: str
     sequence_number: int
     kind: int
+    part: int                          # policy part, 1 unless kind 1..3 names another
     rule_text: str
     offer_id: str                      # 64 lowercase hex for kind 3, else ""
     approvers: Dict[int, str]          # slot index -> approver pubkey
@@ -556,6 +575,7 @@ class RuleChangeRequest:
             sender_pubkey=self.sender_pubkey,
             sequence_number=self.sequence_number,
             kind=self.kind,
+            part=self.part,
             body_hash=self.body_hash,
             offer_id=self.offer_id,
             approvers=self.approvers,
@@ -609,6 +629,16 @@ def parse_rule_change_request_checked(
     if kind not in _RULE_CHANGE_KINDS:
         return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}"
 
+    part = tau_defs.DEFAULT_POLICY_PART
+    if "part" in tx:
+        part = tx["part"]
+        if isinstance(part, bool) or not isinstance(part, int) \
+                or not tau_defs.DEFAULT_POLICY_PART <= part <= tau_defs.MAX_POLICY_PARTS:
+            return None, f"part must be an integer 1..{tau_defs.MAX_POLICY_PARTS}"
+        if tau_defs.kind_target(kind)[0] != 0 \
+                and part != tau_defs.DEFAULT_POLICY_PART:
+            return None, "this kind carries no part"
+
     rule_text = tx.get("rule_text", "")
     if rule_text is None:
         rule_text = ""
@@ -660,6 +690,7 @@ def parse_rule_change_request_checked(
         sender_pubkey=sender_n,
         sequence_number=seq,
         kind=kind,
+        part=part,
         rule_text=rule_text,
         offer_id=offer_id,
         approvers=approvers,
@@ -730,6 +761,7 @@ class RuleChangeRequestEntry:
 
     sender_pubkey: str
     kind: int
+    part: int
     body: str
     offer_id: str
     approvers: Dict[int, str]
@@ -928,6 +960,7 @@ class ApprovalRequestLifecycleManager:
                     request_id,
                     entry.sender_pubkey,
                     entry.kind,
+                    entry.part,
                     entry.body_hash,
                     entry.offer_id,
                     entry.approvers,
@@ -1277,6 +1310,7 @@ class ApprovalRequestLifecycleManager:
         self.rule_change_requests[request_id] = RuleChangeRequestEntry(
             sender_pubkey=request.sender_pubkey,
             kind=request.kind,
+            part=request.part,
             body=request.body,
             offer_id=request.offer_id,
             approvers=dict(request.approvers),
@@ -1391,6 +1425,7 @@ class ApprovalRequestLifecycleManager:
                 "request_id": rid.hex(),
                 "sender_pubkey": entry.sender_pubkey,
                 "kind": entry.kind,
+                "part": entry.part,
                 "body": entry.body,
                 "offer_id": entry.offer_id,
                 "approvers_json": json.dumps(

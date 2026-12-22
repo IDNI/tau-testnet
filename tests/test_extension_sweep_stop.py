@@ -4,6 +4,8 @@ commit of the later blocks of that extension.
 The node is at block 1. Blocks 2 to 5 (N = 4) extend it. The sweep of
 extension block k fails.
 """
+import contextlib
+import logging
 import os
 import sqlite3
 import sys
@@ -22,7 +24,7 @@ from network.service import NetworkService
 
 from test_mempool_sealed_eviction import SealedEvictionTestCase, _tau_ready
 from test_reorg_mempool_restore import (
-    BASE_TS, CAROL, PROPOSER_B, SK_BOB, quiet, transfer,
+    BASE_TS, CAROL, PROPOSER_B, SK_BOB, _echo_multi, quiet, transfer,
 )
 
 N = 4
@@ -51,6 +53,7 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.object(chain_state, "_sweep_owed", False, create=True))
+        self.enterContext(patch.object(chain_state, "_refused_blocks", {}))
         # reorg_to takes the extension only with an enabled authority. The
         # blocks themselves commit on the in-process path of the mock mode.
         self.owner = _Owner()
@@ -115,6 +118,12 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
         self.assertIn("block #2", str(error))
         self.assertFalse(chain_state._sweep_owed)
 
+    def test_a_sweep_failure_records_no_block(self):
+        self.failed_head_check(1)
+        self.assert_whole_extension()
+        for blk in self.chain:
+            self.assertNotIn(blk.block_hash, chain_state._refused_blocks)
+
     def test_failure_at_middle_block(self):
         error = self.failed_head_check(2)
         self.assert_whole_extension()
@@ -151,8 +160,10 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
     def test_a_block_that_does_not_commit_still_stops_the_extension(self):
         branch = self.extend_chain(self.chain[0].block_hash, 3, N, bad_at=3)
         self.ingest(branch)
-        self.assertFalse(self.head_check())
-        self.assertEqual(self.number(), 2)
+        # The extension stops at block 3. The second scan takes the honest tip.
+        self.assertTrue(self.head_check())
+        self.assertEqual(self.head(), self.chain[-1].block_hash)
+        self.assertIn(branch[0].block_hash, chain_state._refused_blocks)
         self.assertFalse(chain_state._sweep_owed)
 
     def test_an_error_that_is_no_sweep_failure_still_stops_the_extension(self):
@@ -181,11 +192,57 @@ class TestExtensionSweepStop(SealedEvictionTestCase):
         self.assertEqual(ingested, N)
         self.assert_whole_extension()
 
+    def sync_errors(self, *fail_at, **patches):
+        """Sync the chain and return the error lines of the sync."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_tau_ready())
+            stack.enter_context(quiet())
+            stack.enter_context(
+                patch.object(db, "remove_mempool_by_hashes", FailSweepAt(*fail_at)))
+            for name, side_effect in patches.items():
+                stack.enter_context(patch.object(chain_state, name, side_effect=side_effect))
+            logs = stack.enter_context(self.assertLogs("network.service", "ERROR"))
+            NetworkService._ingest_blocks([b.to_dict() for b in self.chain], "peer")
+            # assertLogs fails on no line, so a clean sync needs this line.
+            logging.getLogger("network.service").error("end of sync")
+        return logs.output[:-1]
+
+    def test_sync_logs_a_failed_sweep_on_its_own_line(self):
+        lines = self.sync_errors(1)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Canonical head moved after sync from peer", lines[0])
+        self.assertIn("mempool sweep failed", lines[0])
+        self.assertIn("block #2", lines[0])
+        self.assertNotIn("Failed to update canonical head", lines[0])
+        self.assert_whole_extension()
+
+    def test_sync_logs_two_failed_sweeps_on_one_line(self):
+        lines = self.sync_errors(1, N)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Canonical head moved after sync", lines[0])
+        self.assertIn("block #2", lines[0])
+        self.assert_whole_extension()
+
+    def test_sync_logs_another_error_on_the_generic_line(self):
+        def fail(block, snapshot):
+            if block.header.block_number == 3:
+                raise RuntimeError("retractable book is broken")
+
+        lines = self.sync_errors(_record_retractable_events=fail)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Failed to update canonical head after sync", lines[0])
+        self.assertNotIn("Canonical head moved", lines[0])
+
+    def test_clean_sync_logs_no_error(self):
+        self.assertEqual(self.sync_errors(), [])
+        self.assert_whole_extension()
+
     def test_createblock_builds_on_the_extension_tip(self):
         self.failed_head_check(1)
-        self.queue(transfer(SK_BOB, CAROL, 1, 0))
         self.owner.enabled = False
         try:
+            with patch("tau_manager.communicate_with_tau_multi", side_effect=_echo_multi):
+                self.queue(transfer(SK_BOB, CAROL, 1, 0))
             mined = self.mine()
         finally:
             self.owner.enabled = True

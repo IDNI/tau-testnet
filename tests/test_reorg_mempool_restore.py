@@ -136,6 +136,7 @@ class ReorgRestoreTestCase(unittest.TestCase):
             patch('consensus.engine.TauConsensusEngine.verify_block_header', return_value=True),
             patch('consensus.engine.TauConsensusEngine.query_eligibility', return_value=True),
             patch.object(tau_manager.tau_ready, 'wait', return_value=False),
+            patch.object(chain_state, '_refused_blocks', {}),
         ]
         for p in self.patches:
             p.start()

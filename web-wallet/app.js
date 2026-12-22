@@ -2052,7 +2052,31 @@ always (( ((i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 # ---------------------------------------------------------
 # Replace the key with X's 96-character public key hex.
 always (((!(i1[t]:bv[24] = { #x000001 }:bv[24]) && !(i1[t]:bv[24] = { #x000003 }:bv[24]) && !(i1[t]:bv[24] = { #x000004 }:bv[24]))
- && !(i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384])) ? (o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24])).`
+ && !(i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384])) ? (o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24])).`,
+
+    "Guard: one approver per policy part, plus an account-wide one": `# ---------------------------------------------------------
+# ONE APPROVER PER POLICY PART, PLUS AN ACCOUNT-WIDE ONE
+# ---------------------------------------------------------
+# Every change needs co-signer Z. A change of policy part 1 also needs
+# co-signer X, and a change of part 2 also needs co-signer Y. Parts 3
+# and 4, and every change of this guard itself, need Z alone.
+#
+# In a guard, i2 is the policy part a change targets (0 for a change of
+# the guard itself). In a policy, i2 is the balance: never copy a body
+# between a guard and a policy.
+#
+# i2[t]  : the policy part the change targets, bv[24]
+# i18[t] : approval slot, bv[384]; holds X's public key once X's signed
+#          approval vote is verified, otherwise 0. i19 is Y's, i20 is Z's.
+# o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
+# ---------------------------------------------------------
+# Replace each key with a co-signer's 96-character public key hex, then
+# request this guard with X, Y and Z declared for slots 18, 19 and 20.
+always ( ( (i2[t]:bv[24] = { #x000001 }:bv[24] && !(i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384]))
+        || (i2[t]:bv[24] = { #x000002 }:bv[24] && !(i19[t]:bv[384] = { #xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb }:bv[384]))
+        || !(i20[t]:bv[384] = { #xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc }:bv[384]) )
+    ? (o5[t]:bv[24] = { #x000000 }:bv[24])
+    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`
 };
 
 function initRuleTemplates() {
@@ -2095,6 +2119,7 @@ const RULE_CHANGE_KINDS = {
     11: 'Revoke guard R4'
 };
 const MAX_AUTHORITY_LEVELS = 4;
+const MAX_POLICY_PARTS = 4;
 
 // Kinds 4..11: set R(L) = 2L+2, revoke R(L) = 2L+3.
 function authorityKindFor(op, level) {
@@ -2137,6 +2162,9 @@ function parseApproverLines(text) {
 function buildRuleChangeRequestBody(draft) {
     const kind = Number(draft.kind);
     if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 11.");
+    const part = draft.part === undefined ? 1 : Number(draft.part);
+    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 4.");
+    if (kind >= 4 && part !== 1) throw new Error("This kind carries no part.");
     const hasBody = [1, 3, 4, 6, 8, 10].includes(kind);
     const ruleText = draft.rule_text || '';
     const offerId = (draft.offer_id || '').trim().toLowerCase();
@@ -2150,6 +2178,7 @@ function buildRuleChangeRequestBody(draft) {
     return {
         tx_type: 'rule_change_request',
         kind: kind,
+        part: part,
         rule_text: ruleText,
         offer_id: offerId,
         approvers: draft.approvers || {}
@@ -2210,6 +2239,7 @@ function policyFetchOfferText(offerId) {
 function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
     let text = `Transaction Type: rule_change_request\n`
         + `Kind: ${RULE_CHANGE_KINDS[body.kind]} (${body.kind})\n`;
+    if (body.kind <= 3) text += `Part: ${body.part}\n`;
     if (body.offer_id) text += `Offer: ${body.offer_id}\n`;
     if (body.rule_text) {
         text += body.rule_text.length <= 500
@@ -2248,6 +2278,7 @@ async function onSendPolicyRequest() {
         const kind = Number(document.getElementById('pc-kind').value);
         let ruleText = document.getElementById('pc-body').value;
         const offerId = document.getElementById('pc-offer-id').value;
+        const part = kind <= 3 ? Number(document.getElementById('pc-part').value) : 1;
         const approvers = parseApproverLines(document.getElementById('pc-approvers').value);
         const expireIn = parseInt(document.getElementById('pc-expire-in').value, 10);
         const fee = Number(policyFee.value === '' ? '10' : policyFee.value);
@@ -2256,7 +2287,7 @@ async function onSendPolicyRequest() {
         if (!Number.isInteger(fee) || fee < 0) throw new Error("Fee limit must be a non-negative integer.");
 
         if (kind === 3) ruleText = await policyFetchOfferText(offerId.trim().toLowerCase());
-        const body = buildRuleChangeRequestBody({ kind, rule_text: [1, 3, 4, 6, 8, 10].includes(kind) ? ruleText : '', offer_id: offerId, approvers });
+        const body = buildRuleChangeRequestBody({ kind, part, rule_text: [1, 3, 4, 6, 8, 10].includes(kind) ? ruleText : '', offer_id: offerId, approvers });
         const expireAtHeight = tipHeight + 1 + expireIn;
 
         const ok = await customConfirm("Please review the transaction details:\n\n"
@@ -2310,7 +2341,7 @@ function renderPolicyRequests(data) {
         const item = document.createElement('div');
         item.className = 'pc-request';
         const head = document.createElement('div');
-        head.textContent = `${row.kind_name} -- ${row.status}${row.ready ? ' (ready)' : ''}`;
+        head.textContent = `${row.kind_name}${row.part === null || row.part === undefined ? '' : ` (part ${row.part})`} -- ${row.status}${row.ready ? ' (ready)' : ''}`;
         const id = document.createElement('div');
         id.className = 'font-monospace small';
         id.textContent = row.request_id;
@@ -2356,6 +2387,7 @@ function updatePolicyKindFields() {
     document.getElementById('pc-body-group').style.display = [1, 4, 6, 8, 10].includes(kind) ? '' : 'none';
     const target = authorityKindTarget(kind);
     document.getElementById('pc-level-group').style.display = target ? '' : 'none';
+    document.getElementById('pc-part-group').style.display = kind <= 3 ? '' : 'none';
     if (target) document.getElementById('pc-level').value = String(target.level);
     document.getElementById('pc-offer-group').style.display = kind === 3 ? '' : 'none';
     const select = document.getElementById('pc-template');
@@ -2380,6 +2412,13 @@ function initPolicyPanel() {
         opt.value = k;
         opt.textContent = `${label} (${k})`;
         kindSelect.appendChild(opt);
+    }
+    const partSelect = document.getElementById('pc-part');
+    for (let part = 1; part <= MAX_POLICY_PARTS; part++) {
+        const opt = document.createElement('option');
+        opt.value = String(part);
+        opt.textContent = String(part);
+        partSelect.appendChild(opt);
     }
     const levelSelect = document.getElementById('pc-level');
     for (let level = 1; level <= MAX_AUTHORITY_LEVELS; level++) {

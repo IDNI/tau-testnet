@@ -21,7 +21,7 @@ column is a materialised cache of it for indexing, never an authority.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 LANE_FAST = 0
 LANE_SLOW = 1
@@ -82,6 +82,15 @@ def user_tx_carries_rule(tx: Optional[Dict[str, Any]]) -> bool:
         return False
     rule_text = operations.get("0")
     return isinstance(rule_text, str) and bool(rule_text.strip())
+
+
+def rule_candidates(transactions) -> List[str]:
+    """Op-0 rule texts of the user_tx entries, in order: the only ones that apply reads."""
+    return [
+        tx["operations"]["0"]
+        for tx in (transactions or [])
+        if user_tx_carries_rule(tx)
+    ]
 
 
 def classify_lane(tx: Optional[Dict[str, Any]]) -> int:

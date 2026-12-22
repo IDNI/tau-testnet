@@ -37,13 +37,13 @@ def _o5_allows(outputs):
                 and tau_manager.parse_tau_output(o5) == tau_defs.USER_POLICY_BLOCK_VALUE)
 
 
-def _own_clause_allows(clause, inputs):
-    """False when the sender's own registered clause blocks these inputs."""
+def _own_clause_allows(parts, inputs):
+    """False when any of the sender's registered policy parts blocks these inputs."""
     from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
 
     try:
-        blocked, _detail = sender_policy.clause_blocks(
-            clause, inputs, pool="admission",
+        blocked, _detail = sender_policy.policy_blocks(
+            parts, inputs, pool="admission",
             timeout=tau_admission.default_budget(),
         )
     except WorkerTimeout as exc:
@@ -53,13 +53,13 @@ def _own_clause_allows(clause, inputs):
     return not blocked
 
 
-def _step(inputs, clause=None):
+def _step(inputs, parts=None):
     # The in-process interpreter holds no user rules under worker-backed authority.
     if tau_admission.enabled():
         raise RuntimeError("the in-process interpreter cannot answer under authority")
     return _o5_allows(tau_manager.communicate_with_tau_multi(
         input_stream_values=inputs, apply_rules_update=False,
-    )) and _own_clause_allows(clause, inputs)
+    )) and _own_clause_allows(parts or [], inputs)
 
 
 def _enumerate(slots, base, candidates, step):
@@ -88,13 +88,13 @@ def _enumerate(slots, base, candidates, step):
     return results
 
 
-def _change_blocked(clause_for, sender, kind, timestamp, voted):
+def _change_blocked(clause_for, sender, kind, timestamp, part, voted):
     """True when the judging rule blocks; worker failures map to the admission errors."""
     from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
 
     try:
         blocked, _detail = sender_policy.rule_change_blocked(
-            clause_for, sender, kind, timestamp,
+            clause_for, sender, kind, timestamp, part=part,
             pool="admission", timeout=tau_admission.default_budget(), voted=voted,
         )
     except WorkerTimeout as exc:
@@ -136,6 +136,8 @@ def _execute_rule_change(draft):
         "offer_id": draft.get("offer_id", ""),
         "approvers": draft.get("approvers") or {},
     }
+    if "part" in draft:
+        tx["part"] = draft["part"]
     request, why = parse_rule_change_request_checked(tx)
     if request is None:
         return api_response.error_response(_CMD, why, "INVALID_PARAMS")
@@ -179,6 +181,7 @@ def _execute_rule_change(draft):
         "available": True,
         "kind": request.kind,
         "kind_name": KIND_NAMES.get(request.kind, "unknown"),
+        "part": request.part if target_level == 0 else None,
         "target_level": target_level,
         "judge_status": choice.status,
         "judge_level": (choice.level
@@ -229,7 +232,7 @@ def _execute_rule_change(draft):
                 probes += 1
                 voted = {idx: candidates[idx] for idx in subset}
                 if not _change_blocked(tip.clause_for, request.sender_pubkey,
-                                       request.kind, timestamp, voted):
+                                       request.kind, timestamp, request.part, voted):
                     allowing.append(list(subset))
             if allowing:
                 break
@@ -315,12 +318,12 @@ def execute(raw_command: str, container):
         )
 
     # The same input map an ordinary transfer would be judged on.
-    import chain_state
     import time as _time
+    from commands.sendtx import _admission_i2
 
     base = {
         1: str(amount),
-        2: str(chain_state.get_committed_spendable_balance(sender)),
+        2: _admission_i2(sender),
         3: "{ #x" + sender + " }:bv[384]",
         4: "{ #x" + recipient + " }:bv[384]",
         12: "{ #x" + sender + " }:bv[384]",
@@ -332,7 +335,7 @@ def execute(raw_command: str, container):
     base[5] = str(int(_time.time()))
 
     slots = sorted(candidates)
-    clause = tip.clause_for(sender, tau_defs.USER_POLICY_STREAM_INDEX)
+    parts = sender_policy.policy_parts(tip.clause_for, sender)
     if tau_admission.enabled():
         # The in-process interpreter holds consensus rules only; the user's o5
         # policy lives in the authority, so the probe runs in a context of its own.
@@ -341,7 +344,7 @@ def execute(raw_command: str, container):
                 results = _enumerate(
                     slots, base, candidates,
                     lambda inputs: (_o5_allows(ctx.step(inputs))
-                                    and _own_clause_allows(clause, inputs)),
+                                    and _own_clause_allows(parts, inputs)),
                 )
         except (tau_admission.AdmissionUnavailable, tau_admission.StepRefused) as exc:
             return api_response.success_response(_CMD, {
@@ -359,7 +362,7 @@ def execute(raw_command: str, container):
         try:
             with tau_manager.tau_comm_lock:
                 results = _enumerate(
-                    slots, base, candidates, lambda inputs: _step(inputs, clause)
+                    slots, base, candidates, lambda inputs: _step(inputs, parts)
                 )
         except Exception as exc:
             return api_response.error_response(

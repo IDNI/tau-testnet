@@ -12,9 +12,15 @@ knows them; a fresh CLI on another machine, or a recovered key, does not — and
 guessing means over-declaring, which is the over-notification this feature exists
 to avoid.
 
+An account holds up to `MAX_POLICY_PARTS` policy parts. On the default path
+`parts` lists each registered part with its own `clause_sha256`, `slots` and
+`unreadable`; `slots` is their union, and a slot that two parts give to different
+accounts is left out of it and listed in `slot_conflicts`.
+
 `clause_sha256` (default path, no `--kind`/`--request-id`) is the lowercase
-64-hex SHA-256 of the UTF-8 bytes of the exact `o5` clause body string stored
-in the registry — the `clause_body_v1` output that `validate_o5_clause_routing`
+64-hex SHA-256 of the UTF-8 bytes of the part bodies in ascending part order,
+joined by a newline (one part: just its body). Each body is the exact `o5` clause
+string stored in the registry — the `clause_body_v1` output that `validate_o5_clause_routing`
 returns as `o5_clause_body` and block apply registers verbatim without
 re-parsing — or `null` when `has_clause` is false (including after revocation
 with the neutral clause). `clause_body_v1` normalises a submitted unit by:
@@ -146,16 +152,39 @@ def execute(raw_command: str, container):
                 _CMD, "The request belongs to a different sender.", "INVALID_PARAMS")
         return _kind_slots(tip, address, int(row["kind"]))
 
-    clause = tip.clause_for(address, tau_defs.USER_POLICY_STREAM_INDEX)
-    slots = extract_slot_approvers(clause) if clause else {}
+    from consensus import sender_policy
+
+    registered = sender_policy.policy_parts(tip.clause_for, address)
+    parts_data = []
+    given = {}
+    for part, body in registered:
+        part_slots = extract_slot_approvers(body)
+        parts_data.append({
+            "part": part,
+            "clause_sha256": _clause_sha256(body),
+            "slots": {str(k): v for k, v in part_slots.items()},
+            "unreadable": not part_slots,
+        })
+        for slot, pubkey in part_slots.items():
+            given.setdefault(slot, {})[str(part)] = pubkey
+    slots = {s: next(iter(by.values())) for s, by in sorted(given.items())
+             if len(set(by.values())) == 1}
+    slot_conflicts = [
+        {"slot": s, "approvers": by} for s, by in sorted(given.items())
+        if len(set(by.values())) > 1
+    ]
+    has_clause = bool(registered)
 
     return api_response.success_response(_CMD, {
         "address": address,
         "advisory": True,
-        "has_clause": clause is not None,
-        "clause_sha256": _clause_sha256(clause),
+        "has_clause": has_clause,
+        "clause_sha256": _clause_sha256("\n".join(b for _, b in registered))
+        if has_clause else None,
+        "parts": parts_data,
         "slots": {str(k): v for k, v in slots.items()},
-        "unreadable": clause is not None and not slots,
+        "slot_conflicts": slot_conflicts,
+        "unreadable": has_clause and not given,
         "authority_rules": _authority_rules(tip, address),
         "note": (
             "Advisory: read from the clause text by pattern, never "
@@ -166,6 +195,10 @@ def execute(raw_command: str, container):
             "stripped, whitespace collapsed to single spaces, outer "
             "`always ( ... ).` wrapper and trailing period removed, typing "
             "annotations and inner tokens preserved verbatim), or null when "
-            "has_clause is false."
+            "has_clause is false. With several policy parts it is the SHA-256 "
+            "of the part bodies in ascending part order, joined by a newline. "
+            "slot_conflicts lists slots that two parts give to different "
+            "accounts; they are left out of slots, so declare their approvers "
+            "explicitly."
         ),
     })

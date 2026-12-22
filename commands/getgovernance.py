@@ -39,8 +39,8 @@ def execute(raw_command: str, container):
     db = container.db
 
     # No state writer waits for the database reads. A block evicts its rows
-    # after its commit, so the mempool read comes before the copy. The tip
-    # hash read under the locks pins the head of the answer.
+    # after its commit, so the mempool read comes before the copy. The committed
+    # view names the head: the database tip can be ahead of the memory state.
     try:
         mempool_tx_payloads = db.get_mempool_txs()
     except Exception:
@@ -52,7 +52,7 @@ def execute(raw_command: str, container):
         active_consensus_id = committed.active_consensus_id
         consensus_rules = committed.consensus_rules
         application_rules = committed.application_rules
-        tip_hash = db.current_tip()
+        tip_hash = committed.head_hash
 
     head = (db.get_block_by_hash(tip_hash) if tip_hash else None) or {}
     header = head.get("header") or {}

@@ -846,9 +846,12 @@ def test_a_rebuild_of_stored_blocks_carries_no_budget(node_state, enabled_owner)
 
     seen = {}
     worker = wl._Worker()
+    wl._store_canonical_block()
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     enabled_owner.build_proposal = lambda **kw: wl._empty_proposal(worker)
-    with patch.object(TauConsensusEngine, "apply_block", _record_budget(seen, _stop)):
+    with patch.object(TauConsensusEngine, "apply_block", _record_budget(seen, _stop)), \
+            patch.object(TauConsensusEngine, "verify_block_header", lambda *a, **k: True):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
     assert "budget" in seen, "the rebuild never reached an evaluation"

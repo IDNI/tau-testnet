@@ -6,6 +6,7 @@ fee template (o8) accumulates on the shared interpreter, so it must be scoped to
 the sender. Textual only: no native engine needed, so it runs in the mock CI job.
 """
 import os
+import re
 import sys
 
 import pytest
@@ -92,7 +93,7 @@ GUARD_TEMPLATES = shipped_guard_templates()
 
 def test_every_guard_template_was_extracted():
     assert sorted(GUARD_TEMPLATES) == sorted(template_names("guardTemplates"))
-    assert len(GUARD_TEMPLATES) == 3
+    assert len(GUARD_TEMPLATES) == 4
     assert not set(GUARD_TEMPLATES) & set(TEMPLATES)
 
 
@@ -117,3 +118,16 @@ def test_the_weaker_guard_says_so_in_its_header():
     weaker = next(t for n, t in GUARD_TEMPLATES.items() if "weaker" in n.lower())
     header = weaker.split("always", 1)[0]
     assert "WEAKER" in header and "permissive" in header
+
+
+PER_PART_GUARD = "Guard: one approver per policy part, plus an account-wide one"
+
+
+def test_the_per_part_guard_reads_the_part_typed_bv24_and_three_slots():
+    from consensus.approvals import screen_input_width
+    from consensus.rule_offers import clause_body_v1
+
+    body = clause_body_v1(GUARD_TEMPLATES[PER_PART_GUARD])
+    assert "i2[t]:bv[24]" in body
+    assert screen_input_width(body, 2, 24) is None
+    assert {int(n) for n in re.findall(r"\bi(\d+)\[t\]:bv\[384\]", body)} == {18, 19, 20}

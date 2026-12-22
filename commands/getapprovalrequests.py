@@ -115,6 +115,8 @@ def _rule_change_view(row: dict) -> dict:
         "sender_pubkey": row["sender_pubkey"],
         "kind": kind,
         "kind_name": KIND_NAMES.get(kind, "unknown"),
+        "part": (int(row.get("part", tau_defs.DEFAULT_POLICY_PART))
+                 if tau_defs.kind_target(kind)[0] == 0 else None),
         # Kind 3 shows the exact raw offered text; kinds 1 and 4 the normalized body.
         "body": row.get("body", ""),
         "body_hash": compute_rule_change_body_hash(row.get("body", "")).hex(),
@@ -177,6 +179,7 @@ def _mempool_requests(address: str) -> list:
                 "amount": tx.get("amount"),
                 "approve": tx.get("approve"),
                 **({"kind": tx.get("kind")} if "kind" in tx else {}),
+                **({"part": tx.get("part")} if "part" in tx else {}),
             })
     return pending
 

@@ -432,8 +432,13 @@ def test_process_and_rebuild_under_the_authority_count_a_block_one_time(
 
     counted = []
     real = block_mod.block_storage_json_bytes
-    monkeypatch.setattr(
-        block_mod, "block_storage_json_bytes", lambda blk: counted.append(1) or real(blk))
+
+    def count(blk):
+        payload = blk.to_dict() if isinstance(blk, block_mod.Block) else blk
+        counted.append(payload["header"]["block_number"])
+        return real(blk)
+
+    monkeypatch.setattr(block_mod, "block_storage_json_bytes", count)
     given = []
     real_apply = TauConsensusEngine.apply_block
 
@@ -452,10 +457,12 @@ def test_process_and_rebuild_under_the_authority_count_a_block_one_time(
     counted.clear()
     given.clear()
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     _serve(enabled_owner, FakeSession())
     chain_state.rebuild_state_from_blockchain(start_block=0)
     assert given and None not in given
-    assert len(counted) == len(given)
+    # Each row, genesis too, is counted one time.
+    assert sorted(counted) == list(range(len(given) + 1))
 
 
 def test_an_eviction_error_replaces_the_evaluator_then_reaches_the_caller(
@@ -535,6 +542,7 @@ def test_a_rebuild_with_a_local_error_stops(node_state, enabled_owner, accept_he
     assert chain_state.process_new_block(block) is True
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     _serve(enabled_owner, FakeSession(step_exc=tau_shrink.ShrinkUnavailable("capacity")))
     result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -730,6 +738,7 @@ def test_a_width_overflow_in_the_rebuild_reaches_the_reexec(
     assert reexec_calls == []
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     _serve(enabled_owner, FakeSession(step_exc=_overflow()))
     result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -1142,6 +1151,7 @@ def test_a_local_error_in_the_header_check_of_the_rebuild_names_it(
         raise TauCommunicationError("pipe")
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     with patch.object(TauConsensusEngine, "verify_block_header", _local):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -1159,6 +1169,7 @@ def test_a_refused_header_in_the_rebuild_keeps_its_reason(
     assert chain_state.process_new_block(block) is True
 
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     with patch.object(TauConsensusEngine, "verify_block_header", lambda *a, **k: False):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
     assert not result.ok
@@ -1175,6 +1186,7 @@ def test_an_ordinary_error_in_the_header_check_of_the_rebuild_is_not_named_local
 
     assert not local_errors.is_local_apply_error(RuntimeError("bad row"))
     enabled_owner.rebuild_genesis = lambda *a, **k: None
+    enabled_owner.for_replay = lambda store: enabled_owner
     with patch.object(TauConsensusEngine, "verify_block_header",
                       side_effect=RuntimeError("bad row")):
         result = chain_state.rebuild_state_from_blockchain(start_block=0)
