@@ -190,7 +190,6 @@ def _prepare_transfer_inputs(transfer_entry, sender_pubkey, sender_balance: int)
     to_addr_hex = to_addr_key.lower()
 
     amount = int(amount_value)
-    _validate_tau_bv_range(amount, "Amount")
 
     if not isinstance(sender_balance, int) or sender_balance < 0:
         raise ValueError(f"Invalid sender balance: {sender_balance}")
