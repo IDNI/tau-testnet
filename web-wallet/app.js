@@ -44,8 +44,9 @@ let governanceAdvisory = null;
 const GOV_DEBUG = false;
 let revisionEditors = [];
 
-// Balances/amounts/fees are bv[24] on-chain (commit 519fec0). Max value is
-// 2**24 - 1 = 16777215. Compute with exponentiation, NOT `1 << 24`: JS bitwise
+// A transfer amount, the rule input i2 and the custom fee o8 are bv[24]; an
+// account balance can be larger. Max value is 2**24 - 1 = 16777215.
+// Compute with exponentiation, NOT `1 << 24`: JS bitwise
 // shifts operate on 32-bit ints with a mod-32 shift count, so `1 << N` silently
 // wraps for N >= 32 (e.g. `1 << 64 === 1`).
 const TAU_BV_WIDTH = 24;

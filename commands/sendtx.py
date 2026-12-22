@@ -182,7 +182,6 @@ def _prepare_transfer_inputs(transfer_entry, sender_pubkey, sender_balance: int)
 
     return {
         'amount': amount,
-        'balance': sender_balance,
         'from_addr': from_addr_hex,
         'to_addr': to_addr_hex,
     }
@@ -1260,7 +1259,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         # for every transfer in this tx — matching the engine,
                         # which feeds the parent-block snapshot frozen for the
                         # whole block (issue #20). Deliberately NOT the intra-tx
-                        # decremented `tau_input_dict['balance']`: that is more
+                        # decremented `remaining_balances` value: that is more
                         # accurate locally but diverges from what apply will feed,
                         # and agreeing with apply is what makes a balance-reading
                         # rule deterministic. Advisory in the same sense as i5 —

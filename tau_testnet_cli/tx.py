@@ -15,14 +15,14 @@ from typing import Any, Mapping
 
 from py_ecc.bls import G2Basic
 
+import tau_defs
 from commands.sendtx import _get_signing_message_bytes
-from tau_manager import DEFAULT_RULE_BV_WIDTH
 from wallet import _parse_privkey
 
 from tau_testnet_cli import rpc as rpc_mod
 
 
-MAX_TAU_TRANSFER_AMOUNT = (1 << DEFAULT_RULE_BV_WIDTH) - 1
+MAX_TAU_TRANSFER_AMOUNT = tau_defs.MAX_TRANSFER_VALUE
 DEFAULT_EXPIRY_SECONDS = 600
 # Blocks, not seconds: the height deadline every transaction carries. Mirrors
 # tau_defs.DEFAULT_TX_EXPIRY_BLOCKS, kept here so the CLI has no import of the
@@ -46,10 +46,10 @@ def _check_expire_at_height(expire_at_height: Any) -> int:
 
 
 def validate_transfer_amount(amount: int) -> None:
-    if amount < 0 or amount > MAX_TAU_TRANSFER_AMOUNT:
+    # The range of consensus.tx_checks.check_transfer, so the node accepts it.
+    if not 1 <= amount <= MAX_TAU_TRANSFER_AMOUNT:
         raise ValueError(
-            f"transfer amount must be in [0, {MAX_TAU_TRANSFER_AMOUNT}] "
-            f"(bv[{DEFAULT_RULE_BV_WIDTH}]), got {amount}"
+            f"transfer amount must be in [1, {MAX_TAU_TRANSFER_AMOUNT}], got {amount}"
         )
 
 
