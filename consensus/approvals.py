@@ -61,7 +61,6 @@ RULE_CHANGE_TX_TYPES = frozenset({TX_TYPE_RULE_CHANGE_REQUEST, TX_TYPE_RULE_CHAN
 
 MAX_APPROVERS_PER_REQUEST = 8
 MAX_PENDING_REQUESTS_PER_SENDER = 8
-MAX_PENDING_REQUESTS_PER_APPROVER = 64
 MAX_APPROVAL_WINDOW_BLOCKS = 10_000
 MAX_CUSTOM_INPUTS_PER_REQUEST = 8
 MAX_RULE_CHANGE_TEXT_BYTES = 8192
@@ -827,6 +826,9 @@ class ApprovalRequestEntry:
     # slots whose approver explicitly declined. Recorded so "everyone has
     # answered and the clause still blocks" is decidable, NOT as a veto.
     declined: Set[int] = field(default_factory=set)
+    # Height of the block that parked it. Node-local and not hashed: it only
+    # orders the inbox, and a replay sets it again from the block.
+    created_height: int = 0
 
     def slot_values(self) -> Dict[int, str]:
         """What to feed on every approval slot for this request.
@@ -1012,15 +1014,6 @@ class ApprovalRequestLifecycleManager:
             1 for e in self.open_rule_changes().values() if e.sender_pubkey == target
         )
 
-    def pending_count_for_approver(self, pubkey: str) -> int:
-        target = _normalize_pubkey(pubkey)
-        return sum(
-            1 for e in self.open_requests.values() if target in set(e.approvers.values())
-        ) + sum(
-            1 for e in self.open_rule_changes().values()
-            if target in set(e.approvers.values())
-        )
-
     def inbox_for(self, pubkey: str) -> List[Tuple[bytes, ApprovalRequestEntry]]:
         """Open requests naming this account as an approver.
 
@@ -1068,13 +1061,10 @@ class ApprovalRequestLifecycleManager:
             return False, "duplicate request"
         if self.pending_count_for_sender(request.sender_pubkey) >= MAX_PENDING_REQUESTS_PER_SENDER:
             return False, "sender has too many open requests"
-        for approver in sorted(request.approvers.values()):
-            if self.pending_count_for_approver(approver) >= MAX_PENDING_REQUESTS_PER_APPROVER:
-                return False, "an approver has too many open requests"
 
         return True, ""
 
-    def submit_request(self, request: ApprovalRequest) -> bool:
+    def submit_request(self, request: ApprovalRequest, created_height: int = 0) -> bool:
         """Record a request. False when already known (duplicate)."""
         request_id = request.request_id
         if self.knows_request(request_id):
@@ -1086,6 +1076,7 @@ class ApprovalRequestLifecycleManager:
             expire_at_height=request.expire_at_height,
             approvers=dict(request.approvers),
             custom_inputs=dict(request.custom_inputs),
+            created_height=int(created_height),
         )
         self.terminal_status[request_id] = STATUS_OPEN
         return True
@@ -1313,8 +1304,17 @@ class ApprovalRequestLifecycleManager:
         return due
 
     def ready_rule_change_ids(self) -> List[bytes]:
-        """OPEN requests awaiting release, ascending by id."""
-        return sorted(rid for rid, e in self.open_rule_changes().items() if e.ready)
+        """OPEN requests awaiting release, the oldest first, then by id.
+
+        Age, not id: a sender chooses its id, so an id order lets new requests
+        of strangers delay an older request for ever.
+        """
+        return [
+            rid for rid, _ in sorted(
+                ((rid, e) for rid, e in self.open_rule_changes().items() if e.ready),
+                key=lambda item: (item[1].created_height, item[0]),
+            )
+        ]
 
     def get_rule_change(self, request_id: bytes) -> Optional[RuleChangeRequestEntry]:
         return self.rule_change_requests.get(request_id)
@@ -1331,9 +1331,6 @@ class ApprovalRequestLifecycleManager:
             return False, "duplicate request"
         if self.pending_count_for_sender(request.sender_pubkey) >= MAX_PENDING_REQUESTS_PER_SENDER:
             return False, "sender has too many open requests"
-        for approver in sorted(request.approvers.values()):
-            if self.pending_count_for_approver(approver) >= MAX_PENDING_REQUESTS_PER_APPROVER:
-                return False, "an approver has too many open requests"
         return True, ""
 
     def submit_rule_change(self, request: RuleChangeRequest, created_height: int) -> bool:
@@ -1427,6 +1424,7 @@ class ApprovalRequestLifecycleManager:
                     sort_keys=True, separators=(",", ":")),
                 "declined_json": json.dumps(sorted(entry.declined)),
                 "status": STATUS_OPEN,
+                "created_height": entry.created_height,
             })
         # Resolved rows KEEP the parties, unlike rule_offers' snapshot_offers,
         # which writes "" for offerer/recipient and thereby drops a resolved
@@ -1452,6 +1450,7 @@ class ApprovalRequestLifecycleManager:
                     sort_keys=True, separators=(",", ":")),
                 "declined_json": json.dumps(sorted(entry.declined if entry else [])),
                 "status": self.terminal_status.get(rid, STATUS_FAILED),
+                "created_height": entry.created_height if entry else 0,
             })
         return rows
 

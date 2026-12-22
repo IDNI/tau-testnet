@@ -301,7 +301,7 @@ def _clause_domain_rejection(body: str, *, guard: bool = False) -> Optional[Tupl
 
 
 def _release_rule_changes(lm, height, timestamp, timeout) -> List[Tuple[str, str]]:
-    """Write every READY rule-change request, lowest id first, up to the per-block cap.
+    """Write every READY rule-change request, the oldest first, up to the per-block cap.
 
     Runs after the transaction loop and before expiry, so a deferred request
     whose window closes this block expires instead of releasing. A failure is
@@ -2468,7 +2468,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         "as an ordinary transfer"
                                     )
                                     accepted_in_block = False
-                                elif approvals.submit_request(request):
+                                elif approvals.submit_request(
+                                        request, int(block_height or 0)):
                                     # This is the ONLY charge for the parked
                                     # transfer: releasing it later is free, so
                                     # there is no second fee to drift against a

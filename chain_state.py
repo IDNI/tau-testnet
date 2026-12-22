@@ -2346,6 +2346,7 @@ def _restore_approvals(lm) -> None:
             custom_inputs=_index_map(row.get("custom_inputs_json")),
             voted=_index_map(row.get("voted_json")),
             declined=declined,
+            created_height=int(row.get("created_height") or 0),
         )
         if status == STATUS_OPEN:
             open_requests[request_id] = entry

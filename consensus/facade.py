@@ -211,8 +211,8 @@ class TipAdmissionView:
             cur.execute(
                 "SELECT request_id, sender_pubkey, recipient_pubkey, amount, "
                 "expire_at_height, approvers_json, custom_inputs_json, "
-                "voted_json, declined_json, status FROM approval_requests_v1 "
-                "WHERE request_id = ?",
+                "voted_json, declined_json, status, created_height "
+                "FROM approval_requests_v1 WHERE request_id = ?",
                 (request_id,),
             )
             row = cur.fetchone()
@@ -251,6 +251,7 @@ class TipAdmissionView:
             "voted": _imap(row[7]),
             "declined": declined,
             "status": int(row[9] or 0),
+            "created_height": int(row[10] or 0),
         }
 
     def open_requests_for_sender(self, sender_pubkey: str) -> int:
@@ -327,94 +328,78 @@ class TipAdmissionView:
             "end_reason": row[14] or "",
         }
 
-    def open_requests_for_approver(self, approver_pubkey: str) -> int:
-        """Open requests naming this account as an approver.
-
-        No indexed column for it -- the approver set is a JSON map -- so this
-        scans the open rows. Bounded by MAX_PENDING_REQUESTS_PER_SENDER times the
-        number of senders, and the open book is small by construction.
-        """
-        from consensus.approvals import STATUS_OPEN
-
+    def senders_approved_by(self, approver_pubkey: str) -> set:
+        """Senders with at least one request, in any status, that this account
+        approved with a yes vote."""
         target = approver_pubkey.lower()
+        rows = []
         with db._db_lock:
             cur = db._db_conn.cursor()
-            cur.execute(
-                "SELECT approvers_json FROM approval_requests_v1 WHERE status = ?",
-                (STATUS_OPEN,),
-            )
-            rows = cur.fetchall()
-            cur.execute(
-                "SELECT approvers_json FROM rule_change_requests_v1 WHERE status = ?",
-                (STATUS_OPEN,),
-            )
-            rows += cur.fetchall()
-        count = 0
-        for (blob,) in rows:
-            if target in (blob or "").lower():
-                count += 1
-        return count
-
-    def open_requests_naming(self, approver_pubkey: str) -> list:
-        """Open request rows naming this account as an approver.
-
-        This is the inbox, and it IS the tier scoping: a request declares only
-        the approvers its amount needs, so an approver whose vote is not needed
-        never sees it.
-        """
-        import json as _json
-        from consensus.approvals import STATUS_OPEN
-
-        target = approver_pubkey.lower()
-        with db._db_lock:
-            cur = db._db_conn.cursor()
-            cur.execute(
-                "SELECT request_id, approvers_json FROM approval_requests_v1 "
-                "WHERE status = ? ORDER BY request_id",
-                (STATUS_OPEN,),
-            )
-            rows = cur.fetchall()
-        out = []
-        for request_id, blob in rows:
+            for table in ("approval_requests_v1", "rule_change_requests_v1"):
+                cur.execute(
+                    f"SELECT DISTINCT sender_pubkey, voted_json FROM {table} "
+                    "WHERE instr(lower(voted_json), ?) > 0",
+                    (target,),
+                )
+                rows += cur.fetchall()
+        senders = set()
+        for sender, blob in rows:
+            if not sender:
+                continue
             try:
-                approvers = _json.loads(blob or "{}")
+                voted = json.loads(blob)
             except (TypeError, ValueError):
                 continue
-            if not isinstance(approvers, dict):
-                continue
-            if target in {str(v).lower() for v in approvers.values()}:
-                row = self.get_approval_request(request_id)
-                if row:
-                    out.append(row)
-        return out
+            if isinstance(voted, dict) and target in {str(v).lower() for v in voted.values()}:
+                senders.add(str(sender).lower())
+        return senders
 
-    def open_rule_changes_naming(self, approver_pubkey: str) -> list:
-        """Open rule-change request rows naming this account as an approver."""
-        import json as _json
+    _REQUEST_TABLES = (("approval_requests_v1", False), ("rule_change_requests_v1", True))
+
+    def request_keys_naming(self, approver_pubkey: str) -> list:
+        """(created_height, request_id, sender, is_rule_change) of each open request
+        that names this account as an approver. Reads no request body."""
         from consensus.approvals import STATUS_OPEN
 
         target = approver_pubkey.lower()
+        found = []
         with db._db_lock:
             cur = db._db_conn.cursor()
-            cur.execute(
-                "SELECT request_id, approvers_json FROM rule_change_requests_v1 "
-                "WHERE status = ? ORDER BY request_id",
-                (STATUS_OPEN,),
-            )
-            rows = cur.fetchall()
-        out = []
-        for request_id, blob in rows:
+            for table, is_rule_change in self._REQUEST_TABLES:
+                cur.execute(
+                    "SELECT created_height, request_id, sender_pubkey, approvers_json "
+                    f"FROM {table} WHERE status = ? AND instr(lower(approvers_json), ?) > 0",
+                    (STATUS_OPEN, target),
+                )
+                found += [(row, is_rule_change) for row in cur.fetchall()]
+        keys = []
+        for (height, request_id, sender, blob), is_rule_change in found:
             try:
-                approvers = _json.loads(blob or "{}")
+                approvers = json.loads(blob or "{}")
             except (TypeError, ValueError):
                 continue
             if isinstance(approvers, dict) and target in {
                 str(v).lower() for v in approvers.values()
             }:
-                row = self.get_rule_change_request(request_id)
-                if row:
-                    out.append(row)
-        return out
+                keys.append((int(height or 0), request_id, str(sender or "").lower(),
+                             is_rule_change))
+        return keys
+
+    def request_keys_sent_by(self, sender_pubkey: str) -> list:
+        """(created_height, request_id, sender, is_rule_change) of each request of
+        this sender, in any status. Reads no request body."""
+        sender = sender_pubkey.lower()
+        keys = []
+        with db._db_lock:
+            cur = db._db_conn.cursor()
+            for table, is_rule_change in self._REQUEST_TABLES:
+                cur.execute(
+                    f"SELECT created_height, request_id FROM {table} WHERE sender_pubkey = ?",
+                    (sender,),
+                )
+                keys += [(int(height or 0), request_id, sender, is_rule_change)
+                         for height, request_id in cur.fetchall()]
+        return keys
 
     # --- Retractable transfers ---------------------------------------------
     #

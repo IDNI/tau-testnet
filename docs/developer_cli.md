@@ -173,7 +173,7 @@ The full registry (28 names, `app/container.py`):
 | `getruleoffers` | `getruleoffers <address> [in\|out\|all]` (default `all`) |
 | `getruleoffer` | `getruleoffer <offer_id>` — 64 hex chars |
 | `getruleconflict` | `getruleconflict <offer_id>` — advisory, node-local |
-| `getapprovalrequests` | `getapprovalrequests <address> [in\|out\|all]` (default `all`) |
+| `getapprovalrequests` | `getapprovalrequests <address> [in\|out\|all] [after=<next>] [sender=<address>] [known]` (default `all`) — one page of at most 50 rows; `next` names the next page |
 | `getapprovalrequest` | `getapprovalrequest <request_id>` |
 | `getrequestid` | `getrequestid <json_payload>` |
 | `getapprovalslots` | `getapprovalslots <address>` — advisory, node-local |
