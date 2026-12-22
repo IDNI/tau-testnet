@@ -1190,6 +1190,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "consensus_rules_state": next_cons_rules,
                 "active_consensus_id": next_active_consensus_id,
                 "retractable_events": retractable_events,
+                "state_and_accounts_hash": (state_hash, acc_hash),
             }
         )
         

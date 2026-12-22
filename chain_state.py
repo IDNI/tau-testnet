@@ -1,5 +1,6 @@
 import contextvars
 import copy
+import heapq
 import threading
 import json
 import logging
@@ -205,6 +206,9 @@ _canonical_head_hash = ""
 # Guarded by _admission_lock.
 _sweep_owed = False
 _tau_engine_state_hash = ""  # last known Tau engine snapshot hash (best-effort)
+# (state hash, accounts hash) of the committed head, set under the state locks.
+# The DHT check reads it in the network thread with no lock.
+_committed_head_hashes: Optional[tuple[str, bytes]] = None
 
 # DHT Client for storing formulas
 _dht_client = None
@@ -213,6 +217,9 @@ def set_dht_client(client):
     """Sets the DHT client for storing formulas."""
     global _dht_client
     _dht_client = client
+    register_source = getattr(client, "set_committed_accounts_hash_source", None)
+    if callable(register_source):
+        register_source(committed_accounts_hash)
     # Hydrate DHT with currently loaded items so we can advertise them
     try:
         if _dht_client:
@@ -243,32 +250,30 @@ def _republish_state_to_dht():
     Publishes the currently loaded state (rules and accounts) to the local DHT value store.
     """
     global _canonical_head_hash, _application_rules_state, _consensus_rules_state, _tau_engine_state_hash
-    global _active_consensus_id
-    
-    if not _canonical_head_hash:
-        return
+    global _active_consensus_id, _committed_head_hashes
 
-    logger.info("Hydrating DHT with persisted state for block %s...", _canonical_head_hash)
-    
-    # 1. Publish Accounts
-    publish_accounts_snapshot(_canonical_head_hash)
-    
-    # 2. Publish Tau State / Rules
+    # A block swap takes these locks too, so all reads see one block.
     with _balance_lock, _sequence_lock, _rules_lock:
-         acc_hash = compute_accounts_hash(_balances, _sequence_numbers)
-         app_rules_bytes = (_application_rules_state or "").encode("utf-8")
-         cons_rules_bytes = (_consensus_rules_state or "").encode("utf-8")
-         meta_hash = _lifecycle_manager.consensus_meta_hash()
-    
-    state_hash = compute_consensus_state_hash(cons_rules_bytes, app_rules_bytes, acc_hash, meta_hash)
-    
-    if state_hash != _tau_engine_state_hash:
-        logger.info("Updating stale _tau_engine_state_hash during hydration: %s -> %s", _tau_engine_state_hash, state_hash)
-        _tau_engine_state_hash = state_hash
+        head_hash = _canonical_head_hash
+        if not head_hash:
+            return
+        accounts = _accounts_table_locked()
+        acc_hash = compute_accounts_hash(_balances, _sequence_numbers)
+        app_rules_bytes = (_application_rules_state or "").encode("utf-8")
+        cons_rules_bytes = (_consensus_rules_state or "").encode("utf-8")
+        meta_hash = _lifecycle_manager.consensus_meta_hash()
+        state_hash = compute_consensus_state_hash(cons_rules_bytes, app_rules_bytes, acc_hash, meta_hash)
+        if state_hash != _tau_engine_state_hash:
+            logger.info("Updating stale _tau_engine_state_hash during hydration: %s -> %s", _tau_engine_state_hash, state_hash)
+            _tau_engine_state_hash = state_hash
+        _committed_head_hashes = (state_hash, acc_hash)
 
+    logger.info("Hydrating DHT with persisted state for block %s...", head_hash)
+    # A node checks the accounts of the state record against this record.
     if state_hash:
         publish_tau_state_snapshot(state_hash, cons_rules_bytes, app_rules_bytes, meta_hash, acc_hash)
 
+    publish_accounts_snapshot(head_hash, accounts=accounts)
 
 
 def publish_tau_state_snapshot(state_hash: str, consensus_rules: bytes, application_rules: bytes, meta_hash: bytes, accounts_hash: bytes) -> bool:
@@ -403,10 +408,50 @@ def fetch_tau_state_snapshot(state_hash: str) -> Optional[tuple[str, str, str, s
         return None
 
 
-def publish_accounts_snapshot(block_hash: str) -> bool:
+def _applied_state_hashes(snapshot) -> Optional[tuple[str, bytes]]:
+    """The (state hash, accounts hash) pair that the apply of `snapshot` computed, else None."""
+    pair = (getattr(snapshot, "metadata", None) or {}).get("state_and_accounts_hash")
+    # A snapshot can copy the metadata of its parent.
+    if (isinstance(pair, tuple) and len(pair) == 2 and pair[0] == snapshot.state_hash
+            and isinstance(pair[1], bytes)):
+        return pair
+    return None
+
+
+def _note_committed_head_locked(applied: Optional[tuple[str, bytes]] = None) -> None:
+    """Set `_committed_head_hashes` from the pair of an apply, else from memory.
+    Call under the three state locks."""
+    global _committed_head_hashes
+    if applied is not None:
+        _committed_head_hashes = applied
+        return
+    acc_hash = compute_accounts_hash(_balances, _sequence_numbers)
+    state_hash = compute_consensus_state_hash(
+        (_consensus_rules_state or "").encode("utf-8"),
+        (_application_rules_state or "").encode("utf-8"),
+        acc_hash,
+        _lifecycle_manager.consensus_meta_hash(),
+    )
+    _committed_head_hashes = (state_hash, acc_hash)
+
+
+def _accounts_table_locked() -> Dict[str, Dict[str, int]]:
+    """The account table of memory. Call under _balance_lock and _sequence_lock."""
+    keys = set(_balances.keys()) | set(_sequence_numbers.keys())
+    return {
+        addr: {
+            "balance": int(_balances.get(addr, 0)),
+            "sequence": int(_sequence_numbers.get(addr, 0)),
+        }
+        for addr in keys
+        if isinstance(addr, str)
+    }
+
+
+def publish_accounts_snapshot(block_hash: str, accounts: Optional[Dict[str, Dict[str, int]]] = None) -> bool:
     """
     Publish the resulting account table (balances + sequence numbers) for a block
-    into the DHT.
+    into the DHT. Without `accounts`, publish the table of memory.
 
     Key:   state:<block_hash>
     Value: JSON bytes: {"block_hash": "<block_hash>", "accounts": {addr: {"balance": int, "sequence": int}}}
@@ -416,16 +461,9 @@ def publish_accounts_snapshot(block_hash: str) -> bool:
     if not _dht_client or not getattr(_dht_client, "dht", None):
         return False
 
-    with _balance_lock, _sequence_lock:
-        keys = set(_balances.keys()) | set(_sequence_numbers.keys())
-        accounts = {
-            addr: {
-                "balance": int(_balances.get(addr, 0)),
-                "sequence": int(_sequence_numbers.get(addr, 0)),
-            }
-            for addr in keys
-            if isinstance(addr, str)
-        }
+    if accounts is None:
+        with _balance_lock, _sequence_lock:
+            accounts = _accounts_table_locked()
     payload = json.dumps(
         {"block_hash": block_hash, "accounts": accounts},
         sort_keys=True,
@@ -715,6 +753,7 @@ def _swap_in_memory_state(next_snapshot, block) -> None:
 
         _tau_engine_state_hash = next_snapshot.state_hash
         _canonical_head_hash = block.block_hash
+        _note_committed_head_locked(_applied_state_hashes(next_snapshot))
 
 
 def _sweep_settled_block(block) -> Optional[Exception]:
@@ -1271,6 +1310,7 @@ class _ReplayState:
             self.lifecycle_manager = _lifecycle_manager
             self.canonical_head_hash = _canonical_head_hash
             self.tau_engine_state_hash = _tau_engine_state_hash
+        self.applied_hashes: Optional[tuple[str, bytes]] = None
         self.staged = None
 
 
@@ -1295,6 +1335,10 @@ def _publish_replay_state(state: _ReplayState) -> None:
         _lifecycle_manager = state.lifecycle_manager
         _canonical_head_hash = state.canonical_head_hash
         _tau_engine_state_hash = state.tau_engine_state_hash
+        applied = state.applied_hashes
+        if applied is not None and applied[0] != state.tau_engine_state_hash:
+            applied = None
+        _note_committed_head_locked(applied)
 
 
 def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, publish=True,
@@ -1672,6 +1716,7 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
             state.active_consensus_id = next_snapshot.metadata.get(
                 "active_consensus_id", state.active_consensus_id)
             state.tau_engine_state_hash = next_snapshot.state_hash
+            state.applied_hashes = _applied_state_hashes(next_snapshot)
 
             if _enabled:
                 _sync_inprocess_consensus(_prepared)
@@ -1871,6 +1916,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                         "could not persist approval_slots_active from genesis",
                         exc_info=True)
             _lifecycle_manager.recompute_approval_threshold()
+            _note_committed_head_locked()
 
         commit_state_to_db(genesis_block.block_hash, 0)
         print(f"[INFO][chain_state] Genesis provisioned. Block 0 Hash: {genesis_block.block_hash}")
@@ -2020,6 +2066,15 @@ def committed_view() -> _CommittedState:
         _application_rules_state, _consensus_rules_state, _active_consensus_id,
         _canonical_head_hash,
     )
+
+
+def committed_accounts_hash(state_hash: str) -> Optional[bytes]:
+    """The accounts hash of the last committed head when its state hash is `state_hash`, else None.
+    Takes no lock: the network thread calls it."""
+    held = _committed_head_hashes
+    if held is None or held[0] != state_hash:
+        return None
+    return held[1]
 
 
 def get_committed_head_hash() -> str:
@@ -2799,7 +2854,8 @@ def load_state_from_db() -> bool:
         
         global _canonical_head_hash
         _canonical_head_hash = last_processed_block_hash
-        
+        _note_committed_head_locked()
+
     return True
 
 def commit_state_to_db(block_hash: str, block_number: int):
@@ -3005,7 +3061,8 @@ def _resolve_fork(old_head_hash: str, new_head_hash: str,
     returns it. The walk stops at the fork point, so a block that extends the
     head costs one step however deep the chain is.
 
-    Raises db.ChainAncestryError when `new_head_hash` does not reach genesis.
+    Raises db.ChainAncestryError when `new_head_hash` does not reach genesis,
+    or when a block number on its way is not its parent's plus one.
     When it is the *current* head's lineage that is broken instead (no fork
     point, yet `new_head_hash` walks back to genesis by itself), that is logged
     at ERROR and genesis is taken as the fork point, so the node can still move
@@ -3018,7 +3075,9 @@ def _resolve_fork(old_head_hash: str, new_head_hash: str,
         if exc.side == "b":
             raise
         head_error = exc
-    new_path = db.get_chain_path(new_head_hash, genesis_hash)
+    # find_fork_point checks each parent number, so each new suffix holds one
+    # block for each height, as on the normal path.
+    new_path = db.find_fork_point(genesis_hash, new_head_hash)[2]
     logger.error(
         "[chain_state] Canonical head %s... has broken ancestry (%s: %s); %s... "
         "reaches genesis by itself, so it is treated as forking at genesis.",
@@ -3049,8 +3108,9 @@ def _branch_from_canonical_chain(cand_hash: str, head_hash: str,
 
 
 # Blocks that a reorg replay refused on their own verdict, oldest first. A
-# verdict on a fixed parent state does not change, so a branch through such a
-# block is no candidate. Memory only: a restart checks each branch again.
+# verdict on a fixed parent state does not change, so such a block and the
+# blocks after it are no candidates. Memory only: a restart checks each
+# branch again.
 REFUSED_BLOCKS_MAX = 1024
 _refused_blocks: dict[str, None] = {}
 
@@ -3064,6 +3124,13 @@ def _record_refused_block(block_hash: str) -> None:
 
 def _holds_refused_block(suffix) -> bool:
     return any(block_hash in _refused_blocks for block_hash in suffix)
+
+
+def _before_first_refused_block(suffix: list[str]) -> list[str]:
+    for index, block_hash in enumerate(suffix):
+        if block_hash in _refused_blocks:
+            return suffix[:index]
+    return suffix
 
 
 # The blocks that a commit refused on their own verdict, while an extension
@@ -3192,18 +3259,31 @@ def maybe_update_canonical_head() -> Optional[bool]:
             # one, so nothing ranked below it is walked. The head connects by
             # definition, so the tips of old forks below it -- walking one means
             # walking the head down to its height -- are never reached.
+            queue = [(_head_rank(cand), *cand, None) for cand in candidates]
+            heapq.heapify(queue)
+            queued = {cand_hash for cand_hash, _ in candidates}
             best_hash = best_suffix = None
-            for cand_hash, _height in sorted(candidates, key=_head_rank):
+            while queue:
+                _rank, cand_hash, height, suffix = heapq.heappop(queue)
                 if cand_hash == current_hash:
                     best_hash = cand_hash
                     break
-                suffix = _branch_from_canonical_chain(
-                    cand_hash, current_hash or genesis_hash, genesis_hash)
                 if suffix is None:
-                    continue
-                if _holds_refused_block(suffix):
+                    suffix = _branch_from_canonical_chain(
+                        cand_hash, current_hash or genesis_hash, genesis_hash)
+                    if suffix is None:
+                        continue
+                prefix = _before_first_refused_block(suffix)
+                if len(prefix) < len(suffix):
                     logger.debug("[chain_state] Candidate head %s... is on a refused branch",
                                  cand_hash[:16])
+                    # A node with no refused block ranks these blocks too.
+                    if prefix and prefix[-1] not in queued:
+                        queued.add(prefix[-1])
+                        # The walk checks each parent number, so the height
+                        # needs no read of the block.
+                        tip = (prefix[-1], height - (len(suffix) - len(prefix)))
+                        heapq.heappush(queue, (_head_rank(tip), *tip, prefix))
                     continue
                 best_hash, best_suffix = cand_hash, suffix
                 break

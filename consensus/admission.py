@@ -446,7 +446,27 @@ def screen_shared_rule_budget(
     )
 
 
-def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
+class TipKeyModes(NamedTuple):
+    """The tip modes that decide which input streams a user_tx may feed."""
+
+    eligibility_mode: str
+    slots_active: bool
+
+    @classmethod
+    def read(cls, tip_view: Optional[TipAdmissionView]) -> "TipKeyModes":
+        # One read for each transaction: a block can commit between two reads.
+        # getattr: a caller of only the static screens may pass no tip view.
+        return cls(getattr(tip_view, "eligibility_mode", ""), approval_slots_active(tip_view))
+
+    def reserved_operation_keys(self) -> tuple:
+        return tau_defs.reserved_operation_keys(
+            self.eligibility_mode, approval_slots_active=self.slots_active
+        )
+
+
+def validate_user_tx_reserved_domains(
+    tx: Dict, tip_view: TipAdmissionView, key_modes: Optional[TipKeyModes] = None
+) -> AdmissionResult:
     """
     Ensure user_tx does not interact with governance fields or reserved domains.
     """
@@ -477,16 +497,13 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
 
     # Which operation keys are reserved depends on the eligibility mode in force
     # (i13 only under tau_validator_set) and on whether approval slots have been
-    # activated (i18..i25 only then). getattr keeps the legacy contract where
-    # callers that only exercise the static screens may pass no tip view at all.
+    # activated (i18..i25 only then).
     #
     # The slot reservation is what makes a co-signature unforgeable: without it a
     # sender could put "18" in `operations` and write their own approval.
-    slots_active = approval_slots_active(tip_view)
-    reserved_ops = tau_defs.reserved_operation_keys(
-        getattr(tip_view, "eligibility_mode", ""),
-        approval_slots_active=slots_active,
-    )
+    if key_modes is None:
+        key_modes = TipKeyModes.read(tip_view)
+    reserved_ops = key_modes.reserved_operation_keys()
 
     for key, val in operations.items():
         if not str(key).isdigit():
@@ -523,7 +540,8 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
             return routing
 
         rejection = screen_user_rule_text(
-            rule_text, tip_view.eligibility_mode, slots_active, tx.get("sender_pubkey")
+            rule_text, key_modes.eligibility_mode, key_modes.slots_active,
+            tx.get("sender_pubkey"),
         )
         if rejection:
             return format_error(
@@ -1332,7 +1350,7 @@ def _approvals_inactive_error() -> AdmissionResult:
 
 
 def validate_approval_request_payload(
-    tx: Dict, tip_view: TipAdmissionView
+    tx: Dict, tip_view: TipAdmissionView, key_modes: Optional[TipKeyModes] = None
 ) -> AdmissionResult:
     """Screens for parking a transfer pending co-signatures.
 
@@ -1340,9 +1358,13 @@ def validate_approval_request_payload(
     blocks this amount: that needs a Tau evaluation, which happens on the sendtx
     path where the per-transfer step already runs. This function is the
     deterministic, Tau-free part, and it is shared with block apply through
-    `validate_request_shape`.
+    `validate_request_shape`. `key_modes` is the caller's own read of the tip.
     """
-    if not approval_slots_active(tip_view):
+    if key_modes is None:
+        slots_active = approval_slots_active(tip_view)
+    else:
+        slots_active = key_modes.slots_active
+    if not slots_active:
         return _approvals_inactive_error()
 
     request = parse_approval_request(tx)
@@ -1766,14 +1788,16 @@ def validate_expire_at_height(payload: Dict, tip_view: TipAdmissionView) -> Opti
 
 
 def validate_mempool_admission(
-    payload: Dict, tip_view: TipAdmissionView, *, compile_rules: bool = True
+    payload: Dict, tip_view: TipAdmissionView, *, compile_rules: bool = True,
+    key_modes: Optional[TipKeyModes] = None,
 ) -> AdmissionResult:
     """
     Primary Orchestrator Endpoint for Network Admission logic.
     Delegates dynamic logic independently based cleanly on `tx_type` exclusively.
 
     `compile_rules=False` skips the one subprocess compile this path can spawn;
-    every other check still runs.
+    every other check still runs. `key_modes` is the caller's own read of the
+    tip, so the caller screens its custom inputs with the same reserved keys.
     """
     tx_type = payload.get("tx_type", "user_tx")
     
@@ -1785,7 +1809,7 @@ def validate_mempool_admission(
         return expiry_error
 
     if tx_type == "user_tx":
-         return validate_user_tx_reserved_domains(payload, tip_view)
+         return validate_user_tx_reserved_domains(payload, tip_view, key_modes)
          
     elif tx_type == "consensus_rule_update":
          phase_1_eval = validate_consensus_rule_update_payload(payload, tip_view)
@@ -1814,7 +1838,7 @@ def validate_mempool_admission(
          return validate_rule_offer_decision_payload(payload, tip_view, accept=False)
 
     elif tx_type == TX_TYPE_APPROVAL_REQUEST:
-         return validate_approval_request_payload(payload, tip_view)
+         return validate_approval_request_payload(payload, tip_view, key_modes)
 
     elif tx_type == TX_TYPE_TRANSFER_VOTE:
          return validate_transfer_vote_payload(payload, tip_view)

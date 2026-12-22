@@ -13,6 +13,31 @@ from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 logger = logging.getLogger(__name__)
 
 
+def _published_accounts(data: dict) -> Optional[tuple[Dict[str, int], Dict[str, int]]]:
+    """(balances, sequences) of a record in the form that
+    `chain_state.publish_accounts_snapshot` writes, else None."""
+    if set(data) != {"block_hash", "accounts"} or not isinstance(data["accounts"], dict):
+        return None
+    balances: Dict[str, int] = {}
+    sequences: Dict[str, int] = {}
+    for addr, row in data["accounts"].items():
+        if not isinstance(row, dict) or set(row) != {"balance", "sequence"}:
+            return None
+        balance, sequence = row["balance"], row["sequence"]
+        # bool is an int subclass, and compute_accounts_hash casts with int().
+        if type(balance) is not int or type(sequence) is not int:
+            return None
+        balances[addr] = balance
+        sequences[addr] = sequence
+    return balances, sequences
+
+
+def _canonical_record_bytes(data: dict) -> bytes:
+    """The bytes that `chain_state.publish_accounts_snapshot` writes for `data`."""
+    import json
+
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
 
 class DHTManager:
     def __encode_dht_key(self, namespace: str, suffix: str) -> bytes:
@@ -65,7 +90,15 @@ class DHTManager:
         self._dht_value_store_put: Optional[Callable[..., Any]] = None
 
         self._dht_provider_add: Optional[Callable[..., Any]] = None
+        self._committed_accounts_hash: Optional[Callable[[str], Optional[bytes]]] = None
         self._trio_token = None
+
+    def set_committed_accounts_hash_source(
+        self, source: Optional[Callable[[str], Optional[bytes]]]
+    ) -> None:
+        """`source(state_hash)` gives the accounts hash of the own committed state
+        when that state has `state_hash`, else None."""
+        self._committed_accounts_hash = source
 
     def set_trio_token(self, token) -> None:
         self._trio_token = token
@@ -224,7 +257,9 @@ class DHTManager:
     def _validate_state_record(self, key: bytes, value: bytes) -> bool:
         """
         Validate a `state:<hash>` or `/state/<hash>` record.
-        Strictly for legacy accounts snapshots or legacy tests.
+        A record `{"block_hash", "accounts"}` is valid only in the form that the own
+        publish writes, for a block on the own canonical chain, and only when its
+        accounts give the accounts hash of that block. Other values are not valid.
         """
         import json
         decoded = self._decode_dht_key(key)
@@ -234,21 +269,69 @@ class DHTManager:
         if namespace != "state":
              return False
 
-        # 1) Accounts JSON payload
         try:
             data = json.loads(value.decode("utf-8"))
-            if isinstance(data, dict) and data.get("block_hash") == suffix:
-                return True
-        except Exception:
-            pass
-
-        # 2) Raw Tau state bytes (Legacy fallback)
-        try:
-            from consensus.state import compute_state_hash
-            return compute_state_hash(value) == suffix
         except Exception:
             return False
-            
+        if not isinstance(data, dict) or data.get("block_hash") != suffix:
+            return False
+        try:
+            return self._accounts_fit_block(suffix, data, value)
+        except Exception:
+            logger.debug("State record check failed for block %s", suffix, exc_info=True)
+            return False
+
+    def _accounts_fit_block(self, block_hash: str, data: dict, value: bytes) -> bool:
+        import db
+        from chain_state import compute_accounts_hash
+
+        accounts = _published_accounts(data)
+        if accounts is None or _canonical_record_bytes(data) != value:
+            return False
+        state_hash = self._stored_block_state_hash(block_hash)
+        if not state_hash:
+            return False
+        expected = self._verified_accounts_hash(state_hash)
+        if expected is None or compute_accounts_hash(*accounts) != expected:
+            return False
+        # Last, because at a fork height this test walks the chain.
+        return db.is_canonical_block(block_hash)
+
+    def _stored_block_state_hash(self, block_hash: str) -> Optional[str]:
+        """The header state hash of the stored block `block_hash`, else None.
+        Only the apply of a canonical block compared that hash with the own state."""
+        import db
+        from block import BlockHeader, sha256_hex
+
+        row = db.get_block_by_hash(block_hash)
+        if not isinstance(row, dict):
+            return None
+        if str(row.get("block_hash") or row.get("hash") or "") != block_hash:
+            return None
+        header = BlockHeader.from_dict(row.get("header"))
+        # Block 0 keeps the hash of its artifact, as in Block.from_dict.
+        if header.block_number != 0 and sha256_hex(header.canonical_bytes()) != block_hash:
+            return None
+        return header.state_hash
+
+    def _verified_accounts_hash(self, state_hash: str) -> Optional[bytes]:
+        """The accounts hash of `state_hash` from the own committed head, else from a
+        `tau_state` record that passes its own check."""
+        import json
+
+        source = self._committed_accounts_hash
+        committed = source(state_hash) if source is not None else None
+        if committed is not None:
+            return committed
+        key = self._encode_dht_key("tau_state", state_hash)
+        store = getattr(self._dht, "value_store", None) if self._dht else None
+        stored = store.get(key) if store is not None else None
+        if stored is not None:
+            value = getattr(stored, "value", stored)
+            if isinstance(value, (bytes, bytearray)) and self._validate_tau_state_record(key, bytes(value)):
+                return bytes.fromhex(json.loads(value.decode("utf-8"))["accounts_hash"])
+        return None
+
     def _validate_tau_state_record(self, key: bytes, value: bytes) -> bool:
         """
         Validate a `tau_state:<consensus_hash>` record.

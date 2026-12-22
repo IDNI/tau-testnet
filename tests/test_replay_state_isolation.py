@@ -134,14 +134,25 @@ def _commit(txs, ts):
     return blk
 
 
-def _fork(n1_txs=()):
+def _fork(n1_txs=(), n1_ranks_below_o1=False):
     """genesis - s1 - o1 (the head), and a higher side branch s1 - n1 - n2.
-    n2 is built on the state of s1, so it replays only when n1 changes nothing."""
+    n2 is built on the state of s1, so it replays only when n1 changes nothing.
+
+    With `n1_ranks_below_o1`, n1 gets a hash above the hash of o1, so fork choice
+    prefers o1. Each try gives new timestamps to o1 and to n1, so it has this
+    order with a chance of 1/2.
+    All 80 tries fail with a chance of 2**-80, below 1e-24."""
     t0 = int(time.time()) - 1000
     s1 = _commit([_pay(5, 0)], t0 + 10)
-    n1 = _build(list(n1_txs), s1.block_hash, 2, t0 + 101)
-    n2 = _build([], n1.block_hash, 3, t0 + 102)
-    o1 = _commit([_pay(7, 1)], t0 + 20)
+    for o1_ts, ts in zip(range(t0 + 20, t0 + 100), range(t0 + 101, t0 + 181)):
+        o1 = _build([_pay(7, 1)], s1.block_hash, 2, o1_ts)
+        n1 = _build(list(n1_txs), s1.block_hash, 2, ts)
+        if not n1_ranks_below_o1 or bytes.fromhex(n1.block_hash) > bytes.fromhex(o1.block_hash):
+            break
+    else:
+        pytest.fail("no timestamp gives n1 a hash above the hash of o1")
+    n2 = _build([], n1.block_hash, 3, ts + 1)
+    assert chain_state.process_new_block(o1)
     for blk in (n1, n2):
         assert chain_state.ingest_block(blk).status == "added"
     return {"s1": s1, "o1": o1, "n1": n1, "n2": n2}
@@ -282,7 +293,9 @@ def test_a_rule_of_a_failed_replay_stays_out_of_memory(engine, monkeypatch):
         "tx_type": "user_tx", "sender_pubkey": BOB, "sequence_number": 0,
         "expiration_time": 9999999999, "expire_at_height": 5000,
         "operations": {"0": rule}, "fee_limit": "1000"}, SK_BOB)
-    chain = _fork(n1_txs=[rule_tx])
+    # n1 is valid, but its hash is above the hash of o1.
+    # So o1 stays the head after n2 is refused.
+    chain = _fork(n1_txs=[rule_tx], n1_ranks_below_o1=True)
     before = _memory()
     assert "o8[t]" not in before["application_rules"]
     written = []

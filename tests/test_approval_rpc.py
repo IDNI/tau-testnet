@@ -451,6 +451,117 @@ def test_the_preview_i2_is_the_admission_i2(temp_database, monkeypatch, balance)
         assert step[2] == str(min(balance, tau_defs.MAX_TRANSFER_VALUE))
 
 
+def _draft_with_customs(customs):
+    draft = json.loads(_draft(5000, {18: AUTH}))
+    draft["custom_inputs"] = customs
+    return json.dumps(draft)
+
+
+_BELOW = "is below i26; lower streams are reserved or are approval slots"
+
+
+@pytest.mark.parametrize("customs,reason", [
+    *[({key: "7"}, f"custom input i{int(key)} {_BELOW}") for key in (
+        "0", "1", "2", "3", "5", "6", "11", "12", "012", "13", "14", "16", "17",
+        "18", "25", "-3")],
+    ({str(26 + i): "7" for i in range(9)}, "more than 8 custom inputs"),
+    ({"26": "x" * 257}, "custom input i26 exceeds 256 bytes"),
+    ({"26": "x" * 257, "13": "7"}, f"custom input i13 {_BELOW}"),
+])
+def test_the_preview_refuses_what_a_request_refuses(temp_database, customs, reason):
+    _activate()
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs(customs))
+    error = _err(resp)
+    assert error["code"] == "INVALID_PARAMS"
+    assert error["message"] == reason
+    assert ctx.steps == []
+
+
+_BAD_VALUE = "custom_inputs value of stream 26 must be an integer or a string"
+_VALUES = [True, False, None, 1.5, [1], {"x": 1}, 7, -7, "7", "", "x" * 256, "x" * 257]
+
+
+@pytest.mark.parametrize("customs", [
+    {"26": True}, {"26": None}, {"26": 1.5}, {"26": [1]}, {"26": {"x": 1}},
+    {"026": False}, {"27": "7", "26": None},
+])
+def test_the_preview_refuses_a_custom_input_value_a_request_refuses(
+        temp_database, customs):
+    _activate()
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs(customs))
+    error = _err(resp)
+    assert error["code"] == "INVALID_PARAMS"
+    assert error["message"] == _BAD_VALUE
+    assert ctx.steps == []
+
+
+@pytest.mark.parametrize("customs,answer", [
+    ({"26": "a", "026": "b"}, "custom_inputs names stream 26 twice"),
+    ([], "custom_inputs must be an object"),
+    ([["26", "1"]], "custom_inputs must be an object"),
+    (None, None), ({}, None),
+])
+def test_the_preview_reads_the_custom_input_map_as_a_request(
+        temp_database, customs, answer):
+    _activate()
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs(customs))
+    if answer is None:
+        assert _data(resp)["required_slots"] == [18]
+    else:
+        error = _err(resp)
+        assert (error["code"], error["message"]) == ("INVALID_PARAMS", answer)
+        assert ctx.steps == []
+
+
+@pytest.mark.parametrize("value", _VALUES, ids=repr)
+def test_the_preview_and_a_request_take_the_same_custom_input_values(
+        temp_database, value):
+    from consensus.approvals import parse_approval_request, validate_request_shape
+
+    tx = {"tx_type": "approval_request", "sender_pubkey": A, "sequence_number": 1,
+          "recipient_pubkey": B, "amount": 5000, "expire_at_height": 900,
+          "approvers": {"18": AUTH}, "custom_inputs": {"26": value}}
+    request = parse_approval_request(tx)
+    request_takes = (request is not None
+                     and validate_request_shape(request, next_height=100) is None)
+    _activate()
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs({"26": value}))
+    assert (json.loads(resp)["status"] == "ok") is request_takes
+
+
+@pytest.mark.parametrize("customs", [
+    {"26": "7"}, {"26": 7}, {"1000": 7}, {"26": "x" * 256},
+    {str(26 + i): "7" for i in range(8)},
+])
+def test_the_preview_feeds_a_request_custom_input(temp_database, customs):
+    _activate()
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs(customs))
+    assert _data(resp)["required_slots"] == [18]
+    assert ctx.steps
+    for key, value in customs.items():
+        assert all(step[int(key)] == str(value) for step in ctx.steps)
+
+
+def test_the_preview_checks_the_feature_before_the_custom_inputs(temp_database):
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs({"3": "7"}))
+    assert _err(resp)["code"] == "FEATURE_INACTIVE"
+    assert ctx.steps == []
+
+
+def test_the_preview_refuses_a_bad_custom_input_value_in_the_draft_parse(temp_database):
+    _persist()
+    resp, ctx = _preview_under_authority(_draft_with_customs({"26": True}))
+    error = _err(resp)
+    assert (error["code"], error["message"]) == ("INVALID_PARAMS", _BAD_VALUE)
+    assert ctx.steps == []
+
+
 def test_the_preview_under_authority_reports_a_blocking_policy(temp_database):
     _activate()
     _persist()

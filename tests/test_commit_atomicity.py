@@ -231,7 +231,8 @@ def test_a_block_that_differs_only_in_a_sender_tx_id_is_persisted(temp_database)
                 parent=blk.header.previous_hash, height=blk.header.block_number,
                 timestamp=blk.header.timestamp, proposer=blk.header.proposer_pubkey,
                 transactions=blk.transactions),
-            tip=blk.block_hash, parent=blk.header.previous_hash, block=blk,
+            # No parent, because the store refuses a second block on one parent.
+            tip=blk.block_hash, parent=None, block=blk,
             journal_entries=[], expected_journal_seq=0, allocation_delta={},
             journal_head=None)
         assert out["committed"] is True, f"block {number} was taken for a retry"

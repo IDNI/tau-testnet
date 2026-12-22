@@ -1,6 +1,6 @@
 
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 import json
 import logging
 import sys
@@ -88,6 +88,61 @@ class TestCustomInputs(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["code"], "TX_INVALID")
             self.assertIn(f"Stream {key} is reserved", result["message"])
+
+    def test_sendtx_names_the_reserved_transfer_stream(self):
+        for key in ("2", "3", "4", "5", "05"):
+            payload = {
+                "sender_pubkey": SENDER,
+                "sequence_number": 1,
+                "expiration_time": 9999999999,
+                "expire_at_height": 5000,
+                "operations": {key: "val"},
+                "fee_limit": 100,
+            }
+            with self.subTest(key=key), \
+                    patch('commands.sendtx.validate_bls_pubkey', return_value=None), \
+                    patch('commands.sendtx.db.add_mempool_tx') as add:
+                result = sendtx.queue_transaction(_signed(payload), propagate=False)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["code"], "TX_INVALID")
+                self.assertEqual(
+                    result["message"],
+                    f"Invalid operation key '{key}'. Stream {int(key)} is reserved.")
+                self.assertEqual(result["details"], {"stream": int(key)})
+                add.assert_not_called()
+
+    def _queue_on_moving_tip(self, key, mode_name, first, later):
+        payload = {
+            "sender_pubkey": SENDER,
+            "sequence_number": 1,
+            "expiration_time": 9999999999,
+            "expire_at_height": 5000,
+            "operations": {key: "val"},
+            "fee_limit": 100,
+        }
+        reads = []
+
+        def read_mode():
+            reads.append(mode_name)
+            return first if len(reads) == 1 else later
+
+        with patch(f'consensus.facade.TipAdmissionView.{mode_name}',
+                   new_callable=PropertyMock, side_effect=read_mode), \
+                patch('commands.sendtx.validate_bls_pubkey', return_value=None), \
+                patch('commands.sendtx.db.add_mempool_tx'):
+            return sendtx.queue_transaction(_signed(payload), propagate=False)
+
+    def test_sendtx_reads_the_reserved_keys_once(self):
+        """A block that commits during the call does not change the answer."""
+        for key, mode_name, first, later in (
+            ("18", "approval_slots_active", False, True),
+            ("13", "eligibility_mode", "", "tau_validator_set"),
+        ):
+            with self.subTest(key=key):
+                steady = self._queue_on_moving_tip(key, mode_name, first, first)
+                moving = self._queue_on_moving_tip(key, mode_name, first, later)
+                self.assertTrue(steady["ok"], msg=steady)
+                self.assertEqual(moving, steady)
 
     def test_sendtx_reject_key_12_spoof(self):
         """operations["12"] (sender-pubkey stream) is rejected at the authoritative
@@ -436,6 +491,47 @@ class TestCustomInputUnification(unittest.TestCase):
         result = sendtx.queue_transaction(tx, propagate=False)
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "TX_REJECTED")
+
+    def _transfer_step_on_tip(self, custom, first, later):
+        captured = []
+        reads = []
+
+        def mock_multi(input_stream_values=None, **kwargs):
+            captured.append(dict(input_stream_values or {}))
+            return {1: self._tau_defs.TAU_VALUE_ONE}
+
+        def read_slots():
+            reads.append(True)
+            return first if len(reads) == 1 else later
+
+        patch('tau_manager.communicate_with_tau', return_value="x1001").start()
+        patch('tau_manager.communicate_with_tau_multi', side_effect=mock_multi).start()
+        patch('tau_manager.tau_ready').start().is_set.return_value = True
+        # i5 is wall-clock time, so a fixed value keeps two calls comparable.
+        patch('commands.sendtx._admission_timestamp', return_value=1700000000).start()
+        with patch('consensus.facade.TipAdmissionView.approval_slots_active',
+                   new_callable=PropertyMock, side_effect=read_slots), \
+                patch('commands.sendtx.db.add_mempool_tx'):
+            tx = self._tx([[self._sender, self._addr_a, "10"]], custom=custom)
+            result = sendtx.queue_transaction(tx, propagate=False)
+        self.assertTrue(result["ok"], msg=f"queue failed: {result}")
+        self.assertEqual(len(captured), 1)
+        return captured[0], len(reads)
+
+    def test_the_transfer_step_feeds_the_slots_of_the_one_tip_read(self):
+        """A block that activates the slots during the call does not change the step."""
+        steady, steady_reads = self._transfer_step_on_tip({"18": "7"}, False, False)
+        self.assertEqual(steady[18], ["7"])
+        self.assertEqual(steady_reads, 1)
+
+        moving, moving_reads = self._transfer_step_on_tip({"18": "7"}, False, True)
+        self.assertEqual(moving, steady)
+        self.assertEqual(moving_reads, 1)
+
+        active, active_reads = self._transfer_step_on_tip(None, True, True)
+        for slot in self._tau_defs.approval_slot_indices():
+            self.assertEqual(active[slot], "0")
+        self.assertEqual(active_reads, 1)
 
 
 class TestKey12Rejection(unittest.TestCase):
