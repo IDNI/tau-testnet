@@ -45,6 +45,12 @@ def _configured_mempool_max() -> int:
     return MEMPOOL_MAX_TXS
 
 
+def configured_mempool_max() -> int:
+    """The cap on pending mempool rows, as add_mempool_tx and
+    mempool_has_room use it."""
+    return _configured_mempool_max()
+
+
 def _is_hash_hex(value: object) -> bool:
     if not isinstance(value, str) or len(value) != 64:
         return False

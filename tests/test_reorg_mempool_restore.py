@@ -36,6 +36,7 @@ from py_ecc.bls import G2Basic
 from block import Block, compute_tx_hash
 from commands import gettxstatus, sendtx
 from bls_keys import signed_block
+from consensus.admission_view import AdmissionView
 from consensus.lanes import LANE_FAST, LANE_SLOW
 from consensus.tx_signing import signing_message_bytes
 from bls_keys import ZERO_PUBKEY
@@ -259,7 +260,7 @@ class ReorgRestoreTestCase(unittest.TestCase):
         self.adopt_orphan_to_be(orphaned_txs)
         self.win_with(winning_txs)
 
-    def mine(self):
+    def mine(self, *, allow_empty=False):
         from commands import createblock
         mock_tau = MagicMock()
         mock_tau.tau_ready.is_set.return_value = True
@@ -272,7 +273,7 @@ class ReorgRestoreTestCase(unittest.TestCase):
                 patch("chain_state.tau_manager", mock_tau), \
                 patch.object(config, "MINER_PUBKEY", validators[0] if validators else config.MINER_PUBKEY), \
                 quiet():
-            return createblock.create_block_from_mempool()
+            return createblock.create_block_from_mempool(allow_empty=allow_empty)
 
     def status(self, tx):
         raw = gettxstatus.execute(f"gettxstatus {compute_tx_hash(tx)}", self.container)
@@ -687,6 +688,312 @@ class TestRestoreAfterTheChainLock(ReorgRestoreTestCase):
         self.assertEqual(self.status(rule)["status"], "queued")
 
 
+class TestReorgWithNoViewOfItsHead(ReorgRestoreTestCase):
+    """A reorg that publishes no view of its new head keeps its orphaned rows
+    until the next publish, because the restore reads the published view."""
+
+    def no_view(self):
+        return patch.object(chain_state, "_view_of_replay",
+                            side_effect=RuntimeError("no view"))
+
+    def branch(self, length, proposer, first_txs=(), ts_offset=0):
+        """A branch off block 1 that ends at block 1 + `length`."""
+        blocks, prev = [], self.prefix.block_hash
+        for number in range(2, 2 + length):
+            blk = signed_block(proposer, block_number=number, previous_hash=prev,
+                               transactions=list(first_txs) if number == 2 else [],
+                               timestamp=BASE_TS + ts_offset + number)
+            blocks.append(blk)
+            prev = blk.block_hash
+        return blocks
+
+    def switch_to(self, blocks):
+        self.ingest(blocks)
+        with quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), blocks[-1].block_hash)
+
+    def publish_next_block(self):
+        header = db.get_canonical_head()["header"]
+        nxt = signed_block(PROPOSER_B, block_number=header["block_number"] + 1,
+                           previous_hash=self.head(), transactions=[],
+                           timestamp=header["timestamp"] + 1)
+        self.switch_to([nxt])
+
+    def test_orphaned_rows_wait_for_the_next_publish(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view(), patch.object(
+                sendtx, "readmit_orphaned_transactions",
+                wraps=sendtx.readmit_orphaned_transactions) as readmit:
+            self.win_with()
+        readmit.assert_not_called()
+        self.assertEqual(chain_state.admission_view().head_hash, self.orphan.block_hash)
+        self.assertFalse(self.in_mempool(genuine))
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(genuine)))
+
+        self.publish_next_block()
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(genuine)))
+        self.assertEqual(self.status(genuine)["status"], "queued")
+        self.assertEqual(chain_state._kept_orphans, [])
+
+    def test_kept_lists_of_two_reorgs_restore_once_in_reorg_order(self):
+        first, second = transfer(SK_ALICE, CAROL, 5, 0), transfer(SK_BOB, CAROL, 6, 0)
+        self.adopt_orphan_to_be([first])
+        with self.no_view():
+            self.switch_to(self.branch(2, PROPOSER_B, [second]))
+            self.switch_to(self.branch(3, PROPOSER_B, ts_offset=100))
+        self.assertFalse(self.in_mempool(first) or self.in_mempool(second))
+
+        with patch.object(sendtx, "readmit_orphaned_transactions",
+                          wraps=sendtx.readmit_orphaned_transactions) as readmit:
+            self.publish_next_block()
+        self.assertEqual([c.args[0] for c in readmit.call_args_list], [[first], [second]])
+        self.assertTrue(self.in_mempool(first) and self.in_mempool(second))
+        self.assertEqual(db.count_mempool_txs(), 2)
+
+    def test_a_row_orphaned_again_is_kept_once(self):
+        shared = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([shared])
+        a3 = self.block(3, self.orphan.block_hash, [], PROPOSER_A)
+        a4 = self.block(4, a3.block_hash, [], PROPOSER_A)
+        with self.no_view():
+            self.win_with()
+            self.switch_to([a3, a4])
+            self.switch_to(self.branch(4, PROPOSER_B, ts_offset=100))
+        self.assertEqual([list(rows) for rows in chain_state._kept_orphans],
+                         [[compute_tx_hash(shared)]])
+
+        with patch.object(sendtx, "readmit_orphaned_transactions",
+                          wraps=sendtx.readmit_orphaned_transactions) as readmit:
+            self.publish_next_block()
+        readmit.assert_called_once_with([shared])
+        self.assertTrue(self.in_mempool(shared))
+        self.assertEqual(db.count_mempool_txs(), 1)
+
+    def test_a_kept_row_back_on_the_chain_is_not_restored(self):
+        shared = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([shared])
+        a3 = self.block(3, self.orphan.block_hash, [], PROPOSER_A)
+        a4 = self.block(4, a3.block_hash, [], PROPOSER_A)
+        with self.no_view():
+            self.win_with()
+            self.switch_to([a3, a4])
+
+        with self.assertNoLogs("commands.sendtx", level="WARNING"):
+            self.publish_next_block()
+        self.assertFalse(self.in_mempool(shared))
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(shared)))
+        self.assertEqual(self.status(shared)["status"], "confirmed")
+
+    def test_a_reorg_with_its_view_restores_at_once_and_keeps_nothing(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with patch.object(sendtx, "readmit_orphaned_transactions",
+                          wraps=sendtx.readmit_orphaned_transactions) as readmit:
+            self.win_with()
+        readmit.assert_called_once_with([genuine])
+        self.assertEqual(chain_state.admission_view().head_hash, self.head())
+        self.assertEqual(chain_state._kept_orphans, [])
+        self.assertTrue(self.in_mempool(genuine))
+
+    def test_kept_rows_past_the_mempool_room_go_first_from_the_last_reorg(self):
+        a0, b0 = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        c0 = transfer(SK_FUNDER, CAROL, 3, 2)
+        self.adopt_orphan_to_be([a0, b0])
+        with patch.object(config, "MAX_MEMPOOL_TXS", 2), self.no_view():
+            self.switch_to(self.branch(2, PROPOSER_B, [c0]))
+            self.switch_to(self.branch(3, PROPOSER_B, ts_offset=100))
+        self.assertEqual([list(rows) for rows in chain_state._kept_orphans],
+                         [[compute_tx_hash(a0), compute_tx_hash(b0)]])
+        status = self.status(c0)
+        self.assertEqual((status["status"], status["reason"]), ("evicted", "MEMPOOL_FULL"))
+
+        self.publish_next_block()
+        self.assertTrue(self.in_mempool(a0) and self.in_mempool(b0))
+        self.assertFalse(self.in_mempool(c0))
+
+    def test_a_failed_record_of_the_rows_past_the_room_keeps_the_kept_rows(self):
+        a0, b0 = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.adopt_orphan_to_be([a0, b0])
+        with patch.object(config, "MAX_MEMPOOL_TXS", 1), self.no_view(), \
+                patch.object(db, "record_dropped_txs", side_effect=RuntimeError("no write")), \
+                self.assertLogs("chain_state", level="ERROR") as logs:
+            self.win_with()
+        self.assertTrue(any("Could not record the orphaned transactions" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual([list(rows) for rows in chain_state._kept_orphans],
+                         [[compute_tx_hash(a0)]])
+
+        self.publish_next_block()
+        self.assertTrue(self.in_mempool(a0))
+        self.assertFalse(self.in_mempool(b0))
+
+    def test_the_stop_of_the_node_drops_the_kept_rows(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view():
+            self.win_with()
+        with self.assertLogs("chain_state", level="WARNING") as logs:
+            self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+        self.assertTrue(any("1 orphaned transactions are not restored" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(chain_state._kept_orphans, [])
+        self.publish_next_block()
+        self.assertFalse(self.in_mempool(genuine))
+
+    def kept_hashes(self):
+        return [list(rows) for rows in chain_state._kept_orphans]
+
+    def readmit_spy(self):
+        return patch.object(sendtx, "readmit_orphaned_transactions",
+                            wraps=sendtx.readmit_orphaned_transactions)
+
+    def test_a_job_behind_the_stored_head_gives_its_rows_to_the_next_publish(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        # The job of the first reorg runs at the release, after the second.
+        with chain_state._chain_lock:
+            self.switch_to(self.branch(2, PROPOSER_B))
+            with self.no_view():
+                self.switch_to(self.branch(3, PROPOSER_B, ts_offset=100))
+        self.assertNotEqual(chain_state.admission_view().head_hash, self.head())
+        self.assertFalse(self.in_mempool(genuine))
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(genuine)))
+        self.assertEqual(self.kept_hashes(), [[compute_tx_hash(genuine)]])
+
+        with self.readmit_spy() as readmit:
+            self.publish_next_block()
+        readmit.assert_called_once_with([genuine])
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertEqual(db.count_mempool_txs(), 1)
+        self.assertEqual(chain_state._kept_orphans, [])
+
+    def test_the_kept_rows_use_the_mempool_size_of_the_mempool(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with patch.object(config, "MAX_MEMPOOL_TXS", 0):
+            with self.no_view():
+                self.win_with()
+            self.assertEqual(self.kept_hashes(), [[compute_tx_hash(genuine)]])
+            self.assertIsNone(db.get_dropped_tx(compute_tx_hash(genuine)))
+            self.publish_next_block()
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertEqual(self.status(genuine)["status"], "queued")
+
+    def test_a_live_block_restores_the_kept_rows_after_its_publish(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view():
+            self.win_with()
+        head_before = self.head()
+        with self.readmit_spy() as readmit:
+            mined = self.mine(allow_empty=True)
+        self.assertIn("block_hash", mined, mined)
+        self.assertNotEqual(self.head(), head_before)
+        readmit.assert_called_once_with([genuine])
+        self.assertEqual(chain_state.admission_view().head_hash, self.head())
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertEqual(chain_state._kept_orphans, [])
+
+    def test_a_memory_publish_restores_the_kept_rows(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view():
+            self.win_with()
+        with self.readmit_spy() as readmit:
+            chain_state.publish_memory_view()
+        readmit.assert_called_once_with([genuine])
+        self.assertEqual(chain_state.admission_view().head_hash, self.head())
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertEqual(chain_state._kept_orphans, [])
+
+    def test_a_reorg_that_aborts_keeps_the_kept_rows_for_the_next_reorg(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view():
+            self.switch_to(self.branch(2, PROPOSER_B))
+        head_before = self.head()
+        longer = self.branch(3, PROPOSER_B, ts_offset=100)
+        self.ingest(longer)
+        with patch.object(chain_state, "_rebuild_and_commit", return_value=None), \
+                self.readmit_spy() as readmit, quiet():
+            self.assertFalse(chain_state.reorg_to(longer[-1].block_hash))
+        readmit.assert_not_called()
+        self.assertEqual(self.head(), head_before)
+        self.assertEqual(self.kept_hashes(), [[compute_tx_hash(genuine)]])
+
+        with self.readmit_spy() as readmit, quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), longer[-1].block_hash)
+        readmit.assert_called_once_with([genuine])
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertEqual(chain_state._kept_orphans, [])
+
+    def test_a_publish_with_no_open_window_restores_the_kept_rows(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view():
+            self.win_with()
+        head = db.get_canonical_head()
+        view = AdmissionView.build(
+            head["block_hash"], head["header"]["block_number"], head["header"]["timestamp"],
+            chain_state._balances, chain_state._sequence_numbers,
+            chain_state._lifecycle_manager, chain_state._application_rules_state,
+            chain_state._consensus_rules_state, chain_state._active_consensus_id)
+        self.addCleanup(setattr, chain_state._released_orphans, "lists", None)
+
+        @contextlib.contextmanager
+        def no_hold():
+            raise RuntimeError("no hold")
+            yield
+
+        with patch.object(chain_state, "_committed_state_held", no_hold), \
+                patch.object(chain_state, "_logged_view_of_replay", return_value=view), \
+                patch.object(chain_state, "_publish_replay_state"), \
+                self.readmit_spy() as readmit:
+            with self.assertRaises(RuntimeError):
+                chain_state._rebuild_state_from_blockchain_internal()
+        readmit.assert_called_once_with([genuine])
+        self.assertTrue(self.in_mempool(genuine))
+        self.assertEqual(chain_state._kept_orphans, [])
+
+    def test_a_reorg_with_no_held_lock_restores_the_kept_rows_after_committed(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        with self.no_view():
+            self.switch_to(self.branch(2, PROPOSER_B))
+        longer = self.branch(3, PROPOSER_B, ts_offset=100)
+        self.ingest(longer)
+        events = []
+        readmit = sendtx.readmit_orphaned_transactions
+
+        def restore(txs):
+            events.append(("restore", txs))
+            return readmit(txs)
+
+        with patch.object(chain_state.tau_admission, "committed",
+                          side_effect=lambda: events.append(("committed",))), \
+                patch.object(sendtx, "readmit_orphaned_transactions", side_effect=restore), \
+                quiet():
+            self.assertTrue(chain_state.reorg_to(longer[-1].block_hash))
+        self.assertEqual(events, [("committed",), ("restore", [genuine])])
+        self.assertTrue(self.in_mempool(genuine))
+
+    def test_a_given_back_row_in_the_mempool_or_on_the_chain_is_not_kept(self):
+        queued, still_open = transfer(SK_ALICE, CAROL, 5, 0), transfer(SK_BOB, CAROL, 6, 0)
+        on_chain = self.prefix.transactions[0]
+        self.adopt_orphan_to_be([])
+        self.assertIsNotNone(db.get_canonical_tx_location(compute_tx_hash(on_chain)))
+        sendtx.readmit_orphaned_transactions([queued])
+        self.assertTrue(self.in_mempool(queued))
+        rows = {compute_tx_hash(tx): tx for tx in (on_chain, queued, still_open)}
+        with chain_state.admission_window():
+            chain_state.keep_orphaned(rows)
+        self.assertEqual(self.kept_hashes(), [[compute_tx_hash(still_open)]])
+
+
 class TestReorgDuringARuleCheck(ReorgRestoreTestCase):
     def test_a_reorg_that_aborts_starts_a_second_check(self):
         """The head stays equal, but the check can read a half-replayed journal."""
@@ -870,6 +1177,8 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
     def test_a_transaction_with_no_journal_check_does_not_wait(self):
         """The replay starts the live sequence numbers again at 0."""
         chain_state._sequence_numbers[ALICE] = 1
+        # The patched memory is the committed head that admission reads.
+        chain_state.publish_memory_view()
         plain = transfer(SK_ALICE, CAROL, 1, 1)
         clause = transfer(SK_BOB, CAROL, 1, 0, operations={
             "0": "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) )."})

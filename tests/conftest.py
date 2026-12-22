@@ -256,6 +256,19 @@ def restore_lifecycle_manager() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def no_published_view() -> Iterator[None]:
+    """Each test starts with no published head, as a node before its start.
+
+    Without it, the getters of one test read the view of an earlier test."""
+    import chain_state
+
+    view = chain_state._admission_view
+    chain_state._admission_view = None
+    yield
+    chain_state._admission_view = view
+
+
+@pytest.fixture(autouse=True)
 def restore_genesis_reload_values(monkeypatch):
     """A reload reads these from the last genesis loaded, so one test's genesis must not reach the next."""
     import chain_state

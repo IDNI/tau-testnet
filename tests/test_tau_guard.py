@@ -37,6 +37,7 @@ def test_a_mutable_canonical_read_is_refused():
     ("get_committed_consensus_rules_state", ()),
     ("get_committed_rules_state", ()),
     ("committed_view", ()),
+    ("admission_view", ()),
 ])
 def test_a_committed_admission_read_is_refused(attribute, args):
     """The committed copy serves admission, never a proposal built from its own parent."""

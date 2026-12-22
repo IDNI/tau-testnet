@@ -240,6 +240,11 @@ class TestViewReadsOverRealBlocks(RetractableReorgTestCase):
         return views, ids, named
 
     def assertViewEqualsTables(self, view, ids):
+        # The table side reads with no published view, as before the start.
+        with patch.object(chain_state, "_admission_view", None):
+            self._assertViewEqualsTables(view, ids)
+
+    def _assertViewEqualsTables(self, view, ids):
         self.assertEqual(_by(view.offers(), "offer_id"), _by(db.load_rule_offers(), "offer_id"))
         self.assertEqual(
             view.clauses(), _by(db.load_rule_clauses(), "acceptor_pubkey", "target_stream"))

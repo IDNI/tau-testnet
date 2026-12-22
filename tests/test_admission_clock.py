@@ -144,5 +144,6 @@ def test_no_head_falls_back_to_the_clock():
 @pytest.mark.parametrize("tip_timestamp", [0, NOW - 600, NOW + 30])
 def test_i5_at_admission_is_the_next_block_timestamp(tip_timestamp):
     with _clock_at(NOW), _head_at(tip_timestamp):
-        assert sendtx._admission_timestamp() == TipAdmissionView().next_block_timestamp
-        assert sendtx._admission_timestamp() == max(tip_timestamp, NOW)
+        tip_view = TipAdmissionView()
+        assert sendtx._admission_timestamp(tip_view) == tip_view.next_block_timestamp
+        assert sendtx._admission_timestamp(tip_view) == max(tip_timestamp, NOW)
