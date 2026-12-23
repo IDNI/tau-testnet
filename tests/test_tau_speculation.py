@@ -22,6 +22,7 @@ import warnings
 
 import pytest
 
+import config
 import tau_preflight
 import tau_speculation as spec
 
@@ -290,9 +291,12 @@ def test_a_timeout_is_a_lost_worker_and_not_an_exception():
     assert not issubclass(spec.WorkerTimeout, Exception)
 
 
-def test_a_session_has_no_deadline_unless_it_is_given_one():
+def test_a_session_has_the_worker_request_ceiling_unless_it_is_given_a_deadline(tmp_path):
     assert inspect.signature(spec.SpeculationSession).parameters["timeout"].default is None
     assert inspect.signature(spec.validate_once).parameters["timeout"].default == 120.0
+    s = _slow_session(tmp_path, 0)
+    assert s._timeout == config.WORKER_REQUEST_CEILING
+    assert s.close() == 0
 
 
 def test_a_worker_past_its_deadline_is_killed_and_reported(tmp_path):
@@ -319,11 +323,12 @@ def test_a_call_can_set_a_deadline_on_a_session_without_one(tmp_path, call):
     _assert_lost_and_reaped(s)
 
 
-def test_an_explicit_none_disables_the_session_deadline_for_one_call(tmp_path):
+def test_an_explicit_none_keeps_the_session_deadline(tmp_path):
     s = _slow_session(tmp_path, 1.2, timeout=0.3)
-    assert s.state(timeout=None)["ok"]
+    started = time.monotonic()
     with pytest.raises(spec.WorkerTimeout):
-        s.state()
+        s.state(timeout=None)
+    assert time.monotonic() - started < 1.0
     _assert_lost_and_reaped(s)
 
 

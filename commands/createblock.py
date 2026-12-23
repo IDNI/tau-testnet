@@ -426,6 +426,15 @@ def _defer_local(exc, execution_transactions, row_ids, reserved_txs) -> None:
                        tx_hash, type(exc).__name__, exc, delay, strikes)
 
 
+def _overrun_limit(exc) -> str:
+    """The limit that ran out: the setting that the timeout names, else the
+    mining budget, the one limit that this round sets."""
+    if exc.setting:
+        return f"the {exc.limit:g}s worker request ceiling ({exc.setting})"
+    limit = config.MINING_BUDGET if exc.limit is None else exc.limit
+    return f"the {limit:g}s mining budget"
+
+
 def _defer_lost(exc, execution_transactions, row_ids, reserved_txs) -> None:
     """The transaction stays pending: a lost evaluator is never a verdict about
     it, and retrying it at once would lose the evaluator again."""
@@ -434,8 +443,9 @@ def _defer_lost(exc, execution_transactions, row_ids, reserved_txs) -> None:
     owners = _owner_hashes(tau_proposal.branch_id, exc.tx_id, execution_transactions,
                            row_ids, reserved_txs)
     if exc.timed_out:
-        what = f"a request outran the {config.MINING_BUDGET}s mining budget"
-        cause = f"outran the {config.MINING_BUDGET}s mining budget"
+        limit = _overrun_limit(exc)
+        what = f"a request outran {limit}"
+        cause = f"outran {limit}"
     else:
         what = "the evaluator was lost"
         cause = f"was being evaluated when the evaluator was lost ({exc})"

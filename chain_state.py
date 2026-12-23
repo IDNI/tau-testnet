@@ -1068,12 +1068,20 @@ def _process_new_block_locked(block: Block) -> bool:
                     # Operational: the proposal could not be evaluated or frozen.
                     # Nothing is durable yet, so the block is simply not accepted
                     # now; it is not judged invalid.
-                    if isinstance(exc, EvaluatorLost) and exc.timed_out:
+                    if (isinstance(exc, EvaluatorLost) and exc.timed_out
+                            and (exc.setting or exc.tx_id is not None)):
+                        if exc.setting:
+                            limit = (f"the {exc.limit:g}s worker request ceiling "
+                                     f"({exc.setting})")
+                        else:
+                            ceiling = (config.VALIDATION_CEILING if exc.limit is None
+                                       else exc.limit)
+                            limit = f"the {ceiling:g}s validation ceiling"
+                        where = ("a block-level request" if exc.tx_id is None else
+                                 f"transaction {_overrun_tx(block, exc.tx_id)}")
                         logger.error(
-                            "[BLOCKCHAIN] block #%s: transaction %s exceeded the %ss "
-                            "validation ceiling; not accepted now",
-                            block.header.block_number, _overrun_tx(block, exc.tx_id),
-                            config.VALIDATION_CEILING,
+                            "[BLOCKCHAIN] block #%s: %s exceeded %s; not accepted now",
+                            block.header.block_number, where, limit,
                         )
                     else:
                         logger.error(

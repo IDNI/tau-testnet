@@ -104,11 +104,11 @@ def killer():
     hook = _Killer()
     real_send, real_recv = spec.SpeculationSession._send, spec.SpeculationSession._recv
 
-    def _send(self, payload):
+    def _send(self, payload, *args, **kwargs):
         self._pending = payload
-        return real_send(self, payload)
+        return real_send(self, payload, *args, **kwargs)
 
-    def _recv(self):
+    def _recv(self, *args, **kwargs):
         payload = getattr(self, "_pending", None) or {}
         if (hook.marker and payload.get("op") == "revise"
                 and hook.marker in (payload.get("candidate") or "")):
@@ -117,7 +117,7 @@ def killer():
                 self._proc.kill()
                 self._proc.wait(timeout=10)
                 hook.killed.append(self)
-        return real_recv(self)
+        return real_recv(self, *args, **kwargs)
 
     with patch.object(spec.SpeculationSession, "_send", _send), \
          patch.object(spec.SpeculationSession, "_recv", _recv):
