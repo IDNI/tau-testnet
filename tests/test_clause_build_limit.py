@@ -3,11 +3,19 @@
 Each clause that does not build drops the admission policy worker and its cache.
 A sender gets `clause_build_failures` such builds at once, then one more each
 `clause_build_cooldown` seconds. A repeat of a failed clause of the same sender
-gets the first answer for one cooldown, with no build. The clock is injected.
+gets the first answer for one cooldown, with no build. A copy of a signed
+transaction whose clause did not build gets no build and no token until the
+transaction expires, and the first answer while it fits in the share of the
+sender. A build that ends with an engine code that a limit can give, or whose
+answer a second build can change, keeps its answer for one cooldown only and
+marks no signed transaction. The clocks are injected.
 """
+import dataclasses
 import hashlib
 import json
+import math
 import threading
+import time
 
 import pytest
 
@@ -48,17 +56,24 @@ class _Clock:
 
 
 class _Evaluator(MockPolicyEvaluator):
-    """Every clause fails to build, except one that starts with GOOD."""
+    """Every clause fails to build, except one that starts with GOOD. The next
+    `limit_codes` failed builds end with an engine code that a limit can
+    give."""
 
     def __init__(self, raises=None):
         super().__init__(pool="admission")
         self.raises = raises
+        self.limit_codes = 0
 
     def validate(self, body, *, timeout=None):
         if self.raises is not None:
             self.validate_calls.append(body)
             raise self.raises
-        return super().validate(body, timeout=timeout)
+        build = super().validate(body, timeout=timeout)
+        if not build.ok and self.limit_codes:
+            self.limit_codes -= 1
+            return dataclasses.replace(build, limit_code=True)
+        return build
 
     def _build_error(self, body):
         return "" if str(body).startswith("GOOD") else f"mock build failure of {body}"
@@ -358,7 +373,8 @@ def test_a_rate_limited_answer_is_not_kept(clock, evaluator):
     assert evaluator.validate_calls[-1] == BAD
 
 
-def test_the_same_bad_clause_at_the_same_time_builds_once(clock):
+@pytest.mark.parametrize("limit_code", [False, True], ids=["text", "limit_code"])
+def test_the_same_bad_clause_at_the_same_time_builds_once(clock, limit_code):
     entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
 
     class _Slow(_Evaluator):
@@ -368,6 +384,7 @@ def test_the_same_bad_clause_at_the_same_time_builds_once(clock):
             return super().validate(body, timeout=timeout)
 
     ev = _Slow()
+    ev.limit_codes = int(limit_code)
     sender_policy.set_evaluator("admission", ev)
     answers = []
     try:
@@ -1073,3 +1090,500 @@ def test_a_timeout_of_the_build_in_a_repeated_check_keeps_the_token(node, clock,
     for i in range(FAILURES - 1):
         assert _rejected(_submit(_bad(i), sender))
     assert _limited(_submit(_bad(FAILURES), sender)), "the timeout kept its token"
+
+
+def _send(tx):
+    return sendtx.queue_transaction(tx, propagate=False, dry_run=False, skip_tau_eval=False)
+
+
+def test_copies_of_failed_transactions_take_no_token_after_each_cooldown(
+        node, clock, evaluator):
+    copies = [_signed_offer(_rule(i)) for i in range(FAILURES)]
+    first = [_send(tx) for tx in copies]
+    assert all(answer["code"] == "TX_REJECTED" for answer in first), first
+    clock.now += FAILURES * COOLDOWN
+    for _ in range(3):
+        clock.now += COOLDOWN
+        assert [_send(tx) for tx in copies] == first
+    assert len(evaluator.validate_calls) == FAILURES
+    sender = json.loads(copies[0])["sender_pubkey"]
+    for i in range(FAILURES):
+        assert _rejected(_submit(_bad(i), sender)), "the copies took no token"
+    assert _limited(_submit(GOOD, sender))
+
+
+def test_a_copy_with_an_unsigned_field_more_is_the_same_copy(node, clock, evaluator):
+    tx = _signed_offer(_rule(0))
+    first = _send(tx)
+    assert first["code"] == "TX_REJECTED", first
+    clock.now += COOLDOWN
+    changed = json.loads(tx)
+    changed["note"] = "not signed"
+    assert _send(json.dumps(changed))["code"] == first["code"]
+    assert len(evaluator.validate_calls) == 1
+
+
+# --- a copy of a signed transaction whose clause did not build ----------------
+
+WALL = 1_000_000.0
+
+
+@pytest.fixture
+def wall(clock, monkeypatch):
+    monkeypatch.setattr(sendtx, "_clause_build_wall_clock", lambda: WALL + clock.now)
+    return clock
+
+
+def _copy(body, digest, expires_in=10 * COOLDOWN, sender=ALICE):
+    signed = sendtx._signed_copy_at(digest, int(WALL + expires_in),
+                                    sendtx._clause_build_wall_clock(),
+                                    sendtx._clause_build_clock())
+    return sendtx._clause_build_refusal(body, 5.0, sender, signed=signed)
+
+
+def test_a_copy_gets_its_first_answer_after_the_cooldown_with_no_token(wall, evaluator):
+    first = _copy(BAD, "d1")
+    assert _rejected(first)
+    wall.now += 2 * COOLDOWN
+    for _ in range(2 * FAILURES):
+        assert _copy(BAD, "d1") == first
+    assert len(evaluator.validate_calls) == 1
+    wall.now += FAILURES * COOLDOWN
+    for i in range(FAILURES):
+        assert _rejected(_submit(_bad(i))), "the copies took no token"
+    assert _limited(_submit(GOOD))
+
+
+def test_a_new_signature_of_the_same_clause_takes_a_token(wall, evaluator):
+    assert _rejected(_copy(BAD, "d1"))
+    wall.now += COOLDOWN
+    assert _rejected(_copy(BAD, "d2"))
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_a_signed_copy_answered_from_the_kept_clause_takes_one_token_once(
+        wall, evaluator):
+    first = _copy(BAD, "d1")
+    assert _copy(BAD, "d2") == first
+    assert sendtx._clause_build_limits().signed_failures.items(ALICE) == 1
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d2") == first
+    assert len(evaluator.validate_calls) == 2
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d2") == first
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_a_copy_is_kept_until_its_transaction_expires(wall, evaluator):
+    _copy(BAD, "d1", expires_in=3 * COOLDOWN)
+    wall.now += 3 * COOLDOWN + 0.5
+    _copy(BAD, "d1", expires_in=3 * COOLDOWN)
+    assert len(evaluator.validate_calls) == 1, "the envelope accepts this second"
+    wall.now += 0.5
+    _copy(BAD, "d1", expires_in=3 * COOLDOWN)
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_a_far_expiry_is_kept_for_the_fixed_maximum_only(wall, evaluator):
+    far = 100 * sendtx._SIGNED_FAILURE_MAX_SECONDS
+    _copy(BAD, "d1", expires_in=far)
+    wall.now += sendtx._SIGNED_FAILURE_MAX_SECONDS - 1
+    _copy(BAD, "d1", expires_in=far)
+    assert len(evaluator.validate_calls) == 1
+    wall.now += 1
+    _copy(BAD, "d1", expires_in=far)
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_an_expired_copy_is_not_kept(wall, evaluator):
+    signed = sendtx._clause_build_limits().signed_failures
+    assert _rejected(_copy(BAD, "d1", expires_in=-1))
+    assert signed.items(ALICE) == 0
+    assert _rejected(_copy(_bad(0), "d2", expires_in=0))
+    assert signed.items(ALICE) == 1, "kept for the second of its expiry"
+
+
+def test_a_rate_limited_copy_is_not_kept(wall, evaluator):
+    for i in range(FAILURES):
+        _submit(_bad(i))
+    assert _limited(_copy(BAD, "d1"))
+    wall.now += COOLDOWN
+    assert _rejected(_copy(BAD, "d1"))
+    assert evaluator.validate_calls[-1] == BAD
+
+
+@pytest.mark.parametrize("error, raised", [
+    (WorkerTimeout("build timed out"), tau_admission.AdmissionTimeout),
+    (WorkerLost("worker killed"), tau_admission.AdmissionUnavailable),
+])
+def test_a_copy_after_a_timeout_or_a_lost_worker_is_not_kept(wall, error, raised):
+    ev = _Evaluator(raises=error)
+    sender_policy.set_evaluator("admission", ev)
+    try:
+        for _ in range(2):
+            with pytest.raises(raised):
+                _copy(BAD, "d1")
+        assert len(ev.validate_calls) == 2
+        assert sendtx._clause_build_limits().signed_failures.owners() == 0
+    finally:
+        sender_policy.set_evaluator("admission", None)
+
+
+def _kept_owners():
+    limits = sendtx._clause_build_limits()
+    return (limits.failed.owners(), limits.signed_failures.owners(),
+            limits.signed_answers.owners())
+
+
+def test_a_limit_code_answer_is_kept_one_cooldown_and_marks_no_copy(
+        wall, evaluator):
+    evaluator.limit_codes = 2
+    first = _copy(BAD, "d1")
+    assert _rejected(first)
+    assert _kept_owners() == (1, 0, 0)
+    assert _copy(BAD, "d1") == first
+    assert _submit(BAD) == first
+    assert len(evaluator.validate_calls) == 1, "kept for one cooldown"
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d1") == first
+    assert len(evaluator.validate_calls) == 2, "the copy builds again"
+    assert _kept_owners() == (1, 0, 0)
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d1") == first, "a fault of the text gives the same answer"
+    assert _kept_owners() == (1, 1, 1)
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d1") == first
+    assert len(evaluator.validate_calls) == 3
+
+
+def test_a_build_that_ends_with_a_limit_code_takes_its_token(clock, evaluator):
+    evaluator.limit_codes = FAILURES
+    for i in range(FAILURES):
+        assert _rejected(_submit(_bad(i)))
+    assert _limited(_submit(GOOD))
+    assert len(evaluator.validate_calls) == FAILURES
+
+
+def test_a_build_that_a_second_call_can_change_marks_no_copy(wall, evaluator):
+    evaluator.fail_build(BAD, retry=True)
+    first = _copy(BAD, "d1")
+    assert _rejected(first)
+    assert _kept_owners() == (1, 0, 0)
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d1") == first
+    assert len(evaluator.validate_calls) == 2, "the copy builds again"
+    for i in range(FAILURES - 1):
+        assert _rejected(_submit(_bad(i)))
+    assert _limited(_submit(GOOD)), "the copy took a token"
+
+
+def test_a_build_that_cannot_change_marks_the_copy(wall, evaluator):
+    evaluator.fail_build(BAD, retry=False)
+    first = _copy(BAD, "d1")
+    assert _rejected(first)
+    assert _kept_owners() == (1, 1, 1)
+    wall.now += COOLDOWN
+    assert _copy(BAD, "d1") == first
+    assert len(evaluator.validate_calls) == 1, "the copy gets the first answer"
+    for i in range(FAILURES):
+        assert _rejected(_submit(_bad(i)))
+    assert _limited(_submit(GOOD)), "the copy took no token"
+
+
+def test_admission_keeps_a_limit_code_answer_one_cooldown_only(
+        node, clock, evaluator):
+    evaluator.limit_codes = 1
+    tx = _signed_offer(_rule(0))
+    first = _send(tx)
+    assert first["code"] == "TX_REJECTED", first
+    assert _send(tx) == first
+    assert len(evaluator.validate_calls) == 1
+    clock.now += COOLDOWN
+    assert _send(tx) == first
+    assert len(evaluator.validate_calls) == 2
+    clock.now += COOLDOWN
+    assert _send(tx) == first
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_the_copies_of_another_sender_are_its_own(wall, evaluator):
+    _copy(BAD, "d1", sender=ALICE)
+    wall.now += COOLDOWN
+    assert _rejected(_copy(BAD, "d1", sender=BOB))
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_the_kept_copies_have_bounds(wall, evaluator):
+    limits = sendtx._clause_build_limits()
+    per_sender = FAILURES + 1 + math.ceil(sendtx._SIGNED_FAILURE_MAX_SECONDS / COOLDOWN)
+    assert sendtx._SIGNED_FAILURE_SENDER_BYTES == 4096
+    assert sendtx._SIGNED_FAILURE_SENDER_BYTES * sendtx._CLAUSE_BUILD_MAX_KEYS == (
+        sendtx._SIGNED_FAILURE_MAX_BYTES), "no sender pushes out another by its bytes"
+    assert sendtx._SIGNED_FAILURE_SENDER_BYTES // sendtx._SIGNED_MARK_BYTES >= per_sender
+    for table in (limits.signed_failures, limits.signed_answers):
+        assert table.per_owner == per_sender
+        assert table.ttl == sendtx._SIGNED_FAILURE_MAX_SECONDS
+        assert table.max_owners == sendtx._CLAUSE_BUILD_MAX_KEYS
+        assert table.max_bytes == sendtx._SIGNED_FAILURE_MAX_BYTES
+        assert table.owner_bytes == sendtx._SIGNED_FAILURE_SENDER_BYTES
+    first = _copy(BAD, "d1")
+    assert limits.signed_failures.items(ALICE) == 1
+    assert limits.signed_failures.size() == sendtx._SIGNED_MARK_BYTES
+    assert limits.signed_answers.size() == sendtx._SIGNED_MARK_BYTES + len(json.dumps(first))
+
+
+def test_the_table_keeps_an_item_for_its_own_time():
+    clock = _Clock()
+    table = RecentAnswers(4, 10.0, 8, 1000, clock=clock)
+    table.remember("k", "x", "short", 1, ttl=3.0)
+    table.remember("k", "y", "default", 1)
+    clock.now = 2.9
+    assert table.answer("k", "x") == "short"
+    clock.now = 3.0
+    assert table.answer("k", "x") is None
+    assert table.answer("k", "y") == "default"
+    assert table.items("k") == 1
+    clock.now = 10.0
+    assert table.answer("k", "y") is None
+    assert table.owners() == 0
+
+
+def test_the_table_reads_and_keeps_an_item_at_the_time_of_the_caller():
+    clock = _Clock()
+    table = RecentAnswers(4, 10.0, 8, 1000, clock=clock)
+    clock.now = 5.0
+    table.remember("k", "x", "kept", 1, ttl=3.0, now=1.0)
+    assert table.answer("k", "x") is None
+    table.remember("k", "x", "kept", 1, ttl=3.0, now=1.0)
+    assert table.answer("k", "x", now=3.9) == "kept"
+    assert table.answer("k", "x", now=4.0) is None
+    assert table.items("k") == 0
+
+
+def test_a_look_up_takes_no_claim():
+    table = RecentAnswers(4, 10.0, 8, 1000)
+    assert table.answer("k", "x") is None
+    assert table.claim("k", "x", 0) == (None, True)
+
+
+def test_an_owner_over_its_share_drops_its_own_oldest_item():
+    table = RecentAnswers(8, 10.0, 4, 40, owner_bytes=10)
+    table.remember("k", "x", "x", 4)
+    table.remember("k", "y", "y", 4)
+    table.remember("other", "z", "z", 10)
+    table.remember("k", "w", "w", 4)
+    assert table.answer("k", "x") is None
+    assert table.answer("k", "y") == "y" and table.answer("k", "w") == "w"
+    assert table.size("k") == 8 and table.size("other") == 10 and table.size() == 18
+    table.remember("k", "big", "big", 11)
+    assert table.answer("k", "big") is None, "an answer over the share is not kept"
+    assert table.size("k") == 8
+    clock = _Clock()
+    timed = RecentAnswers(8, 10.0, 4, 40, clock=clock, owner_bytes=10)
+    timed.remember("k", "x", "x", 4)
+    clock.now = 10.0
+    assert timed.answer("k", "x") is None
+    assert timed.size("k") == 0 and timed.owners() == 0
+
+
+# --- the share of each sender ----------------------------------------------
+
+BIG = "BIG clause " + "x" * 2000
+
+
+def _big(i):
+    return f"{BIG} {i}"
+
+
+def test_other_senders_cannot_push_out_a_sender_below_the_bound_of_senders(
+        wall, evaluator, monkeypatch):
+    senders = 8
+    monkeypatch.setattr(sendtx, "_CLAUSE_BUILD_MAX_KEYS", senders)
+    monkeypatch.setattr(sendtx, "_SIGNED_FAILURE_MAX_BYTES",
+                        senders * sendtx._SIGNED_FAILURE_SENDER_BYTES)
+    sendtx.reset_clause_build_limits()
+    first = _copy(BAD, "victim")
+    others = [f"{n:02x}" * 48 for n in range(senders)]
+    for n, other in enumerate(others[:senders - 1]):
+        for i in range(FAILURES):
+            assert _rejected(_copy(_big(i), f"{n} {i}", sender=other))
+    limits = sendtx._clause_build_limits()
+    assert limits.signed_answers.size(others[0]) > len(BIG)
+    assert len(evaluator.validate_calls) == 1 + (senders - 1) * FAILURES
+    assert limits.signed_failures.items(ALICE) == 1
+    assert limits.signed_answers.items(ALICE) == 1
+    _copy(_big(0), "last", sender=others[-1])
+    assert limits.signed_failures.items(ALICE) == 0, "the bound of senders drops it"
+    assert limits.signed_answers.items(ALICE) == 0
+    assert _rejected(first)
+
+
+def test_a_copy_whose_answer_left_the_share_takes_no_token(wall, evaluator):
+    old = _copy(_big(0), "old")
+    for i in range(1, FAILURES):
+        _copy(_big(i), f"new {i}")
+    limits = sendtx._clause_build_limits()
+    assert limits.signed_answers.answer(ALICE, "old") is None
+    assert limits.signed_failures.items(ALICE) == FAILURES
+    wall.now += 2 * COOLDOWN
+    short = _copy(_big(0), "old")
+    assert short == sendtx._signed_copy_refusal()
+    assert short["code"] == old["code"]
+    assert len(evaluator.validate_calls) == FAILURES
+    wall.now += FAILURES * COOLDOWN
+    for i in range(FAILURES):
+        assert _rejected(_submit(_bad(i))), "the copy took no token"
+    assert _limited(_submit(GOOD))
+
+
+# --- each caller of admission keeps its copies ------------------------------
+
+def _send_signed(payload):
+    return _send(json.dumps(sign_payload(payload, SECRET_KEYS[payload["sender_pubkey"]])))
+
+
+def _declare(i):
+    payload = _payload("user_tx", fee_limit="1000")
+    payload["operations"] = {"0": _rule(i)}
+    return payload
+
+
+def _rule_change_request(i):
+    payload = _payload("rule_change_request", fee_limit="1000")
+    payload["rule_text"] = _rule(i)
+    return payload
+
+
+@pytest.mark.parametrize("make", [_declare, _rule_change_request])
+def test_a_copy_through_each_clause_path_takes_no_token(node, clock, evaluator, make):
+    payload = make(3)
+    first = _send_signed(dict(payload))
+    assert first["code"] == "TX_REJECTED", first
+    clock.now += 2 * COOLDOWN
+    assert _send_signed(dict(payload)) == first
+    assert len(evaluator.validate_calls) == 1
+
+
+@pytest.mark.parametrize("kind", CLAUSE_KINDS)
+def test_a_copy_in_the_wait_of_its_sender_gets_its_first_answer_with_no_tau_step(
+        node, clock, evaluator, kind):
+    script, _ = node
+    sender, tx = _clause_tx(kind)
+    first = _evaluate(tx)
+    assert first["code"] == "TX_REJECTED", first
+    clock.now += COOLDOWN
+    for i in range(FAILURES):
+        assert _rejected(_submit(_bad(i), sender))
+    assert sendtx._clause_build_limits().tokens.seconds_until_token_if_known(
+        sender.lower()) == COOLDOWN
+    built, steps, revisions = script["built"], list(script["steps"]), list(script["revisions"])
+    again = _evaluate(tx)
+    assert (again["code"], again["message"]) == (first["code"], first["message"]), again
+    assert script["built"] == built
+    assert script["steps"] == steps and script["revisions"] == revisions
+    assert len(evaluator.validate_calls) == 1 + FAILURES
+
+
+def _draft_check(tx):
+    return sendtx.queue_transaction(tx, propagate=False, dry_run=True, draft=True)
+
+
+def test_a_draft_reads_and_sets_no_mark(node, clock, evaluator):
+    payload = _payload("rule_offer", fee_limit="1000")
+    sender = payload["sender_pubkey"]
+    draft = json.dumps(payload)
+    signed = json.dumps(sign_payload(dict(payload), SECRET_KEYS[sender]))
+    limits = sendtx._clause_build_limits()
+    assert _draft_check(draft)["code"] == "TX_REJECTED"
+    assert limits.signed_failures.size(sender.lower()) == 0
+    clock.now += COOLDOWN
+    assert _evaluate(signed)["code"] == "TX_REJECTED"
+    assert len(evaluator.validate_calls) == 2
+    assert limits.signed_failures.size(sender.lower()) > 0
+    clock.now += COOLDOWN
+    assert _draft_check(draft)["code"] == "TX_REJECTED"
+    assert len(evaluator.validate_calls) == 3
+
+
+class _Time:
+    """The `time` module with a wall clock that the test sets."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def test_a_copy_in_the_second_of_its_expiry_takes_no_token(
+        node, clock, evaluator, monkeypatch):
+    fake = _Time(WALL)
+    monkeypatch.setattr(sendtx, "time", fake)
+    monkeypatch.setattr(sendtx, "_clause_build_wall_clock", fake.time)
+    payload = _payload("rule_offer", fee_limit="1000")
+    payload["rule_text"] = _rule(0)
+    payload["expiration_time"] = int(WALL) + 3 * int(COOLDOWN)
+    tx = json.dumps(sign_payload(payload, SECRET_KEYS[payload["sender_pubkey"]]))
+    first = _send(tx)
+    assert first["code"] == "TX_REJECTED", first
+    clock.now += 3 * COOLDOWN
+    fake.now = payload["expiration_time"] + 0.9
+    assert _send(tx) == first
+    assert len(evaluator.validate_calls) == 1
+
+
+@pytest.fixture
+def slow_admission(node, clock, monkeypatch):
+    """Admission that takes 0.2 s on both clocks, after the request read them.
+    Gives the wall clock."""
+    fake = _Time(WALL)
+    monkeypatch.setattr(sendtx, "time", fake)
+    monkeypatch.setattr(sendtx, "_clause_build_wall_clock", fake.time)
+    from consensus import admission
+    validate = admission.validate_mempool_admission
+
+    def slow(*args, **kwargs):
+        fake.now += 0.2
+        clock.now += 0.2
+        return validate(*args, **kwargs)
+
+    monkeypatch.setattr(admission, "validate_mempool_admission", slow)
+    return fake
+
+
+def _offer_that_expires_in(seconds):
+    payload = _payload("rule_offer", fee_limit="1000")
+    payload["rule_text"] = _rule(0)
+    payload["expiration_time"] = int(WALL) + seconds
+    return sign_payload(payload, SECRET_KEYS[payload["sender_pubkey"]])
+
+
+def test_a_copy_whose_admission_ends_after_its_expiry_takes_no_token(
+        slow_admission, clock, evaluator):
+    payload = _offer_that_expires_in(3 * int(COOLDOWN))
+    tx = json.dumps(payload)
+    first = _send(tx)
+    assert first["code"] == "TX_REJECTED", first
+    slow_admission.now = payload["expiration_time"] + 0.9
+    clock.now = slow_admission.now - WALL
+    assert _send(tx) == first
+    assert len(evaluator.validate_calls) == 1
+
+
+def test_the_marks_of_a_slow_request_end_when_its_transaction_expires(
+        slow_admission, clock, evaluator):
+    payload = _offer_that_expires_in(3 * int(COOLDOWN))
+    request_now = clock.now
+    first = _send(json.dumps(payload))
+    assert first["code"] == "TX_REJECTED", first
+    assert clock.now > request_now, "the marks are written after the request time"
+    key = payload["sender_pubkey"].lower()
+    digest = hashlib.sha256(sendtx._get_signing_message_bytes(payload)).digest()
+    until = request_now + payload["expiration_time"] + 1 - WALL
+    limits = sendtx._clause_build_limits()
+    for table in (limits.signed_failures, limits.signed_answers):
+        assert table.answer(key, digest, now=until - 0.01) is not None
+        assert table.answer(key, digest, now=until) is None

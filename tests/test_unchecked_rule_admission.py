@@ -30,6 +30,7 @@ from consensus.clause_registry import ClauseRegistry
 from consensus.facade import TipAdmissionView
 from consensus.governance import SharedRuleLimits
 from consensus.rule_offers import RuleOffer
+from tau_policy import PolicyBuild
 
 SK = bls.KeyGen(b"unchecked_rule_admission_sender")
 SENDER = bls.SkToPk(SK).hex()
@@ -227,15 +228,15 @@ def checks(node, switch_off, monkeypatch):
         state.timeouts.append(timeout)
         return step()
 
-    def builds(_body, *, pool, timeout):
+    def build(_body, *, pool, timeout):
         error = run(timeout)
-        return error is None, error or ""
+        return PolicyBuild(ok=error is None, error=error or "")
 
     state.run = run
     tau_manager.tau_ready.set()
     monkeypatch.setattr(tau_native, "compile_revisions_isolated_subprocess",
                         lambda _spec, _revisions, timeout: run(timeout))
-    monkeypatch.setattr(sender_policy, "clause_builds", builds)
+    monkeypatch.setattr(sender_policy, "clause_build", build)
     monkeypatch.setattr(sendtx, "_preflight_prepared_rule", lambda _rule: None)
     monkeypatch.setattr(TipAdmissionView, "active_validators", property(lambda _self: {SENDER}))
     monkeypatch.setattr(TipAdmissionView, "approval_slots_active", property(lambda _self: True))

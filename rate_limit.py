@@ -150,34 +150,44 @@ class WaitersFull(Exception):
 
 
 class RecentAnswers:
-    """The answers about the last items of each owner key, each for `ttl` seconds.
+    """The answers about the last items of each owner key, each for `ttl`
+    seconds or for its own time.
 
     At most `per_owner` items stay for one owner and at most `max_owners`
-    owners stay. The sizes of the answers stay at `max_bytes` or less in total.
-    The owner used least recently loses its oldest item first. One caller at a
-    time holds the claim of an item; the others wait for its answer. At most
-    `max_waiting` callers of one owner wait at a time (None: no limit).
+    owners stay. The sizes of the answers stay at `max_bytes` or less in total,
+    and at `owner_bytes` or less for one owner (None: no share). An owner over
+    its count or its share loses its own oldest item first. Over a bound of
+    the table, the owner used least recently loses its oldest item first. One
+    caller at a time holds the claim of an item; the others wait for its
+    answer. At most `max_waiting` callers of one owner wait at a time (None:
+    no limit).
     """
 
     def __init__(self, per_owner: int, ttl: float, max_owners: int, max_bytes: int,
-                 clock=time.monotonic, max_waiting: "int | None" = None):
+                 clock=time.monotonic, max_waiting: "int | None" = None,
+                 owner_bytes: "int | None" = None):
         self.per_owner = per_owner
         self.ttl = ttl
         self.max_owners = max_owners
         self.max_bytes = max_bytes
         self.clock = clock
         self.max_waiting = max_waiting
+        self.owner_bytes = owner_bytes
         self._owners: "OrderedDict[str, OrderedDict[str, tuple]]" = OrderedDict()
         self._bytes = 0
+        self._owner_sizes: "dict[str, int]" = {}
         self._pending: "dict[tuple[str, str], threading.Event]" = {}
         self._waiting: "dict[str, int]" = {}
         self._lock = threading.Lock()
 
     def _drop(self, owner: str, item: str) -> None:
         items = self._owners[owner]
-        self._bytes -= items.pop(item)[1]
+        size = items.pop(item)[1]
+        self._bytes -= size
+        self._owner_sizes[owner] -= size
         if not items:
             del self._owners[owner]
+            del self._owner_sizes[owner]
 
     def _fresh(self, owner: str, item: str, now: float):
         entry = self._owners.get(owner, {}).get(item)
@@ -188,6 +198,12 @@ class RecentAnswers:
             return None
         self._owners.move_to_end(owner)
         return entry[2]
+
+    def answer(self, owner: str, item: str, now: "float | None" = None):
+        """The kept answer of the item at the time `now` (None: the clock), or
+        None. Takes no claim."""
+        with self._lock:
+            return self._fresh(owner, item, self.clock() if now is None else now)
 
     def claim(self, owner: str, item: str, wait):
         """(answer, claimed). A kept answer comes back with claimed False.
@@ -238,23 +254,33 @@ class RecentAnswers:
         if event is not None:
             event.set()
 
-    def remember(self, owner: str, item: str, answer, size: int) -> None:
-        """Keep `answer` for `ttl` seconds. An answer over `max_bytes` is not kept."""
+    def remember(self, owner: str, item: str, answer, size: int,
+                 ttl: "float | None" = None, now: "float | None" = None) -> None:
+        """Keep `answer` for `ttl` seconds (None: the `ttl` of the table) from
+        the time `now` (None: the clock).
+
+        An answer over `max_bytes` or over `owner_bytes` is not kept.
+        """
         with self._lock:
-            now = self.clock()
+            if now is None:
+                now = self.clock()
             items = self._owners.get(owner)
             if items is not None:
                 if item in items:
                     self._drop(owner, item)
                 for old in [k for k, entry in items.items() if now >= entry[0]]:
                     self._drop(owner, old)
-            if size > self.max_bytes:
+            if size > self.max_bytes or (
+                    self.owner_bytes is not None and size > self.owner_bytes):
                 return
             items = self._owners.setdefault(owner, OrderedDict())
-            items[item] = (now + self.ttl, size, answer)
+            items[item] = (now + (self.ttl if ttl is None else ttl), size, answer)
             self._bytes += size
+            self._owner_sizes[owner] = self._owner_sizes.get(owner, 0) + size
             self._owners.move_to_end(owner)
-            while len(items) > self.per_owner:
+            while len(items) > self.per_owner or (
+                    self.owner_bytes is not None
+                    and self._owner_sizes[owner] > self.owner_bytes):
                 self._drop(owner, next(iter(items)))
             while len(self._owners) > self.max_owners or self._bytes > self.max_bytes:
                 oldest_owner = next(iter(self._owners))
@@ -272,6 +298,9 @@ class RecentAnswers:
         with self._lock:
             return self._waiting.get(owner, 0)
 
-    def size(self) -> int:
+    def size(self, owner: "str | None" = None) -> int:
+        """The sizes of the kept answers of the owner, or of all owners."""
         with self._lock:
-            return self._bytes
+            if owner is None:
+                return self._bytes
+            return self._owner_sizes.get(owner, 0)

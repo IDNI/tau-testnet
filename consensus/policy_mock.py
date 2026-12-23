@@ -36,7 +36,7 @@ class MockPolicyEvaluator:
 
     def fail_build(self, body: str, error: str = "mock build failure", *,
                    retry: bool = False) -> None:
-        """`retry` stands for a failure that an engine limit gives."""
+        """`retry` stands for a failure that a second build can change."""
         self._failing[body] = error
         self._build_retry[body] = retry
 

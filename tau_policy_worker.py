@@ -56,6 +56,17 @@ def _code_names(*reports) -> list:
             for name in getattr(report, "code_names", None) or ()]
 
 
+# Codes (tau-lang diagnostics.h) that a limit of this node can give: a time
+# budget or a failed backend give solver_error, a full node table runtime_error.
+# A clause that the engine cannot decide can give the same codes.
+_LIMIT_CODES = frozenset({14, 16})
+
+
+def _has_limit_code(*reports) -> bool:
+    return any(int(c) in _LIMIT_CODES
+               for r in reports if r is not None for c in r.codes)
+
+
 class _InterpreterCache:
     """Recency-ordered cache. Pinned entries are never evicted, so the cache may
     exceed its capacity when every older entry is pinned."""
@@ -158,6 +169,7 @@ class _PolicyWorker:
             self.build_failures += 1
             info["error"] = info["diagnostics"][:_ERROR_LIMIT]
             info["retry"] = _no_verdict_can_change(_code_names(report))
+            info["limit_code"] = _has_limit_code(report)
             return None, info
         self.builds += 1
         self._record_widths(text)
@@ -195,7 +207,7 @@ class _PolicyWorker:
                 # A clause that reads no input stream fails by its text.
                 retry = asked != [] and _no_verdict_can_change(_code_names(*reports))
                 return {"ok": False, "phase": "build", **info, "error": reason,
-                        "retry": retry}
+                        "retry": retry, "limit_code": _has_limit_code(*reports)}
         return {"ok": True, "phase": "build", **info}
 
     def step(self, key: str, text: str, inputs: dict) -> dict:

@@ -74,7 +74,8 @@ FAKE = textwrap.dedent('''
                        "pid": os.getpid()}
             elif not hit and failed:
                 out = {"ok": False, "phase": "build", "error": "fake build failure",
-                       "built": False, "pid": os.getpid()}
+                       "built": False, "pid": os.getpid(),
+                       "limit_code": "LIMIT" in text}
                 if "RETRY_" in text:
                     out["retry"] = "RETRY_YES" in text
             else:
@@ -226,6 +227,13 @@ def test_validate_maps_the_retry_flag_of_a_failed_build(make):
     # With no worker flag, a failed build can change.
     assert ev.validate("FAIL_ALWAYS").retry is True
     assert ev.validate("PASS").retry is False
+
+
+def test_validate_carries_the_limit_code_mark(make):
+    ev = make()
+    assert ev.validate("FAIL_ALWAYS LIMIT").limit_code
+    assert not ev.validate("FAIL_ALWAYS").limit_code
+    assert not ev.validate("PASS").limit_code
 
 
 def test_verdict_raises_policy_build_error(make):
@@ -439,6 +447,61 @@ def test_worker_build_that_succeeds_names_no_retry():
     out = worker.build("k", "x", True)
     assert out["ok"] is True
     assert "retry" not in out
+
+
+class _CodeReport:
+    warnings = ()
+    awaiting_input = False
+
+    def __init__(self, codes=()):
+        self.codes = list(codes)
+        self.errors = ["engine error"] if codes else []
+        self.has_error = bool(codes)
+
+    def __str__(self):
+        return ""
+
+
+class _CodeResult:
+    def __init__(self, value, codes=()):
+        self.value, self.report = value, _CodeReport(codes)
+
+    def __bool__(self):
+        return self.value is not None
+
+
+class _CodeTau:
+    """The interpreter build gives `build_codes` and no value when they are
+    set. The probe of the built clause gives `probe_codes` and no slots."""
+
+    def __init__(self, build_codes=(), probe_codes=()):
+        self.build_codes, self.probe_codes = build_codes, probe_codes
+
+    def get_interpreter(self, spec):
+        return _CodeResult(None if self.build_codes else object(), self.build_codes)
+
+    def get_inputs_for_step(self, itp):
+        return _CodeResult(None, self.probe_codes)
+
+
+@pytest.mark.parametrize("codes", [[14], [16], [15, 14]],
+                         ids=["solver_error", "runtime_error", "text_and_solver_error"])
+@pytest.mark.parametrize("where", ["build", "probe"])
+def test_worker_marks_a_build_that_ends_with_a_limit_code(codes, where):
+    tau = (_CodeTau(build_codes=codes) if where == "build"
+           else _CodeTau(probe_codes=codes))
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", probe=True)
+    assert not out["ok"] and out["phase"] == "build"
+    assert out["limit_code"] is True
+
+
+@pytest.mark.parametrize("where", ["build", "probe"])
+def test_worker_does_not_mark_a_fault_of_the_clause_text(where):
+    tau = (_CodeTau(build_codes=[15]) if where == "build"
+           else _CodeTau(probe_codes=[]))
+    out = tau_policy_worker._PolicyWorker(tau, 4, 0.1).build("k", "x", probe=True)
+    assert not out["ok"] and out["phase"] == "build"
+    assert out["limit_code"] is False
 
 
 def test_o5_parsing():
