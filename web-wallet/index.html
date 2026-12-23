@@ -267,6 +267,10 @@
                 <label for="pc-part" class="form-label">Policy part</label>
                 <select class="form-select" id="pc-part"></select>
             </div>
+            <div class="mb-3" id="pc-chain-group" style="display: none;">
+                <label for="pc-chain" class="form-label">Whose guard</label>
+                <select class="form-select" id="pc-chain"></select>
+            </div>
             <div class="mb-3" id="pc-level-group" style="display: none;">
                 <label for="pc-level" class="form-label">Authority level</label>
                 <select class="form-select" id="pc-level"></select>
@@ -282,6 +286,11 @@
                 <label for="pc-offer-id" class="form-label">Offer id</label>
                 <input type="text" class="form-control" id="pc-offer-id" placeholder="64-char hex">
                 <div class="form-text">The wallet fetches the exact offered text from the node.</div>
+            </div>
+            <div class="mb-3" id="pc-escape-group">
+                <label for="pc-escape" class="form-label">Escape delay for later changes</label>
+                <input type="text" class="form-control" id="pc-escape" placeholder="1 to 9000, or never">
+                <div class="form-text">Empty keeps the present delay. It does not change when this request releases.</div>
             </div>
             <div class="mb-3">
                 <label for="pc-approvers" class="form-label">Approvers</label>

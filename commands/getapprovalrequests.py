@@ -83,18 +83,26 @@ def _kind_names() -> dict:
 KIND_NAMES = _kind_names()
 
 
+def delay_value(text):
+    """A stored delay as clients see it: int, "never", or None for none."""
+    if not text:
+        return None
+    return text if text == tau_defs.ESCAPE_NEVER else int(text)
+
+
 def _judge(row: dict, kind: int):
-    """(judge_status, judge_level) at the tip; nulls once the request is resolved."""
+    """(judge_status, judges) at the tip; (None, []) once the request is resolved."""
+    from commands.getapprovalslots import judge_views
     from consensus import sender_policy
     from consensus.facade import TipAdmissionView
 
     if int(row.get("status", 0)) != STATUS_OPEN:
-        return None, None
+        return None, []
     choice = sender_policy.rule_change_judges(
         TipAdmissionView().clause_for, row["sender_pubkey"], kind,
         int(row["part"]),
     )
-    return choice.status, choice.judges[0].level if choice.judges else None
+    return choice.status, judge_views(choice.judges)[0]
 
 
 def _rule_change_view(row: dict) -> dict:
@@ -114,7 +122,7 @@ def _rule_change_view(row: dict) -> dict:
             TipAdmissionView().clause_for, row["sender_pubkey"], kind,
             int(row["part"]))
     eligible = delay is not None
-    judge_status, judge_level = _judge(row, kind)
+    judge_status, judges = _judge(row, kind)
     return {
         "request_type": "rule_change",
         "request_id": row["request_id"],
@@ -144,7 +152,9 @@ def _rule_change_view(row: dict) -> dict:
         "target_level": tau_defs.kind_target(kind)[0],
         "escape_eligible": eligible,
         "judge_status": judge_status,
-        "judge_level": judge_level,
+        "judges": judges,
+        "escape_blocks": delay_value(row.get("escape")),
+        "escape_delay_blocks": delay,
         "escape_height": created + delay if eligible else None,
         "expire_at_height": int(row.get("expire_at_height", 0)),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),

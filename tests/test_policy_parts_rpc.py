@@ -253,15 +253,18 @@ def test_accepted_clauses_hold_real_streams_only_and_parts_list_every_part():
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, types.SimpleNamespace(db=db)))
     assert data["accepted_clauses"] == [{"target_stream": 5, "clause_body": BODY_18}]
     assert data["policy_parts"] == [
-        {"part": 1, "body": BODY_18}, {"part": 2, "body": BODY_19}]
-    assert data["authority_rules"] == [{"chain": 0, "level": 1, "body": GUARD_BODY}]
+        {"part": 1, "body": BODY_18, "escape_blocks": 1000},
+        {"part": 2, "body": BODY_19, "escape_blocks": 1000}]
+    assert data["authority_rules"] == [
+        {"chain": 0, "level": 1, "body": GUARD_BODY, "escape_blocks": 1000}]
 
 
 def test_an_account_with_only_part_two_has_no_accepted_clause_but_one_part():
     _save([(PART2, BODY_19)])
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, types.SimpleNamespace(db=db)))
     assert data["accepted_clauses"] == []
-    assert data["policy_parts"] == [{"part": 2, "body": BODY_19}]
+    assert data["policy_parts"] == [
+        {"part": 2, "body": BODY_19, "escape_blocks": 1000}]
 
 
 def test_policy_parts_are_empty_without_a_clause():
@@ -398,7 +401,7 @@ def test_the_preview_draft_names_the_part(alice):
     recorded = []
     rc, _, err = _run(
         _request_argv("--kind", "revoke", "--part", "2", "--preview"),
-        [_ok({"kind_name": "revoke_policy", "judge_status": "none", "judge_level": None,
+        [_ok({"kind_name": "revoke_policy", "judge_status": "none", "judges": [],
               "escape_eligible": True, "executes_immediately": True, "available": True,
               "escape_delay_blocks": 1000})], recorded)
     assert rc == 0, err

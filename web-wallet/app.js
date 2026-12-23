@@ -515,6 +515,12 @@ function handleServerResponse(msg) {
             }));
             break;
 
+        case 'getapprovalpreview':
+            window.dispatchEvent(new CustomEvent('approvalPreviewResponse', {
+                detail: ok ? { status: 'ok', data: data } : { status: 'error', error: errMsg }
+            }));
+            break;
+
         case 'getapprovalrequests':
             if (ok) renderPolicyRequests(data);
             else log(`getapprovalrequests: ${errMsg}`, 'error');
@@ -2076,7 +2082,27 @@ always ( ( (i2[t]:bv[24] = { #x000001 }:bv[24] && !(i18[t]:bv[384] = { #xaaaaaaa
         || (i2[t]:bv[24] = { #x000002 }:bv[24] && !(i19[t]:bv[384] = { #xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb }:bv[384]))
         || !(i20[t]:bv[384] = { #xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc }:bv[384]) )
     ? (o5[t]:bv[24] = { #x000000 }:bv[24])
-    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`
+    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`,
+
+    "Guard: account-wide co-signer on slot 22": `# ---------------------------------------------------------
+# AN ACCOUNT-WIDE CO-SIGNER
+# ---------------------------------------------------------
+# Use it as the account-wide guard when policy parts have guards of
+# their own. Every change to a policy part then needs this co-signer
+# too, and so does any change to this guard.
+#
+# Slot convention: the guard of a policy part uses i18 to i21, the
+# account-wide guard uses i22 to i25. One account that approves for
+# both must sit in the same slot in both, because a request names each
+# approver only once.
+#
+# i22[t] : approval slot, bv[384]; holds the co-signer's public key once
+#          their signed approval vote is verified, otherwise 0
+# o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
+# ---------------------------------------------------------
+# Replace the key with the co-signer's 96-character public key hex, then
+# request this guard with them declared as approver for slot 22.
+always ((i22[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384]) ? (o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24])).`
 };
 
 function initRuleTemplates() {
@@ -2239,6 +2265,52 @@ function policyTemplatesForKind(kind) {
     return out;
 }
 
+function parseEscapeField(text) {
+    const value = String(text || '').trim();
+    if (!value) return undefined;
+    if (value === 'never') return value;
+    if (/^[0-9]+$/.test(value) && Number(value) >= 1 && Number(value) <= 9000) return Number(value);
+    throw new Error('Escape delay must be empty, 1 to 9000, or "never".');
+}
+
+// The node's advisory reply about a draft, or null when it cannot be had.
+function policyAskNode(draft) {
+    return new Promise((resolve) => {
+        const finish = (data) => {
+            window.removeEventListener('approvalPreviewResponse', onResp);
+            clearTimeout(timer);
+            resolve(data);
+        };
+        const onResp = (e) => finish(e.detail.status === 'ok' && 'escape_delay_blocks' in e.detail.data
+            ? e.detail.data : null);
+        const timer = setTimeout(() => finish(null), 5000);
+        window.addEventListener('approvalPreviewResponse', onResp);
+        sendRpc("getapprovalpreview " + JSON.stringify({ ...draft, request_type: 'rule_change', probe: false }));
+    });
+}
+
+function ruleChangeChainName(chain) {
+    return chain ? `part ${chain}` : 'account-wide';
+}
+
+function ruleChangeDelayText(delay) {
+    return delay === null || delay === undefined || delay === 'never' ? 'never' : `${delay} blocks`;
+}
+
+function ruleChangeRequestedDelay(kind, asked) {
+    const target = authorityKindTarget(kind);
+    if (kind === 2 || (target && target.op === 'revoke')) return "removes this rule's delay";
+    return asked === null || asked === undefined ? 'keeps the present delay' : ruleChangeDelayText(asked);
+}
+
+function ruleChangeJudgeText(status, judges) {
+    const names = (judges || []).map((j) => j.name).join(' and ');
+    if (status === 'invalid') return "invalid for the account's current rules";
+    if (status === 'wait') return 'no rule judges it, it releases after the delay';
+    if (status === 'none') return 'no judge';
+    return status === 'judge' && names ? `judged by ${names}` : '';
+}
+
 function policyFetchOfferText(offerId) {
     return new Promise((resolve, reject) => {
         const onResp = (e) => {
@@ -2256,10 +2328,11 @@ function policyFetchOfferText(offerId) {
     });
 }
 
-function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
+function formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) {
     let text = `Transaction Type: rule_change_request\n`
         + `Kind: ${RULE_CHANGE_KINDS[body.kind]} (${body.kind})\n`;
     if (body.kind <= 3) text += `Part: ${body.part}\n`;
+    else text += `Chain: ${ruleChangeChainName(body.chain)}\n`;
     if (body.offer_id) text += `Offer: ${body.offer_id}\n`;
     if (body.rule_text) {
         text += body.rule_text.length <= 500
@@ -2267,21 +2340,27 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
             : `Body: ${body.rule_text.length} characters\n`;
     }
     const slots = Object.entries(body.approvers);
-    const eligible = ruleChangeEscapeEligible(body.kind);
+    const delay = answer ? answer.escape_delay_blocks
+        : ruleChangeEscapeEligible(body.kind) ? RULE_CHANGE_DELAY_BLOCKS : null;
+    const eligible = delay !== null;
     text += slots.length
         ? `Approvers:\n${slots.map(([s, k]) => `  i${s}: ${k}`).join('\n')}\n`
         : eligible
             ? `Approvers: none (the request releases at the time escape)\n`
             : `Approvers: none (only the judge's approvals can release this request)\n`;
+    if (answer) text += `Approval: ${ruleChangeJudgeText(answer.judge_status, answer.judges)}\n`;
+    else text += `The node could not be asked; the delay shown is the default and no warnings were checked.\n`;
+    text += `Requested delay: ${ruleChangeRequestedDelay(body.kind, body.escape_blocks)}\n`;
     text += `Expires at height ${expireAtHeight} (${expireIn} blocks from the next block)\n`;
     if (eligible) {
-        text += `Time escape: ${RULE_CHANGE_DELAY_BLOCKS} blocks after it is mined\n`;
-        if (expireIn <= RULE_CHANGE_DELAY_BLOCKS) {
+        text += `Time escape: ${delay} blocks after it is mined\n`;
+        if (expireIn <= delay) {
             text += `WARNING: this expires before the time escape, so it can only release through approvals.\n`;
         }
     } else {
-        text += `No time escape: changes to R2 and above release only through the judge's approvals.\n`;
+        text += `No time escape: this change releases only through the judge's approvals.\n`;
     }
+    for (const warning of (answer && answer.warnings) || []) text += `WARNING: ${warning}\n`;
     return text;
 }
 
@@ -2299,6 +2378,7 @@ async function onSendPolicyRequest() {
         let ruleText = document.getElementById('pc-body').value;
         const offerId = document.getElementById('pc-offer-id').value;
         const part = kind <= 3 ? Number(document.getElementById('pc-part').value) : 1;
+        const chain = kind >= 4 ? Number(document.getElementById('pc-chain').value) : 0;
         const approvers = parseApproverLines(document.getElementById('pc-approvers').value);
         const expireIn = parseInt(document.getElementById('pc-expire-in').value, 10);
         const fee = Number(policyFee.value === '' ? '10' : policyFee.value);
@@ -2308,11 +2388,13 @@ async function onSendPolicyRequest() {
 
         if (kind === 3) ruleText = await policyFetchOfferText(offerId.trim().toLowerCase());
         const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
-        const body = buildRuleChangeRequestBody({ kind, part, rule_text: hasBody ? ruleText : '', offer_id: offerId, approvers });
+        const escape = hasBody ? parseEscapeField(document.getElementById('pc-escape').value) : undefined;
+        const body = buildRuleChangeRequestBody({ kind, part, chain, escape_blocks: escape, rule_text: hasBody ? ruleText : '', offer_id: offerId, approvers });
         const expireAtHeight = tipHeight + 1 + expireIn;
 
+        const answer = await policyAskNode({ ...body, sender_pubkey: bytesToHex(currentKeyPair.pub) });
         const ok = await customConfirm("Please review the transaction details:\n\n"
-            + formatRuleChangeSummary(body, expireIn, expireAtHeight) + "\nSign and submit?");
+            + formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) + "\nSign and submit?");
         if (!ok) return;
 
         let seq = pendingSequence !== null ? pendingSequence : parseInt(statSequence.textContent);
@@ -2349,6 +2431,21 @@ async function onSendPolicyCancel(requestId) {
     }
 }
 
+function ruleChangeRowText(row) {
+    const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
+    const chain = row.chain === null || row.chain === undefined
+        ? '' : `chain ${ruleChangeChainName(row.chain)}, `;
+    const judge = ruleChangeJudgeText(row.judge_status, row.judges);
+    const escape = row.escape_height === null || row.escape_height === undefined
+        ? 'no time escape' : `escape at ${row.escape_height}`;
+    const inForce = row.status === 'open'
+        ? `, delay in force: ${ruleChangeDelayText(row.escape_delay_blocks)}` : '';
+    return `${chain}targets R${row.target_level}${judge ? `, ${judge}` : ''}`
+        + `, requested delay: ${ruleChangeRequestedDelay(row.kind, row.escape_blocks)}${inForce}`
+        + `, ${escape}, expires at ${row.expire_at_height}`
+        + (states ? `; ${states}` : '; no approvers');
+}
+
 function renderPolicyRequests(data) {
     const list = document.getElementById('pc-requests');
     if (!list) return;
@@ -2368,16 +2465,7 @@ function renderPolicyRequests(data) {
         id.textContent = row.request_id;
         const meta = document.createElement('div');
         meta.className = 'small';
-        const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
-        const judge = row.judge_status === 'invalid'
-            ? ', invalid for the account\'s current rules'
-            : row.judge_status === 'wait' ? ', no rule judges it, it releases after the delay'
-            : row.judge_status === 'none' ? ', no judge'
-            : row.judge_status === 'judge' ? `, judged by R${row.judge_level}` : '';
-        const escape = row.escape_height === null || row.escape_height === undefined
-            ? 'no time escape' : `escape at ${row.escape_height}`;
-        meta.textContent = `targets R${row.target_level}${judge}, ${escape}, expires at ${row.expire_at_height}`
-            + (states ? `; ${states}` : '; no approvers');
+        meta.textContent = ruleChangeRowText(row);
         item.append(head, id, meta);
         if (row.failure_reason) {
             const why = document.createElement('div');
@@ -2410,6 +2498,9 @@ function updatePolicyKindFields() {
     const target = authorityKindTarget(kind);
     document.getElementById('pc-level-group').style.display = target ? '' : 'none';
     document.getElementById('pc-part-group').style.display = kind <= 3 ? '' : 'none';
+    document.getElementById('pc-chain-group').style.display = target ? '' : 'none';
+    document.getElementById('pc-escape-group').style.display =
+        kind === 1 || kind === 3 || (target && target.op === 'set') ? '' : 'none';
     if (target) document.getElementById('pc-level').value = String(target.level);
     document.getElementById('pc-offer-group').style.display = kind === 3 ? '' : 'none';
     const select = document.getElementById('pc-template');
@@ -2441,6 +2532,13 @@ function initPolicyPanel() {
         opt.value = String(part);
         opt.textContent = String(part);
         partSelect.appendChild(opt);
+    }
+    const chainSelect = document.getElementById('pc-chain');
+    for (let chain = 0; chain <= MAX_POLICY_PARTS; chain++) {
+        const opt = document.createElement('option');
+        opt.value = String(chain);
+        opt.textContent = chain ? `Part ${chain}` : 'Account-wide';
+        chainSelect.appendChild(opt);
     }
     const levelSelect = document.getElementById('pc-level');
     for (let level = 1; level <= MAX_AUTHORITY_LEVELS; level++) {

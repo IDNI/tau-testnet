@@ -99,11 +99,16 @@ def _request(kind, *, text="", approvers=None):
     )
 
 
+def _levels(data):
+    return [judge["level"] for judge in data["judges"]]
+
+
 def _slots(*extra):
     return getapprovalslots.execute(
         " ".join(("getapprovalslots", ALICE) + extra), None)
 
 
+_R1 = {"chain": 0, "level": 1, "name": "account-wide R1"}
 SET = {level: tau_defs.authority_kind("set", level) for level in range(1, 5)}
 REVOKE = {level: tau_defs.authority_kind("revoke", level) for level in range(1, 5)}
 
@@ -119,7 +124,7 @@ def test_kind_1_with_r1_present_uses_r1_slots():
     _persist([1])
     data = _data(_slots("--kind", "1"))
     assert data["slots"] == {"18": KEYS[1]}
-    assert data["judge_level"] == 1 and data["judge_status"] == "judge"
+    assert _levels(data) == [1] and data["judge_status"] == "judge"
     assert data["kind"] == 1
 
 
@@ -127,13 +132,13 @@ def test_replacing_r1_under_r2_uses_r2_slots():
     _persist([1, 2])
     data = _data(_slots("--kind", str(SET[1])))
     assert data["slots"] == {"18": KEYS[2]}
-    assert data["judge_level"] == 2
+    assert _levels(data) == [2]
 
 
 def test_creating_r2_is_judged_by_r1():
     _persist([1])
     data = _data(_slots("--kind", str(SET[2])))
-    assert data["slots"] == {"18": KEYS[1]} and data["judge_level"] == 1
+    assert data["slots"] == {"18": KEYS[1]} and _levels(data) == [1]
 
 
 def test_the_same_slot_holds_different_keys_per_judge():
@@ -148,7 +153,7 @@ def test_request_id_resolves_the_kind():
     _persist([1, 2], requests=[req])
     data = _data(_slots("--request-id", req.request_id_hex))
     assert data["kind"] == SET[1]
-    assert data["slots"] == {"18": KEYS[2]} and data["judge_level"] == 2
+    assert data["slots"] == {"18": KEYS[2]} and _levels(data) == [2]
 
 
 def test_request_id_of_another_sender_or_unknown_is_an_error():
@@ -169,7 +174,7 @@ def test_an_invalid_kind_is_an_error_with_the_reason():
 def test_no_judge_gives_empty_slots():
     _persist([])
     data = _data(_slots("--kind", "1"))
-    assert data["slots"] == {} and data["judge_level"] is None
+    assert data["slots"] == {} and _levels(data) == []
     assert data["judge_status"] == "none"
 
 
@@ -211,7 +216,7 @@ def test_revoking_r1_with_only_r1_is_judged_by_r1(evaluator):
     _persist([1])
     _verdicts(evaluator, 1, KEYS[1])
     data = _preview(_draft(REVOKE[1]))
-    assert data["judge_status"] == "judge" and data["judge_level"] == 1
+    assert data["judge_status"] == "judge" and _levels(data) == [1]
     assert data["screen"] == {"ok": True, "error": None}
     assert data["required_slots"] == [18] and data["satisfiable"] is True
 
@@ -220,7 +225,7 @@ def test_creating_r2_is_judged_by_r1_and_has_no_escape(evaluator):
     _persist([1])
     _verdicts(evaluator, 1, KEYS[1])
     data = _preview(_draft(SET[2], _text(2, 19)))
-    assert data["judge_level"] == 1 and data["target_level"] == 2
+    assert _levels(data) == [1] and data["target_level"] == 2
     assert data["escape_eligible"] is False
     assert data["escape_height"] is None and data["escape_delay_blocks"] is None
     assert data["required_slots"] == [18]
@@ -230,7 +235,7 @@ def test_an_r1_replacement_under_r2_is_judged_by_r2_and_escapes(evaluator):
     _persist([1, 2])
     _verdicts(evaluator, 2, KEYS[2])
     data = _preview(_draft(SET[1], approvers={"18": KEYS[2]}))
-    assert data["judge_level"] == 2 and data["target_level"] == 1
+    assert _levels(data) == [2] and data["target_level"] == 1
     assert data["escape_eligible"] is True
     assert data["escape_delay_blocks"] == tau_defs.RULE_CHANGE_DELAY_BLOCKS
     assert data["escape_height"] == (
@@ -264,7 +269,7 @@ def test_a_non_authority_set_reports_no_new_body_slots(evaluator):
 def test_an_invalid_change_reports_the_error_and_does_not_enumerate(evaluator):
     _persist([1, 2])
     data = _preview(_draft(REVOKE[1]))
-    assert data["judge_status"] == "invalid" and data["judge_level"] is None
+    assert data["judge_status"] == "invalid" and _levels(data) == []
     assert data["screen"]["ok"] is False and "R2" in data["screen"]["error"]
     assert data["probes"] == 0 and data["satisfiable"] is False
 
@@ -295,7 +300,7 @@ def test_rows_carry_levels_and_null_escape_above_r1():
     rows = {r["kind"]: r for r in _data(getapprovalrequests.execute(
         f"getapprovalrequests {ALICE} out", None))["outgoing"]}
     high, near = rows[SET[2]], rows[SET[1]]
-    assert high["target_level"] == 2 and high["judge_level"] == 1
+    assert high["target_level"] == 2 and _levels(high) == [1]
     assert high["escape_eligible"] is False and high["escape_height"] is None
     assert near["target_level"] == 1 and near["escape_eligible"] is True
     assert near["escape_height"] == 12 + tau_defs.RULE_CHANGE_DELAY_BLOCKS
@@ -306,7 +311,7 @@ def test_a_row_with_no_authority_rules_has_no_judge():
     _persist([], requests=[req])
     row = _data(getapprovalrequests.execute(
         f"getapprovalrequests {ALICE} out", None))["outgoing"][0]
-    assert row["judge_level"] is None and row["target_level"] == 0
+    assert _levels(row) == [] and row["target_level"] == 0
     assert row["judge_status"] == "none"
 
 
@@ -315,7 +320,7 @@ def test_an_open_row_that_cannot_be_applied_is_invalid():
     _persist([1, 2], requests=[req])
     row = _data(getapprovalrequests.execute(
         f"getapprovalrequests {ALICE} out", None))["outgoing"][0]
-    assert row["judge_status"] == "invalid" and row["judge_level"] is None
+    assert row["judge_status"] == "invalid" and _levels(row) == []
 
 
 def test_an_open_row_reports_its_judge():
@@ -323,7 +328,7 @@ def test_an_open_row_reports_its_judge():
     _persist([1], requests=[req])
     row = _data(getapprovalrequests.execute(
         f"getapprovalrequests {ALICE} out", None))["outgoing"][0]
-    assert row["judge_status"] == "judge" and row["judge_level"] == 1
+    assert row["judge_status"] == "judge" and _levels(row) == [1]
 
 
 def test_a_resolved_row_has_null_judge_fields():
@@ -334,7 +339,7 @@ def test_a_resolved_row_has_null_judge_fields():
         "body": _text(2, 19), "approvers": {18: BOB}, "created_height": 12, "part": 0,
         "expire_at_height": EXPIRE, "status": STATUS_EXPIRED,
     })
-    assert view["judge_status"] is None and view["judge_level"] is None
+    assert view["judge_status"] is None and _levels(view) == []
 
 
 # --- CLI ------------------------------------------------------------------------
@@ -395,13 +400,13 @@ def test_preview_prints_the_judge_and_hides_the_escape_when_not_eligible(alice):
         ["policy", "guard", "set", "--key", "alice", "--level", "2", "--preview",
          "--body", _text(2)],
         [_ok({"kind_name": "set_guard_r2", "available": True,
-              "judge_status": "judge", "judge_level": 1, "escape_eligible": False,
+              "judge_status": "judge", "judges": [_R1], "escape_eligible": False,
               "escape_delay_blocks": None, "executes_immediately": False,
               "satisfiable": True, "required_approvers": {"18": APPROVER},
               "allowing_subsets": [[18]], "screen": {"ok": True, "error": None},
               "new_body_slots": {"19": APPROVER}})])
     assert rc == 0
-    assert "judged by: R1" in out
+    assert "judged by: account-wide R1" in out
     assert "time escape" not in out
     assert f"i19: {APPROVER}" in out and "future changes" in out
 
@@ -410,7 +415,7 @@ def test_preview_with_no_judge_says_it_executes_immediately(alice):
     _, out, _ = _run(
         ["policy", "guard", "revoke", "--key", "alice", "--preview"],
         [_ok({"kind_name": "revoke_guard", "available": True,
-              "judge_status": "none", "judge_level": None, "escape_eligible": True,
+              "judge_status": "none", "judges": [], "escape_eligible": True,
               "escape_delay_blocks": 1000, "executes_immediately": True})])
     assert "no judge, executes immediately" in out
 
@@ -421,7 +426,7 @@ def _row(**over):
         "kind_name": "set_guard_r2", "sender_pubkey": "aa" * 48, "body": "b",
         "body_hash": "ee" * 32, "offer_id": "", "status": "open", "ready": False,
         "created_height": 10, "escape_height": None, "expire_at_height": 2010,
-        "target_level": 2, "judge_status": "judge", "judge_level": 1,
+        "target_level": 2, "judge_status": "judge", "judges": [_R1],
         "escape_eligible": False,
         "approvers": {},
     }
@@ -433,16 +438,16 @@ def test_a_row_without_escape_prints_levels_and_no_time_escape():
     from tau_testnet_cli.cli import render_rule_change_row
 
     text = "\n".join(render_rule_change_row(_row()))
-    assert "targets R2, judged by R1" in text
+    assert "targets R2, judged by account-wide R1" in text
     assert "no time escape" in text
     assert "only the judge's approvals" in text
 
 
 @pytest.mark.parametrize("over, wanted, unwanted", [
-    ({"judge_status": "none", "judge_level": None}, "targets R2, no judge", "immediately"),
-    ({"judge_status": "invalid", "judge_level": None},
+    ({"judge_status": "none", "judges": []}, "targets R2, no judge", "immediately"),
+    ({"judge_status": "invalid", "judges": []},
      "targets R2, invalid for the account's current rules", "judged by"),
-    ({"judge_status": None, "judge_level": None}, "targets R2\n", "judge"),
+    ({"judge_status": None, "judges": []}, "targets R2\n", "judge"),
 ])
 def test_a_row_words_its_judge_without_claiming_immediate_execution(over, wanted, unwanted):
     from tau_testnet_cli.cli import render_rule_change_row
@@ -453,10 +458,10 @@ def test_a_row_words_its_judge_without_claiming_immediate_execution(over, wanted
 
 
 @pytest.mark.parametrize("over, wanted", [
-    ({"judge_status": "none", "judge_level": None}, "targets    R2, no judge"),
-    ({"judge_status": "invalid", "judge_level": None},
+    ({"judge_status": "none", "judges": []}, "targets    R2, no judge"),
+    ({"judge_status": "invalid", "judges": []},
      "targets    R2, invalid for the account's current rules"),
-    ({"judge_status": None, "judge_level": None}, "targets    R2\n"),
+    ({"judge_status": None, "judges": []}, "targets    R2\n"),
 ])
 def test_the_bot_summary_words_its_judge(over, wanted):
     text = common.describe_rule_change(_row(**over))
@@ -477,13 +482,13 @@ def test_a_row_with_escape_keeps_the_escape_line():
 
 def test_the_bot_summary_shows_levels_and_escape():
     text = common.describe_rule_change(_row(escape_height=1010, kind=4, target_level=1))
-    assert "targets    R1, judged by R1" in text
+    assert "targets    R1, judged by account-wide R1" in text
     assert "escape at  height 1010" in text
 
 
 def test_the_bot_summary_says_when_there_is_no_escape():
     text = common.describe_rule_change(_row())
-    assert "targets    R2, judged by R1" in text
+    assert "targets    R2, judged by account-wide R1" in text
     assert "no time escape" in text and "escape at" not in text
 
 
@@ -514,7 +519,8 @@ def _node(expr):
         + "const MAX_POLICY_PARTS = 4;\n"
         + "".join(_function(src, n) for n in (
             "authorityKindFor", "authorityKindTarget", "ruleChangeEscapeEligible",
-            "buildRuleChangeRequestBody", "formatRuleChangeSummary"))
+            "buildRuleChangeRequestBody", "ruleChangeChainName", "ruleChangeDelayText",
+            "ruleChangeRequestedDelay", "ruleChangeJudgeText", "formatRuleChangeSummary"))
         + f"process.stdout.write(JSON.stringify({expr}));\n"
     )
     res = subprocess.run(["node", "-e", script], capture_output=True, timeout=60)
@@ -572,3 +578,102 @@ def test_the_weaker_template_allows_only_kinds_1_3_and_4_without_x():
     assert allowed == {1, 3, 4}
     header = weaker.split("always", 1)[0]
     assert "R1" in header and "R2" in header and "creation" in header
+
+
+# --- part chains and escape delays: wallet and bot -----------------------------
+
+def _wallet(expr):
+    src = _source()
+    consts = re.search(r"^const RULE_CHANGE_KINDS = \{.*?^\};\n", src, re.S | re.M).group(0)
+    names = ("authorityKindTarget", "ruleChangeEscapeEligible",
+             "buildRuleChangeRequestBody", "parseEscapeField", "ruleChangeChainName",
+             "ruleChangeDelayText", "ruleChangeRequestedDelay", "ruleChangeJudgeText",
+             "formatRuleChangeSummary", "ruleChangeRowText")
+    script = (
+        consts
+        + "const RULE_CHANGE_DELAY_BLOCKS = 1000;\nconst MAX_POLICY_PARTS = 8;\n"
+        + "".join(_function(src, n) for n in names)
+        + f"process.stdout.write(JSON.stringify({expr}));\n"
+    )
+    res = subprocess.run(["node", "-e", script], capture_output=True, timeout=60)
+    assert res.returncode == 0, res.stderr.decode()
+    return json.loads(res.stdout)
+
+
+@needs_node
+def test_the_wallet_body_carries_the_chain_and_each_delay_form():
+    bodies = _wallet("""['', ' 5 ', '9000', 'never'].map((text) => buildRuleChangeRequestBody(
+        {kind: 4, chain: 3, rule_text: 'x', escape_blocks: parseEscapeField(text)}))""")
+    assert [b["chain"] for b in bodies] == [3] * 4
+    assert [b.get("escape_blocks") for b in bodies] == [None, 5, 9000, "never"]
+    assert "escape_blocks" not in bodies[0]
+    refused = _wallet("""['0', '9001', '-1', '1.5', 'Never', '1e3'].map((text) => {
+        try { parseEscapeField(text); return 'taken'; } catch (e) { return 'refused'; }
+    })""")
+    assert refused == ["refused"] * 6
+
+
+@needs_node
+def test_the_wallet_summary_with_the_nodes_answer():
+    text = _wallet("""formatRuleChangeSummary(
+        {kind: 4, chain: 2, approvers: {}, escape_blocks: 'never'}, 3000, 4000,
+        {judge_status: 'judge', judges: [{name: 'part 2 R1'}, {name: 'account-wide R1'}],
+         escape_delay_blocks: 3000, warnings: ['careful.']})""")
+    assert "Chain: part 2" in text
+    assert "Approval: judged by part 2 R1 and account-wide R1" in text
+    assert "Time escape: 3000 blocks" in text and "expires before" in text
+    assert "Requested delay: never" in text
+    assert "WARNING: careful." in text and "could not be asked" not in text
+
+
+@needs_node
+def test_the_wallet_summary_without_an_answer():
+    text = _wallet("formatRuleChangeSummary({kind: 4, chain: 0, approvers: {}}, 2000, 3000, null)")
+    assert "Chain: account-wide" in text and "could not be asked" in text
+    assert "Time escape: 1000 blocks" in text
+    assert "Requested delay: keeps the present delay" in text
+
+
+@needs_node
+def test_the_wallet_row_shows_chain_judges_and_both_delays():
+    text = _wallet("""ruleChangeRowText({kind: 4, chain: 2, target_level: 1, status: 'open',
+        judge_status: 'judge', judges: [{name: 'part 2 R1'}, {name: 'account-wide R1'}],
+        escape_blocks: 7, escape_delay_blocks: null, escape_height: null,
+        expire_at_height: 99, approvers: {18: {state: 'awaiting'}}})""")
+    assert text == (
+        "chain part 2, targets R1, judged by part 2 R1 and account-wide R1, "
+        "requested delay: 7 blocks, delay in force: never, no time escape, "
+        "expires at 99; i18 awaiting")
+
+
+def test_the_account_wide_template_reads_slot_22():
+    from consensus.admission import _screen_guard_domains
+    from consensus.rule_offers import clause_body_v1
+    from wallet_templates import shipped_guard_templates
+
+    text = shipped_guard_templates()["Guard: account-wide co-signer on slot 22"]
+    body = clause_body_v1(text)
+    assert _screen_guard_domains(body) is None
+    assert list(getapprovalslots.extract_slot_approvers(body)) == [22]
+    assert "i18 to i21" in text and "i22 to i25" in text and "same slot" in text
+
+
+@pytest.mark.parametrize("over,line", [
+    ({"kind": 4, "escape_blocks": None, "escape_delay_blocks": 1000},
+     "keeps the present delay (in force now: 1000 blocks)"),
+    ({"kind": 4, "escape_blocks": 7, "escape_delay_blocks": 1000},
+     "sets the delay to 7 blocks (in force now: 1000 blocks)"),
+    ({"kind": 4, "escape_blocks": "never", "escape_delay_blocks": None},
+     "sets the delay to never: without the approvers of this rule nobody can "
+     "change it (in force now: never)"),
+    ({"kind": 5, "escape_blocks": None, "escape_delay_blocks": 1000},
+     "removes this rule's delay (in force now: 1000 blocks)"),
+])
+def test_the_bot_summary_always_says_what_happens_to_the_delay(over, line):
+    text = common.describe_rule_change(_row(
+        chain=2, target_level=1, judges=[{"name": "part 2 R1"}, _R1], **over))
+    assert "  chain      part 2\n" in text
+    assert [line.split()[0] for line in text.splitlines()[1:3]] == ["kind", "chain"]
+    assert len(re.findall(r"^  chain ", text, re.M)) == 1
+    assert "judged by part 2 R1 and account-wide R1" in text
+    assert f"  delay      {line}\n" in text

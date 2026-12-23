@@ -412,7 +412,7 @@ def scenario_authority_chain(rig):
     rig.settle(lambda: rig.request(r2_id) is not None, "the R2 request to be mined")
     row = rig.request(r2_id) or {}
     check("the R2 request parks, judged by R1",
-          row.get("status") == "open" and row.get("judge_level") == 1, row)
+          row.get("status") == "open" and [j["level"] for j in row.get("judges") or []] == [1], row)
     check("the kind-6 row reports no escape height", row.get("escape_height") is None, row)
     res = rig.cast_vote("xavier", r2_id)
     check("X's vote on the R2 request is admitted", base.ok(res), res)
@@ -432,7 +432,7 @@ def scenario_authority_chain(rig):
     rig.settle(lambda: rig.request(r1_id) is not None, "the R1 request to be mined")
     row = rig.request(r1_id) or {}
     check("the R1 replacement is judged by R2",
-          row.get("status") == "open" and row.get("judge_level") == 2, row)
+          row.get("status") == "open" and [j["level"] for j in row.get("judges") or []] == [2], row)
 
     rig.cast_vote("xavier", r1_id)
     for _ in range(2):
@@ -454,7 +454,7 @@ def scenario_authority_chain(rig):
     check("getapprovalslots --kind 4 returns R2's slots",
           slots.get("slots") == {"18": pk["yuri"], "19": pk["zoe"]}, slots)
     check("getapprovalslots --kind 4 reports judge level 2",
-          slots.get("judge_level") == 2, slots)
+          [j["level"] for j in slots.get("judges") or []] == [2], slots)
 
 
 PART_1_CAP, PART_2_CAP, PART_2_NEW_CAP = 1000, 200, 300

@@ -4,8 +4,11 @@ ADVISORY and node-local. Policy and authority clause text is inspected only
 here, and never consensus-binding: a shape the regex cannot read returns an
 empty map and the client falls back to explicit flags. Without a flag the slots
 are the o5 policy's; with --kind or --request-id they are those of every
-authority rule that judges that change, as one union. --kind means part 1 or the
-account-wide chain.
+authority rule that judges that change, listed per rule under `judges` and as one
+union. --kind means part 1 or the account-wide chain unless --part or --chain
+says otherwise. A request takes each approver and each slot once, so a slot with
+two keys, or a key with two slots, is left out of the union and listed in
+`slot_conflicts`.
 
 Why it exists: a client must declare exactly the approvers an amount requires,
 because the declaration IS the inbox scoping. The wallet that generated the rule
@@ -35,6 +38,7 @@ with the neutral clause). `clause_body_v1` normalises a submitted unit by:
   annotations (such as `:bv[24]` and `:bv[384]`) verbatim.
 """
 import hashlib
+import itertools
 import re
 from typing import Optional
 
@@ -75,38 +79,73 @@ def extract_slot_approvers(clause_body: str) -> dict:
 
 def _authority_rules(tip, address: str) -> list:
     rules = []
-    for level in range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1):
-        body = tip.clause_for(address, tau_defs.authority_index(level))
-        if not body:
-            break
-        rules.append({"level": level, "body": body})
+    for chain in range(tau_defs.ACCOUNT_CHAIN, tau_defs.MAX_POLICY_PARTS + 1):
+        for level in range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1):
+            body = tip.clause_for(address, tau_defs.authority_index(level, chain))
+            if not body:
+                break
+            rules.append({"chain": chain, "level": level, "body": body})
     return rules
 
 
+def pair_conflicts(first: str, first_slots: dict, second: str, second_slots: dict) -> list:
+    """Why one request cannot serve two rules: a slot they give two keys, or a
+    key they share no slot for."""
+    conflicts = [
+        {"slot": slot, "approvers": {first: key, second: second_slots[slot]}}
+        for slot, key in sorted(first_slots.items())
+        if second_slots.get(slot, key) != key
+    ]
+    for key in sorted(set(first_slots.values()) & set(second_slots.values())):
+        mine = sorted(s for s, k in first_slots.items() if k == key)
+        theirs = sorted(s for s, k in second_slots.items() if k == key)
+        if not set(mine) & set(theirs):
+            conflicts.append(
+                {"approver": key, "slots": {first: mine[0], second: theirs[0]}})
+    return conflicts
+
+
+def judge_views(judges) -> tuple:
+    """(judges, slots, slot_conflicts) of the rules that judge one change."""
+    from consensus import sender_policy
+
+    read = [(sender_policy.rule_name(j.chain, j.level), j,
+             extract_slot_approvers(j.body)) for j in judges]
+    views = [{
+        "chain": judge.chain,
+        "level": judge.level,
+        "name": name,
+        "slots": {str(s): k for s, k in slots.items()},
+        "unreadable": not slots,
+    } for name, judge, slots in read]
+    conflicts = []
+    for (first, _a, mine), (second, _b, theirs) in itertools.combinations(read, 2):
+        conflicts += pair_conflicts(first, mine, second, theirs)
+    bad_slots = {c["slot"] for c in conflicts if "slot" in c}
+    bad_keys = {c["approver"] for c in conflicts if "approver" in c}
+    merged: dict = {}
+    for _name, _judge, slots in read:
+        merged.update((s, k) for s, k in slots.items()
+                      if s not in bad_slots and k not in bad_keys)
+    return views, {str(s): k for s, k in sorted(merged.items())}, conflicts
+
+
 def _kind_slots(tip, address: str, kind: int, part: int):
-    """Union of the slots of every rule that judges the change. A slot two judges
-    give to different keys is left out: one request cannot satisfy both."""
     from consensus import sender_policy
 
     choice = sender_policy.rule_change_judges(tip.clause_for, address, kind, part)
     if choice.status == sender_policy.JUDGE_INVALID:
         return api_response.error_response(_CMD, choice.reason, "INVALID_PARAMS")
-    given: dict = {}
-    unreadable = False
-    for judge in choice.judges:
-        judge_slots = extract_slot_approvers(judge.body)
-        unreadable = unreadable or not judge_slots
-        for slot, pubkey in judge_slots.items():
-            given.setdefault(slot, set()).add(pubkey)
-    slots = {s: next(iter(keys)) for s, keys in sorted(given.items()) if len(keys) == 1}
+    judges, slots, conflicts = judge_views(choice.judges)
     return api_response.success_response(_CMD, {
         "address": address,
         "advisory": True,
         "kind": kind,
         "judge_status": choice.status,
-        "judge_level": choice.judges[0].level if choice.judges else None,
-        "slots": {str(k): v for k, v in slots.items()},
-        "unreadable": unreadable,
+        "judges": judges,
+        "slots": slots,
+        "slot_conflicts": conflicts,
+        "unreadable": any(judge["unreadable"] for judge in judges),
         "note": (
             "Advisory: slots of the rules that judge this change, read by "
             "pattern, never consensus-binding."
@@ -114,9 +153,29 @@ def _kind_slots(tip, address: str, kind: int, part: int):
     })
 
 
+def _scope(kind: int, flag, value):
+    """(part or chain, None) for a --kind query, or (None, why not)."""
+    names_part = tau_defs.kind_target(kind)[0] == 0
+    if flag is None:
+        return (tau_defs.DEFAULT_POLICY_PART if names_part
+                else tau_defs.ACCOUNT_CHAIN), None
+    wanted = "--part" if names_part else "--chain"
+    if flag != wanted:
+        return None, f"kind {kind} takes {wanted}, not {flag}"
+    low = tau_defs.DEFAULT_POLICY_PART if names_part else tau_defs.ACCOUNT_CHAIN
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is None or not low <= number <= tau_defs.MAX_POLICY_PARTS:
+        return None, f"{flag} must be an integer {low}..{tau_defs.MAX_POLICY_PARTS}"
+    return number, None
+
+
 def execute(raw_command: str, container):
     parts = raw_command.split()
-    usage = f"Usage: {_CMD} <address> [--kind K | --request-id R]"
+    usage = (f"Usage: {_CMD} <address> "
+             "[--kind K [--part P | --chain C] | --request-id R]")
     if len(parts) < 2:
         return api_response.error_response(_CMD, usage, "INVALID_PARAMS")
     try:
@@ -126,8 +185,11 @@ def execute(raw_command: str, container):
 
     flag = parts[2] if len(parts) > 2 else None
     value = parts[3] if len(parts) > 3 else None
-    if flag is not None and (flag not in ("--kind", "--request-id")
-                             or value is None or len(parts) > 4):
+    scope_flag = scope_value = None
+    if flag == "--kind" and len(parts) == 6 and parts[4] in ("--part", "--chain"):
+        scope_flag, scope_value = parts[4], parts[5]
+    elif flag is not None and (flag not in ("--kind", "--request-id")
+                               or value is None or len(parts) > 4):
         return api_response.error_response(_CMD, usage, "INVALID_PARAMS")
 
     from consensus.facade import TipAdmissionView
@@ -149,8 +211,9 @@ def execute(raw_command: str, container):
             return api_response.error_response(
                 _CMD, f"kind must be 1 to {tau_defs.RULE_CHANGE_KIND_MAX}.",
                 "INVALID_PARAMS")
-        part = (tau_defs.DEFAULT_POLICY_PART if tau_defs.kind_target(kind)[0] == 0
-                else tau_defs.ACCOUNT_CHAIN)
+        part, why = _scope(kind, scope_flag, scope_value)
+        if why:
+            return api_response.error_response(_CMD, why, "INVALID_PARAMS")
         return _kind_slots(tip, address, kind, part)
 
     if flag == "--request-id":

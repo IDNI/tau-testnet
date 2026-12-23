@@ -138,6 +138,10 @@ def _persist(mgr=None, *, guard=True, policy=False, offer=True, head=HEIGHT):
     return mgr
 
 
+def _levels(data):
+    return [judge["level"] for judge in data["judges"]]
+
+
 def _data(resp):
     parsed = json.loads(resp)
     assert parsed.get("status") == "ok", parsed
@@ -306,7 +310,7 @@ def test_preview_with_no_guard_executes_immediately():
     _persist(guard=False)
     data = _data(_preview(_draft(KIND_SET)))
     assert data["request_type"] == "rule_change"
-    assert data["judge_status"] == "none" and data["judge_level"] is None
+    assert data["judge_status"] == "none" and _levels(data) == []
     assert data["executes_immediately"] is True
     assert data["escape_delay_blocks"] == tau_defs.RULE_CHANGE_DELAY_BLOCKS
     assert data["screen"] == {"ok": True, "error": None}
@@ -323,7 +327,7 @@ def test_preview_with_a_permissive_guard_executes_immediately(evaluator):
     _persist()
     _set_verdict(evaluator, lambda inputs: "1")
     data = _data(_preview(_draft(KIND_SET, approvers={"18": BOB})))
-    assert data["judge_status"] == "judge" and data["judge_level"] == 1
+    assert data["judge_status"] == "judge" and _levels(data) == [1]
     assert data["executes_immediately"] is True
     assert data["required_slots"] == []
 
@@ -332,7 +336,7 @@ def test_preview_names_the_slot_subsets_that_satisfy_the_guard(evaluator):
     _persist()
     _set_verdict(evaluator, _needs(BOB))
     data = _data(_preview(_draft(KIND_SET, approvers={"18": BOB, "19": CAROL})))
-    assert data["judge_level"] == 1
+    assert _levels(data) == [1]
     assert data["executes_immediately"] is False
     assert data["satisfiable"] is True
     assert data["required_slots"] == [18]
@@ -446,7 +450,7 @@ def test_a_transfer_draft_takes_the_transfer_path():
 def test_slots_report_the_guard_beside_the_unchanged_fields():
     _persist(guard=True, policy=True)
     data = _data(getapprovalslots.execute("getapprovalslots " + ALICE, None))
-    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
+    assert data["authority_rules"] == [{"chain": 0, "level": 1, "body": GUARD_BODY}]
     assert data["has_clause"] is True
     assert {"advisory", "slots", "unreadable", "note", "address"} <= set(data)
 
@@ -470,7 +474,8 @@ def test_the_guard_is_not_mistaken_for_the_policy_clause():
 def test_getruleoffers_returns_the_guard_separately(container):
     _persist(guard=True, policy=True)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
-    assert data["authority_rules"] == [{"chain": 0, "level": 1, "body": GUARD_BODY}]
+    assert data["authority_rules"] == [
+        {"chain": 0, "level": 1, "body": GUARD_BODY, "escape_blocks": 1000}]
     assert data["accepted_clauses"] == [{"target_stream": 5, "clause_body": _OFF}]
     assert GUARD_INDEX not in data["supported_target_streams"]
     assert GUARD_INDEX not in [c["target_stream"] for c in data["accepted_clauses"]]
@@ -487,7 +492,8 @@ def test_getruleoffers_guard_only_account_has_no_accepted_clauses(container):
     _persist(guard=True, policy=False)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
     assert data["accepted_clauses"] == []
-    assert data["authority_rules"] == [{"chain": 0, "level": 1, "body": GUARD_BODY}]
+    assert data["authority_rules"] == [
+        {"chain": 0, "level": 1, "body": GUARD_BODY, "escape_blocks": 1000}]
 
 
 def test_getruleconflict_never_reports_the_guard(container):

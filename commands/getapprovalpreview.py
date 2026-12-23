@@ -120,8 +120,65 @@ def _rule_change_screen(request, tip, error=None):
     return {"ok": not error, "error": error or None}
 
 
+def _new_body_conflicts(tip, request, level) -> list:
+    """Conflicts between a new authority rule and the rules that will judge with it."""
+    from commands.getapprovalslots import extract_slot_approvers, pair_conflicts
+
+    if request.part != tau_defs.ACCOUNT_CHAIN:
+        others = [(tau_defs.ACCOUNT_CHAIN, 1)]
+    elif level == 1:
+        others = [(chain, above)
+                  for chain in range(1, tau_defs.MAX_POLICY_PARTS + 1)
+                  for above in range(1, sender_policy.authority_top(
+                      tip.clause_for, request.sender_pubkey, chain) + 1)]
+    else:
+        others = []
+    mine = extract_slot_approvers(request.body)
+    conflicts = []
+    for chain, above in others:
+        body = tip.clause_for(
+            request.sender_pubkey, tau_defs.authority_index(above, chain))
+        if body:
+            conflicts += pair_conflicts(
+                sender_policy.rule_name(request.part, level), mine,
+                sender_policy.rule_name(chain, above), extract_slot_approvers(body))
+    return conflicts
+
+
+def _conflict_warning(conflict: dict) -> str:
+    if "slot" in conflict:
+        first, second = conflict["approvers"]
+        what = f"Slot i{conflict['slot']} holds one key in {first} and another in {second}"
+    else:
+        (first, mine), (second, theirs) = conflict["slots"].items()
+        what = (f"Key {conflict['approver'][:16]}... sits in slot i{mine} of {first} "
+                f"and slot i{theirs} of {second}")
+    return f"{what}: approvals may never be able to release such a change."
+
+
+def _warnings(tip, request, level, conflicts) -> list:
+    out = []
+    if request.escape == tau_defs.ESCAPE_NEVER:
+        rule = sender_policy.rule_name(request.part, level)
+        out.append(
+            f"This request sets the delay of {rule} to never: if the approvers "
+            "needed to change it are lost, nobody can change it.")
+    out += [_conflict_warning(c) for c in conflicts]
+    sender = request.sender_pubkey
+    if (tau_defs.is_authority_set_kind(request.kind)
+            and request.part != tau_defs.ACCOUNT_CHAIN
+            and not tip.clause_for(sender, tau_defs.authority_index(1))
+            and len(sender_policy.policy_parts(tip.clause_for, sender))
+            < tau_defs.MAX_POLICY_PARTS):
+        out.append(
+            "No account-wide R1 guards this account and some policy parts are "
+            "empty: whoever holds your key can fill an empty part after "
+            f"{tau_defs.RULE_CHANGE_DELAY_BLOCKS} blocks unless you cancel the request.")
+    return out
+
+
 def _execute_rule_change(draft):
-    from commands.getapprovalrequests import KIND_NAMES
+    from commands.getapprovalrequests import KIND_NAMES, delay_value
     from consensus.approvals import (
         TX_TYPE_RULE_CHANGE_REQUEST,
         parse_rule_change_request_checked,
@@ -141,6 +198,10 @@ def _execute_rule_change(draft):
     for name in ("part", "chain", "escape_blocks"):
         if name in draft:
             tx[name] = draft[name]
+    probe = draft.get("probe", True)
+    if not isinstance(probe, bool):
+        return api_response.error_response(
+            _CMD, "probe must be true or false.", "INVALID_PARAMS")
     request, why = parse_rule_change_request_checked(tx)
     if request is None:
         return api_response.error_response(_CMD, why, "INVALID_PARAMS")
@@ -153,7 +214,7 @@ def _execute_rule_change(draft):
         )
 
     candidates = dict(request.approvers)
-    if len(candidates) > MAX_PREVIEW_SLOTS:
+    if probe and len(candidates) > MAX_PREVIEW_SLOTS:
         return api_response.success_response(_CMD, {
             "advisory": True,
             "available": False,
@@ -170,7 +231,7 @@ def _execute_rule_change(draft):
             _CMD, f"i{bad_slot} is not an approval slot.", "INVALID_PARAMS"
         )
 
-    from commands.getapprovalslots import extract_slot_approvers
+    from commands.getapprovalslots import extract_slot_approvers, judge_views
     from consensus import admission
 
     choice = sender_policy.rule_change_judges(
@@ -180,6 +241,9 @@ def _execute_rule_change(draft):
         tip.clause_for, request.sender_pubkey, request.kind, request.part)
     eligible = delay is not None
     precondition = admission._rule_change_precondition_error(request, tip)
+    judges, slots, conflicts = judge_views(choice.judges)
+    new_conflicts = (_new_body_conflicts(tip, request, target_level)
+                     if tau_defs.is_authority_set_kind(request.kind) else [])
     data = {
         "request_type": "rule_change",
         "advisory": True,
@@ -190,7 +254,12 @@ def _execute_rule_change(draft):
         "chain": request.part if target_level else None,
         "target_level": target_level,
         "judge_status": choice.status,
-        "judge_level": choice.judges[0].level if choice.judges else None,
+        "judges": judges,
+        "slots": slots,
+        "slot_conflicts": conflicts,
+        "new_body_slot_conflicts": new_conflicts,
+        "warnings": _warnings(tip, request, target_level, conflicts + new_conflicts),
+        "escape_blocks": delay_value(request.escape),
         "escape_eligible": eligible,
         "escape_delay_blocks": delay,
         "escape_height": tip.next_block_height + delay if eligible else None,
@@ -204,6 +273,11 @@ def _execute_rule_change(draft):
             f"Slots the new R{target_level} body reads: the approvals future "
             f"changes at that level will need."
         )
+    if not probe:
+        data.update(dict.fromkeys(
+            ("executes_immediately", "required_slots", "required_approvers",
+             "allowing_subsets", "satisfiable")), probes=0)
+        return api_response.success_response(_CMD, data)
     if precondition:
         data.update({
             "executes_immediately": False,
