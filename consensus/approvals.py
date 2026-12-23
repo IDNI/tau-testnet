@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import tau_defs
 
@@ -554,6 +554,7 @@ class RuleChangeRequest:
     offer_id: str                      # 64 lowercase hex for kind 3, else ""
     approvers: Dict[int, str]          # slot index -> approver pubkey
     expire_at_height: int
+    escape: str = ""                   # "" keeps the delay; else "never" or blocks
 
     @property
     def body(self) -> str:
@@ -586,6 +587,7 @@ class RuleChangeRequest:
             offer_id=self.offer_id,
             approvers=self.approvers,
             expire_at_height=self.expire_at_height,
+            escape=self.escape,
         )
 
     @property
@@ -667,6 +669,19 @@ def parse_rule_change_request_checked(
     if not has_body and rule_text != "":
         return None, "this kind carries no rule_text"
 
+    escape = ""
+    if "escape_blocks" in tx:
+        if not has_body:
+            return None, "this kind carries no escape_blocks"
+        value = tx["escape_blocks"]
+        is_blocks = (not isinstance(value, bool) and isinstance(value, int)
+                     and 1 <= value <= tau_defs.MAX_ESCAPE_DELAY_BLOCKS)
+        if not is_blocks and value != tau_defs.ESCAPE_NEVER:
+            return None, (f"escape_blocks must be an integer 1.."
+                          f"{tau_defs.MAX_ESCAPE_DELAY_BLOCKS} or "
+                          f'"{tau_defs.ESCAPE_NEVER}"')
+        escape = str(value)
+
     offer_id = tx.get("offer_id", "")
     if offer_id is None:
         offer_id = ""
@@ -706,6 +721,7 @@ def parse_rule_change_request_checked(
         offer_id=offer_id,
         approvers=approvers,
         expire_at_height=expire_at,
+        escape=escape,
     ), ""
 
 
@@ -788,6 +804,7 @@ class RuleChangeRequestEntry:
     ready: bool = False
     # Node-local, never hashed: why a failed request failed. Replay re-derives it.
     failure_reason: str = ""
+    escape: str = ""
 
     @property
     def body_hash(self) -> bytes:
@@ -989,6 +1006,7 @@ class ApprovalRequestLifecycleManager:
                     entry.status,
                     entry.declined,
                     entry.ready,
+                    entry.escape,
                 )
                 for request_id, entry in self.rule_change_requests.items()
             ],
@@ -1285,14 +1303,18 @@ class ApprovalRequestLifecycleManager:
         entry.ready = True
         return True
 
-    def mark_escape_due_ready(self, height: int) -> List[bytes]:
-        """Flag every OPEN request whose delay has passed, in id order."""
-        due = sorted(
-            rid for rid, e in self.open_rule_changes().items()
-            if not e.ready
-            and tau_defs.escape_eligible(e.kind)
-            and height >= e.created_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
-        )
+    def mark_escape_due_ready(
+        self, height: int,
+        delay_for: Callable[[RuleChangeRequestEntry], Optional[int]],
+    ) -> List[bytes]:
+        """Flag every OPEN request whose delay in force has passed, in id order."""
+        due = []
+        for rid, entry in sorted(self.open_rule_changes().items()):
+            if entry.ready:
+                continue
+            delay = delay_for(entry)
+            if delay is not None and height >= entry.created_height + delay:
+                due.append(rid)
         for rid in due:
             self.rule_change_requests[rid].ready = True
         return due
@@ -1335,6 +1357,7 @@ class ApprovalRequestLifecycleManager:
             approvers=dict(request.approvers),
             created_height=int(created_height),
             expire_at_height=request.expire_at_height,
+            escape=request.escape,
         )
         return True
 
@@ -1461,5 +1484,6 @@ class ApprovalRequestLifecycleManager:
                 "expire_at_height": entry.expire_at_height,
                 "status": entry.status,
                 "failure_reason": entry.failure_reason,
+                "escape": entry.escape,
             })
         return rows

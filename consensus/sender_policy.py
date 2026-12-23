@@ -80,6 +80,15 @@ def slot_literals(voted: dict) -> dict:
     }
 
 
+def rule_name(chain: int, level: int) -> str:
+    """R(level) on `chain`; level 0 is policy part `chain` itself."""
+    if level == 0:
+        return f"policy part {chain}"
+    owner = ("account-wide" if chain == tau_defs.ACCOUNT_CHAIN
+             else f"part {chain}")
+    return f"{owner} R{level}"
+
+
 class Judge(NamedTuple):
     """One rule that judges a change: R(level) on `chain` (0 = account-wide)."""
 
@@ -89,9 +98,7 @@ class Judge(NamedTuple):
 
     @property
     def name(self) -> str:
-        owner = ("account-wide" if self.chain == tau_defs.ACCOUNT_CHAIN
-                 else f"part {self.chain}")
-        return f"{owner} R{self.level}"
+        return rule_name(self.chain, self.level)
 
 
 class JudgeChoice(NamedTuple):
@@ -179,8 +186,105 @@ def policy_budget_error(clause_for, sender: str, part: int, body: str):
             f"with this change they would hold {total}")
 
 
+def _delay_blocks(value: str):
+    return None if value == tau_defs.ESCAPE_NEVER else int(value)
+
+
+def _delay_in_force(clause_for, sender: str, chain: int, level: int):
+    value = clause_for(sender, tau_defs.escape_delay_index(chain, level))
+    return _delay_blocks(value) if value else tau_defs.default_escape_delay(level)
+
+
+def escape_delay(clause_for, sender: str, kind: int, part: int):
+    """Blocks after which a request releases without approvals, or None for never."""
+    choice = rule_change_judges(clause_for, sender, kind, part)
+    if choice.status in (JUDGE_WAIT, JUDGE_NONE):
+        return tau_defs.RULE_CHANGE_DELAY_BLOCKS
+    return _delay_in_force(clause_for, sender, part, tau_defs.kind_target(kind)[0])
+
+
+def _rules_above(clause_for, sender: str, chain: int, level: int) -> list:
+    top = authority_top(clause_for, sender, chain)
+    if level == 0 and not top:
+        chain = tau_defs.ACCOUNT_CHAIN
+        top = authority_top(clause_for, sender, chain)
+    return [(chain, above) for above in range(level + 1, top + 1)]
+
+
+def _delay_problem(clause_for, sender: str, chain: int, level: int, delay):
+    """None when `delay` holds on rule (chain, level), else the rule above that
+    is shorter; () for a policy part that has nothing above it."""
+    longest = float("inf")
+    own = longest if delay is None else delay
+    above = _rules_above(clause_for, sender, chain, level)
+    if level == 0 and not above and own > tau_defs.RULE_CHANGE_DELAY_BLOCKS:
+        return ()
+    for rule in above:
+        other = _delay_in_force(clause_for, sender, *rule)
+        if own > (longest if other is None else other):
+            return rule
+    return None
+
+
+def _registered_rules(clause_for, sender: str, chain: int) -> list:
+    """(chain, level) with a registered delay that a write on `chain` can affect."""
+    if chain == tau_defs.ACCOUNT_CHAIN:
+        rules = [(chain, level)
+                 for level in range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1)]
+        rules += [(p, 0) for p in range(1, tau_defs.MAX_POLICY_PARTS + 1)]
+    else:
+        rules = [(chain, level)
+                 for level in range(tau_defs.MAX_AUTHORITY_LEVELS + 1)]
+    return [rule for rule in rules
+            if clause_for(sender, tau_defs.escape_delay_index(*rule))]
+
+
+def escape_order_error(clause_for, sender: str, kind: int, part: int, escape: str):
+    """Why the registered delays would not hold after this set or accept, or None."""
+    level = tau_defs.kind_target(kind)[0]
+    written = {tau_defs.policy_part_index(part) if level == 0
+               else tau_defs.authority_index(level, part): "written"}
+    target = (part, level)
+    if escape:
+        default = tau_defs.default_escape_delay(level)
+        stored = None if _delay_blocks(escape) == default else escape
+        written[tau_defs.escape_delay_index(*target)] = stored
+
+    def after(who, index):
+        return written[index] if index in written else clause_for(who, index)
+
+    def refusal(rule, blocker):
+        name = rule_name(*rule)
+        if not blocker:
+            return (f"{name} has no rule above it, so its delay may be at most "
+                    f"{tau_defs.RULE_CHANGE_DELAY_BLOCKS} blocks")
+        short = rule_name(*blocker)
+        when = "in this request" if blocker == target else "first"
+        return (f"the delay of {short} is shorter than the delay of {name}; "
+                f"raise {short} {when}")
+
+    if escape:
+        blocker = _delay_problem(after, sender, *target,
+                                 _delay_in_force(after, sender, *target))
+        if blocker is not None:
+            return refusal(target, blocker)
+    if level == 0:
+        return None
+    for rule in _registered_rules(after, sender, part):
+        if escape and rule == target:
+            continue
+        blocker = _delay_problem(after, sender, *rule,
+                                 _delay_in_force(after, sender, *rule))
+        if blocker is None:
+            continue
+        if _delay_problem(clause_for, sender, *rule,
+                          _delay_in_force(clause_for, sender, *rule)) is None:
+            return refusal(rule, blocker)
+    return None
+
+
 def rule_change_state_error(clause_for, sender: str, kind: int, part: int,
-                            body: str = ""):
+                            body: str = "", escape: str = ""):
     """Why the sender's present rules cannot take this change, or None. `body` is
     the clause a kind 1 or 3 change writes. Kind 3 has further offer-book checks."""
     target, op = tau_defs.kind_target(kind)
@@ -193,7 +297,8 @@ def rule_change_state_error(clause_for, sender: str, kind: int, part: int,
             if not clause_for(sender, index):
                 return f"there is no registered policy part {part} to revoke"
             return None
-        return policy_budget_error(clause_for, sender, part, body)
+        return (policy_budget_error(clause_for, sender, part, body)
+                or escape_order_error(clause_for, sender, kind, part, escape))
     try:
         index = tau_defs.authority_index(target, part)
     except ValueError as exc:
@@ -204,7 +309,11 @@ def rule_change_state_error(clause_for, sender: str, kind: int, part: int,
             name = f"part {part} R{target} authority rule"
         return f"there is no registered {name} to revoke"
     choice = rule_change_judges(clause_for, sender, kind, part)
-    return choice.reason if choice.status == JUDGE_INVALID else None
+    if choice.status == JUDGE_INVALID:
+        return choice.reason
+    if op == "revoke":
+        return None
+    return escape_order_error(clause_for, sender, kind, part, escape)
 
 
 def rule_change_blocked(clause_for, sender: str, kind: int, timestamp: int, *,

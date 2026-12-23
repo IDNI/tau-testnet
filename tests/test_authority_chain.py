@@ -82,11 +82,14 @@ def test_authority_kind_predicate():
     assert [k for k in range(0, 21) if tau_defs.is_authority_kind(k)] == list(range(4, 20))
 
 
-def test_escape_eligible_follows_target_level():
+def test_default_escape_delay_follows_target_level():
+    def delay(kind):
+        return tau_defs.default_escape_delay(tau_defs.kind_target(kind)[0])
+
     for kind in range(1, 6):
-        assert tau_defs.escape_eligible(kind)
+        assert delay(kind) == tau_defs.RULE_CHANGE_DELAY_BLOCKS
     for kind in range(6, 12):
-        assert not tau_defs.escape_eligible(kind)
+        assert delay(kind) is None
 
 
 @pytest.mark.parametrize("kind", range(1, 12))
@@ -130,11 +133,11 @@ def test_set_policy_and_set_guard_keep_their_checks():
 
 # Ids of part-1 (kinds 1..3) and account-wide (kinds 4, 5) requests: sender ab*48, seq 7, expire 123, approvers {18: cd*48}.
 PINNED_IDS = {
-    1: "18a54a0d10309abf894c53f783d548d8c56e7d7d46b16058b76ddaaffb1aae40",
-    2: "fa3eaa47602396d1fce5e3c24cfadbd6846d51a0a2cc7eaf515249be553c4508",
-    3: "73cca57266c164dadc9412bd7b7c646310178bf413b8c3b3fc71053e3b24b493",
-    4: "90132c62fff910e79dc0997e62f1ca703198d2e6d814362c9e283af2e917d0d2",
-    5: "b35b792ea02bad0f667329429f59e85f385f4f73b909b37f8a5c2e9c1fef96e0",
+    1: "6b47aac53f0a7ea9d3bb45659def25b7d9327f993a2966791cecd839ea0249fd",
+    2: "3c0632f128f79cecf6a91eaef1954eb34bbc2f08777ac0e332cc54bb4b1ffb66",
+    3: "4af122dad9c6cfe07569880bafbe742cfe1145243e250a4fd46cb60562ba400d",
+    4: "0307f61657f6b235c106ed34cf474632e41bbd1134d4640de6550489adb7cb0c",
+    5: "6bf98975a930cccf49fdca30498e35096ca850127d317244fb226430b6ffdf67",
 }
 
 

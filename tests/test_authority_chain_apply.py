@@ -219,8 +219,11 @@ def test_escape_follows_the_target_level_only():
     low, high = _req(REVOKE[1], 1), _req(REVOKE[2], 2)
     book.submit_rule_change(low, HEIGHT)
     book.submit_rule_change(high, HEIGHT)
-    assert book.mark_escape_due_ready(HEIGHT + D - 1) == []
-    assert book.mark_escape_due_ready(HEIGHT + D) == [low.request_id]
+    def default_delay(entry):
+        return tau_defs.default_escape_delay(tau_defs.kind_target(entry.kind)[0])
+
+    assert book.mark_escape_due_ready(HEIGHT + D - 1, default_delay) == []
+    assert book.mark_escape_due_ready(HEIGHT + D, default_delay) == [low.request_id]
     assert not book.get_rule_change(high.request_id).ready
 
 

@@ -636,6 +636,7 @@ def encode_rule_change_request(
     offer_id: str,
     approvers: Dict[Any, Any],
     expire_at_height: int,
+    escape: str = "",
 ) -> bytes:
     """Canonical bytes a rule-change request id commits to."""
     out = bytearray()
@@ -648,6 +649,7 @@ def encode_rule_change_request(
     out.extend(encode_string(str(offer_id or "")))
     out.extend(_encode_index_map(approvers, encode_pubkey48))
     out.extend(encode_uint64(int(expire_at_height)))
+    out.extend(encode_string(str(escape or "")))
     return bytes(out)
 
 
@@ -670,6 +672,7 @@ def encode_rule_change_entry(
     status: int,
     declined: Any = (),
     ready: bool = False,
+    escape: str = "",
 ) -> bytes:
     """One request in any status, as the state root sees it.
 
@@ -694,6 +697,7 @@ def encode_rule_change_entry(
     for slot in declined_sorted:
         out.extend(encode_uint32(slot))
     out.extend(bytes([1 if ready else 0]))
+    out.extend(encode_string(str(escape or "")))
     return bytes(out)
 
 

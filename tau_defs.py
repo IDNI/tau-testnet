@@ -209,9 +209,44 @@ def authority_kind(op: str, level: int) -> int:
     raise ValueError(f"invalid authority op: {op!r}")
 
 
-def escape_eligible(kind: int) -> bool:
-    """Escape follows the target level, never the judge."""
-    return kind_target(kind)[0] <= 1
+# A rule's own escape delay is a registry entry below the part chains. A request
+# lives at most 10,000 blocks, so a longer delay could never fire.
+ESCAPE_NEVER = "never"
+MAX_ESCAPE_DELAY_BLOCKS = 9000
+ESCAPE_DELAY_INDEX_BASE = 0xFFFD0000
+
+
+def escape_delay_index(chain: int, level: int) -> int:
+    """Registry stream index of the delay of R(level) on `chain`; level 0 is
+    policy part `chain` itself."""
+    if not _is_int_in(level, 0, MAX_AUTHORITY_LEVELS):
+        raise ValueError(f"authority level must be 0..{MAX_AUTHORITY_LEVELS}")
+    if not _is_int_in(chain, ACCOUNT_CHAIN, MAX_POLICY_PARTS):
+        raise ValueError(f"authority chain must be 0..{MAX_POLICY_PARTS}")
+    if chain == ACCOUNT_CHAIN and level == 0:
+        raise ValueError("the account-wide chain has no policy part")
+    return ESCAPE_DELAY_INDEX_BASE + (chain << 8) + level
+
+
+def escape_delay_slot(index: int) -> Optional[tuple[int, int]]:
+    """(chain, level) of the delay entry at registry `index`, or None."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None
+    chain, level = divmod(index - ESCAPE_DELAY_INDEX_BASE, 256)
+    if 0 <= chain <= MAX_POLICY_PARTS and 0 <= level <= MAX_AUTHORITY_LEVELS \
+            and (chain, level) != (ACCOUNT_CHAIN, 0):
+        return chain, level
+    return None
+
+
+def is_setting_index(index: int) -> bool:
+    """True for registry entries that hold a setting rather than Tau text."""
+    return escape_delay_slot(index) is not None
+
+
+def default_escape_delay(level: int) -> Optional[int]:
+    """Delay of a rule that registers none; None means never."""
+    return RULE_CHANGE_DELAY_BLOCKS if level <= 1 else None
 
 
 # A transfer passes only if every o5 policy part allows it. Part 1 is the o5 clause;

@@ -647,6 +647,7 @@ def build_rule_change_request_tx(
     fee_limit: str | int = "0",
     part: int = 1,
     chain: int = 0,
+    escape_blocks: int | str | None = None,
 ) -> dict:
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
@@ -712,6 +713,8 @@ def build_rule_change_request_tx(
         tx["rule_text"] = rule_text
     if offer_id:
         tx["offer_id"] = offer_id.lower()
+    if escape_blocks is not None:
+        tx["escape_blocks"] = escape_blocks
     return tx
 
 

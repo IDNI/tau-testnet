@@ -135,6 +135,7 @@ def execute(raw_command: str, container):
         }
         for clause in own
         if not tau_defs.is_authority_index(int(clause["target_stream"]))
+        and not tau_defs.is_setting_index(int(clause["target_stream"]))
         and tau_defs.policy_part(int(clause["target_stream"]))
         in (None, tau_defs.DEFAULT_POLICY_PART)
     ]

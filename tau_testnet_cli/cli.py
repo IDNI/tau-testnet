@@ -2376,7 +2376,8 @@ def _submit_rule_change(
                 f"the expiry is {window} blocks ahead; the most a request may "
                 f"ask for is {MAX_APPROVAL_WINDOW_BLOCKS}"
             )
-        if tau_defs.escape_eligible(kind) and window <= tau_defs.RULE_CHANGE_DELAY_BLOCKS:
+        default_delay = tau_defs.default_escape_delay(tau_defs.kind_target(kind)[0])
+        if default_delay is not None and window <= default_delay:
             print(
                 f"warning: this request expires {window} blocks from the next "
                 f"block, before the {tau_defs.RULE_CHANGE_DELAY_BLOCKS}-block "

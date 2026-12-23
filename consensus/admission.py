@@ -642,6 +642,8 @@ def _tip_effective_spec_texts():
         pass
     try:
         for row in db.load_rule_clauses() or []:
+            if tau_defs.is_setting_index(int(row["target_stream"])):
+                continue
             texts.append(
                 (clause_corpus_label(str(row["acceptor_pubkey"]), row["target_stream"]),
                  row["clause_body"])
@@ -1529,7 +1531,8 @@ def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Opti
                 if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER
                 else request.body)
     state_error = sender_policy.rule_change_state_error(
-        tip_view.clause_for, sender, request.kind, request.part, new_body)
+        tip_view.clause_for, sender, request.kind, request.part, new_body,
+        request.escape)
     if state_error:
         return state_error
     if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:

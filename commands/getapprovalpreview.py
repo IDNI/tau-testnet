@@ -138,7 +138,7 @@ def _execute_rule_change(draft):
         "offer_id": draft.get("offer_id", ""),
         "approvers": draft.get("approvers") or {},
     }
-    for name in ("part", "chain"):
+    for name in ("part", "chain", "escape_blocks"):
         if name in draft:
             tx[name] = draft[name]
     request, why = parse_rule_change_request_checked(tx)
@@ -176,7 +176,9 @@ def _execute_rule_change(draft):
     choice = sender_policy.rule_change_judges(
         tip.clause_for, request.sender_pubkey, request.kind, request.part)
     target_level = tau_defs.kind_target(request.kind)[0]
-    eligible = tau_defs.escape_eligible(request.kind)
+    delay = sender_policy.escape_delay(
+        tip.clause_for, request.sender_pubkey, request.kind, request.part)
+    eligible = delay is not None
     precondition = admission._rule_change_precondition_error(request, tip)
     data = {
         "request_type": "rule_change",
@@ -190,10 +192,8 @@ def _execute_rule_change(draft):
         "judge_status": choice.status,
         "judge_level": choice.judges[0].level if choice.judges else None,
         "escape_eligible": eligible,
-        "escape_delay_blocks": (tau_defs.RULE_CHANGE_DELAY_BLOCKS
-                                if eligible else None),
-        "escape_height": (tip.next_block_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
-                          if eligible else None),
+        "escape_delay_blocks": delay,
+        "escape_height": tip.next_block_height + delay if eligible else None,
         "screen": _rule_change_screen(request, tip, precondition),
     }
     if tau_defs.is_authority_set_kind(request.kind):

@@ -106,7 +106,7 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
         signing_dict["offer_id"] = payload.get("offer_id", "")
         signing_dict["approvers"] = payload.get("approvers", {})
         # Signed only when present, so a request naming neither keeps its bytes.
-        for name in ("part", "chain"):
+        for name in ("part", "chain", "escape_blocks"):
             if name in payload:
                 signing_dict[name] = payload[name]
     elif tx_type == TX_TYPE_RULE_CHANGE_CANCEL:

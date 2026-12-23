@@ -99,6 +99,8 @@ def _judge(row: dict, kind: int):
 
 def _rule_change_view(row: dict) -> dict:
     """One rule-change request, as a client wants to see it."""
+    from consensus import sender_policy
+    from consensus.facade import TipAdmissionView
     from consensus.serialization import compute_rule_change_body_hash
 
     approvers = row.get("approvers") or {}
@@ -106,7 +108,12 @@ def _rule_change_view(row: dict) -> dict:
     declined = {int(d) for d in (row.get("declined") or [])}
     kind = int(row["kind"])
     created = int(row.get("created_height", 0))
-    eligible = tau_defs.escape_eligible(kind)
+    delay = None
+    if int(row.get("status", 0)) == STATUS_OPEN:
+        delay = sender_policy.escape_delay(
+            TipAdmissionView().clause_for, row["sender_pubkey"], kind,
+            int(row["part"]))
+    eligible = delay is not None
     judge_status, judge_level = _judge(row, kind)
     return {
         "request_type": "rule_change",
@@ -138,8 +145,7 @@ def _rule_change_view(row: dict) -> dict:
         "escape_eligible": eligible,
         "judge_status": judge_status,
         "judge_level": judge_level,
-        "escape_height": (created + tau_defs.RULE_CHANGE_DELAY_BLOCKS
-                          if eligible else None),
+        "escape_height": created + delay if eligible else None,
         "expire_at_height": int(row.get("expire_at_height", 0)),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),
         "failure_reason": row.get("failure_reason") or None,

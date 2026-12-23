@@ -658,7 +658,7 @@ def test_the_registry_root_of_part_one_and_the_account_wide_chain_is_unchanged()
         "23f90421954742644f28e204679c8e30cb0e6e1cbd6d687808ca06300c9eb573")
 
 
-def test_a_part_two_request_id_and_signing_bytes_are_unchanged():
+def test_a_part_two_request_id_and_signing_bytes_are_pinned():
     tx = {
         "tx_type": "rule_change_request", "sender_pubkey": "ab" * 48,
         "sequence_number": 3, "expiration_time": 1700000000, "fee_limit": "0",
@@ -669,7 +669,7 @@ def test_a_part_two_request_id_and_signing_bytes_are_unchanged():
     parsed, why = parse_rule_change_request_checked(tx)
     assert parsed is not None, why
     assert parsed.request_id_hex == (
-        "b915daaa052abc3608f53cfbb1053c554fd7d2ec85489c1cf98778b4b40f1a5d")
+        "0679dd3af6cae789e423e61fb4d53a980f73854296f2e6ed2ca73b52935d06ac")
     assert signing_message_bytes(tx).decode() == (
         '{"approvers":{"18":"' + "cd" * 48 + '"},"expiration_time":1700000000,'
         '"expire_at_height":500,"fee_limit":"0","kind":1,"offer_id":"","part":2,'

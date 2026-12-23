@@ -2187,7 +2187,15 @@ function buildRuleChangeRequestBody(draft) {
     } else if (offerId) {
         throw new Error("Only an accept carries an offer id.");
     }
+    const escape = draft.escape_blocks;
+    if (escape !== undefined) {
+        if (!hasBody) throw new Error("This kind carries no escape_blocks.");
+        if (escape !== 'never' && !(Number.isInteger(escape) && escape >= 1 && escape <= 9000)) {
+            throw new Error('escape_blocks must be 1 to 9000 or "never".');
+        }
+    }
     return {
+        ...(escape === undefined ? {} : { escape_blocks: escape }),
         tx_type: 'rule_change_request',
         kind: kind,
         ...(namesPart ? { part: part } : { chain: chain }),

@@ -111,6 +111,9 @@ def _tx(req, *, sk=SK_ALICE, tx_id=None, fee_limit="100", signer=None):
         tx["rule_text"] = req.rule_text
     if req.offer_id:
         tx["offer_id"] = req.offer_id
+    if req.escape:
+        tx["escape_blocks"] = (req.escape if req.escape == tau_defs.ESCAPE_NEVER
+                               else int(req.escape))
     return sign_tx(tx, sk)
 
 

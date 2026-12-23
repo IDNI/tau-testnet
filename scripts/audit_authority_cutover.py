@@ -351,6 +351,8 @@ def run_audit(source, work_dir, genesis_path, tip=None, *, pool="apply"):
         "timestamp_note": TIME_NOTE,
     }
     rows = list(registry.items()) if result.ok else load_clause_rows(copy)
+    rows = [row for row in rows if not tau_defs.is_setting_index(
+        int(row[0][1] if len(row) == 2 else row[1]))]
     levels_by_account = inventory(rows)
     report["part_chains"] = part_chains(rows)
     ts = tip_timestamp(chain) + 1

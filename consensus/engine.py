@@ -332,7 +332,11 @@ def _release_rule_changes(lm, height, timestamp, timeout) -> List[Tuple[str, str
     approvals = lm.approval_requests
     if not approvals.rule_change_requests:
         return []
-    approvals.mark_escape_due_ready(int(height))
+    approvals.mark_escape_due_ready(
+        int(height),
+        lambda entry: sender_policy.escape_delay(
+            lm.rule_offers.clause_for, entry.sender_pubkey, entry.kind, entry.part),
+    )
     events: List[Tuple[str, str]] = []
     processed = 0
     for rid in approvals.ready_rule_change_ids():
@@ -390,7 +394,7 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
     except RuleOfferShapeError as exc:
         return str(exc)
     problem = sender_policy.rule_change_state_error(
-        offers.clause_for, sender, kind, entry.part, new_body)
+        offers.clause_for, sender, kind, entry.part, new_body, entry.escape)
     if problem is None and op == "set":
         problem = _screen_and_build(entry.body, guard=target > 0)
     elif problem is None and op == "accept":
@@ -423,6 +427,14 @@ def _write_rule_change(lm, rid, entry, height, timeout) -> Optional[str]:
             offers.submit_decision(decision, entry.part)
         except RuleOfferShapeError as exc:
             return str(exc)
+
+    delay_key = (sender, tau_defs.escape_delay_index(entry.part, target))
+    default = tau_defs.default_escape_delay(target)
+    default_text = tau_defs.ESCAPE_NEVER if default is None else str(default)
+    if op == "revoke" or entry.escape == default_text:
+        offers.accepted_clauses.pop(delay_key, None)
+    elif entry.escape:
+        offers.accepted_clauses[delay_key] = entry.escape
 
     if tau_defs.is_authority_kind(kind):
         # A part's chain judges that part only; the account-wide one judges all.
@@ -1049,6 +1061,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 (clause_corpus_label(acceptor, stream), body)
                 for (acceptor, stream), body in
                 sorted(getattr(lm.rule_offers, "accepted_clauses", {}).items())
+                if not tau_defs.is_setting_index(stream)
             )
             return texts
 
@@ -1877,6 +1890,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                 if revoking:
                     offers.accepted_clauses.pop(key, None)
+                    offers.accepted_clauses.pop(
+                        (sender_n, tau_defs.escape_delay_index(
+                            tau_defs.DEFAULT_POLICY_PART, 0)), None)
                 else:
                     offers.accepted_clauses[key] = body
 
@@ -2396,7 +2412,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     else request.body)
                         precondition = sender_policy.rule_change_state_error(
                             offers.clause_for, request.sender_pubkey, request.kind,
-                            request.part, new_body)
+                            request.part, new_body, request.escape)
                         if precondition is None and \
                                 request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
                             offer_entry = offers.offered.get(bytes.fromhex(request.offer_id))
