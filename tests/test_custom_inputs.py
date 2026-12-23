@@ -17,6 +17,7 @@ from consensus.state import TauStateSnapshot
 import chain_state
 import tau_manager
 from bls_keys import SK_ALICE, pubkey_hex, sign_payload, sign_tx
+from conftest import fake_preflight_engine, preflight_candidate
 
 SENDER = pubkey_hex(SK_ALICE)
 
@@ -251,10 +252,16 @@ class TestCustomInputs(unittest.TestCase):
 
         with patch('commands.sendtx.validate_bls_pubkey', return_value=None):
              with patch('commands.sendtx.db.add_mempool_tx'):
-                 with patch('tau_manager.reset_tau_state') as mock_reset:
+                 with patch('tau_manager.reset_tau_state') as mock_reset, \
+                         fake_preflight_engine() as preflight_worker:
                     result = sendtx.queue_transaction(_signed(payload), propagate=False)
 
         self.assertTrue(result["ok"], msg=f"queue_transaction failed: {result}")
+        preflight_worker.assert_called_once()
+        self.assertEqual(
+            preflight_candidate(preflight_worker),
+            tau_manager._prepare_rule_for_tau(payload["operations"]["0"]).runtime_text,
+        )
 
         # Rule validated via isolated subprocess compile (once, with the rule).
         self.mock_isolated.assert_called_once()

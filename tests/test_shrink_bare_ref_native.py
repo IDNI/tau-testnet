@@ -71,7 +71,6 @@ for n, rule in enumerate(chain_state.load_builtin_rules_from_disk(), start=1):
 
 which = os.environ["PROBE_CLAUSE"]
 clause = CLAUSES[which]
-sendtx._test_mode_was_requested = lambda: False  # TAU_ENV=test skips preflight
 err = sendtx._preflight_prepared_rule(clause)
 print(f"PREFLIGHT {which}: {'ADMIT' if err is None else err}")
 if apply(which, clause):

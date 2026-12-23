@@ -20,7 +20,9 @@ import config
 import chain_state
 import db
 import tau_defs
+import tau_manager
 from bls_keys import SK_ALICE, SK_CAROL, pubkey_hex, sign_payload, sign_tx
+from conftest import fake_preflight_engine, preflight_candidate
 from consensus import fees
 from consensus.engine import TauConsensusEngine
 from consensus.fees import FeeRuleError
@@ -558,8 +560,14 @@ class TestAdmissionFees(unittest.TestCase):
         # admission screen even though they read input streams.
         for stream in ("i3", "i4"):
             rule = self._scoped(f"o8[t]:bv[24] = {stream}[t]:bv[24]")
-            result, _ = self.queue(self.payload(operations={"0": rule}))
+            with fake_preflight_engine() as worker:
+                result, _ = self.queue(self.payload(operations={"0": rule}))
             self.assertTrue(result["ok"], msg=f"stream {stream} wrongly screened: {result}")
+            worker.assert_called_once()
+            self.assertEqual(
+                preflight_candidate(worker),
+                tau_manager._prepare_rule_for_tau(rule).runtime_text,
+            )
 
     def test_flat_fee_and_ladder_rules_pass_screen(self):
         flat = self._scoped("o8[t]:bv[24] = { #x000003 }:bv[24]")
@@ -569,8 +577,14 @@ class TestAdmissionFees(unittest.TestCase):
             "|| (i1[t]:bv[24] <= { #x0003e8 }:bv[24] && o8[t]:bv[24] = { #x000001 }:bv[24])"
         )
         for rule in (flat, ladder):
-            result, _ = self.queue(self.payload(operations={"0": rule}))
+            with fake_preflight_engine() as worker:
+                result, _ = self.queue(self.payload(operations={"0": rule}))
             self.assertTrue(result["ok"], msg=f"benign fee rule rejected: {rule} -> {result}")
+            worker.assert_called_once()
+            self.assertEqual(
+                preflight_candidate(worker),
+                tau_manager._prepare_rule_for_tau(rule).runtime_text,
+            )
 
 
 # ---------------------------------------------------------------------------

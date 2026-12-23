@@ -912,7 +912,7 @@ def _run_server(container: ServiceContainer):
     logger.info("Bootstrapping server in '%s' environment", container.settings.env)
 
     if container.settings.env == "production":
-        if os.environ.get("TAU_FORCE_TEST", "0") == "1":
+        if config.force_test_requested():
             raise ConfigurationError("TAU_FORCE_TEST=1 is forbidden when TAU_ENV=production.")
         if os.environ.get("TAU_FORCE_FRESH_START") == "1":
             logger.warning(

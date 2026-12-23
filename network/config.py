@@ -5,6 +5,8 @@ from typing import List, Optional
 
 import multiaddr
 
+from config import DEFAULT_BOOTSTRAP_REDIAL_INTERVAL, DEFAULT_HEAD_REANNOUNCE_INTERVAL
+
 
 @dataclass
 class BootstrapPeer:
@@ -51,6 +53,9 @@ class NetworkConfig:
     peer_advertisement_interval: float = 180.0
     peer_advertisement_max_peers: int = 16
     peer_advertisement_recent_window: float = 600.0
+    # Seconds between two runs of a background loop; <= 0 disables the loop.
+    bootstrap_redial_interval: float = DEFAULT_BOOTSTRAP_REDIAL_INTERVAL
+    head_reannounce_interval: float = DEFAULT_HEAD_REANNOUNCE_INTERVAL
 
     def __post_init__(self) -> None:
         if self.genesis_hash:
