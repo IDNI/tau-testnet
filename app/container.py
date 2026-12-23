@@ -250,6 +250,8 @@ class ServiceContainer:
             max_connections=self.settings.network.max_connections,
             rate_limit_per_peer=self.settings.network.rate_limit_per_peer,
             burst_per_peer=self.settings.network.burst_per_peer,
+            bootstrap_redial_interval=self.settings.network.bootstrap_redial_interval,
+            head_reannounce_interval=self.settings.network.head_reannounce_interval,
         )
 
     def get_command_handler(self, name: str) -> Any:

@@ -205,19 +205,29 @@ def set_state_restore_callback(handler):
     _state_restore_callback = handler
 
 
-def is_force_test_enabled() -> bool:
-    requested = os.environ.get("TAU_FORCE_TEST", "0") == "1"
-    if not requested:
-        return False
+# Each sendtx asks for the test mode, so the error comes once per process.
+_ignored_force_test_lock = threading.Lock()
+_ignored_force_test_logged = False
 
-    runtime_env = getattr(getattr(config, "settings", None), "env", None) or os.environ.get("TAU_ENV", "development")
-    if runtime_env == "test":
-        return True
 
+def _log_ignored_force_test_once() -> None:
+    global _ignored_force_test_logged
+    with _ignored_force_test_lock:
+        if _ignored_force_test_logged:
+            return
+        _ignored_force_test_logged = True
     logger.error(
         "Ignoring TAU_FORCE_TEST outside TAU_ENV=test (current env: %s).",
-        runtime_env,
+        config.runtime_env(),
     )
+
+
+def is_force_test_enabled() -> bool:
+    if config.mock_engine_enabled():
+        return True
+
+    if config.force_test_requested():
+        _log_ignored_force_test_once()
     return False
 
 

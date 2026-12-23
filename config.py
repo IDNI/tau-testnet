@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
@@ -30,6 +31,23 @@ DATA_DIR = _data_dir_from_env()
 # key loaders return None (MINER_PRIVKEY unset) and those tests skip cleanly.
 DATA_LOCAL_DIR = os.path.join(os.path.dirname(__file__), "data_local")
 DEFAULT_PROD_DB_PATH = "node.db"
+DEFAULT_BOOTSTRAP_REDIAL_INTERVAL = 60.0
+DEFAULT_HEAD_REANNOUNCE_INTERVAL = 10.0
+
+
+def force_test_requested() -> bool:
+    """True when TAU_FORCE_TEST asks for the mock engine. Only "1" counts."""
+    return os.environ.get("TAU_FORCE_TEST") == "1"
+
+
+def runtime_env() -> str:
+    """The one reader of the env for the rules of the test mode."""
+    return settings.env
+
+
+def mock_engine_enabled() -> bool:
+    """True when the manager runs the mock Tau engine: "1" and TAU_ENV=test."""
+    return force_test_requested() and runtime_env() == "test"
 
 
 @dataclass
@@ -153,6 +171,10 @@ class NetworkSettings:
     max_connections: int = 200
     rate_limit_per_peer: float = 2.0
     burst_per_peer: float = 10.0
+
+    # Seconds between two runs of a background loop; <= 0 disables the loop.
+    bootstrap_redial_interval: float = DEFAULT_BOOTSTRAP_REDIAL_INTERVAL
+    head_reannounce_interval: float = DEFAULT_HEAD_REANNOUNCE_INTERVAL
 
     def validate(self) -> None:
         if not self.network_id:
@@ -342,6 +364,8 @@ BASE_DEFAULTS: Dict[str, Any] = {
         "max_connections": 200,
         "rate_limit_per_peer": 2.0,
         "burst_per_peer": 10.0,
+        "bootstrap_redial_interval": DEFAULT_BOOTSTRAP_REDIAL_INTERVAL,
+        "head_reannounce_interval": DEFAULT_HEAD_REANNOUNCE_INTERVAL,
     },
     "dht": asdict(DHTSettings()),
     "logging": asdict(LoggingSettings()),
@@ -377,6 +401,16 @@ ENVIRONMENT_OVERRIDES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+
+def seconds_setting(raw: str) -> float:
+    """Seconds from an environment value; it must be a finite number."""
+    value = float(raw)
+    if not math.isfinite(value):
+        # trio.sleep refuses nan and never wakes from inf.
+        raise ValueError(f"not a finite number: {raw!r}")
+    return value
+
+
 _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_HOST": ("server", "host", str),
     "TAU_PORT": ("server", "port", int),
@@ -410,6 +444,8 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_CONN_HIGH_WATER": ("network", "conn_high_water", int),
     "TAU_CONN_GRACE_PERIOD": ("network", "conn_grace_period", float),
     "TAU_MAX_CONNECTIONS": ("network", "max_connections", int),
+    "TAU_BOOTSTRAP_REDIAL_INTERVAL": ("network", "bootstrap_redial_interval", seconds_setting),
+    "TAU_HEAD_REANNOUNCE_INTERVAL": ("network", "head_reannounce_interval", seconds_setting),
     "TAU_MAX_MEMPOOL_TXS": ("authority", "max_mempool_txs", int),
     "TAU_REORG_RESTORE_MAX_VERIFY": ("authority", "reorg_restore_max_verify", int),
     "TAU_MEMPOOL_RULE_LANE_MAX_FRACTION": ("authority", "mempool_rule_lane_max_fraction", float),
@@ -709,6 +745,10 @@ __all__ = [
     "settings",
     "reload_settings",
     "env_value",
+    "force_test_requested",
+    "mock_engine_enabled",
+    "runtime_env",
+    "seconds_setting",
     "set_database_path",
     "Settings",
     "ServerSettings",

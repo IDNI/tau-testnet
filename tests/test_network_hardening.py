@@ -216,41 +216,27 @@ async def test_bootstrap_redial_without_bootstrap_peers():
 
 @pytest.mark.trio
 async def test_bootstrap_redial_loop_disabled(monkeypatch):
+    import trio
     from network.service import NetworkService
 
-    monkeypatch.setenv("TAU_BOOTSTRAP_REDIAL_INTERVAL", "0")
+    monkeypatch.setenv("TAU_BOOTSTRAP_REDIAL_INTERVAL", "5")
     svc, dialed = _redial_service(connected=[], bootstraps=[{"peer_id": "x", "addrs": ["y"]}])
-    await NetworkService._bootstrap_redial_loop(svc)
-    assert dialed == []
-
-
-@pytest.mark.trio
-async def test_bootstrap_redial_loop_names_a_bad_interval(monkeypatch, caplog):
-    import logging
-    from network.service import NetworkService
-
-    monkeypatch.setenv("TAU_BOOTSTRAP_REDIAL_INTERVAL", "abc")
-    svc, dialed = _redial_service(connected=[], bootstraps=[{"peer_id": "x", "addrs": ["y"]}])
-    svc._runner_stop.set()
-    with caplog.at_level(logging.WARNING, logger="network.service"):
+    svc._config.bootstrap_redial_interval = 0.0
+    with trio.fail_after(2):
         await NetworkService._bootstrap_redial_loop(svc)
     assert dialed == []
-    assert "environment variable TAU_BOOTSTRAP_REDIAL_INTERVAL" in caplog.text
-    assert "using the default of 60.0 seconds" in caplog.text
 
 
-@pytest.mark.parametrize(
-    "raw, expected", [(None, 10.0), ("2.5", 2.5), (" 0 ", 0.0), ("abc", 10.0), ("", 10.0)]
-)
-def test_loop_interval_reads_through_config(monkeypatch, caplog, raw, expected):
-    import logging
-    from network.service import _loop_interval
+def test_a_bad_bootstrap_redial_interval_stops_the_start(monkeypatch):
+    import config
+    from errors import ConfigurationError
 
-    if raw is None:
-        monkeypatch.delenv("TAU_HEAD_REANNOUNCE_INTERVAL", raising=False)
-    else:
-        monkeypatch.setenv("TAU_HEAD_REANNOUNCE_INTERVAL", raw)
-    with caplog.at_level(logging.WARNING, logger="network.service"):
-        assert _loop_interval("TAU_HEAD_REANNOUNCE_INTERVAL", 10.0) == expected
-    named = "environment variable TAU_HEAD_REANNOUNCE_INTERVAL" in caplog.text
-    assert named == (raw in ("abc", ""))
+    monkeypatch.setenv("TAU_BOOTSTRAP_REDIAL_INTERVAL", "abc")
+    try:
+        with pytest.raises(
+            ConfigurationError, match="environment variable TAU_BOOTSTRAP_REDIAL_INTERVAL:"
+        ):
+            config.reload_settings(env="test")
+    finally:
+        monkeypatch.delenv("TAU_BOOTSTRAP_REDIAL_INTERVAL")
+        config.reload_settings(env="test")
