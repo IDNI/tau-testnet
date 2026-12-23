@@ -138,8 +138,9 @@ def _execute_rule_change(draft):
         "offer_id": draft.get("offer_id", ""),
         "approvers": draft.get("approvers") or {},
     }
-    if "part" in draft:
-        tx["part"] = draft["part"]
+    for name in ("part", "chain"):
+        if name in draft:
+            tx[name] = draft[name]
     request, why = parse_rule_change_request_checked(tx)
     if request is None:
         return api_response.error_response(_CMD, why, "INVALID_PARAMS")
@@ -172,8 +173,8 @@ def _execute_rule_change(draft):
     from commands.getapprovalslots import extract_slot_approvers
     from consensus import admission
 
-    choice = sender_policy.rule_change_judge(
-        tip.clause_for, request.sender_pubkey, request.kind)
+    choice = sender_policy.rule_change_judges(
+        tip.clause_for, request.sender_pubkey, request.kind, request.part)
     target_level = tau_defs.kind_target(request.kind)[0]
     eligible = tau_defs.escape_eligible(request.kind)
     precondition = admission._rule_change_precondition_error(request, tip)
@@ -184,10 +185,10 @@ def _execute_rule_change(draft):
         "kind": request.kind,
         "kind_name": KIND_NAMES.get(request.kind, "unknown"),
         "part": request.part if target_level == 0 else None,
+        "chain": request.part if target_level else None,
         "target_level": target_level,
         "judge_status": choice.status,
-        "judge_level": (choice.level
-                        if choice.status == sender_policy.JUDGE_PRESENT else None),
+        "judge_level": choice.judges[0].level if choice.judges else None,
         "escape_eligible": eligible,
         "escape_delay_blocks": (tau_defs.RULE_CHANGE_DELAY_BLOCKS
                                 if eligible else None),
@@ -204,6 +205,16 @@ def _execute_rule_change(draft):
             f"changes at that level will need."
         )
     if precondition:
+        data.update({
+            "executes_immediately": False,
+            "required_slots": None,
+            "required_approvers": None,
+            "allowing_subsets": [],
+            "satisfiable": False,
+            "probes": 0,
+        })
+        return api_response.success_response(_CMD, data)
+    if choice.status == sender_policy.JUDGE_WAIT:
         data.update({
             "executes_immediately": False,
             "required_slots": None,

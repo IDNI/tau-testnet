@@ -131,32 +131,48 @@ RULE_CHANGE_KIND_SET_GUARD = 4
 RULE_CHANGE_KIND_REVOKE_GUARD = 5
 
 # Authority chain: R(L) judges changes to R(L-1). R0 is the o5 policy, R1 the
-# guard above; deeper levels sit at consecutive indices below the guard index.
-MAX_AUTHORITY_LEVELS = 4
+# guard above. An account may hold one chain of its own and one per policy part.
+MAX_AUTHORITY_LEVELS = 8
+ACCOUNT_CHAIN = 0
+# A part's chain sits below the policy part indices, one 256-slot block per part.
+PART_CHAIN_INDEX_BASE = 0xFFFE0000
 
 # Kinds beyond the level-0 trio: set R(L) = 2L+2, revoke R(L) = 2L+3.
 _AUTHORITY_KIND_BASE = 2
 RULE_CHANGE_KIND_MAX = 2 * MAX_AUTHORITY_LEVELS + 3
 
 
-def authority_index(level: int) -> int:
-    """Registry stream index of R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
-    if isinstance(level, bool) or not isinstance(level, int) \
-            or not 1 <= level <= MAX_AUTHORITY_LEVELS:
+def _is_int_in(value, low: int, high: int) -> bool:
+    return (not isinstance(value, bool) and isinstance(value, int)
+            and low <= value <= high)
+
+
+def authority_index(level: int, chain: int = ACCOUNT_CHAIN) -> int:
+    """Registry stream index of R(level) on `chain` (0 = account-wide, p = part p)."""
+    if not _is_int_in(level, 1, MAX_AUTHORITY_LEVELS):
         raise ValueError(f"authority level must be 1..{MAX_AUTHORITY_LEVELS}")
-    return RULE_CHANGE_GUARD_INDEX - (level - 1)
+    if not _is_int_in(chain, ACCOUNT_CHAIN, MAX_POLICY_PARTS):
+        raise ValueError(f"authority chain must be 0..{MAX_POLICY_PARTS}")
+    if chain == ACCOUNT_CHAIN:
+        return RULE_CHANGE_GUARD_INDEX - (level - 1)
+    return PART_CHAIN_INDEX_BASE + (chain << 8) + level
 
 
-def authority_level(index: int) -> Optional[int]:
-    """The level whose rule lives at registry `index`, or None."""
+def authority_slot(index: int) -> Optional[tuple[int, int]]:
+    """(chain, level) of the rule at registry `index`, or None."""
     if isinstance(index, bool) or not isinstance(index, int):
         return None
     level = RULE_CHANGE_GUARD_INDEX - index + 1
-    return level if 1 <= level <= MAX_AUTHORITY_LEVELS else None
+    if 1 <= level <= MAX_AUTHORITY_LEVELS:
+        return ACCOUNT_CHAIN, level
+    chain, level = divmod(index - PART_CHAIN_INDEX_BASE, 256)
+    if 1 <= chain <= MAX_POLICY_PARTS and 1 <= level <= MAX_AUTHORITY_LEVELS:
+        return chain, level
+    return None
 
 
 def is_authority_index(index: int) -> bool:
-    return authority_level(index) is not None
+    return authority_slot(index) is not None
 
 
 def is_authority_kind(kind: int) -> bool:
@@ -201,11 +217,14 @@ def escape_eligible(kind: int) -> bool:
 # A transfer passes only if every o5 policy part allows it. Part 1 is the o5 clause;
 # parts 2..N sit near the top of the uint32 range, which no real stream uses,
 # below the authority indices.
-MAX_POLICY_PARTS = 4
+MAX_POLICY_PARTS = 8
 DEFAULT_POLICY_PART = 1
+# Comparisons over all parts of one account: bounds what one transfer evaluates.
+MAX_ACCOUNT_POLICY_COMPARISONS = 128
 POLICY_PART_INDEX_BASE = 0xFFFF0000
 
-# i2 of a guard evaluation: the policy part a kind 1..3 change targets, else 0.
+# i2 of a guard evaluation: the part a kind 1..3 change targets, or the chain a
+# kind 4+ change targets (0 = account-wide).
 RULE_CHANGE_PART_INPUT_INDEX = 2
 RULE_CHANGE_PART_BV_WIDTH = 24
 

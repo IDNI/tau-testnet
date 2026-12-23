@@ -646,13 +646,15 @@ def build_rule_change_request_tx(
     approvers: dict | None = None,
     fee_limit: str | int = "0",
     part: int = 1,
+    chain: int = 0,
 ) -> dict:
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
-    Kinds 1, 4, 6, 8 and 10 carry the clause in ``rule_text``; kind 3 carries the
-    exact offered text and the offer id; the revoke kinds carry neither. Zero
-    approvers is valid: a request that targets R1 or below may release at the
-    time escape.
+    Kinds 1..3 name a policy ``part``; kinds 4 and up name a ``chain``
+    (0 = account-wide). Kind 1 and the even kinds from 4 carry the clause in
+    ``rule_text``; kind 3 carries the exact offered text and the offer id; the
+    revoke kinds carry neither. Zero approvers is valid: a request that targets
+    R1 or below may release at the time escape.
     """
     import tau_defs
 
@@ -672,8 +674,14 @@ def build_rule_change_request_tx(
     if isinstance(part, bool) or not isinstance(part, int) \
             or not 1 <= part <= tau_defs.MAX_POLICY_PARTS:
         raise ValueError(f"part must be 1..{tau_defs.MAX_POLICY_PARTS}")
-    if part != 1 and tau_defs.kind_target(kind)[0] != 0:
+    if isinstance(chain, bool) or not isinstance(chain, int) \
+            or not 0 <= chain <= tau_defs.MAX_POLICY_PARTS:
+        raise ValueError(f"chain must be 0..{tau_defs.MAX_POLICY_PARTS}")
+    names_part = tau_defs.kind_target(kind)[0] == 0
+    if part != 1 and not names_part:
         raise ValueError("this kind carries no part")
+    if chain != 0 and names_part:
+        raise ValueError("this kind carries no chain")
 
     normalized = {}
     for slot, pubkey in (approvers or {}).items():
@@ -697,7 +705,7 @@ def build_rule_change_request_tx(
         "expire_at_height": _check_expire_at_height(expire_at_height),
         "fee_limit": str(fee_limit),
         "kind": kind,
-        "part": part,
+        **({"part": part} if names_part else {"chain": chain}),
         "approvers": normalized,
     }
     if rule_text:

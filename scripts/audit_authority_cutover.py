@@ -185,13 +185,29 @@ def inventory(clauses):
     for item in clauses:
         key, body = (item[0], item[1]) if len(item) == 2 else ((item[0], item[1]), item[2])
         account, index = key
-        level = tau_defs.authority_level(int(index))
-        if level is not None:
-            out.setdefault(account, {})[level] = body
+        slot = tau_defs.authority_slot(int(index))
+        if slot is not None and slot[0] == tau_defs.ACCOUNT_CHAIN:
+            out.setdefault(account, {})[slot[1]] = body
     return out
 
 
+def part_chains(clauses):
+    """{account: sorted parts that hold a chain of their own}, from the same
+    items as `inventory`. Those chains are not classified."""
+    out = {}
+    for item in clauses:
+        account, index = item[0] if len(item) == 2 else (item[0], item[1])
+        slot = tau_defs.authority_slot(int(index))
+        if slot is not None and slot[0] != tau_defs.ACCOUNT_CHAIN:
+            out.setdefault(account, set()).add(slot[0])
+    return {account: sorted(parts) for account, parts in out.items()}
+
+
 def load_inventory_from_db(db_path):
+    return inventory(load_clause_rows(db_path))
+
+
+def load_clause_rows(db_path):
     conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         rows = conn.execute(
@@ -199,7 +215,7 @@ def load_inventory_from_db(db_path):
         ).fetchall()
     finally:
         conn.close()
-    return inventory(rows)
+    return rows
 
 
 def top_level(levels):
@@ -257,7 +273,7 @@ def classify_account(levels, timestamp, *, pool="apply"):
         is_blocked, _ = sender_policy.clause_blocks(
             body, sender_policy.change_inputs(
                 kind, timestamp, {},
-                part=tau_defs.DEFAULT_POLICY_PART if part is None else part),
+                part=tau_defs.ACCOUNT_CHAIN if part is None else part),
             pool=pool)
         (blocked if is_blocked else allowed).append({"kind": kind, "part": part})
     grows = top < tau_defs.MAX_AUTHORITY_LEVELS
@@ -312,6 +328,9 @@ def render(report):
             f"blocked: {_render_pairs(acct['blocked'])})")
         if acct.get("self_replaceable"):
             lines.append("    warning: replaceable with no approvals")
+    for account, parts in sorted(report.get("part_chains", {}).items()):
+        for part in parts:
+            lines.append(f"  {account} part {part} chain: not classified")
     lines.append(TIME_NOTE)
     lines.append("result: " + ("PASS" if report["exit_code"] == 0 else "FAIL"))
     return "\n".join(lines)
@@ -331,8 +350,9 @@ def run_audit(source, work_dir, genesis_path, tip=None, *, pool="apply"):
         "accounts": [],
         "timestamp_note": TIME_NOTE,
     }
-    levels_by_account = inventory(registry.items()) if result.ok \
-        else load_inventory_from_db(copy)
+    rows = list(registry.items()) if result.ok else load_clause_rows(copy)
+    levels_by_account = inventory(rows)
+    report["part_chains"] = part_chains(rows)
     ts = tip_timestamp(chain) + 1
     for account, levels in sorted(levels_by_account.items()):
         entry = {"account": account, "levels": sorted(levels)}

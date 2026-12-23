@@ -92,7 +92,8 @@ def _persist(levels=(), *, policy=False, requests=None):
 
 def _request(kind, *, text="", approvers=None):
     return RuleChangeRequest(
-        sender_pubkey=ALICE, sequence_number=0, kind=kind, part=1, rule_text=text,
+        sender_pubkey=ALICE, sequence_number=0, kind=kind,
+        part=1 if kind <= 3 else 0, rule_text=text,
         offer_id="", approvers={18: BOB} if approvers is None else approvers,
         expire_at_height=EXPIRE,
     )
@@ -288,7 +289,7 @@ def test_rows_carry_levels_and_null_escape_above_r1():
     req = _request(SET[2], text=_text(2, 19))
     low = _request(SET[1], text=_text(1))
     low = RuleChangeRequest(
-        sender_pubkey=ALICE, sequence_number=1, kind=SET[1], part=1, rule_text=_text(1),
+        sender_pubkey=ALICE, sequence_number=1, kind=SET[1], part=0, rule_text=_text(1),
         offer_id="", approvers={18: BOB}, expire_at_height=EXPIRE)
     _persist([1], requests=[req, low])
     rows = {r["kind"]: r for r in _data(getapprovalrequests.execute(
@@ -330,7 +331,7 @@ def test_a_resolved_row_has_null_judge_fields():
 
     view = getapprovalrequests._rule_change_view({
         "request_id": "ab" * 32, "sender_pubkey": ALICE, "kind": SET[2],
-        "body": _text(2, 19), "approvers": {18: BOB}, "created_height": 12,
+        "body": _text(2, 19), "approvers": {18: BOB}, "created_height": 12, "part": 0,
         "expire_at_height": EXPIRE, "status": STATUS_EXPIRED,
     })
     assert view["judge_status"] is None and view["judge_level"] is None
@@ -522,10 +523,11 @@ def _node(expr):
 
 
 @needs_node
-def test_the_wallet_kind_table_covers_one_to_eleven():
+def test_the_wallet_kind_table_covers_one_to_nineteen():
     table = _node("RULE_CHANGE_KINDS")
-    assert sorted(int(k) for k in table) == list(range(1, 12))
+    assert sorted(int(k) for k in table) == list(range(1, 20))
     assert table["6"] == "Set guard R2" and table["11"] == "Revoke guard R4"
+    assert table["19"] == "Revoke guard R8"
 
 
 @needs_node
@@ -540,14 +542,14 @@ def test_the_wallet_body_rules_per_kind():
     assert ok == [6, 8, 10]
     err = _node("""(() => {
         const out = [];
-        for (const d of [{kind: 6}, {kind: 7, rule_text: 'x'}, {kind: 12}]) {
+        for (const d of [{kind: 6}, {kind: 7, rule_text: 'x'}, {kind: 20}]) {
             try { buildRuleChangeRequestBody(d); out.push('ok'); }
             catch (e) { out.push(e.message); }
         }
         return out;
     })()""")
     assert err == ["This kind needs a rule text.", "This kind carries no rule text.",
-                   "kind must be 1 to 11."]
+                   "kind must be 1 to 19."]
 
 
 @needs_node

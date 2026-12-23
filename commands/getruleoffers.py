@@ -149,11 +149,11 @@ def execute(raw_command: str, container):
     )
     authority_rules = sorted(
         (
-            {"level": tau_defs.authority_level(int(c["target_stream"])),
-             "body": c["clause_body"]}
-            for c in own if tau_defs.is_authority_index(int(c["target_stream"]))
+            {"chain": slot[0], "level": slot[1], "body": c["clause_body"]}
+            for c in own
+            if (slot := tau_defs.authority_slot(int(c["target_stream"]))) is not None
         ),
-        key=lambda rule: rule["level"],
+        key=lambda rule: (rule["chain"], rule["level"]),
     )
 
     data = {

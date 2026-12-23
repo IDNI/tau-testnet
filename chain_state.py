@@ -2593,7 +2593,6 @@ def _restore_approvals(lm) -> None:
 def _restore_rule_change_requests(lm) -> None:
     """Rebuild the rule-change book, terminal requests included: their status is
     bound into the state root."""
-    import tau_defs
     from consensus.approvals import RuleChangeRequestEntry, STATUS_OPEN
 
     def _index_map(raw):
@@ -2629,7 +2628,7 @@ def _restore_rule_change_requests(lm) -> None:
         entries[request_id] = RuleChangeRequestEntry(
             sender_pubkey=row.get("sender_pubkey") or "",
             kind=int(row.get("kind") or 0),
-            part=int(row.get("part") or tau_defs.DEFAULT_POLICY_PART),
+            part=int(row["part"]),
             body=row.get("body") or "",
             offer_id=row.get("offer_id") or "",
             approvers=_index_map(row.get("approvers_json")),

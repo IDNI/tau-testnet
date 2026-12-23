@@ -133,7 +133,8 @@ def test_a_level_gap_ends_the_top():
 def test_the_judged_kinds_follow_the_top():
     assert audit.judged_kinds(1) == [1, 2, 3, 4, 5, 6]
     assert audit.judged_kinds(2) == [4, 6, 7, 8]
-    assert audit.judged_kinds(4) == [8, 10, 11]
+    assert audit.judged_kinds(4) == [8, 10, 11, 12]
+    assert audit.judged_kinds(8) == [16, 18, 19]
 
 
 def _report(replay_ok=True, historical=(), verdicts=()):

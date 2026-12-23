@@ -7,7 +7,7 @@ import pytest
 
 import db
 import tau_defs
-from bls_keys import SK_BOB, SK_CAROL, SK_MALLORY
+from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, sign_tx
 from consensus import sender_policy
 from consensus.admission import TipAdmissionView
 from consensus.approvals import (
@@ -249,9 +249,9 @@ def test_structurally_invalid_requests_are_refused_at_admission_and_ignored_at_a
         lm.rule_offers.accepted_clauses.items())
 
 
-def test_a_fifth_level_and_kind_twelve_are_refused():
+def test_a_ninth_level_and_kind_twenty_are_refused():
     lm = _lm_levels(4)
-    tx = _tx(_request(12, text=_text(1)))
+    tx = sign_tx(dict(_tx(_request(SET[1], text=_text(1))), kind=20), SK_ALICE)
     assert not _admit(tx, lm).is_valid
     result, post, _ = _apply(tx, lm)
     assert tx["tx_id"] not in result.accepted_tx_ids

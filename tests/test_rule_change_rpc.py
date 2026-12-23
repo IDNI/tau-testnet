@@ -105,7 +105,8 @@ def _req(kind=KIND_SET, *, sender=ALICE, seq=0, text=None, offer_id="",
     if kind == KIND_ACCEPT and not offer_id:
         offer_id = OFFER_ID
     return RuleChangeRequest(
-        sender_pubkey=sender, sequence_number=seq, kind=kind, part=1, rule_text=text,
+        sender_pubkey=sender, sequence_number=seq, kind=kind,
+        part=1 if kind <= 3 else 0, rule_text=text,
         offer_id=offer_id, approvers={18: BOB} if approvers is None else approvers,
         expire_at_height=expire,
     )
@@ -469,7 +470,7 @@ def test_the_guard_is_not_mistaken_for_the_policy_clause():
 def test_getruleoffers_returns_the_guard_separately(container):
     _persist(guard=True, policy=True)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
-    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
+    assert data["authority_rules"] == [{"chain": 0, "level": 1, "body": GUARD_BODY}]
     assert data["accepted_clauses"] == [{"target_stream": 5, "clause_body": _OFF}]
     assert GUARD_INDEX not in data["supported_target_streams"]
     assert GUARD_INDEX not in [c["target_stream"] for c in data["accepted_clauses"]]
@@ -486,7 +487,7 @@ def test_getruleoffers_guard_only_account_has_no_accepted_clauses(container):
     _persist(guard=True, policy=False)
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, container))
     assert data["accepted_clauses"] == []
-    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
+    assert data["authority_rules"] == [{"chain": 0, "level": 1, "body": GUARD_BODY}]
 
 
 def test_getruleconflict_never_reports_the_guard(container):

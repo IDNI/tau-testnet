@@ -1962,6 +1962,8 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         verdict = row.get("judge_status")
         if verdict == "invalid":
             tail = ", invalid for the account's current rules"
+        elif verdict == "wait":
+            tail = ", no rule judges it, it releases after the delay"
         elif verdict == "none":
             tail = ", no judge"
         elif verdict == "judge" and judge is not None:
@@ -2177,7 +2179,7 @@ def _add_approval_subparsers(sub) -> None:
     p_slots.add_argument("address", nargs="?", help="Address (default: your key's)")
     p_slots.add_argument(
         "--kind", type=int,
-        help="Show the slots of the rule that judges this rule-change kind",
+        help="Show the slots of the rules that judge this rule-change kind",
     )
     _key_group(p_slots, required=False)
     p_slots.set_defaults(func=cmd_approval_slots)
@@ -2275,6 +2277,8 @@ def _print_rule_change_preview(data: dict) -> None:
     judge = data.get("judge_level")
     if data.get("judge_status") == "invalid":
         print("judged by: invalid change for this account's rules")
+    elif data.get("judge_status") == "wait":
+        print("judged by: no rule judges this change; it releases after the delay")
     elif judge is not None:
         print(f"judged by: R{judge}")
     else:
@@ -2297,8 +2301,10 @@ def _print_rule_change_preview(data: dict) -> None:
         extra = len(data.get("allowing_subsets") or []) - 1
         if extra > 0:
             print(f"  ({extra} other approving combination(s) also work)")
+    elif data.get("judge_status") == "wait":
+        print("result: parks until the time escape; approvals cannot release it")
     else:
-        print("result: no declared approvers would let the judging rule allow this")
+        print("result: no declared approvers would let the judging rules allow this")
     delay = data.get("escape_delay_blocks")
     if data.get("escape_eligible") and delay is not None:
         print(f"time escape: releases {delay} blocks after the request is mined")
@@ -2433,7 +2439,8 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
         print_result({"address": address, "authority_rules": rules}, json_mode=True)
     elif rules:
         for rule in rules:
-            print(f"R{rule['level']} for {address}:\n{rule['body']}")
+            owner = f"part {rule['chain']} " if rule.get("chain") else ""
+            print(f"{owner}R{rule['level']} for {address}:\n{rule['body']}")
     else:
         print(f"no authority rules on {address}")
     return EXIT_OK
@@ -2596,7 +2603,7 @@ def _add_policy_subparsers(sub) -> None:
         )
 
     p_gset = gsub.add_parser("set", parents=common,
-                             help="Install an authority rule (kind 4, 6, 8 or 10)")
+                             help="Install an account-wide authority rule (the even kinds from 4)")
     _key_group(p_gset)
     _level_flag(p_gset)
     _body_flags(p_gset, required=True)
@@ -2604,7 +2611,7 @@ def _add_policy_subparsers(sub) -> None:
     p_gset.set_defaults(func=cmd_policy_guard_set)
 
     p_grev = gsub.add_parser("revoke", parents=common,
-                             help="Remove the top authority rule (kind 5, 7, 9 or 11)")
+                             help="Remove the top account-wide rule (the odd kinds from 5)")
     _key_group(p_grev)
     _level_flag(p_grev)
     _request_flags(p_grev)

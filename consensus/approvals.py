@@ -549,7 +549,7 @@ class RuleChangeRequest:
     sender_pubkey: str
     sequence_number: int
     kind: int
-    part: int                          # policy part, 1 unless kind 1..3 names another
+    part: int                          # kinds 1..3: policy part; 4+: chain, 0 = account-wide
     rule_text: str
     offer_id: str                      # 64 lowercase hex for kind 3, else ""
     approvers: Dict[int, str]          # slot index -> approver pubkey
@@ -635,15 +635,20 @@ def parse_rule_change_request_checked(
     if kind not in _RULE_CHANGE_KINDS:
         return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}"
 
-    part = tau_defs.DEFAULT_POLICY_PART
-    if "part" in tx:
-        part = tx["part"]
+    if tau_defs.kind_target(kind)[0] == 0:
+        if "chain" in tx:
+            return None, "this kind carries no chain"
+        part = tx.get("part", tau_defs.DEFAULT_POLICY_PART)
         if isinstance(part, bool) or not isinstance(part, int) \
                 or not tau_defs.DEFAULT_POLICY_PART <= part <= tau_defs.MAX_POLICY_PARTS:
             return None, f"part must be an integer 1..{tau_defs.MAX_POLICY_PARTS}"
-        if tau_defs.kind_target(kind)[0] != 0 \
-                and part != tau_defs.DEFAULT_POLICY_PART:
+    else:
+        if "part" in tx:
             return None, "this kind carries no part"
+        part = tx.get("chain", tau_defs.ACCOUNT_CHAIN)
+        if isinstance(part, bool) or not isinstance(part, int) \
+                or not tau_defs.ACCOUNT_CHAIN <= part <= tau_defs.MAX_POLICY_PARTS:
+            return None, f"chain must be an integer 0..{tau_defs.MAX_POLICY_PARTS}"
 
     rule_text = tx.get("rule_text", "")
     if rule_text is None:
@@ -1368,13 +1373,15 @@ class ApprovalRequestLifecycleManager:
 
     def resolve_open_rule_changes_for_sender(
         self, pubkey: str, status: int, *, except_id: Optional[bytes] = None,
-        reason: str = "",
+        reason: str = "", part: Optional[int] = None,
     ) -> List[bytes]:
-        """Terminate every open rule-change request of one sender, in id order."""
+        """Terminate the open rule-change requests of one sender, in id order:
+        all of them, or those naming `part`."""
         target = _normalize_pubkey(pubkey)
         doomed = sorted(
             rid for rid, e in self.open_rule_changes().items()
             if e.sender_pubkey == target and rid != except_id
+            and (part is None or e.part == part)
         )
         for rid in doomed:
             self.resolve_rule_change(rid, status, reason)

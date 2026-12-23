@@ -2045,7 +2045,7 @@ always (( ((i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 # the next level.
 #
 # i1[t]  : kind of change: 1 set o5, 2 revoke o5, 3 accept, 4/5 set/
-#          revoke R1, 6/7 R2, 8/9 R3, 10/11 R4 (bv[24])
+#          revoke R1, 6/7 R2, and so on up to 18/19 R8 (bv[24])
 # i18[t] : approval slot, bv[384]; holds X's public key once X's
 #          signed approval vote is verified, otherwise 0
 # o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
@@ -2059,11 +2059,11 @@ always (((!(i1[t]:bv[24] = { #x000001 }:bv[24]) && !(i1[t]:bv[24] = { #x000003 }
 # ---------------------------------------------------------
 # Every change needs co-signer Z. A change of policy part 1 also needs
 # co-signer X, and a change of part 2 also needs co-signer Y. Parts 3
-# and 4, and every change of this guard itself, need Z alone.
+# to 8, and every change of this guard itself, need Z alone.
 #
-# In a guard, i2 is the policy part a change targets (0 for a change of
-# the guard itself). In a policy, i2 is the balance: never copy a body
-# between a guard and a policy.
+# In a guard, i2 is the policy part a change targets, or whose chain it
+# changes (0 for this guard itself). In a policy, i2 is the balance:
+# never copy a body between a guard and a policy.
 #
 # i2[t]  : the policy part the change targets, bv[24]
 # i18[t] : approval slot, bv[384]; holds X's public key once X's signed
@@ -2116,12 +2116,20 @@ const RULE_CHANGE_KINDS = {
     8: 'Set guard R3',
     9: 'Revoke guard R3',
     10: 'Set guard R4',
-    11: 'Revoke guard R4'
+    11: 'Revoke guard R4',
+    12: 'Set guard R5',
+    13: 'Revoke guard R5',
+    14: 'Set guard R6',
+    15: 'Revoke guard R6',
+    16: 'Set guard R7',
+    17: 'Revoke guard R7',
+    18: 'Set guard R8',
+    19: 'Revoke guard R8'
 };
-const MAX_AUTHORITY_LEVELS = 4;
-const MAX_POLICY_PARTS = 4;
+const MAX_AUTHORITY_LEVELS = 8;
+const MAX_POLICY_PARTS = 8;
 
-// Kinds 4..11: set R(L) = 2L+2, revoke R(L) = 2L+3.
+// Kinds 4..19: set R(L) = 2L+2, revoke R(L) = 2L+3.
 function authorityKindFor(op, level) {
     return 2 + 2 * level + (op === 'revoke' ? 1 : 0);
 }
@@ -2161,11 +2169,15 @@ function parseApproverLines(text) {
 // Every consensus-defaulted field is sent explicitly so the signed bytes are the ones the node rebuilds.
 function buildRuleChangeRequestBody(draft) {
     const kind = Number(draft.kind);
-    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 11.");
+    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 19.");
     const part = draft.part === undefined ? 1 : Number(draft.part);
-    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 4.");
-    if (kind >= 4 && part !== 1) throw new Error("This kind carries no part.");
-    const hasBody = [1, 3, 4, 6, 8, 10].includes(kind);
+    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 8.");
+    const chain = draft.chain === undefined ? 0 : Number(draft.chain);
+    if (!Number.isInteger(chain) || chain < 0 || chain > MAX_POLICY_PARTS) throw new Error("chain must be 0 to 8.");
+    const namesPart = kind <= 3;
+    if (!namesPart && part !== 1) throw new Error("This kind carries no part.");
+    if (namesPart && chain !== 0) throw new Error("This kind carries no chain.");
+    const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
     const ruleText = draft.rule_text || '';
     const offerId = (draft.offer_id || '').trim().toLowerCase();
     if (hasBody && !ruleText.trim()) throw new Error("This kind needs a rule text.");
@@ -2178,7 +2190,7 @@ function buildRuleChangeRequestBody(draft) {
     return {
         tx_type: 'rule_change_request',
         kind: kind,
-        part: part,
+        ...(namesPart ? { part: part } : { chain: chain }),
         rule_text: ruleText,
         offer_id: offerId,
         approvers: draft.approvers || {}
@@ -2287,7 +2299,8 @@ async function onSendPolicyRequest() {
         if (!Number.isInteger(fee) || fee < 0) throw new Error("Fee limit must be a non-negative integer.");
 
         if (kind === 3) ruleText = await policyFetchOfferText(offerId.trim().toLowerCase());
-        const body = buildRuleChangeRequestBody({ kind, part, rule_text: [1, 3, 4, 6, 8, 10].includes(kind) ? ruleText : '', offer_id: offerId, approvers });
+        const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
+        const body = buildRuleChangeRequestBody({ kind, part, rule_text: hasBody ? ruleText : '', offer_id: offerId, approvers });
         const expireAtHeight = tipHeight + 1 + expireIn;
 
         const ok = await customConfirm("Please review the transaction details:\n\n"
@@ -2350,6 +2363,7 @@ function renderPolicyRequests(data) {
         const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
         const judge = row.judge_status === 'invalid'
             ? ', invalid for the account\'s current rules'
+            : row.judge_status === 'wait' ? ', no rule judges it, it releases after the delay'
             : row.judge_status === 'none' ? ', no judge'
             : row.judge_status === 'judge' ? `, judged by R${row.judge_level}` : '';
         const escape = row.escape_height === null || row.escape_height === undefined
@@ -2384,7 +2398,7 @@ function refreshPolicyRequests() {
 
 function updatePolicyKindFields() {
     const kind = Number(document.getElementById('pc-kind').value);
-    document.getElementById('pc-body-group').style.display = [1, 4, 6, 8, 10].includes(kind) ? '' : 'none';
+    document.getElementById('pc-body-group').style.display = kind === 1 || (kind >= 4 && kind % 2 === 0) ? '' : 'none';
     const target = authorityKindTarget(kind);
     document.getElementById('pc-level-group').style.display = target ? '' : 'none';
     document.getElementById('pc-part-group').style.display = kind <= 3 ? '' : 'none';

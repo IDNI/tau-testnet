@@ -3,8 +3,9 @@
 ADVISORY and node-local. Policy and authority clause text is inspected only
 here, and never consensus-binding: a shape the regex cannot read returns an
 empty map and the client falls back to explicit flags. Without a flag the slots
-are the o5 policy's; with --kind or --request-id they are those of the single
-authority rule that judges that change.
+are the o5 policy's; with --kind or --request-id they are those of every
+authority rule that judges that change, as one union. --kind means part 1 or the
+account-wide chain.
 
 Why it exists: a client must declare exactly the approvers an amount requires,
 because the declaration IS the inbox scoping. The wallet that generated the rule
@@ -82,24 +83,32 @@ def _authority_rules(tip, address: str) -> list:
     return rules
 
 
-def _kind_slots(tip, address: str, kind: int):
-    """Slots of the one authority rule that judges `kind`; never merged across levels."""
+def _kind_slots(tip, address: str, kind: int, part: int):
+    """Union of the slots of every rule that judges the change. A slot two judges
+    give to different keys is left out: one request cannot satisfy both."""
     from consensus import sender_policy
 
-    choice = sender_policy.rule_change_judge(tip.clause_for, address, kind)
+    choice = sender_policy.rule_change_judges(tip.clause_for, address, kind, part)
     if choice.status == sender_policy.JUDGE_INVALID:
         return api_response.error_response(_CMD, choice.reason, "INVALID_PARAMS")
-    slots = extract_slot_approvers(choice.body) if choice.body else {}
+    given: dict = {}
+    unreadable = False
+    for judge in choice.judges:
+        judge_slots = extract_slot_approvers(judge.body)
+        unreadable = unreadable or not judge_slots
+        for slot, pubkey in judge_slots.items():
+            given.setdefault(slot, set()).add(pubkey)
+    slots = {s: next(iter(keys)) for s, keys in sorted(given.items()) if len(keys) == 1}
     return api_response.success_response(_CMD, {
         "address": address,
         "advisory": True,
         "kind": kind,
         "judge_status": choice.status,
-        "judge_level": choice.level if choice.status == sender_policy.JUDGE_PRESENT else None,
+        "judge_level": choice.judges[0].level if choice.judges else None,
         "slots": {str(k): v for k, v in slots.items()},
-        "unreadable": choice.status == sender_policy.JUDGE_PRESENT and not slots,
+        "unreadable": unreadable,
         "note": (
-            "Advisory: slots of the rule that judges this change, read by "
+            "Advisory: slots of the rules that judge this change, read by "
             "pattern, never consensus-binding."
         ),
     })
@@ -140,7 +149,9 @@ def execute(raw_command: str, container):
             return api_response.error_response(
                 _CMD, f"kind must be 1 to {tau_defs.RULE_CHANGE_KIND_MAX}.",
                 "INVALID_PARAMS")
-        return _kind_slots(tip, address, kind)
+        part = (tau_defs.DEFAULT_POLICY_PART if tau_defs.kind_target(kind)[0] == 0
+                else tau_defs.ACCOUNT_CHAIN)
+        return _kind_slots(tip, address, kind, part)
 
     if flag == "--request-id":
         row = tip.get_rule_change_request(value)
@@ -150,7 +161,7 @@ def execute(raw_command: str, container):
         if str(row["sender_pubkey"]).lower() != address:
             return api_response.error_response(
                 _CMD, "The request belongs to a different sender.", "INVALID_PARAMS")
-        return _kind_slots(tip, address, int(row["kind"]))
+        return _kind_slots(tip, address, int(row["kind"]), int(row["part"]))
 
     from consensus import sender_policy
 

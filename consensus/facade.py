@@ -168,6 +168,8 @@ class TipAdmissionView:
 
     def clause_for(self, acceptor_pubkey: str, target_stream: int) -> Optional[str]:
         """The acceptor's currently registered clause body for a stream."""
+        if db._db_conn is None:
+            db.init_db()
         with db._db_lock:
             cur = db._db_conn.cursor()
             cur.execute(

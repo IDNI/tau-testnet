@@ -1150,6 +1150,14 @@ def _screen_guard_domains(body: str) -> Optional[str]:
     return _screen_clause_widths_and_structure(body)
 
 
+def _policy_budget_error(tip_view: TipAdmissionView, sender: str, body: str) -> Optional[str]:
+    """The account comparison limit for the direct doors, which write part 1."""
+    from consensus import sender_policy
+
+    return sender_policy.policy_budget_error(
+        tip_view.clause_for, sender, tau_defs.DEFAULT_POLICY_PART, body)
+
+
 def _rule_change_refusal(
     tip_view: TipAdmissionView, sender: str, kind: int
 ) -> Optional[AdmissionResult]:
@@ -1158,6 +1166,14 @@ def _rule_change_refusal(
     from consensus import sender_policy
     from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
 
+    choice = sender_policy.rule_change_judges(
+        tip_view.clause_for, sender, kind, tau_defs.DEFAULT_POLICY_PART)
+    if choice.status == sender_policy.JUDGE_WAIT:
+        return format_error(
+            "No rule judges this change: send it as a rule-change request, which "
+            f"releases after {tau_defs.RULE_CHANGE_DELAY_BLOCKS} blocks.",
+            code="RULE_CHANGE_NEEDS_APPROVAL",
+        )
     try:
         blocked, detail = sender_policy.rule_change_blocked(
             tip_view.clause_for, sender, kind, tip_view.next_block_timestamp,
@@ -1233,6 +1249,10 @@ def validate_rule_offer_decision_payload(
     domain_error = _screen_clause_domains(body)
     if domain_error:
         return _admission_from_domain_error(domain_error)
+
+    budget_error = _policy_budget_error(tip_view, decision.actor_pubkey, body)
+    if budget_error:
+        return format_error(budget_error)
 
     refusal = _rule_change_refusal(
         tip_view, decision.actor_pubkey, tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER
@@ -1317,6 +1337,10 @@ def validate_o5_clause_routing(
     sender_n = sender.strip().lower()
 
     revoking = is_neutral_clause_body(body, tau_defs.USER_POLICY_STREAM_INDEX)
+    if not revoking:
+        budget_error = _policy_budget_error(tip_view, sender_n, body)
+        if budget_error:
+            return format_error(f"o5 policy rule rejected: {budget_error}")
     refusal = _rule_change_refusal(
         tip_view, sender_n,
         tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY if revoking
@@ -1501,8 +1525,11 @@ def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Opti
     from consensus import sender_policy
 
     sender = request.sender_pubkey
+    new_body = (clause_body_v1(request.rule_text)
+                if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER
+                else request.body)
     state_error = sender_policy.rule_change_state_error(
-        tip_view.clause_for, sender, request.kind, request.part)
+        tip_view.clause_for, sender, request.kind, request.part, new_body)
     if state_error:
         return state_error
     if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:

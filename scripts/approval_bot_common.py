@@ -55,6 +55,8 @@ def describe_rule_change(request: dict) -> str:
     ]
     if request.get("part") is not None:
         lines.insert(2, f"  part       {request['part']}")
+    if request.get("chain") is not None:
+        lines.insert(2, f"  chain      {request['chain'] or 'account-wide'}")
     if request.get("offer_id"):
         lines.append(f"  offer      {request['offer_id']}")
     if request.get("target_level") is not None:
@@ -62,6 +64,8 @@ def describe_rule_change(request: dict) -> str:
         verdict = request.get("judge_status")
         if verdict == "invalid":
             tail = ", invalid for the account's current rules"
+        elif verdict == "wait":
+            tail = ", no rule judges it, it releases after the delay"
         elif verdict == "none":
             tail = ", no judge"
         elif verdict == "judge" and judge is not None:

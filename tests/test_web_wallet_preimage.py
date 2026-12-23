@@ -151,12 +151,15 @@ def test_wallet_rule_change_request_builder_matches_the_node_preimage(draft):
     payload = {**ENVELOPE, **{k: v for k, v in body.items() if k not in ENVELOPE}}
     assert wire == signing_message_bytes(payload)
     assert body["tx_type"] == "rule_change_request"
-    assert body["part"] == draft.get("part", 1)
+    if body["kind"] <= 3:
+        assert body["part"] == draft.get("part", 1) and "chain" not in body
+    else:
+        assert body["chain"] == draft.get("chain", 0) and "part" not in body
 
 
 @pytest.mark.parametrize("draft,message", [
-    ({"kind": 1, "part": 5, "rule_text": "x"}, "part must be 1 to 4."),
-    ({"kind": 1, "part": 0, "rule_text": "x"}, "part must be 1 to 4."),
+    ({"kind": 1, "part": 9, "rule_text": "x"}, "part must be 1 to 8."),
+    ({"kind": 1, "part": 0, "rule_text": "x"}, "part must be 1 to 8."),
     ({"kind": 4, "part": 2, "rule_text": "x"}, "This kind carries no part."),
 ])
 def test_wallet_rule_change_request_builder_refuses_a_bad_part(draft, message):
