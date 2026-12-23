@@ -104,6 +104,7 @@ def test_a_spec_that_does_not_parse_gets_no_verdict(evaluator):
     result = evaluator.unsat_core("o5[t] = (((", timeout=TIMEOUT)
     assert result.core is None
     assert "Syntax Error" in result.error
+    assert result.retry is False
 
 
 def _check_the_clash(evaluators):
