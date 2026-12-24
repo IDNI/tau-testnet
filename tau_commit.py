@@ -360,12 +360,12 @@ def _worker_state(session, *, strict=False) -> dict:
     except (Exception, tau_speculation.WorkerLost) as exc:
         if strict:
             raise WorkerUnavailable(
-                f"the proposal's evaluator could not report its state: {exc}"
+                f"the evaluator could not report its state: {exc}"
             ) from exc
         return {}
     if state.get("session_healthy") is False:
         if strict:
-            raise WorkerUnavailable("the proposal's evaluator reports itself unhealthy")
+            raise WorkerUnavailable("the evaluator reports itself unhealthy")
         return {}
     if "session_revision" not in state:
         state["session_revision"] = getattr(spec, "state_revision", None)

@@ -87,6 +87,24 @@ needs_worker_fork = pytest.mark.skipif(
 )
 
 
+def pipe_size_unavailable() -> str | None:
+    """The call that reads the buffer size of a pipe and this platform lacks."""
+    try:
+        import fcntl
+    except ImportError:
+        return "fcntl"
+    if not hasattr(fcntl, "F_GETPIPE_SZ"):
+        return "fcntl.F_GETPIPE_SZ"
+    return None
+
+
+_MISSING_FOR_PIPE_SIZE = pipe_size_unavailable()
+needs_pipe_size = pytest.mark.skipif(
+    _MISSING_FOR_PIPE_SIZE is not None,
+    reason=f"the pipe buffer size cannot be read here: {_MISSING_FOR_PIPE_SIZE} is missing",
+)
+
+
 def tau_manager_threads() -> List[threading.Thread]:
     """Live threads that run `tau_manager.start_and_manage_tau_process`."""
     return [

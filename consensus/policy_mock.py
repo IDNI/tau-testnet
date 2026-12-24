@@ -45,7 +45,8 @@ class MockPolicyEvaluator:
         self._by_body[body] = decide
 
     def set_core(self, body: str, core, warnings=()) -> None:
-        """`core` is a list of conjuncts, empty for no clash, None for no verdict."""
+        """`core` is a list of conjuncts, empty for no clash, None for no verdict.
+        A set None stands for an engine with no verdict, so it asks for a retry."""
         self._cores[body] = (core, tuple(warnings))
 
     def unsat_core(self, body: str, *, timeout=None) -> PolicyCore:
@@ -57,7 +58,7 @@ class MockPolicyEvaluator:
                               error=self._build_error(body) or MOCK_NO_VERDICT)
         core, warnings = self._cores[body]
         return PolicyCore(core=None if core is None else tuple(core),
-                          warnings=warnings)
+                          warnings=warnings, retry=core is None)
 
     def retire(self) -> None:
         self.retire_calls += 1

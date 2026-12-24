@@ -86,6 +86,8 @@ def boundary(proposal=None, *, label="proposal"):
             f"evaluator lost: {lost}",
             tx_id=getattr(proposal, "open_tx", None),
             timed_out=isinstance(lost, tau_speculation.WorkerTimeout),
+            limit=getattr(lost, "limit", None),
+            setting=getattr(lost, "setting", None),
         ) from None
 
 
@@ -273,11 +275,12 @@ class ProposalContext:
         #: claiming to serve committed state.
         self.on_abandon = None
         #: Per-request deadline in seconds, set by the owner and applied only while
-        #: a transaction branch is open: block-level work and replays never carry
-        #: one. None means no deadline.
+        #: a transaction branch is open. Block-level work and replays never
+        #: carry one, so only the worker request ceiling bounds them.
         self.budget = None
         #: Deadline of a recheck in seconds. Only the proposer of a new block
-        #: sets it. None: the recheck runs to its end, so nodes agree.
+        #: sets it. None: no timer over the recheck, so nodes agree. Each of its
+        #: requests still has the worker request ceiling.
         self.recheck_budget = None
         #: The transaction whose branch is open, to name it if the worker is lost.
         self.open_tx = None

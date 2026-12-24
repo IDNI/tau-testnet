@@ -722,6 +722,17 @@ class AuthoritativeTauOwner:
                 )
                 raise AuthorityUnavailable(self.reason)
 
+        # Before the first write: a commit record that names no counters
+        # describes a worker that nothing can serve.
+        try:
+            state = tau_commit._worker_state(session, strict=True)
+        except tau_commit.WorkerUnavailable as exc:
+            session.dispose()
+            # The cause, because `exc` repeats that the state is missing.
+            self.mark_unavailable("the genesis worker could not report its state: "
+                                  f"{exc.__cause__ or exc}")
+            raise AuthorityUnavailable(self.reason) from exc
+
         persisted = [u["text"] for u in units if u.get("persist")]
         for text in persisted:
             chain_state.save_effective_tau_spec(text)
@@ -730,7 +741,6 @@ class AuthoritativeTauOwner:
 
         entries = journal.entries()
         delta = dict(allocator.delta())
-        state = tau_commit._worker_state(session)
         store.commit_prepared_block(
             execution_id=f"genesis:{genesis_hash or ''}",
             tip=genesis_hash or "",
