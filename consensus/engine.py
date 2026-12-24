@@ -18,7 +18,11 @@ from .governance import (
     is_tau_authoritative_eligibility_mode,
 )
 from . import faucet, fees
-from .lanes import user_tx_carries_rule
+from .rule_budget import (
+    count_rule_budget_txs,
+    counts_against_rule_budget,
+    view_rule_tx_budget,
+)
 from . import sender_policy
 from .fees import FeeRuleError
 from .approvals import (
@@ -615,21 +619,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
     @staticmethod
     def _view_rule_tx_budget(active_view) -> Optional[int]:
-        """Per-block rule-transaction ceiling carried by the active view.
-
-        Sourced from consensus_meta.mechanism_specific_metadata, which is the
-        same place the governance-patchable value is bound into the state hash,
-        so proposer and verifier read one authority. Absent means the default
-        is in force; a non-integer means the view predates the field and the
-        check is skipped rather than failing every block closed.
-        """
-        meta = getattr(active_view, "mechanism_specific_metadata", None) or {}
-        if "max_rule_txs_per_block" not in meta:
-            return DEFAULT_MAX_RULE_TXS_PER_BLOCK
-        value = meta.get("max_rule_txs_per_block")
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            return None
-        return value
+        return view_rule_tx_budget(active_view)
 
     @classmethod
     def _counts_against_rule_budget(cls, tx: dict) -> bool:
@@ -638,10 +628,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         Rule-sharing types and every user_tx with an op-0 rule do: an o5 rule
         registers a clause, any other rule rebuilds the shared spec.
         """
-        tx_type = tx.get("tx_type", "user_tx")
-        if tx_type in RULE_OFFER_TX_TYPES or tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
-            return True
-        return user_tx_carries_rule(tx)
+        return counts_against_rule_budget(tx)
 
     def verify_block_header(self, *args, **kwargs) -> bool:
         """
@@ -704,10 +691,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         if block is not None and active_view is not None:
             budget = self._view_rule_tx_budget(active_view)
             if budget is not None:
-                rule_txs = sum(
-                    1 for tx in (getattr(block, "transactions", None) or [])
-                    if isinstance(tx, dict)
-                    and self._counts_against_rule_budget(tx)
+                rule_txs = count_rule_budget_txs(
+                    getattr(block, "transactions", None) or []
                 )
                 if rule_txs > budget:
                     logger.warning(
