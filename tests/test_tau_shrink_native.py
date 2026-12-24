@@ -1,7 +1,7 @@
 """Real-engine end-to-end test for the shrink layer.
 
-Auto-skips unless the native tau module is importable (set PYTHONPATH to the
-tau-lang nanobind build). Proves that a SHRUNK spec + production-style wrapped
+Auto-skips unless the native tau module is importable (scripts/engine_venv.sh
+installs it). Proves that a SHRUNK spec + production-style wrapped
 i12 input, driven through tau_manager against the REAL interpreter, yields the
 correct equality verdicts, and that the persisted spec stays full-width.
 
@@ -30,10 +30,8 @@ pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau modu
 
 
 def _child_pythonpath(repo_root):
-    """The child imports the same native module as this process, also when
-    this process found it in the sibling tau-lang build."""
-    import tau_native
-    parts = [repo_root, tau_native.native_tau_dir(), os.environ.get("PYTHONPATH")]
+    """The child imports the same native module as this process."""
+    parts = [repo_root, os.environ.get("PYTHONPATH")]
     return os.pathsep.join(p for p in parts if p)
 
 HEX = "ab" * 48

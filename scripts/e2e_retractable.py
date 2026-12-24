@@ -38,9 +38,10 @@ import subprocess
 import sys
 import time
 
+from engine_env import engine_env
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON = os.environ.get("TAU_E2E_PYTHON", sys.executable)
-NATIVE = os.environ.get("TAU_NATIVE_PATH") or os.environ.get("PYTHONPATH", "")
 NETWORK_ID = "tau-retract-e2e"
 BASE_FEE = 10
 FUNDS = 1_000_000
@@ -205,7 +206,7 @@ class Node:
                 (f"{self.name} identity", os.path.join(self.tree, "data", "identity.key"))]
 
     def env(self):
-        env = dict(os.environ)
+        env = engine_env(os.environ)
         env.update({
             "TAU_ENV": "production", "TAU_FORCE_TEST": "0",
             "TAU_MINING_ENABLED": "true" if self.mining else "false",
@@ -218,7 +219,6 @@ class Node:
             "TAU_PEERSTORE_PATH": os.path.join(self.tree, "data", "peerstore"),
             "TAU_IDENTITY_KEY_PATH": os.path.join(self.tree, "data", "identity.key"),
             "TAU_LOG_LEVEL": "INFO",
-            "PYTHONPATH": NATIVE,
             "PYTHONUNBUFFERED": "1",
         })
         # The key is needed for explicit createblock even when the background
@@ -819,11 +819,11 @@ def run(base, log_dir, deadline):
 def require_native():
     probe = subprocess.run(
         [PYTHON, "-c", "import tau_native; assert tau_native.load_tau_module() is not None"],
-        cwd=REPO, env=dict(os.environ, PYTHONPATH=os.pathsep.join([REPO, NATIVE])),
+        cwd=REPO, env=engine_env(os.environ, REPO),
         capture_output=True, text=True)
     if probe.returncode != 0:
-        raise SystemExit("native tau binding not importable: set TAU_NATIVE_PATH (or PYTHONPATH) "
-                         "to the directory holding the built tau module\n" + probe.stderr[-400:])
+        raise SystemExit("The Tau engine does not load. Install it with scripts/engine_venv.sh, or set "
+                         "TAU_NATIVE_PATH to the folder of a tau-lang build\n" + probe.stderr[-400:])
 
 
 def main(argv=None):

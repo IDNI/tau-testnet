@@ -16,8 +16,9 @@ not repeat it.
 ```
 
 - The suite runs on the mock validator path without the native Tau engine.
-  Tests that need the real engine need the native bindings on `PYTHONPATH`;
-  "Run from source", option B, in `README.md` says how to build them.
+  Tests that need the real engine need the pinned engine in `./venv`.
+  `scripts/engine_venv.sh` makes this environment. A local build of tau-lang
+  works too, with its folder in `PYTHONPATH`.
 
 ## Where things are
 

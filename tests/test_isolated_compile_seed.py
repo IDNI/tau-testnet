@@ -8,10 +8,9 @@ Guards two fixes:
      get_interpreter() with the whole blob fails at the first ') always'; the
      unit-by-unit replay avoids that (regression: every rule sendtx would be
      rejected with "Failed to construct staging Tau interpreter").
-  2. compile_revisions_isolated_subprocess propagates the parent's resolved native
-     tau dir to the child via PYTHONPATH, so the child can import the SAME native
-     module instead of reporting "native tau unavailable" and forcing the live
-     fallback on every rule.
+  2. compile_revisions_isolated_subprocess starts its child in the environment of
+     the parent, so the child imports the SAME native module instead of reporting
+     "native tau unavailable" on every rule.
 
 Runs the engine in a FRESH SUBPROCESS (native per-stream bv-width typing is
 process-global). Auto-skips unless the native tau module is importable.
@@ -53,7 +52,7 @@ ACCUM = %r; CONS = %r; GOOD = %r
 app = tau_native.TauInterface.compile_revisions_isolated(ACCUM, [GOOD])
 cons = tau_native.TauInterface.compile_revisions_isolated(CONS, [CONS])
 print("SEED_RESULT " + json.dumps({"app": app, "cons": cons,
-      "native_dir": bool(tau_native.native_tau_dir())}))
+      "engine_file": tau_native.engine_file(tau_native.tau)}))
 '''
 
 
@@ -79,31 +78,31 @@ def test_multi_unit_accumulation_seed_builds_and_validates(tmp_path):
     res = _run_child(tmp_path, _CHILD % (_ACCUM, _CONS, _GOOD_APP))
     assert res["app"] is None, f"good rule on multi-unit seed should compile: {res['app']!r}"
     assert res["cons"] is None, f"single-unit consensus seed should compile: {res['cons']!r}"
-    assert res["native_dir"] is True, "native_tau_dir() should be populated after load"
+    import tau_native
+    assert res["engine_file"] == tau_native.engine_file(tau_native.tau)
+    assert res["engine_file"].endswith(".so")
 
 
 def test_subprocess_compile_imports_native_without_pythonpath_env(tmp_path):
-    """compile_revisions_isolated_subprocess must propagate the native dir so the
-    child imports tau even when PYTHONPATH does not point at it."""
-    import tau_native
-    nd = tau_native.native_tau_dir()
-    if not nd:
-        pytest.skip("native module dir not resolvable in this build layout")
+    """compile_revisions_isolated_subprocess gives its child the folder of the
+    repository, so the child works even when PYTHONPATH does not name it."""
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     body = (
         "import os, sys, json\n"
-        f"sys.path.insert(0, {nd!r}); sys.path.insert(0, {repo_root!r})\n"
-        "os.environ.pop('PYTHONPATH', None)\n"  # force reliance on propagation
+        f"sys.path.insert(0, {repo_root!r})\n"
         "import tau_native; tau_native.load_tau_module()\n"
         f"err = tau_native.compile_revisions_isolated_subprocess({_ACCUM!r}, [{_GOOD_APP!r}], timeout=90)\n"
         "print('SUBPROC_RESULT ' + json.dumps({'err': err}))\n"
     )
     script = tmp_path / "subproc_child.py"
     script.write_text(body)
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env = dict(os.environ)
+    # The engine itself can come from PYTHONPATH, so only the repository goes.
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and os.path.abspath(p) != repo_root)
     proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, timeout=150)
     line = next((l for l in proc.stdout.splitlines() if l.startswith("SUBPROC_RESULT")), None)
     assert line is not None, f"no result.\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     import json
     res = json.loads(line[len("SUBPROC_RESULT "):])
-    assert res["err"] is None, f"isolated subprocess compile should succeed (native imported via propagation): {res['err']!r}"
+    assert res["err"] is None, f"isolated subprocess compile should succeed:{res['err']!r}"

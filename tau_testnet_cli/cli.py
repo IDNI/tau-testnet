@@ -1495,7 +1495,8 @@ def _add_node_subparsers(sub) -> None:
     p_build.add_argument(
         "--tau-lang-ref",
         default=None,
-        help="Override the TAU_LANG_REF build arg (git ref of tau-lang)",
+        help="Build the engine from source at this git ref of tau-lang. This takes much longer. "
+        "Without it, the image installs the wheel that requirements-engine.txt pins",
     )
     p_build.add_argument(
         "--jobs",
