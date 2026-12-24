@@ -22,6 +22,7 @@ from .tasks import run_contained
 from .protocols import REQUEST_READ_TIMEOUT, TAU_MAX_TX_BYTES_BY_TYPE
 from commands import sendtx
 from consensus.json_numbers import loads_strict
+from utils import shown_parts, shown_text
 
 logger = logging.getLogger(__name__)
 
@@ -363,7 +364,8 @@ class NetworkService:
                 
                 # Protocol / Version Gate
                 if resp.get("network_id") != self._config.network_id:
-                    logger.warning("Disconnecting %s: incompatible network_id '%s'", peer_id, resp.get("network_id"))
+                    logger.warning("Disconnecting %s: incompatible network_id '%s'", peer_id,
+                                   shown_text(resp.get("network_id")))
                     try:
                         await self.host.disconnect(peer_id)
                     except Exception:
@@ -379,7 +381,8 @@ class NetworkService:
                 peer_gh = resp.get("genesis_hash")
                 local_gh = self._genesis_hash
                 if local_gh and str(peer_gh or "") != str(local_gh):
-                    logger.warning("Disconnecting %s: incompatible genesis_hash %r", peer_id, peer_gh)
+                    logger.warning("Disconnecting %s: incompatible genesis_hash %s", peer_id,
+                                   shown_text(repr(peer_gh), 80))
                     self._mark_genesis_rejected(peer_id)
                     try:
                         await self.host.disconnect(peer_id)
@@ -932,7 +935,7 @@ class NetworkService:
 
         # Network Edge: explicit drop of legacy/unknown objects globally 
         if tx_type in ("consensus_proposal", "consensus_vote") or tx_type not in _SNAPSHOT_TX_TYPES:
-            logger.debug("Gossip payload rejected: legacy or unknown tx_type '%s'", tx_type)
+            logger.debug("Gossip payload rejected: legacy or unknown tx_type '%s'", shown_text(tx_type))
             return
             
         # Topic Mismatch Isolation
@@ -1097,7 +1100,9 @@ class NetworkService:
                     payload = json.loads(data.decode())
 
                     if payload.get("network_id") != self._config.network_id:
-                        logger.warning("Rejecting handshake from %s: incompatible network_id '%s'", getattr(stream.muxed_conn, "peer_id", "Unknown"), payload.get("network_id"))
+                        logger.warning("Rejecting handshake from %s: incompatible network_id '%s'",
+                                       getattr(stream.muxed_conn, "peer_id", "Unknown"),
+                                       shown_text(payload.get("network_id")))
                         # `finally` will close — do not close here (avoid double-close).
                         return
 
@@ -1110,8 +1115,9 @@ class NetworkService:
                     remote_pid = getattr(getattr(stream, "muxed_conn", None), "peer_id", None)
                     if local_gh and str(peer_gh or "") != str(local_gh):
                         logger.warning(
-                            "Rejecting handshake from %s: incompatible genesis_hash %r",
-                            getattr(stream.muxed_conn, "peer_id", "Unknown"), peer_gh,
+                            "Rejecting handshake from %s: incompatible genesis_hash %s",
+                            getattr(stream.muxed_conn, "peer_id", "Unknown"),
+                            shown_text(repr(peer_gh), 80),
                         )
                         if remote_pid:
                             self._mark_genesis_rejected(remote_pid)
@@ -1282,7 +1288,7 @@ class NetworkService:
                         req = json.loads(data.decode())
                     except Exception:
                         req = {}
-            logger.debug("SYNC request parsed: %s", req if req else "<empty>")
+            logger.debug("SYNC request parsed: %s", shown_parts(req) if req else "<empty>")
 
             # Compute local tip
             latest = db.get_canonical_head()
@@ -1522,8 +1528,8 @@ class NetworkService:
                 if sender_pid:
                     logger.debug(
                         "Gossip RPC from %s: keys=%s",
-                        sender_pid,
-                        list(rpc.keys()),
+                        shown_text(sender_pid, 80),
+                        shown_text(list(rpc.keys())),
                     )
                 await self._gossip_manager.handle_rpc(rpc, str(sender_pid or self.get_id()))
             except Exception:
@@ -2100,7 +2106,7 @@ class NetworkService:
             peer_id,
             len(headers),
             len(missing_hashes),
-            stop,
+            shown_text(stop, 80),
         )
         more = len(headers) >= limit and not (stop and str(stop) in page_hashes)
 
@@ -2114,7 +2120,7 @@ class NetworkService:
                 logger.error(
                     "Block %s from %s is larger than the reply cap of %d bytes; "
                     "the sync stops before this block",
-                    exc.block_hash,
+                    shown_text(exc.block_hash, 80),
                     peer_id,
                     SYNC_BLOCKS_REPLY_CAP,
                 )

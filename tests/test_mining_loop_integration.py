@@ -50,7 +50,7 @@ class TestMiningLoopIntegration(unittest.TestCase):
         # Also mock BLS availability check if needed, but the loop checks availability.
         # If BLS is improperly installed, it fails.
         # Let's force _BLS_AVAILABLE to be True in createblock?
-        # Or just patch the check in execute_batch?
+        # Or just patch the check in create_block_from_mempool?
         # createblock.py imports _BLS_AVAILABLE. We can patch it.
         createblock._BLS_AVAILABLE = True
 
