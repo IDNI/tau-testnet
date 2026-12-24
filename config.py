@@ -33,6 +33,9 @@ DATA_LOCAL_DIR = os.path.join(os.path.dirname(__file__), "data_local")
 DEFAULT_PROD_DB_PATH = "node.db"
 DEFAULT_BOOTSTRAP_REDIAL_INTERVAL = 60.0
 DEFAULT_HEAD_REANNOUNCE_INTERVAL = 10.0
+DEFAULT_RATE_LIMIT_PER_PEER = 2.0
+DEFAULT_BURST_PER_PEER = 10.0
+DEFAULT_MEMPOOL_RULE_LANE_MAX_FRACTION = 0.1
 
 
 def force_test_requested() -> bool:
@@ -169,8 +172,8 @@ class NetworkSettings:
     conn_high_water: int = 100
     conn_grace_period: float = 20.0
     max_connections: int = 200
-    rate_limit_per_peer: float = 2.0
-    burst_per_peer: float = 10.0
+    rate_limit_per_peer: float = DEFAULT_RATE_LIMIT_PER_PEER
+    burst_per_peer: float = DEFAULT_BURST_PER_PEER
 
     # Seconds between two runs of a background loop; <= 0 disables the loop.
     bootstrap_redial_interval: float = DEFAULT_BOOTSTRAP_REDIAL_INTERVAL
@@ -252,7 +255,7 @@ class AuthoritySettings:
     # much of the queue rule work can hold, so a burst of it cannot crowd out
     # fee-paying transfers. Node-local policy: it affects which transactions
     # this node keeps, never whether a block is valid.
-    mempool_rule_lane_max_fraction: float = 0.1
+    mempool_rule_lane_max_fraction: float = DEFAULT_MEMPOOL_RULE_LANE_MAX_FRACTION
     # Rule-bearing transactions the block builder will pack. Only a proposer
     # hint -- the consensus-enforced ceiling is the governance-patchable
     # max_rule_txs_per_block bound into the state hash. Kept separate so an
@@ -362,8 +365,8 @@ BASE_DEFAULTS: Dict[str, Any] = {
         "conn_high_water": 100,
         "conn_grace_period": 20.0,
         "max_connections": 200,
-        "rate_limit_per_peer": 2.0,
-        "burst_per_peer": 10.0,
+        "rate_limit_per_peer": DEFAULT_RATE_LIMIT_PER_PEER,
+        "burst_per_peer": DEFAULT_BURST_PER_PEER,
         "bootstrap_redial_interval": DEFAULT_BOOTSTRAP_REDIAL_INTERVAL,
         "head_reannounce_interval": DEFAULT_HEAD_REANNOUNCE_INTERVAL,
     },
@@ -402,13 +405,18 @@ ENVIRONMENT_OVERRIDES: Dict[str, Dict[str, Any]] = {
 }
 
 
-def seconds_setting(raw: str) -> float:
-    """Seconds from an environment value; it must be a finite number."""
+def finite_float_setting(raw: str) -> float:
+    """A float from an environment value; it must be a finite number."""
     value = float(raw)
     if not math.isfinite(value):
-        # trio.sleep refuses nan and never wakes from inf.
         raise ValueError(f"not a finite number: {raw!r}")
     return value
+
+
+def seconds_setting(raw: str) -> float:
+    """Seconds from an environment value; it must be a finite number."""
+    # trio.sleep refuses nan and never wakes from inf.
+    return finite_float_setting(raw)
 
 
 _ENV_VALUE_CASTERS: Dict[str, Any] = {
@@ -448,12 +456,17 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_HEAD_REANNOUNCE_INTERVAL": ("network", "head_reannounce_interval", seconds_setting),
     "TAU_MAX_MEMPOOL_TXS": ("authority", "max_mempool_txs", int),
     "TAU_REORG_RESTORE_MAX_VERIFY": ("authority", "reorg_restore_max_verify", int),
-    "TAU_MEMPOOL_RULE_LANE_MAX_FRACTION": ("authority", "mempool_rule_lane_max_fraction", float),
+    "TAU_MEMPOOL_RULE_LANE_MAX_FRACTION": (
+        "authority",
+        "mempool_rule_lane_max_fraction",
+        finite_float_setting,
+    ),
     "TAU_BLOCK_MAX_RULE_TXS": ("authority", "block_max_rule_txs", int),
     "TAU_CLAUSE_BUILD_FAILURES": ("authority", "clause_build_failures", int),
     "TAU_CLAUSE_BUILD_COOLDOWN": ("authority", "clause_build_cooldown", float),
-    "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", float),
-    "TAU_BURST_PER_PEER": ("network", "burst_per_peer", float),
+    # The libp2p token bucket counts connections only with finite values.
+    "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", finite_float_setting),
+    "TAU_BURST_PER_PEER": ("network", "burst_per_peer", finite_float_setting),
     "TAU_DHT_TTL": ("dht", "record_ttl", int),
     "TAU_DHT_VALIDATORS": (
         "dht",
@@ -749,6 +762,7 @@ __all__ = [
     "mock_engine_enabled",
     "runtime_env",
     "seconds_setting",
+    "finite_float_setting",
     "set_database_path",
     "Settings",
     "ServerSettings",
