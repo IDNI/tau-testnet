@@ -107,14 +107,22 @@ def test_import_time_valid_values_stay():
 
 
 @pytest.mark.parametrize(
-    "env_key", ["TAU_MAX_BLOCK_FUTURE_DRIFT", "TAU_CHAIN_INGEST_LOCK_TIMEOUT", "TAU_PORT"]
+    "env_key, raw",
+    [
+        ("TAU_MAX_BLOCK_FUTURE_DRIFT", "abc"),
+        ("TAU_CHAIN_INGEST_LOCK_TIMEOUT", "abc"),
+        ("TAU_PORT", "abc"),
+        ("TAU_HEAD_REANNOUNCE_INTERVAL", "abc"),
+        ("TAU_BURST_PER_PEER", "abc"),
+        ("TAU_BURST_PER_PEER", "0.5"),
+    ],
 )
-def test_node_start_gives_one_line_on_a_bad_value(env_key, tmp_path):
+def test_node_start_gives_one_line_on_a_bad_value(env_key, raw, tmp_path):
     # The bad value stops the start at the import of config, before a node runs.
     result = _run_child(
         ["server.py"],
         {
-            env_key: "abc",
+            env_key: raw,
             # The default of a node start. "test" logs one more line.
             "TAU_ENV": "development",
             "TAU_FORCE_TEST": "1",
