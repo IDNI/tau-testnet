@@ -10,15 +10,19 @@ patched the way test_reorg_deep_chain.py does it); signatures are real BLS.
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
@@ -79,6 +83,68 @@ def dummy_signed(sender, seq, to, amount):
         "fee_limit": "0",
         "signature": "dummy_signature_for_testing",
     }
+
+
+RULE = "always (o30[t]:bv[24] = i31[t]:bv[24])."
+COMPILE_ERROR = "Tau staging compile error: Incompatible type information in o30"
+# Seconds for an event that has to come. Only a test that fails waits this long.
+EVENT_LIMIT = 60
+
+
+def with_rule(tx, rule):
+    tx["operations"]["0"] = rule
+    return sign(tx, {ALICE: SK_ALICE, BOB: SK_BOB}[tx["sender_pubkey"]])
+
+
+def compile_mock(compile_result):
+    """`compile_result` is the return value, the side effect or the list of
+    side effects of the isolated compile."""
+    if callable(compile_result) or isinstance(compile_result, list):
+        return MagicMock(side_effect=compile_result)
+    return MagicMock(return_value=compile_result)
+
+
+@contextlib.contextmanager
+def rule_checks(compile_result, *, ready=True):
+    """The rule checks of a node with no test switch."""
+    import tau_native
+    compile_ = (compile_result if isinstance(compile_result, MagicMock)
+                else compile_mock(compile_result))
+    with patch.object(tau_manager, "is_force_test_enabled", return_value=False), \
+            patch.object(tau_manager.tau_ready, "is_set", return_value=ready), \
+            patch.object(tau_native, "compile_revisions_isolated_subprocess", compile_):
+        yield compile_
+
+
+@contextlib.contextmanager
+def journal_checks(compile_result):
+    """The rule checks of a node with isolated admission: a user rule is
+    checked on the journal, here with the result of the compile mock."""
+    import tau_admission
+
+    def revise(_self, rule_text):
+        error = compile_(None, [rule_text], timeout=None)
+        return {"accepted": error is None, "diagnostics": error}
+
+    with rule_checks(compile_result) as compile_, \
+            patch.object(tau_admission, "enabled", return_value=True), \
+            patch.object(sendtx._AdmissionTau, "revise", revise):
+        yield compile_
+
+
+@contextlib.contextmanager
+def restore_with_rule_checks(compile_result):
+    """Only the restore runs with the rule checks: the mock rebuild of a
+    reorg needs the test switch."""
+    compile_ = compile_mock(compile_result)
+    readmit = sendtx.readmit_orphaned_transactions
+
+    def checked(txs):
+        with rule_checks(compile_):
+            return readmit(txs)
+
+    with patch.object(sendtx, "readmit_orphaned_transactions", side_effect=checked):
+        yield compile_
 
 
 @contextlib.contextmanager
@@ -412,10 +478,8 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertEqual(len(result["dropped"]), 2)
         self.assertTrue(self.in_mempool(genuine))
 
-    def test_restore_never_compiles_a_rule(self):
-        """A consensus_rule_update is admitted with its staging compile skipped:
-        the compile runs in a subprocess for up to the admission budget, under
-        the chain lock."""
+    def test_restore_compiles_a_consensus_revision_on_the_tip(self):
+        """A consensus_rule_update gets the staging compile of sendtx."""
         update = {
             "tx_type": "consensus_rule_update",
             "sender_pubkey": ALICE,
@@ -439,14 +503,718 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
 
         self.assertEqual(result["dropped"], {})
         self.assertEqual(result["restored"], [compute_tx_hash(update)])
-        compile_.assert_not_called()
+        compile_.assert_called_once()
         self.assertTrue(validate.called)
-        self.assertTrue(all(c.kwargs.get("compile_rules") is False for c in validate.call_args_list))
         self.assertEqual(self.row(update)[2], LANE_SLOW)
 
+    def test_restore_while_tau_is_not_ready_drops_each_rule(self):
+        rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        plain = transfer(SK_BOB, CAROL, 1, 0)
+        update = sign({
+            "tx_type": "consensus_rule_update",
+            "sender_pubkey": FUNDER,
+            "sequence_number": 2,
+            "expiration_time": 9999999999,
+            "expire_at_height": 5000,
+            "fee_limit": "0",
+            "rule_revisions": ["always ( o6[t]:bv[16] = { 0 }:bv[16] )."],
+            "activate_at_height": 1000,
+        }, SK_FUNDER)
+        with patch("consensus.admission._open_governance_admission", return_value=True), \
+                rule_checks(None, ready=False) as compile_:
+            result = sendtx.readmit_orphaned_transactions([rule, plain, update])
 
-class TestAdmissionCompileSwitch(unittest.TestCase):
-    def _admission(self, **kwargs):
+        compile_.assert_not_called()
+        self.assertEqual(result["restored"], [compute_tx_hash(plain)])
+        self.assertEqual(result["dropped"], {
+            compute_tx_hash(rule): "ADMISSION_UNAVAILABLE",
+            compute_tx_hash(update): "ADMISSION_UNAVAILABLE",
+        })
+        self.assertTrue(self.in_mempool(plain))
+        self.assertFalse(self.in_mempool(rule) or self.in_mempool(update))
+        self.assertEqual(self.status(rule)["reason"], "ADMISSION_UNAVAILABLE")
+
+    def test_restore_drops_a_rule_whose_compile_cannot_run(self):
+        import tau_native
+        lost = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        late = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
+        failures = [tau_native.NativeTauUnavailable("spawn failed"),
+                    tau_native.RuleCompileTimeout("budget spent")]
+        with rule_checks(failures):
+            result = sendtx.readmit_orphaned_transactions([lost, late])
+
+        self.assertEqual(result["restored"], [])
+        self.assertEqual(result["dropped"], {
+            compute_tx_hash(lost): "ADMISSION_UNAVAILABLE",
+            compute_tx_hash(late): "ADMISSION_TIMEOUT",
+        })
+
+    def test_restore_drops_a_clause_rule_whose_evaluator_is_lost(self):
+        from consensus import sender_policy
+        from tau_speculation import WorkerLost
+        # An o5 rule registers a clause, and a clause rule carries no transfer.
+        clause = transfer(SK_ALICE, CAROL, 1, 0)
+        clause["operations"] = {}
+        with_rule(clause, "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
+        with rule_checks(None), \
+                patch.object(sender_policy, "clause_builds",
+                             side_effect=WorkerLost("evaluator lost")) as builds:
+            result = sendtx.readmit_orphaned_transactions([clause])
+
+        self.assertEqual(builds.call_count, 1, result)
+        self.assertEqual(result, {"restored": [],
+                                  "dropped": {compute_tx_hash(clause): "ADMISSION_UNAVAILABLE"}})
+
+    def test_restore_checks_again_when_the_head_moves(self):
+        rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        heads = iter(["h1", "h2", "h2", "h2"])
+        with rule_checks(None) as compile_, \
+                patch.object(chain_state, "get_committed_head_hash",
+                             side_effect=lambda: next(heads)):
+            result = sendtx.readmit_orphaned_transactions([rule])
+
+        self.assertEqual(compile_.call_count, 2)
+        self.assertEqual(result, {"restored": [compute_tx_hash(rule)], "dropped": {}})
+
+    def test_a_moved_head_checks_only_the_open_transaction_again(self):
+        first = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        second = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
+        heads = iter(["h1", "h1", "h1", "h2", "h2", "h2"])
+        with rule_checks(None) as compile_, \
+                patch.object(chain_state, "get_committed_head_hash",
+                             side_effect=lambda: next(heads)):
+            result = sendtx.readmit_orphaned_transactions([first, second])
+
+        self.assertEqual(compile_.call_count, 3)
+        self.assertEqual(result["restored"], [compute_tx_hash(first), compute_tx_hash(second)])
+
+    def test_restore_gives_up_on_a_head_that_keeps_moving(self):
+        rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        plain = transfer(SK_BOB, CAROL, 1, 0)
+        heads = itertools.count()
+        with rule_checks(None) as compile_, \
+                patch.object(chain_state, "get_committed_head_hash",
+                             side_effect=lambda: f"h{next(heads)}"):
+            result = sendtx.readmit_orphaned_transactions([rule, plain])
+
+        self.assertEqual(compile_.call_count, sendtx._HEAD_ATTEMPTS)
+        self.assertEqual(result["restored"], [])
+        self.assertEqual(result["dropped"], {
+            compute_tx_hash(rule): "ADMISSION_UNAVAILABLE",
+            compute_tx_hash(plain): "ADMISSION_UNAVAILABLE",
+        })
+        self.assertFalse(self.in_mempool(rule) or self.in_mempool(plain))
+
+
+class TestRestoreAfterTheChainLock(ReorgRestoreTestCase):
+    """The restore compiles rules, so no chain lock is held while it runs."""
+
+    def test_restore_runs_after_the_outermost_release(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        seen = []
+
+        def readmit(txs):
+            other = []
+            probe = threading.Thread(target=lambda: other.append(
+                chain_state._chain_lock.acquire(timeout=0) and
+                chain_state._chain_lock.release() is None))
+            probe.start()
+            probe.join(EVENT_LIMIT)
+            seen.append((chain_state._chain_lock.held(), other))
+
+        with patch.object(sendtx, "readmit_orphaned_transactions", side_effect=readmit):
+            with chain_state._chain_lock:
+                self.win_with()
+                self.assertEqual(seen, [], "the restore ran under the chain lock")
+        self.assertEqual(seen, [(False, [True])])
+
+    def test_restore_after_a_reorg_without_a_held_lock_runs_at_once(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)
+        b3 = self.block(3, b2.block_hash, [], PROPOSER_B)
+        self.ingest([b2, b3])
+        with quiet():
+            self.assertTrue(chain_state.reorg_to(b3.block_hash))
+        self.assertTrue(self.in_mempool(genuine))
+
+    def test_restore_checks_a_rule_against_the_new_tip(self):
+        rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        self.adopt_orphan_to_be([rule])
+        old_head = self.head()
+
+        def compile_on_tip(_prior_spec, _revisions, timeout):
+            return None if self.head() == old_head else COMPILE_ERROR
+
+        from consensus.facade import TipAdmissionView
+        with rule_checks(compile_on_tip) as compile_:
+            self.assertIsNone(sendtx._restore_verdict(rule, TipAdmissionView()),
+                              "the rule is valid on the old tip")
+        compile_.assert_called_once()
+        with restore_with_rule_checks(compile_on_tip) as compile_:
+            self.win_with()
+
+        compile_.assert_called_once()
+        self.assertFalse(self.in_mempool(rule))
+        status = self.status(rule)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "TX_REJECTED"))
+
+    def test_two_reorgs_in_one_hold_skip_a_transaction_back_on_the_chain(self):
+        shared = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([shared])
+        a3 = self.block(3, self.orphan.block_hash, [], PROPOSER_A)
+        a4 = self.block(4, a3.block_hash, [], PROPOSER_A)
+        with self.assertNoLogs("commands.sendtx", level="WARNING"):
+            with chain_state._chain_lock:
+                self.win_with()
+                self.ingest([a3, a4])
+                with quiet():
+                    self.assertTrue(chain_state.maybe_update_canonical_head())
+                self.assertEqual(self.head(), a4.block_hash)
+
+        self.assertFalse(self.in_mempool(shared))
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(shared)))
+        self.assertEqual(self.status(shared)["status"], "confirmed")
+
+    def test_rule_that_is_valid_on_the_new_tip_comes_back(self):
+        rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        self.adopt_orphan_to_be([rule])
+        with restore_with_rule_checks(None) as compile_:
+            self.win_with()
+        compile_.assert_called_once()
+        self.assertTrue(self.in_mempool(rule))
+        self.assertEqual(self.status(rule)["status"], "queued")
+
+
+class TestReorgDuringARuleCheck(ReorgRestoreTestCase):
+    def test_a_reorg_that_aborts_starts_a_second_check(self):
+        """The head stays equal, but the check can read a half-replayed journal."""
+        self.adopt_orphan_to_be([])
+        head = self.head()
+        b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)
+        wrong_state = signed_block(PROPOSER_B, block_number=3, previous_hash=b2.block_hash,
+                                   transactions=[], timestamp=BASE_TS + 3, state_hash="f" * 64)
+        self.ingest([b2, wrong_state])
+        advanced = []
+
+        def compile_during_a_reorg(_prior_spec, _revisions, timeout):
+            if not advanced:
+                # The mock rebuild needs the test switch.
+                with patch.object(tau_manager, "is_force_test_enabled", return_value=True), \
+                        patch.object(tau_manager.tau_ready, "is_set", return_value=False), quiet():
+                    advanced.append(chain_state.reorg_to(wrong_state.block_hash))
+            return None
+
+        rule = transfer(SK_ALICE, CAROL, 1, 0, operations={"0": RULE})
+        with rule_checks(compile_during_a_reorg) as compile_:
+            sent = sendtx.queue_transaction(json.dumps(rule), propagate=False)
+        self.assertEqual(advanced, [False], "the reorg aborts")
+        self.assertEqual((self.head(), chain_state.get_committed_head_hash()), (head, head))
+        self.assertTrue(sent["ok"], sent)
+        self.assertEqual(compile_.call_count, 2)
+        self.assertTrue(self.in_mempool(rule))
+
+
+class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
+    """A second reorg replays the chain while the restore of the first one runs."""
+
+    def setUp(self):
+        super().setUp()
+        with quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        self.holds = []
+        self.addCleanup(self.end_all)
+        self.rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+
+    def replay(self):
+        """Start a rebuild that did not swap yet."""
+        self.holds.append(chain_state._committed_state_held())
+        self.holds[-1].__enter__()
+
+    def start(self):
+        """Start a rebuild that is in its swap."""
+        self.replay()
+        chain_state._block_rule_checks()
+
+    def end_all(self):
+        while self.holds:
+            self.holds.pop().__exit__(None, None, None)
+
+    @contextlib.contextmanager
+    def restoring(self, txs, steps, checks=journal_checks):
+        """The restore of `txs` on its own thread. Yields (compile mock, results)."""
+        results = []
+        with checks(steps) as compile_:
+            thread = threading.Thread(
+                target=lambda: results.append(sendtx.readmit_orphaned_transactions(txs)),
+                daemon=True)
+            thread.start()
+            try:
+                yield compile_, results
+            finally:
+                self.end_all()
+                thread.join(EVENT_LIMIT)
+            self.assertFalse(thread.is_alive())
+
+    def assert_waits(self, results):
+        """The restore waits, and it holds no lock."""
+        time.sleep(0.2)
+        self.assertEqual(results, [])
+        for lock in (chain_state._chain_lock, chain_state._admission_lock,
+                     chain_state._sequence_lock):
+            self.assertTrue(lock.acquire(timeout=EVENT_LIMIT))
+            lock.release()
+
+    def step(self, error, started):
+        def run(_prior_spec, _revisions, timeout):
+            self.start()
+            started.set()
+            return error
+        return run
+
+    def test_a_replay_before_its_swap_does_not_delay_the_check(self):
+        """The stored journal stays at the held head until the swap."""
+        with patch.object(sendtx, "_REBUILD_WAIT_SECONDS", 0.05), \
+                journal_checks(None) as compile_:
+            self.replay()
+            result = sendtx.readmit_orphaned_transactions([self.rule])
+        self.assertEqual(result, {"restored": [compute_tx_hash(self.rule)], "dropped": {}})
+        compile_.assert_called_once()
+
+    def test_a_rebuild_before_the_check_delays_the_check(self):
+        self.start()
+        with self.restoring([self.rule], None) as (compile_, results):
+            self.assert_waits(results)
+            compile_.assert_not_called()
+        self.assertEqual(results, [{"restored": [compute_tx_hash(self.rule)], "dropped": {}}])
+        compile_.assert_called_once()
+
+    def test_a_rebuild_delays_the_preflight_on_the_in_process_engine(self):
+        """The replay itself runs on that engine, so no swap is needed. The
+        compile on the held text does not wait, and its refusal counts."""
+        compiled = threading.Event()
+        self.replay()
+        with self.restoring([self.rule], lambda *_a, **_kw: compiled.set(),
+                            checks=rule_checks) as (compile_, results):
+            self.assertTrue(compiled.wait(EVENT_LIMIT))
+            self.assert_waits(results)
+            compile_.assert_called_once()
+        self.assertEqual(results, [{"restored": [compute_tx_hash(self.rule)], "dropped": {}}])
+        self.assertEqual(compile_.call_count, 2)
+
+        db.clear_mempool()
+        self.start()
+        with rule_checks(COMPILE_ERROR):
+            result = sendtx.readmit_orphaned_transactions([self.rule])
+        self.assertEqual(result["dropped"], {compute_tx_hash(self.rule): "TX_REJECTED"})
+
+    def test_a_rebuild_that_starts_during_the_check_starts_a_second_check(self):
+        for first, second in ((None, None), (COMPILE_ERROR, None),
+                              (None, COMPILE_ERROR), (COMPILE_ERROR, COMPILE_ERROR)):
+            with self.subTest(first=first, second=second):
+                db.clear_mempool()
+                started = threading.Event()
+                verdicts = [self.step(first, started), lambda *_a, **_kw: second]
+                calls = iter(verdicts)
+                with self.restoring([self.rule], lambda *a, **kw: next(calls)(*a, **kw)) \
+                        as (compile_, results):
+                    self.assertTrue(started.wait(EVENT_LIMIT))
+                    self.assert_waits(results)
+                self.assertEqual(compile_.call_count, 2)
+                tx_hash = compute_tx_hash(self.rule)
+                self.assertEqual(results, [
+                    {"restored": [tx_hash], "dropped": {}} if second is None
+                    else {"restored": [], "dropped": {tx_hash: "TX_REJECTED"}}])
+                self.assertEqual(self.in_mempool(self.rule), second is None)
+
+    def test_only_an_abort_on_the_in_process_engine_starts_a_second_check(self):
+        """An aborted staged replay wrote nothing that the check reads."""
+        head = self.head()
+        b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)
+        wrong_state = signed_block(PROPOSER_B, block_number=3, previous_hash=b2.block_hash,
+                                   transactions=[], timestamp=BASE_TS + 3, state_hash="f" * 64)
+        self.ingest([b2, wrong_state])
+        for checks, second, count in ((rule_checks, None, 2), (rule_checks, COMPILE_ERROR, 2),
+                                      (journal_checks, COMPILE_ERROR, 1)):
+            with self.subTest(checks=checks.__name__, second=second):
+                db.clear_mempool()
+                advanced = []
+
+                def compile_during_a_reorg(_prior_spec, _revisions, timeout):
+                    if advanced:
+                        return second
+                    with patch.object(tau_manager, "is_force_test_enabled", return_value=True), \
+                            patch.object(tau_manager.tau_ready, "is_set", return_value=False), \
+                            quiet():
+                        advanced.append(chain_state.reorg_to(wrong_state.block_hash))
+                    return None
+
+                with checks(compile_during_a_reorg) as compile_:
+                    result = sendtx.readmit_orphaned_transactions([self.rule])
+                self.assertEqual(advanced, [False], "the reorg aborts")
+                self.assertEqual(chain_state.get_committed_head_hash(), head)
+                self.assertEqual(compile_.call_count, count)
+                self.assertEqual(self.in_mempool(self.rule), count == 1 or second is None, result)
+
+    def test_a_rebuild_at_each_check_ends_the_restore(self):
+        def across(_prior_spec, _revisions, timeout):
+            self.start()
+            self.end_all()
+
+        with journal_checks(across) as compile_:
+            result = sendtx.readmit_orphaned_transactions([self.rule])
+        self.assertEqual(compile_.call_count, sendtx._HEAD_ATTEMPTS)
+        self.assertEqual(result["dropped"], {compute_tx_hash(self.rule): "ADMISSION_UNAVAILABLE"})
+
+    def test_a_transaction_with_no_journal_check_does_not_wait(self):
+        """The replay starts the live sequence numbers again at 0."""
+        chain_state._sequence_numbers[ALICE] = 1
+        plain = transfer(SK_ALICE, CAROL, 1, 1)
+        clause = transfer(SK_BOB, CAROL, 1, 0, operations={
+            "0": "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) )."})
+        self.start()
+        chain_state._sequence_numbers[ALICE] = 0
+        from consensus import sender_policy
+        with journal_checks(None), \
+                patch.object(sender_policy, "clause_builds", return_value=(True, "")):
+            result = sendtx.readmit_orphaned_transactions([plain, clause])
+        self.assertEqual(result, {
+            "restored": [compute_tx_hash(plain), compute_tx_hash(clause)], "dropped": {}})
+
+    def test_the_wait_for_a_rebuild_has_a_bound(self):
+        plain = transfer(SK_BOB, CAROL, 1, 0)
+        self.start()
+        with journal_checks(None) as compile_, \
+                patch.object(sendtx, "_REBUILD_WAIT_SECONDS", 0.05, create=True):
+            result = sendtx.readmit_orphaned_transactions([self.rule, plain])
+        compile_.assert_not_called()
+        self.assertEqual(result, {
+            "restored": [compute_tx_hash(plain)],
+            "dropped": {compute_tx_hash(self.rule): "ADMISSION_UNAVAILABLE"}})
+        self.assertEqual(self.status(self.rule)["reason"], "ADMISSION_UNAVAILABLE")
+
+    def test_a_slow_check_does_not_use_up_the_wait(self):
+        """A rebuild late in a long restore delays the check, as an early one does."""
+        late = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
+        clock, started = [time.monotonic()], threading.Event()
+
+        def slow(*_a, **_kw):
+            clock[0] += sendtx._REBUILD_WAIT_SECONDS + 100
+
+        steps = iter([slow, self.step(None, started), lambda *_a, **_kw: None])
+        with patch.object(time, "monotonic", lambda: clock[0]), \
+                self.restoring([self.rule, late], lambda *a, **kw: next(steps)(*a, **kw)) \
+                as (compile_, results):
+            self.assertTrue(started.wait(EVENT_LIMIT))
+            self.assert_waits(results)
+        self.assertEqual(results, [
+            {"restored": [compute_tx_hash(self.rule), compute_tx_hash(late)], "dropped": {}}])
+        self.assertEqual(compile_.call_count, 3)
+
+    def test_all_waits_of_one_restore_share_one_bound(self):
+        second = with_rule(transfer(SK_ALICE, CAROL, 1, 1), RULE)
+        third = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
+        clock, waits = [time.monotonic()], []
+
+        def wait(timeout):
+            """Each rebuild takes 400 seconds."""
+            waits.append(timeout)
+            clock[0] += min(400.0, timeout)
+            if timeout < 400:
+                return False
+            self.end_all()
+            return True
+
+        steps = iter([lambda *_a, **_kw: None, self.step(None, threading.Event())])
+        self.start()
+        with journal_checks(lambda *a, **kw: next(steps)(*a, **kw)), \
+                patch.object(chain_state, "wait_for_rebuild", wait), \
+                patch.object(time, "monotonic", lambda: clock[0]):
+            result = sendtx.readmit_orphaned_transactions([self.rule, second, third])
+        self.assertEqual([round(w, 3) for w in waits], [600, 200, 0])
+        self.assertEqual(result, {
+            "restored": [compute_tx_hash(self.rule)],
+            "dropped": {compute_tx_hash(second): "ADMISSION_UNAVAILABLE",
+                        compute_tx_hash(third): "ADMISSION_UNAVAILABLE"}})
+
+    def test_a_wait_of_no_time_tells_if_a_rebuild_runs(self):
+        self.assertTrue(chain_state.wait_for_rebuild(0))
+        self.start()
+        self.assertFalse(chain_state.wait_for_rebuild(0))
+        self.end_all()
+        self.assertTrue(chain_state.wait_for_rebuild(0))
+
+    @pytest.mark.restore_thread
+    def test_the_stop_of_the_node_ends_the_wait(self):
+        other = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
+        self.start()
+        with journal_checks(None) as compile_:
+            chain_state._restore_worker.submit([self.rule, other])
+            thread = chain_state._restore_worker._thread
+            self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.2))
+            self.assertLess(EVENT_LIMIT, sendtx._REBUILD_WAIT_SECONDS)
+            self.assertTrue(chain_state.stop_mempool_restore(timeout=EVENT_LIMIT, final=True))
+        self.assertFalse(thread.is_alive())
+        compile_.assert_not_called()
+        for tx in (self.rule, other):
+            self.assertFalse(self.in_mempool(tx))
+            self.assertEqual(self.status(tx)["reason"], "ADMISSION_UNAVAILABLE")
+
+
+@pytest.mark.restore_thread
+class TestRestoreThread(ReorgRestoreTestCase):
+    """A restore with Tau compiles must not stop the sync or the miner thread."""
+
+    def test_reorg_returns_while_the_restore_runs_on_its_thread(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        started, go, names = threading.Event(), threading.Event(), []
+        readmit = sendtx.readmit_orphaned_transactions
+
+        def slow(txs):
+            names.append(threading.current_thread().name)
+            started.set()
+            go.wait(EVENT_LIMIT)
+            return readmit(txs)
+
+        with patch.object(sendtx, "readmit_orphaned_transactions", side_effect=slow):
+            self.win_with()
+            self.assertTrue(started.wait(EVENT_LIMIT))
+            self.assertFalse(self.in_mempool(genuine))
+            go.set()
+            self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+        self.assertEqual(names, ["reorg-mempool-restore"])
+        self.assertTrue(self.in_mempool(genuine))
+
+    def test_reorg_after_the_final_stop_starts_no_thread(self):
+        genuine = transfer(SK_ALICE, CAROL, 5, 0)
+        self.adopt_orphan_to_be([genuine])
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=1, final=True))
+        with self.assertLogs("chain_state", level="WARNING") as logs:
+            self.win_with()
+        restore_logs = [line for line in logs.output if "are not restored" in line]
+        self.assertEqual(len(restore_logs), 1, logs.output)
+        self.assertIsNone(chain_state._restore_worker._thread)
+        self.assertFalse(self.in_mempool(genuine))
+
+
+@pytest.mark.restore_thread
+class TestRestoreWorker(unittest.TestCase):
+    def setUp(self):
+        self.worker = chain_state._restore_worker
+        self.ran = []
+        self.go, self.started = threading.Event(), threading.Event()
+        self.enterContext(patch.object(chain_state, "_restore_orphaned", side_effect=self.job))
+
+    def job(self, orphaned):
+        if orphaned == ["blocks"]:
+            self.started.set()
+            self.go.wait(EVENT_LIMIT)
+        self.ran.append(orphaned[0])
+
+    def test_jobs_run_one_at_a_time_in_order(self):
+        active, peak = [], []
+
+        def job(orphaned):
+            active.append(orphaned)
+            peak.append(len(active))
+            time.sleep(0.01)
+            self.ran.append(orphaned[0])
+            active.remove(orphaned)
+
+        with patch.object(chain_state, "_restore_orphaned", side_effect=job):
+            for i in range(5):
+                self.worker.submit([i])
+            self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+        self.assertEqual(self.ran, [0, 1, 2, 3, 4])
+        self.assertEqual(max(peak), 1)
+
+    def test_stop_drops_the_waiting_jobs_and_ends_the_thread(self):
+        self.worker.submit(["blocks"])
+        self.worker.submit(["waits"])
+        self.assertTrue(self.started.wait(EVENT_LIMIT))
+        thread = self.worker._thread
+        stopped = []
+        stopper = threading.Thread(
+            target=lambda: stopped.append(chain_state.stop_mempool_restore(timeout=EVENT_LIMIT)))
+        hook = self.enterContext(patch.object(threading, "excepthook"))
+        stopper.start()
+        deadline = time.monotonic() + EVENT_LIMIT
+        while not self.worker._stopping and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with self.assertLogs("chain_state", level="WARNING"):
+            self.worker.submit(["late"])
+        with self.assertLogs("chain_state", level="WARNING") as logs:
+            self.go.set()
+            stopper.join(EVENT_LIMIT)
+        self.assertIn("1 orphaned transactions are not restored", logs.output[0])
+
+        self.assertEqual(stopped, [True])
+        self.assertFalse(thread.is_alive())
+        hook.assert_not_called()
+        self.assertEqual(self.ran, ["blocks"])
+        self.worker.submit(["after"])
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+        self.assertEqual(self.ran, ["blocks", "after"])
+
+    def test_stop_reports_a_job_that_does_not_end(self):
+        self.worker.submit(["blocks"])
+        self.assertTrue(self.started.wait(EVENT_LIMIT))
+        self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.05))
+        self.assertFalse(chain_state.stop_mempool_restore(timeout=0.05))
+        self.go.set()
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=EVENT_LIMIT))
+        self.worker.submit(["after"])
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+        self.assertEqual(self.ran, ["blocks", "after"])
+
+    def test_jobs_after_a_thread_that_dies_still_run(self):
+        class Fatal(BaseException):
+            pass
+
+        def job(orphaned):
+            if orphaned == ["dies"]:
+                self.started.set()
+                self.go.wait(EVENT_LIMIT)
+                raise Fatal()
+            self.ran.append(orphaned[0])
+
+        hook = self.enterContext(patch.object(threading, "excepthook"))
+        with patch.object(chain_state, "_restore_orphaned", side_effect=job):
+            self.worker.submit(["dies"])
+            self.assertTrue(self.started.wait(EVENT_LIMIT))
+            first = self.worker._thread
+            self.worker.submit(["next"])
+            with self.assertLogs("chain_state", level="WARNING") as logs:
+                self.go.set()
+                first.join(EVENT_LIMIT)
+            self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+        self.assertFalse(first.is_alive())
+        self.assertEqual(self.ran, ["next"])
+        self.assertIn("a new thread runs the open jobs", logs.output[0])
+        self.assertIs(hook.call_args.args[0].exc_type, Fatal)
+
+    def test_stop_without_a_thread(self):
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+
+    def test_stop_drops_jobs_that_no_thread_runs(self):
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+        self.worker._jobs.append(["a", "b"])
+        self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.05))
+        with self.assertLogs("chain_state", level="WARNING") as logs:
+            self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+        self.assertIn("2 orphaned transactions are not restored", logs.output[0])
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=1))
+        self.assertEqual(self.ran, [])
+
+
+class TestServerStopsTheRestore(unittest.TestCase):
+    def _stop(self, chain):
+        import server
+        container = types.SimpleNamespace(chain_state=chain)
+        with self.assertLogs("tau.server", level="WARNING") as logs:
+            server._stop_mempool_restore(container)
+        chain.stop_mempool_restore.assert_called_once_with(
+            timeout=config.SHUTDOWN_TIMEOUT, final=True)
+        return logs.output
+
+    def test_node_stop_warns_when_the_restore_does_not_end(self):
+        output = self._stop(MagicMock(**{"stop_mempool_restore.return_value": False}))
+        self.assertIn("did not exit cleanly", output[0])
+
+    def test_node_stop_survives_a_failed_restore_stop(self):
+        output = self._stop(MagicMock(**{"stop_mempool_restore.side_effect": RuntimeError("x")}))
+        self.assertIn("Error stopping the reorg mempool restore", output[0])
+
+    def test_node_stop_is_quiet_when_the_restore_ends(self):
+        import server
+        chain = MagicMock(**{"stop_mempool_restore.return_value": True})
+        with self.assertNoLogs("tau.server", level="WARNING"):
+            server._stop_mempool_restore(types.SimpleNamespace(chain_state=chain))
+
+
+class TestChainLockAfterRelease(unittest.TestCase):
+    def test_job_runs_at_once_without_a_hold(self):
+        ran = []
+        chain_state._chain_lock.after_release(lambda: ran.append(True))
+        self.assertEqual(ran, [True])
+
+    def test_job_waits_for_the_outermost_release(self):
+        ran = []
+        with chain_state._chain_lock:
+            with chain_state._chain_lock:
+                chain_state._chain_lock.after_release(lambda: ran.append(True))
+            self.assertEqual(ran, [])
+        self.assertEqual(ran, [True])
+        self.assertFalse(chain_state._chain_lock.held())
+
+    def test_two_jobs_of_one_hold_both_run_in_order(self):
+        ran = []
+        with chain_state._chain_lock:
+            chain_state._chain_lock.after_release(lambda: ran.append(1))
+            chain_state._chain_lock.after_release(lambda: ran.append(2))
+        self.assertEqual(ran, [1, 2])
+
+    def test_first_hold_of_a_new_thread_keeps_its_job(self):
+        ran = []
+
+        def hold():
+            with chain_state._chain_lock:
+                chain_state._chain_lock.after_release(lambda: ran.append(True))
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        holder.join(EVENT_LIMIT)
+        self.assertEqual(ran, [True])
+
+    def test_failed_job_does_not_drop_the_next_job(self):
+        ran = []
+
+        def fail():
+            raise RuntimeError("job failed")
+
+        with self.assertLogs("chain_state", level="ERROR") as logs:
+            with chain_state._chain_lock:
+                chain_state._chain_lock.after_release(fail)
+                chain_state._chain_lock.after_release(lambda: ran.append(2))
+        self.assertEqual(ran, [2])
+        self.assertIsNotNone(logs.records[0].exc_info, "the log has no traceback")
+        self.assertIn("job failed", logs.output[0])
+
+    def test_failed_job_keeps_the_exception_of_the_body(self):
+        def fail():
+            raise RuntimeError("job failed")
+
+        with self.assertLogs("chain_state", level="ERROR"):
+            with self.assertRaisesRegex(ValueError, "body failed"):
+                with chain_state._chain_lock:
+                    chain_state._chain_lock.after_release(fail)
+                    raise ValueError("body failed")
+        self.assertFalse(chain_state._chain_lock.held())
+
+    def test_failed_acquire_counts_no_hold(self):
+        holder_in, holder_out = threading.Event(), threading.Event()
+
+        def hold():
+            with chain_state._chain_lock:
+                holder_in.set()
+                holder_out.wait(EVENT_LIMIT)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            self.assertTrue(holder_in.wait(EVENT_LIMIT))
+            self.assertFalse(chain_state._chain_lock.acquire(timeout=0))
+            self.assertFalse(chain_state._chain_lock.held())
+        finally:
+            holder_out.set()
+            holder.join(EVENT_LIMIT)
+
+
+class TestAdmissionCompile(unittest.TestCase):
+    def _admission(self):
         from consensus.admission import validate_mempool_admission, TipAdmissionView
         view = MagicMock(spec=TipAdmissionView)
         view.active_validators = {"a" * 96}
@@ -461,17 +1229,9 @@ class TestAdmissionCompileSwitch(unittest.TestCase):
             "rule_revisions": ["always ( o6[t]:bv[16] = { 0 }:bv[16] )."],
             "activate_at_height": 100,
         }
-        return validate_mempool_admission(tx, view, **kwargs)
+        return validate_mempool_admission(tx, view)
 
-    def test_compile_rules_false_skips_the_isolated_compile(self):
-        import tau_native
-        with patch.object(tau_manager.tau_ready, "is_set", return_value=True), \
-                patch.object(tau_native, "compile_revisions_isolated_subprocess",
-                             return_value=None) as compile_:
-            self.assertTrue(self._admission(compile_rules=False).is_valid)
-        compile_.assert_not_called()
-
-    def test_default_still_compiles(self):
+    def test_consensus_revision_gets_the_isolated_compile(self):
         import tau_native
         with patch.object(tau_manager.tau_ready, "is_set", return_value=True), \
                 patch.object(tau_native, "compile_revisions_isolated_subprocess",
