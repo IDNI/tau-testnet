@@ -234,17 +234,31 @@ def _is_u64(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_BLOCK_NUMBER
 
 
+def _escaped(ch: str) -> str:
+    return ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+
+
 def _printable(value) -> str:
-    """A node value for one error line: control characters escaped, then cut
-    before the first character that does not fit, so no escape is split."""
+    """A node value for one error line: each character that is not printable
+    escaped, then cut before the first escape that does not fit whole."""
     pieces, size = [], 0
     for ch in str(value):
-        piece = ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        piece = _escaped(ch)
         if size + len(piece) > _SHOWN_CHARS:
             break
         pieces.append(piece)
         size += len(piece)
     return "".join(pieces)
+
+
+#: The public name of `_printable` for callers outside this module.
+printable = _printable
+
+
+def printable_lines(value) -> str:
+    """Node text of many lines, shown whole: each character that is not
+    printable escaped, other than the line end and the tab."""
+    return "".join(ch if ch in "\n\t" else _escaped(ch) for ch in str(value))
 
 
 def _ok_answer_data(command: str, response: str) -> dict:
