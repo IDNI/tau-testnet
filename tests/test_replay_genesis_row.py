@@ -99,12 +99,26 @@ GENESIS = "data/genesis.json"
 
 
 @pytest.mark.parametrize("mode", ["interpreter", "tau-not-ready"], indirect=True)
-def test_the_start_stops_when_the_rebuild_refuses_the_genesis_row(mode):
+def test_the_start_stops_at_the_head_check_on_a_changed_genesis_head_row(mode):
     genesis_hash = db.get_genesis_hash()
     _change_genesis_json_hash()
-    with pytest.raises(ValueError, match=r"refused block #0 \(block 0 does not match the genesis hash\)"):
+    with pytest.raises(ValueError, match="FATAL: Canonical head is missing or unreadable"):
         chain_state.initialize_persistent_state(GENESIS)
     assert db.get_chain_state_value("canonical_head_hash", "") == genesis_hash
+
+
+@pytest.mark.parametrize("mode", ["interpreter", "tau-not-ready"], indirect=True)
+def test_the_start_stops_when_the_rebuild_refuses_the_genesis_row(mode, monkeypatch):
+    child = Block.create(1, db.get_genesis_hash(), [], "0" * 96)
+    db.add_block(child)
+    db.set_chain_state_value("canonical_head_hash", child.block_hash)
+    _change_genesis_json_hash()
+    # The genesis check stops on this row, so skip it to reach the rebuild.
+    monkeypatch.setattr(chain_state, "load_genesis", lambda *a, **k: None)
+    monkeypatch.setattr(chain_state, "_canonical_head_hash", "")
+    with pytest.raises(ValueError, match=rf"refused block #0 \({REASON}\) and replayed no block"):
+        chain_state.initialize_persistent_state(GENESIS)
+    assert db.get_chain_state_value("canonical_head_hash", "") == child.block_hash
 
 
 def test_the_start_commits_the_last_good_head_when_a_later_block_is_refused(node_state, monkeypatch):

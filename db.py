@@ -569,6 +569,8 @@ def init_db():
                         b = json.loads(b_data)
                     except (ValueError, TypeError):
                         continue
+                    if not isinstance(b, dict):
+                        continue
                     tx_hashes = b.get("tx_ids")
                     if not tx_hashes:
                         tx_hashes = [
@@ -3206,7 +3208,8 @@ def get_candidate_heads() -> List[tuple[str, int]]:
 
 def get_canonical_head() -> Optional[Dict]:
     """
-    Returns the block pointed to by canonical_head_hash, or None if not set.
+    Returns the block pointed to by canonical_head_hash, or None if not set,
+    or if the JSON of its row names no block hash or another block hash.
     """
     if _db_conn is None:
         init_db()
@@ -3221,8 +3224,14 @@ def get_canonical_head() -> Optional[Dict]:
             
     if not canonical_hash:
         return None
-        
-    return get_block_by_hash(canonical_hash)
+
+    block = get_block_by_hash(canonical_hash)
+    if block is not None and (not isinstance(block, dict)
+                              or block.get("block_hash") != canonical_hash):
+        logger.error("Canonical head row %s holds another block hash in its JSON",
+                     canonical_hash)
+        return None
+    return block
 
 def get_canonical_locator(max_entries: int = 32) -> List[str]:
     """
