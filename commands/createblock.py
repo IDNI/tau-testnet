@@ -64,46 +64,62 @@ def _fit_transactions_to_byte_cap(
     return kept_tx, kept_exec, kept_ids, total_bytes
 
 
-def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_ids):
-    """Remove txs whose sender has a LOWER-sequence tx still waiting outside
-    this batch.
+def _rows_above_a_sequence_gap() -> set:
+    """Hashes of the mempool rows that the next block cannot hold.
 
-    Lane quotas make this reachable: seq 5 is rule-bearing and sits in the
-    capped slow lane while seq 6 is a transfer and gets selected. The engine's
-    per-sender sequence check then hard-rejects seq 6 and it is disposed with
-    the block, i.e. silently destroyed rather than retried. Dropping it here
-    leaves it in the mempool to be mined once its predecessor lands.
+    Such a row is above the first sequence number that no row of its sender
+    holds, counted from the sender's sequence on the parent state. It waits
+    outside the batch, so it takes no place from a row that can be mined.
+    """
+    held: Dict[str, set] = {}
+    rows = db.get_mempool_sequences()
+    for _tx_hash, sender, seq in rows:
+        if sender is not None and seq is not None:
+            held.setdefault(sender, set()).add(seq)
+    first_missing = {
+        sender: db.first_missing_sequence(chain_state.get_sequence_number(sender), seqs)
+        for sender, seqs in held.items()
+    }
+    return {tx_hash for tx_hash, sender, seq in rows
+            if seq is not None and sender in first_missing and seq > first_missing[sender]}
+
+
+def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_ids):
+    """Remove the txs that the batch holds above a sequence gap of their sender.
+
+    The walk of each sender starts at its sequence on the parent state. A
+    malformed row that this round removed, a row that the byte cap dropped,
+    or a row outside the lane quota makes such a gap. Block apply would
+    reject each tx above the gap, so it waits in the mempool until a row
+    fills the gap. A tx below the start stays: apply rejects it.
 
     Returns the reserved ids that were dropped, so the caller can unreserve
     them. All three lists are mutated in lockstep.
     """
-    min_included: Dict[str, int] = {}
+    in_batch: Dict[str, set] = {}
     for tx in transactions:
         if not isinstance(tx, dict):
             continue
         sender = tx.get("sender_pubkey")
         seq = tx.get("sequence_number")
-        if not sender or not isinstance(seq, int):
-            continue
-        if sender not in min_included or seq < min_included[sender]:
-            min_included[sender] = seq
+        if isinstance(sender, str) and isinstance(seq, int):
+            in_batch.setdefault(sender, set()).add(seq)
 
-    orphan_senders = set()
-    for sender, included_min in min_included.items():
-        try:
-            pending_min = db.get_min_pending_sequence(sender)
-        except Exception:
-            continue
-        if pending_min is not None and pending_min < included_min:
-            orphan_senders.add(sender)
-
-    if not orphan_senders:
-        return []
+    first_missing = {
+        sender: db.first_missing_sequence(chain_state.get_sequence_number(sender), seqs)
+        for sender, seqs in in_batch.items()
+    }
 
     dropped_ids = []
+    gap_senders = set()
     for i in range(len(transactions) - 1, -1, -1):
         tx = transactions[i]
-        if isinstance(tx, dict) and tx.get("sender_pubkey") in orphan_senders:
+        if not isinstance(tx, dict):
+            continue
+        sender = tx.get("sender_pubkey")
+        seq = tx.get("sequence_number")
+        if sender in first_missing and isinstance(seq, int) and seq > first_missing[sender]:
+            gap_senders.add(sender)
             dropped_ids.append(reserved_ids[i])
             del transactions[i]
             del execution_transactions[i]
@@ -112,7 +128,7 @@ def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_id
     if dropped_ids:
         print(
             f"[INFO][createblock] Deferred {len(dropped_ids)} tx(s) from "
-            f"{len(orphan_senders)} sender(s) with an earlier sequence still queued"
+            f"{len(gap_senders)} sender(s) with an earlier sequence missing from the batch"
         )
         try:
             db.unreserve_mempool_txs(dropped_ids)
@@ -523,7 +539,8 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             else min(slow_limit, consensus_rule_budget)
         )
     reserved_txs = db.reserve_mempool_txs(
-        limit=1000, slow_limit=slow_limit, exclude_hashes=_backing_off()
+        limit=1000, slow_limit=slow_limit,
+        exclude_hashes=_backing_off() | _rows_above_a_sequence_gap(),
     )
     print(f"[INFO][createblock] Reserved {len(reserved_txs)} entries from mempool")
 
@@ -596,6 +613,11 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         db.remove_transactions(malformed_ids)
         reserved_ids = [i for i in reserved_ids if i not in _malformed]
 
+    # Reservation orders by fee, so put the rows of each sender back in
+    # sequence order in the slots it holds. Before the byte cap, so the cap
+    # drops a higher sequence and keeps a lower one.
+    _restore_per_sender_sequence_order(transactions, execution_transactions, filtered_reserved_ids)
+
     ids_before_cap = filtered_reserved_ids
     transactions, execution_transactions, filtered_reserved_ids, max_block_bytes = (
         _fit_transactions_to_byte_cap(
@@ -622,17 +644,9 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         print(f"[INFO][createblock] {msg}")
         return {"message": msg}
 
-    # Fee-priority reservation can reorder a sender's transactions out of
-    # sequence order; restore per-sender ascending sequence within the
-    # slots that sender occupies (global priority assignment preserved).
-    _restore_per_sender_sequence_order(transactions, execution_transactions, filtered_reserved_ids)
-
-    # Lane quotas can leave a sender's LOWER-numbered transaction behind while
-    # including a higher one -- the fast lane takes seq 6 while seq 5 sits in
-    # the capped slow lane. The engine hard-rejects the gap
-    # (consensus/engine.py sequence check) and the transaction is disposed with
-    # the block, so drop such orphans here and let them wait for their
-    # predecessor instead.
+    # A lane quota, the byte cap or a malformed row removed above can keep a
+    # lower sequence out of the batch. Apply rejects each tx of the sender
+    # above it, so such a tx waits in the mempool for its predecessor.
     _drop_sequence_gap_orphans(transactions, execution_transactions, filtered_reserved_ids)
 
     if not transactions and not empty_ok:

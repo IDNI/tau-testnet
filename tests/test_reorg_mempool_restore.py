@@ -410,6 +410,25 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertTrue(self.in_mempool(resident_rule))
         self.assertFalse(self.in_mempool(rule))
 
+    def test_restore_fills_a_gap_and_takes_the_rows_after_it(self):
+        with quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        rows = [transfer(SK_ALICE, CAROL, 2, seq) for seq in range(3)]
+        for row in rows:
+            queued = sendtx.queue_transaction(json.dumps(row), propagate=False)
+            self.assertTrue(queued["ok"], queued)
+        db.remove_mempool_by_hashes([compute_tx_hash(rows[0])])
+        fill, after = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_ALICE, CAROL, 1, 3)
+        too_far = transfer(SK_ALICE, CAROL, 1, 5)
+
+        alone = sendtx.readmit_orphaned_transactions([after])
+        result = sendtx.readmit_orphaned_transactions([too_far, after, fill])
+
+        self.assertEqual(alone, {"restored": [], "dropped": {compute_tx_hash(after): "INVALID_SEQUENCE"}})
+        self.assertEqual(result["restored"], [compute_tx_hash(fill), compute_tx_hash(after)])
+        self.assertEqual(result["dropped"], {compute_tx_hash(too_far): "INVALID_SEQUENCE"})
+        self.assertEqual(sendtx._next_sequence(ALICE), 4)
+
     def test_non_transactions_are_skipped_and_nothing_raises(self):
         genuine = transfer(SK_ALICE, CAROL, 1, 0)
         result = sendtx.readmit_orphaned_transactions(

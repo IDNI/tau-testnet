@@ -786,9 +786,7 @@ def readmit_orphaned_transactions(txs: list) -> dict:
                 stalled = False
                 for tx_hash, tx, blob in sorted(entries, key=lambda e: e[1]["sequence_number"]):
                     seq = tx["sequence_number"]
-                    reach = chain_seq
-                    while reach in available:
-                        reach += 1
+                    reach = db.first_missing_sequence(chain_seq, available)
                     if seq < chain_seq:
                         drop(tx_hash, "INVALID_SEQUENCE",
                              f"Sequence {seq} was used on the winning branch (next is {chain_seq}).")
@@ -843,15 +841,12 @@ def readmit_orphaned_transactions(txs: list) -> dict:
 
 
 def _next_sequence(sender_pubkey: str, below: int | None = None) -> int:
-    """The sequence number after the committed one and the sender's pending rows.
+    """The first sequence number from the committed one that no pending row of the sender holds.
 
     With `below`, only pending rows under that sequence number count.
     """
-    expected = chain_state.get_committed_sequence_number(sender_pubkey)
-    pending = db.get_pending_sequence(sender_pubkey, below=below)
-    if pending is not None and pending >= expected:
-        return pending + 1
-    return expected
+    committed = chain_state.get_committed_sequence_number(sender_pubkey)
+    return db.next_sequence(sender_pubkey, committed, below=below)
 
 
 def queue_transaction(json_blob: str, propagate: bool = True, *,
