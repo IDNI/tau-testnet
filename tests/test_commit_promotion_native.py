@@ -28,6 +28,7 @@ from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.rule_offers import RuleOffer
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 
 
 def _native_available():
@@ -154,6 +155,7 @@ def _run_block(transactions):
         proposer_pubkey=PROPOSER, block_height=1,
         proposal=ctx, session=ctx.session,
     )
+    result = by_label(result, transactions)
     if ctx.dirty:
         ctx.reconstruct()
     return ctx, result, lifecycle

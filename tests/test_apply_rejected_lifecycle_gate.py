@@ -26,6 +26,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 from block import Block
+from tx_labels import by_label
 from consensus.approvals import ApprovalRequest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
@@ -279,7 +280,7 @@ def _apply(tx, lifecycle, session, mode):
             proposal=proposal,
             session=session,
         )
-    return result, before, balances, sequences, transfer_ts
+    return by_label(result, [tx]), before, balances, sequences, transfer_ts
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -330,7 +331,8 @@ def _apply_block(txs, lifecycle, session):
          patch("chain_state.get_application_rules_state", return_value=""), \
          patch("chain_state.save_application_rules_state"):
         ready.is_set.return_value = True
-        return engine.apply_block(view, block, parent, session=session)
+        return by_label(engine.apply_block(view, block, parent, session=session),
+                        block.transactions)
 
 
 def test_a_direct_block_with_a_rejected_releasing_vote_hashes_like_an_empty_one(

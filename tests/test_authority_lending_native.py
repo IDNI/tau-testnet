@@ -26,6 +26,7 @@ from block import Block
 from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
+from consensus.tx_signing import canonical_tx_form
 
 TRANSFER_PEER = pubkey_hex(SK_CAROL)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -214,17 +215,28 @@ def test_two_candidates_off_one_parent_only_the_bound_artifact_commits(authority
 
 @pytest.mark.parametrize("reuse", [True, False], ids=["artifact", "evaluated"])
 def test_the_miner_and_ingestion_name_one_block_alike(authority, reuse):
-    """One body carries a sender `tx_id`, the other gets the createblock label
-    in its execution copy."""
+    """The miner stores the canonical form, without the sender `tx_id`. The
+    received copy carries that key again, as a peer that keeps unsigned keys
+    sends it."""
     (sk_a, pk_a), (sk_b, pk_b) = _sender("name_a"), _sender("name_b")
     assert _submit(sk_a, pk_a, {"1": [[pk_a, TRANSFER_PEER, "3"]]}, tx_id="caller").get("ok")
     assert _submit(sk_b, pk_b, {"1": [[pk_b, TRANSFER_PEER, "4"]]}).get("ok")
     mined, key, _, _ = _hold_candidate()
-    assert sorted(tx.get("tx_id", "") for tx in mined.transactions) == ["", "caller"]
+    assert [tx.get("tx_id") for tx in mined.transactions] == [None, None]
     if not reuse:
         tc.registry().discard()
 
-    received = Block.from_dict(json.loads(json.dumps(mined.to_dict())))
+    def with_label(label):
+        payload = json.loads(json.dumps(mined.to_dict()))
+        del payload["block_hash"], payload["tx_ids"]
+        for tx in payload["transactions"]:
+            if tx["sender_pubkey"] == pk_a:
+                tx["tx_id"] = label
+        return Block.from_dict(payload)
+
+    received = with_label("caller")
+    assert sorted(tx.get("tx_id", "") for tx in received.transactions) == ["", "caller"]
+    assert received.block_hash == mined.block_hash
     real_apply = TauConsensusEngine.apply_block
     evaluations = []
 
@@ -238,6 +250,15 @@ def test_the_miner_and_ingestion_name_one_block_alike(authority, reuse):
     assert bool(evaluations) is not reuse
     record = db.latest_block_commit()
     assert (record["execution_id"], record["tip"]) == (key, mined.block_hash)
+    stored = db.get_block_by_hash(mined.block_hash)["transactions"]
+    assert [canonical_tx_form(tx) for tx in stored] == mined.transactions
+
+    # A copy with another label is the same block: the node keeps one row.
+    other = with_label("other")
+    assert other.block_hash == mined.block_hash
+    assert chain_state.ingest_block(other).status == "known"
+    assert db.get_block_by_hash(mined.block_hash)["transactions"] == stored
+    assert db.latest_block_commit() == record
 
 
 def test_a_stale_loan_returned_late_does_not_take_the_authority_out_of_service(authority):

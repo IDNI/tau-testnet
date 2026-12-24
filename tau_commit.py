@@ -62,9 +62,11 @@ class PreparedCommitMismatch(RuntimeError):
 def _tx_identity(tx) -> str:
     """A transaction's CONTENT hash -- the one the block's `tx_ids` carry.
 
-    Every key counts. No signature covers a top-level `tx_id`, so two bodies can
-    differ in that key alone. Callers pass the transactions of the block body,
-    not the execution copies that createblock labels with a `tx_id`.
+    It hashes the canonical form, so it leaves out each unsigned key, such as a
+    top-level `tx_id`. Two bodies that differ only in such keys are one block:
+    they have one block hash, and so they have one id. Callers pass the
+    transactions of the block body, not the execution copies that createblock
+    labels with a `tx_id`.
     """
     import block as _block
     if not isinstance(tx, dict):

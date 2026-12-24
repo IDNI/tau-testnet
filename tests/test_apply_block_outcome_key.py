@@ -1,7 +1,7 @@
 """Receipt lookup in apply_block must match the key apply() uses for storage.
 
-apply() keys receipts with tx.get('tx_id') or str(index), so a transaction
-without a tx_id field keeps its outcome reason, logs and invalid_tx_ids entry.
+apply() keys receipts with block.tx_keys, so each transaction keeps its own
+outcome reason, logs and invalid_tx_ids entry, whatever its payload holds.
 """
 import copy
 import hashlib
@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from py_ecc.bls import G2Basic
 
-from block import Block
+from block import Block, tx_keys
 from consensus.approvals import ApprovalRequest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
@@ -124,9 +124,10 @@ def _apply(txs, fee=7):
 
 
 def test_rejected_outcome_without_tx_id_field_uses_receipt_fallback_key():
-    """Hard-reject receipts keyed by str(index) must surface on the outcome."""
-    result = _apply([_request_tx_without_tx_id(_request())])
-    receipt_key = "0"
+    """Hard-reject receipts keyed by the tx hash must surface on the outcome."""
+    tx = _request_tx_without_tx_id(_request())
+    result = _apply([tx])
+    (receipt_key,) = tx_keys([tx])
     (outcome,) = [o for o in result.outcomes if o.status == "invalid"]
     assert outcome.tx_id == receipt_key
     assert outcome.reason == "fee_limit_exceeded"
@@ -135,14 +136,15 @@ def test_rejected_outcome_without_tx_id_field_uses_receipt_fallback_key():
     assert result.invalid_tx_ids == [receipt_key]
 
 
-def test_null_tx_id_falls_back_to_index_key():
+def test_null_tx_id_uses_the_tx_hash_key():
     tx = _request_tx_without_tx_id(_request())
     tx["tx_id"] = None
     result = _apply([tx])
+    (key,) = tx_keys([tx])
     assert None not in result.invalid_tx_ids
-    assert result.invalid_tx_ids == ["0"]
+    assert result.invalid_tx_ids == [key]
     (outcome,) = [o for o in result.outcomes if o.status == "invalid"]
-    assert outcome.tx_id == "0"
+    assert outcome.tx_id == key
 
 
 def test_content_equal_rejected_duplicate_with_tx_id():
@@ -154,7 +156,7 @@ def test_content_equal_rejected_duplicate_with_tx_id():
     assert len(result.outcomes) == 2
     assert result.outcomes[0].status == "applied"
     assert result.outcomes[1].status == "invalid"
-    assert result.invalid_tx_ids == ["dup-x"]
+    assert result.invalid_tx_ids == [tx_keys([first, second])[1]]
 
 
 def test_content_equal_rejected_duplicate_without_tx_id():
@@ -166,4 +168,4 @@ def test_content_equal_rejected_duplicate_without_tx_id():
     assert len(result.outcomes) == 2
     assert result.outcomes[0].status == "applied"
     assert result.outcomes[1].status == "invalid"
-    assert result.invalid_tx_ids == ["1"]
+    assert result.invalid_tx_ids == [tx_keys([first, second])[1]]

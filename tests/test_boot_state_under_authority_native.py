@@ -149,15 +149,17 @@ def _exec(sql, *args):
 
 @pytest.fixture
 def chain_with_a_foreign_id(chain):
-    """The tip body carries a sender `tx_id`, and its commit record has an id
-    that leaves that key out of the hash."""
-    def without_tx_id(tx):
-        return block_mod.compute_tx_hash({k: v for k, v in tx.items() if k != "tx_id"})
+    """The tip body holds the canonical form, without the sender `tx_id`. Its
+    commit record has the id of the body as the sender sent it, with that key."""
+    def as_sent(tx):
+        body = {**tx, "tx_id": "caller"}
+        return block_mod.sha256_hex(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
 
     sk, pk = _genesis_sender("boot_c")
     assert _submit(sk, pk, {"1": [[pk, TRANSFER_PEER, "5"]]}, tx_id="caller").get("ok")
     validators = db.get_chain_state_value("active_validators", "")
-    with patch.object(tc, "_tx_identity", without_tx_id):
+    with patch.object(tc, "_tx_identity", as_sent):
         _mine()
     # The commit writes the empty set of the test lifecycle.
     db.set_chain_state_value("active_validators", validators)
@@ -209,7 +211,7 @@ def test_a_consistent_chain_boots_and_the_authority_accepts_it(chain, fresh_proc
 def test_a_record_whose_id_its_body_does_not_give_boots_and_extends(
         chain_with_a_foreign_id, fresh_process):
     head, tip = chain_with_a_foreign_id["head"], chain_with_a_foreign_id["tip"]
-    assert tip["transactions"][0]["tx_id"] == "caller"
+    assert "tx_id" not in tip["transactions"][0]
     before = _committed()
     _boot_state()
     assert chain_state._canonical_head_hash == head

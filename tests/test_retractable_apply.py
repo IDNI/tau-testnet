@@ -16,6 +16,7 @@ from py_ecc.bls import G2Basic
 
 import consensus.retractable as retractable
 from block import Block
+from tx_labels import by_label
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.retractable import (
@@ -160,7 +161,8 @@ class Chain:
              patch("chain_state.get_application_rules_state", return_value=""), \
              patch("tau_manager.tau_ready") as ready:
             ready.is_set.return_value = True
-            result = engine.apply_block(view, blk, parent, replay_mode=replay)
+            result = by_label(engine.apply_block(view, blk, parent, replay_mode=replay),
+                              blk.transactions)
         meta = result.next_snapshot.metadata
         self.bal = dict(meta["balances"])
         self.seq = dict(meta["sequence_numbers"])

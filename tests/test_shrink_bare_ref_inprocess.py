@@ -11,6 +11,7 @@ import pytest
 
 import tau_manager
 from errors import TauSpecRejected
+from tx_labels import by_label
 
 KEY = "a1" * 48
 BARE_I13 = ("always ( i13[t] = ({ #x" + KEY + " }:bv[384])"
@@ -107,14 +108,14 @@ def _apply_block(rule_text):
     }, secret)
     with patch("tau_manager.communicate_with_tau_multi", return_value={9: "7"}), \
          patch("chain_state.get_application_rules_state", return_value=""):
-        return engine.apply(
+        return by_label(engine.apply(
             TauStateSnapshot(b"hash", b"rules", {}),
             [tx], 1700000000,
             target_balances={sender: 1000},
             target_sequences={},
             proposer_pubkey="bb" * 48,
             block_height=1,
-        )
+        ), [tx])
 
 
 def test_block_apply_bare_ref_of_a_shrunk_stream_is_node_local(in_process, allow_history_rules):
