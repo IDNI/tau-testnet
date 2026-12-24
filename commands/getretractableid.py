@@ -4,11 +4,11 @@ The id is a function of sender, recipient, amount, sequence number and the
 release point alone, so a client can show it before signing and later name it
 in a retract.
 """
-import json
 import time
 
 import api_response
 import db
+from consensus.json_numbers import loads_strict
 from consensus.retractable import (
     KIND_HEIGHT,
     RetractableEntry,
@@ -16,6 +16,7 @@ from consensus.retractable import (
     parse_retractable_transfer,
     validate_park_shape,
 )
+from tau_defs import MAX_TX_JSON_DEPTH
 
 _CMD = "getretractableid"
 
@@ -30,7 +31,7 @@ def execute(raw_command: str, container):
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
         text = text[1:-1]
     try:
-        payload = json.loads(text)
+        payload = loads_strict(text, max_depth=MAX_TX_JSON_DEPTH)
     except Exception as exc:
         return api_response.error_response(_CMD, f"Invalid JSON: {exc}", "PARSE_ERROR")
     if not isinstance(payload, dict):

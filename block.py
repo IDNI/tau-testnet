@@ -65,12 +65,22 @@ def block_number_reason(block: "Block | Dict") -> Optional[str]:
     return f"block {reason}" if reason else None
 
 
+def block_depth_reason(block: "Block | Dict") -> Optional[str]:
+    """None when the arrays and objects of the block nest at most `MAX_BLOCK_JSON_DEPTH` deep."""
+    from consensus.json_numbers import value_depth_error
+    from tau_defs import MAX_BLOCK_JSON_DEPTH
+
+    payload = block.to_dict() if isinstance(block, Block) else block
+    reason = value_depth_error(payload, MAX_BLOCK_JSON_DEPTH)
+    return f"block {reason}" if reason else None
+
+
 def count_valid_block(block: "Block | Dict") -> tuple[int, Optional[str]]:
     """The byte count and None, or 0 or the count with the reason to refuse the block.
 
-    The number rule first: the byte count is defined only for integer numbers.
+    The depth and number rules first: the byte count is defined only for integer numbers.
     """
-    reason = block_number_reason(block)
+    reason = block_depth_reason(block) or block_number_reason(block)
     if reason:
         return 0, reason
     n = block_storage_json_bytes(block)
@@ -292,9 +302,9 @@ class Block:
         """
         if not isinstance(payload, dict):
             raise ValueError("block must be a JSON object")
-        number_reason = block_number_reason(payload)
-        if number_reason:
-            raise ValueError(number_reason)
+        json_reason = block_depth_reason(payload) or block_number_reason(payload)
+        if json_reason:
+            raise ValueError(json_reason)
         header_payload = payload.get("header")
         if not isinstance(header_payload, dict):
             raise ValueError("block header must be a JSON object")
