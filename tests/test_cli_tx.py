@@ -12,7 +12,9 @@ from unittest.mock import patch
 import pytest
 from py_ecc.bls import G2Basic
 
+import tau_defs
 from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_checks import check_transfer
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
 
 
@@ -55,13 +57,39 @@ def test_build_user_tx_rejects_empty_operations():
         )
 
 
-def test_validate_transfer_amount_rejects_negative_and_too_large():
-    with pytest.raises(ValueError):
-        tx_mod.validate_transfer_amount(-1)
-    with pytest.raises(ValueError):
-        tx_mod.validate_transfer_amount(1 << 64)
-    tx_mod.validate_transfer_amount(0)
-    tx_mod.validate_transfer_amount((1 << 64) - 1)
+@pytest.mark.parametrize("amount", [1, 16777215])
+def test_validate_transfer_amount_accepts_the_node_range(amount):
+    tx_mod.validate_transfer_amount(amount)
+
+
+@pytest.mark.parametrize("amount", [-1, 0, 16777216, (1 << 64) - 1, 1 << 64])
+def test_validate_transfer_amount_refuses_outside_the_node_range(amount):
+    with pytest.raises(ValueError, match=r"must be in \[1, 16777215\]"):
+        tx_mod.validate_transfer_amount(amount)
+
+
+@pytest.mark.parametrize("amount", [-1, 0, 1, 16777215, 16777216])
+def test_cli_amount_check_matches_the_node(amount):
+    _, pk = _make_keypair()
+    _, recipient = _make_keypair()
+    node_error = check_transfer([pk, recipient, str(amount)], pk)
+    if node_error is not None:
+        assert "amount must be positive" in node_error
+    try:
+        tx_mod.validate_transfer_amount(amount)
+        cli_accepts = True
+    except ValueError:
+        cli_accepts = False
+    assert cli_accepts == (node_error is None)
+
+
+@pytest.mark.parametrize("amount", [0, 16777216])
+def test_assemble_operations_refuses_an_amount_out_of_range(amount):
+    sk_hex, pk = _make_keypair()
+    with pytest.raises(ValueError, match="transfer amount"):
+        tx_mod.assemble_operations(sender_pubkey=pk, to="ab" * 48, amount=amount)
+    with pytest.raises(ValueError, match="transfer amount"):
+        tx_mod.assemble_operations(sender_pubkey=pk, transfers=[f"{'cd' * 48}:{amount}"])
 
 
 def test_parse_transfer_flag_ok_and_invalid():
@@ -226,7 +254,7 @@ def test_tx_send_builds_signed_payload(tmp_path, monkeypatch):
     assert payload["sequence_number"] == 5
     assert payload["operations"]["1"] == [[pk_hex, recipient, "10"]]
     # Measured from the tip that came back with the sequence, not from 0.
-    assert payload["expire_at_height"] == 7 + 1 + tx_mod.DEFAULT_EXPIRY_BLOCKS
+    assert payload["expire_at_height"] == 7 + 1 + tau_defs.DEFAULT_TX_EXPIRY_BLOCKS
     assert len(payload["signature"]) == 192
 
     parsed = json.loads(out)
@@ -263,7 +291,7 @@ def test_tx_send_falls_back_to_getblocks_for_the_tip(tmp_path, monkeypatch):
     assert rc == 0, err
     assert recorded[1] == "getblocks 1"
     payload = json.loads(recorded[3][len("sendtx '") : -1])
-    assert payload["expire_at_height"] == 5_000 + 1 + tx_mod.DEFAULT_EXPIRY_BLOCKS
+    assert payload["expire_at_height"] == 5_000 + 1 + tau_defs.DEFAULT_TX_EXPIRY_BLOCKS
 
 
 def test_tx_send_negative_amount_exits_4():

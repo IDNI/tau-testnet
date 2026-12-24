@@ -13,6 +13,7 @@ import pytest
 import chain_state
 import db
 import tau_admission
+import tau_defs
 from commands import checktx
 from consensus.admission import TipAdmissionView
 from consensus.rule_offers import RuleOffer
@@ -423,6 +424,16 @@ def test_an_unfunded_sender_is_refused_before_the_estimate_slot(node, monkeypatc
     env = _check(_payload("rule_offer", fee_limit="1000"))
     assert env["data"]["estimated_fee"] == str(BASE_FEE + CUSTOM_FEE), env
     assert script["built"] == 1
+
+
+@pytest.mark.parametrize("kind", ["user_tx", "retractable_transfer"])
+def test_the_estimate_of_a_sender_with_a_balance_above_the_i2_width(node, monkeypatch, kind):
+    script, _ = node
+    monkeypatch.setitem(chain_state._balances, SENDER, 10**30)
+    env = _check(_payload(kind, fee_limit="1000"))
+    assert env["data"]["admissible"] is True, env
+    assert env["data"]["estimated_fee"] == str(BASE_FEE + CUSTOM_FEE)
+    assert [step[2] for step in script["steps"]] == [str(tau_defs.MAX_TRANSFER_VALUE)]
 
 
 def test_a_sender_who_cannot_pay_the_fee_gets_no_estimate(node, monkeypatch):

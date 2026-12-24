@@ -9,7 +9,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from py_ecc.bls import G2Basic
 
+from consensus.tx_checks import check_transfer
 from consensus.tx_signing import signing_message_bytes
 
 APP_JS = Path(__file__).resolve().parent.parent / "web-wallet/app.js"
@@ -163,6 +165,71 @@ def test_wallet_rule_change_request_builder_refuses_a_bad_part(draft, message):
     with pytest.raises(subprocess.CalledProcessError) as caught:
         _js_policy_preimage("buildRuleChangeRequestBody", draft)
     assert message in caught.value.stderr.decode()
+
+
+def _js_transfer_amount(recipient: str, amount_val: str, has_rule: bool) -> dict:
+    src = APP_JS.read_text(encoding="utf-8")
+    script = (
+        re.search(r"^const TAU_BV_WIDTH = \d+;\n", src, re.M).group(0)
+        + re.search(r"^const MAX_TAU_TRANSFER_AMOUNT = .*;\n", src, re.M).group(0)
+        + _function_source(src, "transferAmountToSend")
+        + "const fs = require('fs');\n"
+        + "const a = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        + "let out;\n"
+        + "try { out = {amount: transferAmountToSend(a.recipient, a.amount, a.rule)}; }\n"
+        + "catch (e) { out = {error: e.message}; }\n"
+        + "process.stdout.write(JSON.stringify(out));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps({"recipient": recipient, "amount": amount_val, "rule": has_rule}).encode(),
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    return json.loads(res.stdout)
+
+
+SENDER = G2Basic.SkToPk(1).hex()
+RECIPIENT = G2Basic.SkToPk(2).hex()
+
+
+@pytest.mark.parametrize("amount_val", ["0", "-0", "-1", "16777216"])
+@pytest.mark.parametrize("has_rule", [False, True])
+def test_wallet_refuses_a_transfer_amount_the_node_refuses(amount_val, has_rule):
+    out = _js_transfer_amount(RECIPIENT, amount_val, has_rule)
+    if int(amount_val) == 0 and has_rule:
+        # Amount 0 with a rule input sends the rule and no transfer.
+        assert out == {"amount": None}
+    else:
+        assert "amount must be positive" in check_transfer(
+            [SENDER, RECIPIENT, int(amount_val)], SENDER)
+        assert out == {"error": "Amount must be between 1 and 16777215."}
+
+
+@pytest.mark.parametrize("amount_val", ["1", "16777215"])
+@pytest.mark.parametrize("has_rule", [False, True])
+def test_wallet_sends_a_transfer_amount_the_node_accepts(amount_val, has_rule):
+    assert check_transfer([SENDER, RECIPIENT, int(amount_val)], SENDER) is None
+    assert _js_transfer_amount(RECIPIENT, amount_val, has_rule) == {"amount": amount_val}
+
+
+@pytest.mark.parametrize("recipient,amount_val,has_rule,expected", [
+    ("", "5", True, {"amount": None}),
+    (RECIPIENT, "", True, {"amount": None}),
+    (RECIPIENT, "", False, {"amount": None}),
+    (RECIPIENT, "1.5", False, {"error": "Amount must be a whole number in decimal digits."}),
+])
+def test_wallet_transfer_amount_of_other_inputs(recipient, amount_val, has_rule, expected):
+    assert _js_transfer_amount(recipient, amount_val, has_rule) == expected
+
+
+@pytest.mark.parametrize("amount_val", ["1e3", "1E3", "1.0", "10e-1", "0x10"])
+@pytest.mark.parametrize("has_rule", [False, True])
+def test_wallet_refuses_an_amount_text_the_node_cannot_parse(amount_val, has_rule):
+    assert "invalid amount" in check_transfer([SENDER, RECIPIENT, amount_val], SENDER)
+    assert _js_transfer_amount(RECIPIENT, amount_val, has_rule) == {
+        "error": "Amount must be a whole number in decimal digits."}
 
 
 def test_wallet_rule_change_cancel_builder_matches_the_node_preimage():

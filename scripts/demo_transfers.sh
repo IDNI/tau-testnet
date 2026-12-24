@@ -141,9 +141,10 @@ BLOCKS="${BLOCKS:-}"
 TX_PER_BLOCK="${TX_PER_BLOCK:-}"
 MAX_AMOUNT="${MAX_AMOUNT:-100}"
 
-read -r TAU_BV_WIDTH MAX_TAU_BV < <("$PY" - <<'PY'
-from tau_manager import DEFAULT_RULE_BV_WIDTH
-print(DEFAULT_RULE_BV_WIDTH, (1 << DEFAULT_RULE_BV_WIDTH) - 1)
+# The amount range of the node, so that each random transfer is admitted.
+read -r TAU_BV_WIDTH MAX_TAU_BV < <(cd "$DIR" && "$PY" - <<'PY'
+import tau_defs
+print(tau_defs.TRANSFER_VALUE_BV_WIDTH, tau_defs.MAX_TRANSFER_VALUE)
 PY
 )
 

@@ -5,6 +5,7 @@ import json
 import builtins
 import sys
 import os
+import re
 
 sys.path.append(os.getcwd())
 import tau_defs
@@ -128,6 +129,78 @@ class TestWalletConsole(unittest.TestCase):
     def test_expire_in_zero_is_refused_not_defaulted(self, _sign, mock_rpc):
         sent = self._send_with_expire_in(mock_rpc, 0)
         self.assertFalse(any("sendtx" in c for c in sent))
+
+    def _send_transfer(self, mock_rpc, amount=None, transfer=None):
+        self.mock_args.to = "b" * 96 if amount is not None else None
+        self.mock_args.amount = amount
+        self.mock_args.rule = None
+        self.mock_args.transfer = transfer
+        self.mock_args.operation = None
+        self.mock_args.operations_json = None
+
+        def rpc_side_effect(cmd, host, port):
+            if "getsequence" in cmd:
+                return ('{"status":"ok","command":"getsequence","data":'
+                        '{"address":"x","sequence_number":5,"tip_height":7}}')
+            return '{"status":"ok","command":"sendtx","data":{"tx_hash":"txid"}}'
+
+        mock_rpc.side_effect = rpc_side_effect
+        with patch('builtins.print'):
+            wallet.cmd_send(self.mock_args)
+        return [c[0][0] for c in mock_rpc.call_args_list]
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_amount_zero_is_refused_before_the_sign(self, mock_sign, mock_rpc):
+        for kwargs in ({"amount": 0}, {"transfer": ["b" * 96 + ":0"]}):
+            with self.subTest(**kwargs):
+                mock_rpc.reset_mock()
+                with self.assertRaises(ValueError):
+                    self._send_transfer(mock_rpc, **kwargs)
+                mock_sign.assert_not_called()
+                self.assertFalse(
+                    any("sendtx" in c[0][0] for c in mock_rpc.call_args_list))
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_transfer_out_of_range_shows_the_range(self, mock_sign, mock_rpc):
+        for amount in ("0", str(tau_defs.MAX_TRANSFER_VALUE + 1)):
+            with self.subTest(amount=amount):
+                with self.assertRaisesRegex(ValueError, "Amount must be between 1 and"):
+                    self._send_transfer(mock_rpc, transfer=["b" * 96 + ":" + amount])
+                mock_sign.assert_not_called()
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_transfer_with_no_separator_shows_the_format(self, mock_sign, mock_rpc):
+        transfer = "b" * 96
+        with self.assertRaisesRegex(
+                ValueError,
+                re.escape(f"Invalid transfer format '{transfer}'. Use 'to_address:amount'")):
+            self._send_transfer(mock_rpc, transfer=[transfer])
+        mock_sign.assert_not_called()
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_transfer_amount_that_is_no_whole_number_shows_the_amount(self, mock_sign, mock_rpc):
+        for amount in ("abc", "", "1.5", "1e3"):
+            transfer = "b" * 96 + ":" + amount
+            with self.subTest(amount=amount):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        re.escape(f"Amount '{amount}' in transfer '{transfer}' is not a whole number.")):
+                    self._send_transfer(mock_rpc, transfer=[transfer])
+                mock_sign.assert_not_called()
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_amount_one_is_sent(self, mock_sign, mock_rpc):
+        for kwargs in ({"amount": 1}, {"transfer": ["b" * 96 + ":1"]}):
+            with self.subTest(**kwargs):
+                mock_rpc.reset_mock()
+                sendtx = self._send_transfer(mock_rpc, **kwargs)[1]
+                data = json.loads(sendtx[sendtx.find("'{") + 1:sendtx.rfind("}'") + 1])
+                self.assertEqual(data["operations"]["1"][0][2], "1")
 
 
 if __name__ == '__main__':
