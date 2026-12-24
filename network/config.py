@@ -39,7 +39,6 @@ class NetworkConfig:
     # Connection Limits
     conn_low_water: int = 50
     conn_high_water: int = 100
-    conn_grace_period: float = 20.0
     max_connections: int = 200
     rate_limit_per_peer: float = DEFAULT_RATE_LIMIT_PER_PEER
     burst_per_peer: float = DEFAULT_BURST_PER_PEER

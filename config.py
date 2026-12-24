@@ -170,7 +170,6 @@ class NetworkSettings:
     # Connection Limits
     conn_low_water: int = 50
     conn_high_water: int = 100
-    conn_grace_period: float = 20.0
     max_connections: int = 200
     rate_limit_per_peer: float = DEFAULT_RATE_LIMIT_PER_PEER
     burst_per_peer: float = DEFAULT_BURST_PER_PEER
@@ -363,7 +362,6 @@ BASE_DEFAULTS: Dict[str, Any] = {
         "isolated": False,
         "conn_low_water": 50,
         "conn_high_water": 100,
-        "conn_grace_period": 20.0,
         "max_connections": 200,
         "rate_limit_per_peer": DEFAULT_RATE_LIMIT_PER_PEER,
         "burst_per_peer": DEFAULT_BURST_PER_PEER,
@@ -413,6 +411,23 @@ def finite_float_setting(raw: str) -> float:
     return value
 
 
+def positive_float_setting(raw: str) -> float:
+    """A float from an environment value; it must be finite and above 0."""
+    value = finite_float_setting(raw)
+    if value <= 0:
+        raise ValueError(f"not greater than 0: {raw!r}")
+    return value
+
+
+def burst_setting(raw: str) -> float:
+    """A connection burst from an environment value; it must be finite and at least 1."""
+    value = finite_float_setting(raw)
+    # A connection takes 1 token, and the burst is the bucket capacity.
+    if value < 1:
+        raise ValueError(f"less than 1: {raw!r}")
+    return value
+
+
 def seconds_setting(raw: str) -> float:
     """Seconds from an environment value; it must be a finite number."""
     # trio.sleep refuses nan and never wakes from inf.
@@ -450,7 +465,6 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_IDENTITY_KEY_PATH": ("network", "identity_key_path", str),
     "TAU_CONN_LOW_WATER": ("network", "conn_low_water", int),
     "TAU_CONN_HIGH_WATER": ("network", "conn_high_water", int),
-    "TAU_CONN_GRACE_PERIOD": ("network", "conn_grace_period", float),
     "TAU_MAX_CONNECTIONS": ("network", "max_connections", int),
     "TAU_BOOTSTRAP_REDIAL_INTERVAL": ("network", "bootstrap_redial_interval", seconds_setting),
     "TAU_HEAD_REANNOUNCE_INTERVAL": ("network", "head_reannounce_interval", seconds_setting),
@@ -463,10 +477,14 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     ),
     "TAU_BLOCK_MAX_RULE_TXS": ("authority", "block_max_rule_txs", int),
     "TAU_CLAUSE_BUILD_FAILURES": ("authority", "clause_build_failures", int),
-    "TAU_CLAUSE_BUILD_COOLDOWN": ("authority", "clause_build_cooldown", float),
-    # The libp2p token bucket counts connections only with finite values.
-    "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", finite_float_setting),
-    "TAU_BURST_PER_PEER": ("network", "burst_per_peer", finite_float_setting),
+    "TAU_CLAUSE_BUILD_COOLDOWN": (
+        "authority",
+        "clause_build_cooldown",
+        positive_float_setting,
+    ),
+    # libp2p needs a finite rate above 0 and a burst of at least 1.
+    "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", positive_float_setting),
+    "TAU_BURST_PER_PEER": ("network", "burst_per_peer", burst_setting),
     "TAU_DHT_TTL": ("dht", "record_ttl", int),
     "TAU_DHT_VALIDATORS": (
         "dht",
@@ -763,6 +781,8 @@ __all__ = [
     "runtime_env",
     "seconds_setting",
     "finite_float_setting",
+    "positive_float_setting",
+    "burst_setting",
     "set_database_path",
     "Settings",
     "ServerSettings",

@@ -246,7 +246,6 @@ class ServiceContainer:
             dht_bootstrap_peers=dht_bootstrap_peers,
             conn_low_water=self.settings.network.conn_low_water,
             conn_high_water=self.settings.network.conn_high_water,
-            conn_grace_period=self.settings.network.conn_grace_period,
             max_connections=self.settings.network.max_connections,
             rate_limit_per_peer=self.settings.network.rate_limit_per_peer,
             burst_per_peer=self.settings.network.burst_per_peer,
