@@ -3240,6 +3240,7 @@ def initialize_persistent_state(genesis_json_path: str = "data/genesis.json",
     latest_hash = db.get_chain_state_value("canonical_head_hash")
     latest_num = latest['header']['block_number']
 
+    # Both values come from the head row. The node lock refuses a second node.
     if _canonical_head_hash != latest_hash:
         if authority:
             raise ValueError(
