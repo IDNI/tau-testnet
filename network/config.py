@@ -5,7 +5,12 @@ from typing import List, Optional
 
 import multiaddr
 
-from config import DEFAULT_BOOTSTRAP_REDIAL_INTERVAL, DEFAULT_HEAD_REANNOUNCE_INTERVAL
+from config import (
+    DEFAULT_BOOTSTRAP_REDIAL_INTERVAL,
+    DEFAULT_BURST_PER_PEER,
+    DEFAULT_HEAD_REANNOUNCE_INTERVAL,
+    DEFAULT_RATE_LIMIT_PER_PEER,
+)
 
 
 @dataclass
@@ -36,8 +41,8 @@ class NetworkConfig:
     conn_high_water: int = 100
     conn_grace_period: float = 20.0
     max_connections: int = 200
-    rate_limit_per_peer: float = 2.0
-    burst_per_peer: float = 10.0
+    rate_limit_per_peer: float = DEFAULT_RATE_LIMIT_PER_PEER
+    burst_per_peer: float = DEFAULT_BURST_PER_PEER
 
     dht_record_ttl: int = 24 * 60 * 60
     dht_validator_namespaces: List[str] = field(default_factory=lambda: ["block", "tx", "state"])

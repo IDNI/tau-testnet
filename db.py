@@ -1194,11 +1194,12 @@ def _slow_lane_cap(total_cap: int) -> int:
     however the operator sized the mempool. At least 1, so the slow lane is
     never completely closed.
     """
-    fraction = getattr(config, "MEMPOOL_RULE_LANE_MAX_FRACTION", 0.1)
+    default = config.DEFAULT_MEMPOOL_RULE_LANE_MAX_FRACTION
+    fraction = getattr(config, "MEMPOOL_RULE_LANE_MAX_FRACTION", default)
     try:
         fraction = float(fraction)
     except (TypeError, ValueError):
-        fraction = 0.1
+        fraction = default
     fraction = min(max(fraction, 0.0), 1.0)
     return max(1, int(total_cap * fraction))
 
