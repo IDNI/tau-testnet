@@ -71,6 +71,28 @@ def _recipient_keys(tx: dict) -> list:
     return []
 
 
+def tx_key_error(tx: Any) -> Optional[str]:
+    """Reason why apply cannot use the `tx_type` or `tx_id` of `tx` as a lookup key,
+    else None."""
+    if not isinstance(tx, dict):
+        return None
+    for name in ("tx_type", "tx_id"):
+        value = tx.get(name)
+        # Apply uses the position of the transaction for an empty tx_id.
+        if isinstance(value, (list, dict)) and (value or name == "tx_type"):
+            return f"{name} is an array or an object"
+    return None
+
+
+def block_key_error(transactions: Any) -> Optional[str]:
+    """Reason to refuse a block whose transaction fails `tx_key_error`, else None."""
+    for index, tx in enumerate(transactions or []):
+        reason = tx_key_error(tx)
+        if reason:
+            return f"transaction #{index + 1}: {reason}"
+    return None
+
+
 def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
     """(receipt reason, detail) when block apply must refuse `tx`, else None.
 

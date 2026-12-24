@@ -17,6 +17,7 @@ from consensus.json_numbers import loads_strict, number_error
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
+from consensus.tx_checks import tx_key_error
 
 
 import tau_commit
@@ -559,6 +560,9 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
             tx_bytes = len(json.dumps(tx).encode("utf-8"))
             if tx_bytes > max_tx_bytes:
                 raise ValueError(f"transaction is {tx_bytes} bytes, an empty block has room for {max_tx_bytes}")
+            key_error = tx_key_error(tx)
+            if key_error:
+                raise ValueError(f"transaction {key_error}")
             tx = block.sorted_transaction(tx)
             # Ensure every tx has a stable identifier so the consensus engine can
             # report acceptance/rejection. Keep this synthetic ID out of the
