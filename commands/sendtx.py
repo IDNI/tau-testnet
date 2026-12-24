@@ -14,7 +14,7 @@ import tau_manager
 from tau_manager import parse_tau_output
 import utils
 from errors import TauCommunicationError
-from consensus import fees, sender_policy
+from consensus import fees, sender_policy, step_inputs
 from consensus.fees import FeeRuleError
 from consensus.lanes import classify_lane
 from consensus.tx_checks import check_transfer, validate_bls_pubkey
@@ -232,19 +232,14 @@ def _parked_transfer_inputs(sender_pubkey: str, request: dict, slots_active: boo
     Apply prices a parked transfer with its real transfer inputs, so admission
     feeds the same keys in the same order as the per-transfer step.
     """
-    values = {
-        1: str(request["amount"]),
-        2: _admission_i2(sender_pubkey),
-        3: "{ #x" + sender_pubkey + " }:bv[384]",
-        4: "{ #x" + request["recipient_pubkey"] + " }:bv[384]",
-        12: "{ #x" + sender_pubkey + " }:bv[384]",
-    }
-    for k, v in (request.get("custom_inputs") or {}).items():
-        values[int(k)] = str(v)
-    for slot in _approval_slot_feed(slots_active):
-        values[slot] = "0"
-    values[5] = str(admission_ts)
-    return values
+    return step_inputs.transfer_inputs(
+        request["amount"], _admission_i2(sender_pubkey),
+        sender_pubkey, request["recipient_pubkey"], signer=sender_pubkey,
+        customs={int(k): str(v)
+                 for k, v in (request.get("custom_inputs") or {}).items()},
+        slots={slot: "0" for slot in _approval_slot_feed(slots_active)},
+        timestamp=admission_ts,
+    )
 
 
 def _get_signing_message_bytes(payload: dict) -> bytes:
@@ -1240,51 +1235,18 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     ):
                         logger.debug("Validating transfer #%s: %s", i + 1, transfer_details)
 
-                        # Tau program expects inputs on separate streams for the single-pass validation
-                        # i1: amount, i2: balance, i3: from_id, i4: to_id
-
-                        tau_input_stream_values = {}
-                        tau_input_stream_values[1] = str(tau_input_dict['amount'])
-                        # i2: the sender's balance at the current HEAD, identical
-                        # for every transfer in this tx — matching the engine,
-                        # which feeds the parent-block snapshot frozen for the
-                        # whole block (issue #20). Deliberately NOT the intra-tx
-                        # decremented balance: that is more
-                        # accurate locally but diverges from what apply will feed,
-                        # and agreeing with apply is what makes a balance-reading
-                        # rule deterministic. Advisory in the same sense as i5 —
-                        # the tx may land a few blocks later; apply is
-                        # authoritative. The affordability pre-check below uses
-                        # `sum_amounts`, the sum of the transfers of this tx.
-                        tau_input_stream_values[2] = _admission_i2(sender_pubkey)
-                        # i3/i4: full 384-bit from/to pubkeys. The bv-shrink layer
-                        # interns these equality-only address streams to a small bv
-                        # for evaluation; the canonical full-width rule text is hashed.
-                        tau_input_stream_values[3] = "{ #x" + tau_input_dict['from_addr'] + " }:bv[384]"
-                        tau_input_stream_values[4] = "{ #x" + tau_input_dict['to_addr'] + " }:bv[384]"
-                        # i12: full 384-bit sender public key (bv[384]) for user-policy
-                        # rules that scope on the real key.
-                        tau_input_stream_values[12] = "{ #x" + sender_pubkey + " }:bv[384]"
-                        # Custom input streams (i13+). Merged AFTER i12 and BEFORE
-                        # i5, byte-identical to the apply-time overlay order in
-                        # consensus/engine.py, so rules combining i13+ with the
-                        # transfer fields (i1/i3/i4/i5/i12) are enforced the same
-                        # at admission and apply. Keys 2-12 are rejected upstream,
-                        # so custom keys can never clobber a reserved stream.
-                        for k, v in custom_tau_inputs.items():
-                            tau_input_stream_values[k] = v
-                        # Approval slots (i18..i25). An ORDINARY transfer always
-                        # feeds 0 on every slot, which equals no approver pubkey,
-                        # so a co-signature policy clause keeps blocking until the
-                        # parked-request path supplies real votes. Fed after the
-                        # custom merge and before i5, byte-identically at apply.
-                        # Reserved upstream, so a sender cannot pre-fill one.
-                        for slot in _approval_slot_feed(key_modes.slots_active):
-                            tau_input_stream_values[slot] = "0"
-                        # i5: advisory block timestamp (see admission_ts above) so
-                        # time-lock o5 rules pre-check at admission; apply is
-                        # authoritative.
-                        tau_input_stream_values[5] = str(admission_ts)
+                        # i2 is the HEAD balance: apply feeds one parent-block
+                        # balance to the whole block, and a balance rule must
+                        # agree with apply. i5 is advisory here.
+                        tau_input_stream_values = step_inputs.transfer_inputs(
+                            tau_input_dict['amount'], _admission_i2(sender_pubkey),
+                            tau_input_dict['from_addr'], tau_input_dict['to_addr'],
+                            signer=sender_pubkey,
+                            customs=custom_tau_inputs,
+                            slots={slot: "0"
+                                   for slot in _approval_slot_feed(key_modes.slots_active)},
+                            timestamp=admission_ts,
+                        )
 
                         logger.info(
                             "Sending Tau inputs for transfer #%s validation: %s",
@@ -1377,14 +1339,10 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 else:
                     # i2 is the sender's head balance here too, matching the
                     # engine's transfer-less fee-query step (issue #20).
-                    fee_query_inputs = {1: "0", 2: _admission_i2(sender_pubkey),
-                                        3: "0", 4: "0"}
-                    fee_query_inputs[5] = str(admission_ts)
-                    fee_query_inputs[12] = "{ #x" + sender_pubkey + " }:bv[384]"
-                    # Custom streams (i13+) last, matching the apply-time
-                    # fee-query overlay order in consensus/engine.py.
-                    for k, v in custom_tau_inputs.items():
-                        fee_query_inputs[k] = v
+                    fee_query_inputs = step_inputs.fee_query_inputs(
+                        _admission_i2(sender_pubkey), sender_pubkey, admission_ts,
+                        customs=custom_tau_inputs,
+                    )
                 fee_outputs = admission_tau.step_multi(
                     fee_query_inputs, source=sender_pubkey,
                 )

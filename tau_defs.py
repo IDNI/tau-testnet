@@ -4,7 +4,75 @@ Constants for Tau Interaction using Bitvectors
 This module is simplified to reflect the new boolean validation model.
 """
 
+import re
+from dataclasses import dataclass, field
 from typing import Optional
+
+
+# --- Stream table ------------------------------------------------------------
+# One row for each stream of the node. `key` is the name in node code, from the
+# full ABI. `engine_name` is the name in the running spec.
+
+@dataclass(frozen=True)
+class Stream:
+    key: str            # "transfer.amount"
+    engine_name: str    # "i1"
+    direction: str      # "in" or "out"
+    width: Optional[int]  # bits, or None when the node fixes no width
+    # The number of a numbered engine name, or None, as for `u`.
+    index: Optional[int] = field(init=False, compare=False)
+
+    def __post_init__(self):
+        match = re.fullmatch(r"[io](\d+)", self.engine_name)
+        object.__setattr__(self, "index", int(match.group(1)) if match else None)
+
+
+_AMOUNT = 24
+_PUBKEY = 384
+_TIME = 64
+_FLAG = 16
+
+STREAMS: tuple[Stream, ...] = (
+    Stream("rule_update", "i0", "in", None),
+    Stream("transfer.amount", "i1", "in", _AMOUNT),
+    Stream("transfer.balance", "i2", "in", _AMOUNT),
+    Stream("transfer.sender", "i3", "in", _PUBKEY),
+    Stream("transfer.recipient", "i4", "in", _PUBKEY),
+    Stream("transfer.time", "i5", "in", _TIME),
+    Stream("block.height", "i6", "in", _TIME),
+    Stream("block.time", "i7", "in", _TIME),
+    # i8, i9 and i11 carry a node-local text id, so they have no fixed width.
+    Stream("block.proposer", "i8", "in", None),
+    Stream("block.parent", "i9", "in", None),
+    Stream("block.proof_ok", "i10", "in", _FLAG),
+    Stream("block.claims", "i11", "in", None),
+    Stream("transfer.signer", "i12", "in", _PUBKEY),
+    Stream("block.proposer_key", "i13", "in", _PUBKEY),
+    Stream("block.stake", "i14", "in", _TIME),
+    Stream("block.mode", "i15", "in", _FLAG),
+    Stream("transfer.cooldown", "i16", "in", _TIME),
+    *(Stream("approvals.slot%d" % n, "i%d" % (17 + n), "in", _PUBKEY)
+      for n in range(1, 9)),
+    Stream("rule_ack", "o0", "out", None),
+    Stream("settled", "o1", "out", _AMOUNT),
+    Stream("funds_ok", "o2", "out", _AMOUNT),
+    Stream("distinct_ok", "o3", "out", _FLAG),
+    Stream("nonzero_ok", "o4", "out", _AMOUNT),
+    Stream("policy", "o5", "out", _AMOUNT),
+    Stream("block_valid", "o6", "out", _FLAG),
+    Stream("eligible", "o7", "out", _FLAG),
+    Stream("custom_fee", "o8", "out", _AMOUNT),
+    Stream("consensus_fee", "o9", "out", _AMOUNT),
+    Stream("u", "u", "out", None),
+)
+
+_BY_KEY = {s.key: s for s in STREAMS}
+
+
+def stream(key: str) -> Stream:
+    """The row of a key. KeyError for an unknown key."""
+    return _BY_KEY[key]
+
 
 # --- Generic Logical Values ----
 # These are the primary values returned by validation logic.
@@ -42,7 +110,7 @@ FAIL_INVALID_SBF = TAU_VALUE_ZERO
 # Widening the RULES to bv[64] is the unsafe one — rule files are replayed through
 # i0 and accumulate into _application_rules_state, which is hashed into every
 # block, so editing them diverges a restarted node from a running one.
-TRANSFER_VALUE_BV_WIDTH = 24
+TRANSFER_VALUE_BV_WIDTH = stream("transfer.amount").width
 MAX_TRANSFER_VALUE = (1 << TRANSFER_VALUE_BV_WIDTH) - 1
 
 # o5 (user policy) and o8 (user custom fee) are the same width as the transfer
@@ -53,18 +121,16 @@ MAX_TRANSFER_VALUE = (1 << TRANSFER_VALUE_BV_WIDTH) - 1
 # apply (consensus/approvals.py::screen_policy_widths).
 # o9 is pinned by the shipped genesis consensus rules; advertised here so
 # wallets stop scraping rule text for widths.
-USER_POLICY_BV_WIDTH = 24
-CUSTOM_FEE_BV_WIDTH = USER_POLICY_BV_WIDTH
-CONSENSUS_FEE_BV_WIDTH = 24
+USER_POLICY_BV_WIDTH = stream("policy").width
+CUSTOM_FEE_BV_WIDTH = stream("custom_fee").width
+CONSENSUS_FEE_BV_WIDTH = stream("consensus_fee").width
 
 # Frozen constants `getgovernance` returns as `stream_widths`. Not inferred
 # from live spec text — a poisoned chain must not teach wallets the wrong width.
 HOST_STREAM_WIDTHS = {
-    "i1": TRANSFER_VALUE_BV_WIDTH,
-    "i2": TRANSFER_VALUE_BV_WIDTH,
-    "o5": USER_POLICY_BV_WIDTH,
-    "o8": CUSTOM_FEE_BV_WIDTH,
-    "o9": CONSENSUS_FEE_BV_WIDTH,
+    stream(key).engine_name: stream(key).width
+    for key in ("transfer.amount", "transfer.balance", "policy",
+                "custom_fee", "consensus_fee")
 }
 
 # --- Transaction expiry ---
@@ -84,15 +150,15 @@ DEFAULT_TX_EXPIRY_BLOCKS = 1_000
 
 # --- Tau Pin/Stream Names (Symbolic, for clarity in wrapper logic) ---
 # Inputs
-TAU_INPUT_STREAM_RULES = "i0"
-TAU_INPUT_STREAM_AMOUNT = "i1"
-TAU_INPUT_STREAM_BALANCE = "i2"
-TAU_INPUT_STREAM_FROM_ID = "i3"
-TAU_INPUT_STREAM_TO_ID = "i4"
+TAU_INPUT_STREAM_RULES = stream("rule_update").engine_name
+TAU_INPUT_STREAM_AMOUNT = stream("transfer.amount").engine_name
+TAU_INPUT_STREAM_BALANCE = stream("transfer.balance").engine_name
+TAU_INPUT_STREAM_FROM_ID = stream("transfer.sender").engine_name
+TAU_INPUT_STREAM_TO_ID = stream("transfer.recipient").engine_name
 
 # Outputs
-TAU_OUTPUT_STREAM_RULES = "o0"
-TAU_OUTPUT_STREAM_VALIDATION_RESULT = "o1"
+TAU_OUTPUT_STREAM_RULES = stream("rule_ack").engine_name
+TAU_OUTPUT_STREAM_VALIDATION_RESULT = stream("settled").engine_name
 
 # --- User Policy Stream ---
 # o5 rules are per-account clauses. o8 fee rules share one spec, so each must be fenced to its
@@ -114,7 +180,7 @@ TAU_OUTPUT_STREAM_VALIDATION_RESULT = "o1"
 # assigned to them must be a bv[24] literal. Untyped `o5[t] = 0` is how a stray
 # width gets inferred process-wide. Screened at admission and hard-rejected at
 # apply (WIDTH_MISMATCH).
-USER_POLICY_STREAM_INDEX = 5
+USER_POLICY_STREAM_INDEX = stream("policy").index
 USER_POLICY_BLOCK_VALUE = 0
 USER_POLICY_ALLOW_VALUE = 1
 
@@ -292,11 +358,11 @@ MAX_RULE_CHANGE_RELEASES_PER_BLOCK = 8
 # (recipient whitelists on i4, time-locks on i5). Wallets cannot know the final
 # fee without simulating the same rules; admission errors return the computed
 # estimate (required_fee).
-CUSTOM_FEE_STREAM_INDEX = 8
-CONSENSUS_FEE_STREAM_INDEX = 9
+CUSTOM_FEE_STREAM_INDEX = stream("custom_fee").index
+CONSENSUS_FEE_STREAM_INDEX = stream("consensus_fee").index
 
 # Input Streams (additional)
-TAU_INPUT_STREAM_TIMESTAMP = "i5"
+TAU_INPUT_STREAM_TIMESTAMP = stream("transfer.time").engine_name
 
 # System Reserved Streams
 # 0..4 are core protocol streams; 5 is consensus timestamp injected by node (i5).
@@ -314,20 +380,20 @@ RESERVED_STREAMS = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 # Blocks and consensus metadata injected for policy evaluation.
 
 # Inputs
-TAU_INPUT_STREAM_HEIGHT = "i6"          # Block height (uint64 string)
-TAU_INPUT_STREAM_CONSENSUS_TS = "i7"    # Block timestamp (uint64 string)
-TAU_INPUT_STREAM_PROPOSER = "i8"        # Proposer identity (proposer_yid, lowercase hex string)
-TAU_INPUT_STREAM_PARENT_HASH = "i9"     # Previous block hash (parent_hash_yid, lowercase hex string)
-TAU_INPUT_STREAM_PROOF_OK = "i10"       # Proof validation result from host (1 for valid, 0 for invalid)
-TAU_INPUT_STREAM_CLAIMS = "i11"         # Endorsed claims summary (claims_yid, lowercase hex string)
+TAU_INPUT_STREAM_HEIGHT = stream("block.height").engine_name          # Block height (uint64 string)
+TAU_INPUT_STREAM_CONSENSUS_TS = stream("block.time").engine_name      # Block timestamp (uint64 string)
+TAU_INPUT_STREAM_PROPOSER = stream("block.proposer").engine_name      # Proposer identity (proposer_yid, lowercase hex string)
+TAU_INPUT_STREAM_PARENT_HASH = stream("block.parent").engine_name     # Previous block hash (parent_hash_yid, lowercase hex string)
+TAU_INPUT_STREAM_PROOF_OK = stream("block.proof_ok").engine_name      # Proof validation result from host (1 for valid, 0 for invalid)
+TAU_INPUT_STREAM_CLAIMS = stream("block.claims").engine_name          # Endorsed claims summary (claims_yid, lowercase hex string)
 
 # Outputs
-TAU_OUTPUT_STREAM_BLOCK_VALID = "o6"    # Block validity verdict (1 for accept, 0 for reject)
-TAU_OUTPUT_STREAM_ELIGIBLE = "o7"       # Proposer eligibility verdict (1 for eligible, 0 for ineligible)
+TAU_OUTPUT_STREAM_BLOCK_VALID = stream("block_valid").engine_name  # Block validity verdict (1 for accept, 0 for reject)
+TAU_OUTPUT_STREAM_ELIGIBLE = stream("eligible").engine_name        # Proposer eligibility verdict (1 for eligible, 0 for ineligible)
 
 # --- Tau Consensus ABI v1.1 additions (stake-eligibility) ---
-TAU_INPUT_STREAM_PROPOSER_STAKE = "i14"   # Proposer parent-state balance (uint64 string)
-TAU_INPUT_STREAM_ELIGIBILITY_MODE = "i15" # 0 = validator_set, 1 = stake (bv[16])
+TAU_INPUT_STREAM_PROPOSER_STAKE = stream("block.stake").engine_name   # Proposer parent-state balance (uint64 string)
+TAU_INPUT_STREAM_ELIGIBILITY_MODE = stream("block.mode").engine_name  # 0 = validator_set, 1 = stake (bv[16])
 
 # --- Per-account transfer history (issue #21) ---
 # i16: seconds since this sender's previous transfer, host-computed from the
@@ -344,8 +410,8 @@ TAU_INPUT_STREAM_ELIGIBILITY_MODE = "i15" # 0 = validator_set, 1 = stake (bv[16]
 # Like i2 this is per-account mutable state, so a FEE rule reading it would
 # compute a different fee at admission than at inclusion; it is screened out of
 # o8/o9 rules for exactly the reason i2 is.
-TAU_INPUT_STREAM_SINCE_LAST_TRANSFER = "i16"
-COOLDOWN_STREAM_INDEX = 16
+TAU_INPUT_STREAM_SINCE_LAST_TRANSFER = stream("transfer.cooldown").engine_name
+COOLDOWN_STREAM_INDEX = stream("transfer.cooldown").index
 COOLDOWN_NEVER_SENT = (1 << 63) - 1
 
 # OFF by default, and flipping it is a CONSENSUS CHANGE requiring coordinated
@@ -366,7 +432,7 @@ COOLDOWN_STREAM_ACTIVE = False
 # (o7 = 1 iff i13 equals one of the validator pubkey constants baked into the
 # rule text). bv[384] = 96 hex chars; fed as a wrapped literal `{ #x.. }:bv[384]`
 # via the engine/shrink path, or bare `#x..` via raw TauInterface (gen_genesis).
-TAU_INPUT_STREAM_PROPOSER_PUBKEY = "i13"
+TAU_INPUT_STREAM_PROPOSER_PUBKEY = stream("block.proposer_key").engine_name
 
 # Operations keys reserved OUTSIDE RESERVED_STREAMS (that set is shared with the
 # engine for other purposes, so these are screened explicitly at every
@@ -403,9 +469,9 @@ TAU_VALIDATOR_SET_RESERVED_OPERATION_KEYS = (13,)
 # another at bv[24] leaves get_interpreter failing for everyone --
 # measured, and it fails closed. The clause screen therefore rejects any slot
 # occurrence not annotated at exactly bv[384], unannotated ones included.
-APPROVAL_SLOT_BASE = 18
-APPROVAL_SLOT_COUNT = 8
-APPROVAL_SLOT_BV_WIDTH = 384
+APPROVAL_SLOT_BASE = stream("approvals.slot1").index
+APPROVAL_SLOT_COUNT = sum(1 for s in STREAMS if s.key.startswith("approvals."))
+APPROVAL_SLOT_BV_WIDTH = stream("approvals.slot1").width
 
 # A parked request's own custom inputs (a 2FA code, a comment to a partner) live
 # ABOVE the slot block. They must also clear the widest reserved set: i13 and i16
