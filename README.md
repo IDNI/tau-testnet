@@ -111,14 +111,15 @@ On macOS, point the build at Homebrew's GMP: `CFLAGS="-I$(brew --prefix)/include
 tau-testnet node run --test
 ```
 
-**Option B — real Tau engine.** Build the `tau-lang` native bindings once, then run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)):
+**Option B — real Tau engine.** Build the `tau-lang` native bindings once, then run **without** `--test` (real evaluation is the default — see [Tau execution mode](#tau-execution-mode)). The engine build also needs `ninja` (Debian/Ubuntu: `sudo apt-get install ninja-build`):
 
 ```bash
 # clone tau-lang as a SIBLING of this repo (../tau-lang is auto-discovered)
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
-( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
+pip install nanobind==3.0.1 auditwheel   # into the venv; the engine build needs both
+( cd ../tau-lang && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )   # → build-Release/bindings/python/nanobind/tau*.so
+# on Linux, append to the ./dev build command: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
 # set -DTAU_PYTHON_VERSION to the major.minor of that python (tau-lang defaults to 3.14; the Docker image uses 3.15)
 
 # only needed if auto-discovery of ../tau-lang fails:
@@ -176,8 +177,9 @@ pip install -e .
 # 2. build the tau-lang native engine once (prerequisites: see "Run from source")
 git clone https://github.com/IDNI/tau-lang.git ../tau-lang
 git -C ../tau-lang checkout 0cfd91ba33fe18dea006c3196131216fff1f81e1   # pinned; matches Dockerfile.standalone
-( cd ../tau-lang && ./dev dep-cvc5 && ./dev dep-boost \
-  && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
+pip install nanobind==3.0.1 auditwheel
+( cd ../tau-lang && TAU_PYTHON=/path/to/venv/bin/python ./dev build Release -DTAU_BUILD_BINDING_PYTHON_NANOBIND=ON -DTAU_PYTHON_VERSION=3.15 )
+# on Linux, append to the ./dev build command: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
 # only if auto-discovery of ../tau-lang fails:
 # export PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind
 
