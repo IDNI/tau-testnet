@@ -72,10 +72,12 @@ class SealedEvictionTestCase(ReorgRestoreTestCase):
             self.mine()
         self.assertEqual(len(built), 1)
         header = built[0].header
-        return signed_block(PROPOSER_A, block_number=header.block_number,
-                            previous_hash=header.previous_hash,
-                            transactions=built[0].transactions,
-                            timestamp=header.timestamp, state_hash=header.state_hash)
+        blk = signed_block(PROPOSER_A, states=self.states, block_number=header.block_number,
+                           previous_hash=header.previous_hash,
+                           transactions=built[0].transactions,
+                           timestamp=header.timestamp, state_hash=header.state_hash)
+        self.assertEqual(blk.header.state_hash, header.state_hash)
+        return blk
 
     def mempool_keys(self):
         return {e["tx_hash"] for e in db.get_mempool_entries()}

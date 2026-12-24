@@ -36,11 +36,8 @@ which block(s) -- no guessing.
 `TauConsensusEngine.verify_block_header` is monkeypatched to always return
 True so the test does not need to satisfy real consensus proofs/eligibility;
 this isolates the state-hash bookkeeping (the actual subject of the bug) from
-header verification. Every block header carries `state_hash=""`, which makes
-BOTH the mine-time and replay-time invariant checks in chain_state.py no-ops
-(they only fire when a stored, non-empty state_hash disagrees with the
-recomputed one) -- so both paths run to completion regardless of the
-divergence, and we simply compare the logged components afterward.
+header verification. Each mined block header carries the state hash of a dry
+run, and both paths compare it, so a divergence also stops the replay.
 """
 import json
 import os
@@ -223,23 +220,9 @@ tx_vote_v2 = sign_tx({
     "sender_pubkey": V2, "update_id": update_id_hex, "approve": True,
 }, SK_BOB)
 
-# --- Mine blocks 1..H+2 via the MINE path (process_new_block, replay_mode=False) ---
-#
-# `chain_state.process_new_block`'s fast-path invariant check
-# (`if getattr(block.header, 'state_hash', "") and next_snapshot.state_hash !=
-# block.header.state_hash: reject`) only skips when the header's state_hash is
-# the LITERAL falsy value "" -- and `Block.create(..., state_hash="")` itself
-# coerces "" to EMPTY_STATE_HASH ("0"*64, a TRUTHY string), so that shortcut
-# does not actually work here: a block minted with the placeholder hash is
-# unconditionally rejected unless it happens to equal the real computed hash.
-# The real miner (commands/createblock.py::create_block_from_mempool) never
-# relies on that skip either -- it computes the true hash via a DRY RUN of
-# `engine.apply_block` against a throwaway candidate, restores the live Tau
-# interpreter to its pre-dry-run spec (the dry run's governance-activation
-# route already mutated it once), embeds the dry run's hash into the header,
-# and only THEN performs the real, committing `process_new_block` call (whose
-# own internal apply_block recomputes -- against the freshly restored,
-# unmutated interpreter -- and trivially matches). This mirrors that exactly.
+# Mine blocks 1..H+2. process_new_block refuses a wrong state hash, so a dry
+# run gives the hash, as in createblock.py. The restore after it makes the
+# committing apply start from the same spec.
 from consensus.state import TauStateSnapshot as _TauStateSnapshot
 
 state = {"prev_hash": genesis_block.block_hash, "ts": 1700000000}
