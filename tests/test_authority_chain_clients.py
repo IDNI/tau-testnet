@@ -472,6 +472,58 @@ def test_a_row_with_escape_keeps_the_escape_line():
     assert "releases at the time escape" in text
 
 
+def test_a_declined_row_says_why_it_ended_and_names_no_escape():
+    from tau_testnet_cli.cli import render_rule_change_row
+
+    text = "\n".join(render_rule_change_row(_row(
+        kind=4, target_level=1, escape_eligible=True, status="declined",
+        end_reason="declined", approvers={"18": {"pubkey": BOB, "state": "declined"}})))
+    assert "status: declined\n" in text + "\n"
+    assert "why it ended: declined" in text
+    assert "escape" not in text
+    assert "created at height 10, expires at height 2010" in text
+    assert f"i18: {BOB} [declined]" in text
+
+
+@pytest.mark.parametrize("over, unwanted", [
+    ({"status": "executed", "end_reason": "released by the escape"}, "releases at"),
+    ({"status": "executed", "end_reason": "approved"}, "only the judge"),
+])
+def test_an_ended_row_without_approvers_claims_no_way_to_release(over, unwanted):
+    from tau_testnet_cli.cli import render_rule_change_row
+
+    text = "\n".join(render_rule_change_row(_row(kind=4, target_level=1, **over)))
+    assert f"why it ended: {over['end_reason']}" in text
+    assert "approvers: none\n" in text + "\n"
+    assert unwanted not in text and "time escape" not in text
+
+
+def test_an_open_row_has_no_end_line():
+    from tau_testnet_cli.cli import render_rule_change_row
+
+    text = "\n".join(render_rule_change_row(_row(end_reason=None)))
+    assert "why it ended" not in text
+
+
+@pytest.mark.parametrize("approver, wanted", [(True, True), (False, False)])
+def test_the_preview_says_that_a_decline_ends_the_request(alice, approver, wanted):
+    args = ["policy", "guard", "revoke", "--key", "alice", "--preview"]
+    if approver:
+        args += ["--approver", f"18={APPROVER}"]
+    rc, out, _ = _run(
+        args,
+        [_ok({"kind_name": "revoke_guard", "available": True,
+              "judge_status": "judge", "judge_level": 1, "escape_eligible": True,
+              "escape_delay_blocks": 1000, "executes_immediately": False,
+              "satisfiable": True, "required_approvers": {"18": APPROVER},
+              "allowing_subsets": [[18]], "screen": {"ok": True, "error": None}})])
+    assert rc == 0
+    assert "time escape: releases 1000 blocks after the request is mined" in out
+    line = ("decline: once every approver answered, one decline ends the request "
+            "when the judging rule still blocks")
+    assert (line in out) is wanted
+
+
 # --- approver bot summary -------------------------------------------------------
 
 def test_the_bot_summary_shows_levels_and_escape():
@@ -557,6 +609,68 @@ def test_the_wallet_summary_shows_the_escape_only_at_r1_and_below():
     assert "Time escape: 1000 blocks" in low and "WARNING" in low
     assert "Time escape" not in high and "WARNING" not in high
     assert "only the judge's approvals" in high and "No time escape" in high
+
+
+DECLINE_LINE = ("Decline: once every approver answered, one decline ends the request "
+                "when the judging rule still blocks.")
+
+
+@needs_node
+@pytest.mark.parametrize("kind", [4, 6])
+def test_the_wallet_summary_says_that_a_decline_ends_the_request(kind):
+    named = _node(f"formatRuleChangeSummary({{kind: {kind}, approvers: {{18: 'ab'}}}}, 500, 700)")
+    empty = _node(f"formatRuleChangeSummary({{kind: {kind}, approvers: {{}}}}, 500, 700)")
+    assert DECLINE_LINE in named
+    assert "Decline" not in empty
+
+
+_FAKE_DOM = """
+const _nodes = {};
+function _el() {
+    return {children: [], textContent: '', className: '', listeners: {},
+            append(...c) { this.children.push(...c); },
+            appendChild(c) { this.children.push(c); },
+            addEventListener(n, f) { this.listeners[n] = f; }};
+}
+const document = {createElement: () => _el(),
+                  getElementById: (id) => (_nodes[id] = _nodes[id] || _el())};
+function _texts(n) { return [n.textContent, ...n.children.flatMap(_texts)].filter(Boolean); }
+"""
+
+
+def _wallet_rows(rows):
+    script = (
+        _FAKE_DOM + _function(_source(), "renderPolicyRequests")
+        + f"renderPolicyRequests({{outgoing: {json.dumps(rows)}}});\n"
+        + "process.stdout.write(JSON.stringify(_nodes['pc-requests'].children.map(_texts)));\n"
+    )
+    res = subprocess.run(["node", "-e", script], capture_output=True, timeout=60)
+    assert res.returncode == 0, res.stderr.decode()
+    return json.loads(res.stdout)
+
+
+@needs_node
+def test_the_wallet_row_of_a_declined_request_says_why_it_ended():
+    declined = _row(kind=4, target_level=1, escape_eligible=True, status="declined",
+                    end_reason="declined", kind_name="set_guard",
+                    approvers={"18": {"pubkey": BOB, "state": "declined"}})
+    (texts,) = _wallet_rows([declined])
+    shown = "\n".join(texts)
+    assert "set_guard -- declined" in shown
+    assert "Why it ended: declined" in shown
+    assert "escape" not in shown
+    assert "targets R1, judged by R1, expires at 2010; i18 declined" in shown
+    assert "Cancel" not in shown
+
+
+@needs_node
+def test_the_wallet_row_of_an_open_request_keeps_its_escape_and_cancel():
+    still_open = _row(kind=4, target_level=1, escape_eligible=True, escape_height=1010,
+                      end_reason=None, kind_name="set_guard")
+    (texts,) = _wallet_rows([still_open])
+    shown = "\n".join(texts)
+    assert "escape at 1010" in shown and "Cancel" in shown
+    assert "Why it ended" not in shown
 
 
 def test_the_weaker_template_allows_only_kinds_1_3_and_4_without_x():

@@ -323,11 +323,11 @@ def request(name, kind, rule_text="", approvers=None):
     res = submit(sign(name, p))
     return res, parse_rule_change_request(p).request_id.hex()
 
-def vote(name, rid, offset=0):
+def vote(name, rid, offset=0, approve=True):
     p = cli_tx.build_transfer_vote_tx(
         sender_pubkey=PK[name], sequence_number=seq(name) + offset,
         expiration_time=int(time.time()) + 3600, expire_at_height=head() + 50,
-        request_id=rid, approve=True)
+        request_id=rid, approve=approve)
     return submit(sign(name, p))
 
 def entry(rid):
@@ -389,6 +389,16 @@ blk = seal()
 out["revoke_final"] = [entry(rid2), entry(rid3)]
 out["revoke_block_ok"] = head() == h3 + 1 and "block_hash" in blk
 out["policy_after_revokes"] = clause("alice", 5)
+
+res, rid5 = request("alice", 1, POLICY_TEXT, {18: PK["bob"]})
+out["declined_admitted"] = bool(res.get("ok"))
+seal()
+res = vote("bob", rid5, approve=False)
+out["decline_admitted"] = bool(res.get("ok"))
+seal()
+out["declined"] = entry(rid5)
+out["declined_end_reason"] = book().get_rule_change(bytes.fromhex(rid5)).end_reason
+out["policy_after_decline"] = clause("alice", 5)
 
 before = len(notes)
 res, rid4 = request("alice", 1, UNBUILDABLE_TEXT, {18: PK["bob"]})
@@ -454,6 +464,13 @@ def test_a_release_that_fails_ends_failed_and_the_block_is_valid(run):
     assert [e["status"] for e in run["revoke_final"]] == [1, 3]
     assert run["revoke_block_ok"]
     assert run["policy_after_revokes"] is None
+
+
+def test_the_last_approvers_decline_ends_the_request_declined(run):
+    assert run["declined_admitted"] and run["decline_admitted"]
+    assert run["declined"] == {"status": 5, "ready": False, "voted": {}}
+    assert run["declined_end_reason"] == "declined"
+    assert run["policy_after_decline"] is None
 
 
 def test_a_body_that_does_not_build_never_reaches_a_block_through_sendtx(run):

@@ -281,7 +281,7 @@ class TipAdmissionView:
             cur.execute(
                 "SELECT request_id, sender_pubkey, kind, body, offer_id, "
                 "approvers_json, voted_json, declined_json, ready, created_height, "
-                "expire_at_height, status, failure_reason, part "
+                "expire_at_height, status, failure_reason, part, end_reason "
                 "FROM rule_change_requests_v1 WHERE request_id = ?",
                 (request_id,),
             )
@@ -324,6 +324,7 @@ class TipAdmissionView:
             "status": int(row[11] or 0),
             "failure_reason": row[12] or "",
             "part": int(row[13]),
+            "end_reason": row[14] or "",
         }
 
     def open_requests_for_approver(self, approver_pubkey: str) -> int:

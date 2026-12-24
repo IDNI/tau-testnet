@@ -27,6 +27,7 @@ from .approvals import (
     STATUS_EXECUTED,
     STATUS_FAILED,
     STATUS_CANCELLED,
+    STATUS_DECLINED,
     STATUS_OPEN,
     TX_TYPE_APPROVAL_REQUEST,
     TX_TYPE_RULE_CHANGE_REQUEST,
@@ -2567,7 +2568,14 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     vote.request_id, vote
                                 )
                                 blocked = True
-                                if vote.approve and not rc_entry.ready:
+                                # A last answer after any decline is judged
+                                # too: it releases or ends the request.
+                                ends_on_block = (
+                                    not rc_entry.ready
+                                    and approvals.vote_completes_with_a_decline(
+                                        vote.request_id, vote)
+                                )
+                                if (vote.approve or ends_on_block) and not rc_entry.ready:
                                     blocked, _detail = sender_policy.rule_change_blocked(
                                         lambda who, idx: offers_book.accepted_clauses.get(
                                             (who, idx)),
@@ -2588,6 +2596,14 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         vote.request_id):
                                     tx_receipt["logs"].append(
                                         "Rule-change request ready: " + vote.request_id_hex
+                                    )
+                                elif blocked and ends_on_block:
+                                    approvals.resolve_rule_change(
+                                        vote.request_id, STATUS_DECLINED)
+                                    tx_receipt["logs"].append(
+                                        "Rule-change request declined, every approver "
+                                        "answered and the rule still blocks: "
+                                        + vote.request_id_hex
                                     )
                             else:
                                 entry = approvals.get_request(vote.request_id)

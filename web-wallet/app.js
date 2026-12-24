@@ -2276,6 +2276,9 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
     } else {
         text += `No time escape: changes to R2 and above release only through the judge's approvals.\n`;
     }
+    if (slots.length) {
+        text += `Decline: once every approver answered, one decline ends the request when the judging rule still blocks.\n`;
+    }
     return text;
 }
 
@@ -2366,9 +2369,10 @@ function renderPolicyRequests(data) {
             ? ', invalid for the account\'s current rules'
             : row.judge_status === 'none' ? ', no judge'
             : row.judge_status === 'judge' ? `, judged by R${row.judge_level}` : '';
-        const escape = row.escape_height === null || row.escape_height === undefined
-            ? 'no time escape' : `escape at ${row.escape_height}`;
-        meta.textContent = `targets R${row.target_level}${judge}, ${escape}, expires at ${row.expire_at_height}`
+        const escape = row.status !== 'open' ? ''
+            : row.escape_height === null || row.escape_height === undefined
+                ? ', no time escape' : `, escape at ${row.escape_height}`;
+        meta.textContent = `targets R${row.target_level}${judge}${escape}, expires at ${row.expire_at_height}`
             + (states ? `; ${states}` : '; no approvers');
         item.append(head, id, meta);
         if (row.failure_reason) {
@@ -2376,6 +2380,12 @@ function renderPolicyRequests(data) {
             why.className = 'small';
             why.textContent = `Why it failed: ${row.failure_reason}`;
             item.appendChild(why);
+        }
+        if (row.end_reason) {
+            const ended = document.createElement('div');
+            ended.className = 'small';
+            ended.textContent = `Why it ended: ${row.end_reason}`;
+            item.appendChild(ended);
         }
         if (row.status === 'open') {
             const btn = document.createElement('button');

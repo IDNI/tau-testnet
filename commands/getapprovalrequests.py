@@ -107,6 +107,7 @@ def _rule_change_view(row: dict) -> dict:
     kind = int(row["kind"])
     created = int(row.get("created_height", 0))
     eligible = tau_defs.escape_eligible(kind)
+    is_open = int(row.get("status", 0)) == STATUS_OPEN
     judge_status, judge_level = _judge(row, kind)
     return {
         "request_type": "rule_change",
@@ -139,10 +140,12 @@ def _rule_change_view(row: dict) -> dict:
         "judge_status": judge_status,
         "judge_level": judge_level,
         "escape_height": (created + tau_defs.RULE_CHANGE_DELAY_BLOCKS
-                          if eligible else None),
+                          if eligible and is_open else None),
         "expire_at_height": int(row.get("expire_at_height", 0)),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),
         "failure_reason": row.get("failure_reason") or None,
+        # A ready request keeps its cause while it waits, but it has not ended.
+        "end_reason": None if is_open else (row.get("end_reason") or None),
     }
 
 

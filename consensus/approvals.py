@@ -85,6 +85,9 @@ STATUS_EXECUTED = 1
 STATUS_EXPIRED = 2
 STATUS_FAILED = 3
 STATUS_CANCELLED = 4
+# Rule-change requests only: every declared approver answered, one declined,
+# and the judging rule still blocks.
+STATUS_DECLINED = 5
 
 STATUS_NAMES = {
     STATUS_OPEN: "open",
@@ -92,7 +95,13 @@ STATUS_NAMES = {
     STATUS_EXPIRED: "expired",
     STATUS_FAILED: "failed",
     STATUS_CANCELLED: "cancelled",
+    STATUS_DECLINED: "declined",
 }
+
+# Node-local `end_reason` of a rule-change request; never hashed.
+END_REASON_APPROVED = "approved"
+END_REASON_ESCAPE = "released by the escape"
+END_REASON_DECLINED = "declined"
 
 
 class ApprovalShapeError(ValueError):
@@ -776,13 +785,18 @@ class RuleChangeRequestEntry:
     status: int = STATUS_OPEN
     # slot -> approver pubkey, for approvers whose vote filled the slot.
     voted: Dict[int, str] = field(default_factory=dict)
-    # slots whose approver declined; recorded, never a veto.
+    # slots whose approver declined. A decline ends the request once every
+    # approver answered and the judging rule still blocks.
     declined: Set[int] = field(default_factory=set)
     # The sender's guard allowed it (or the delay passed): the next release
     # sweep writes it.
     ready: bool = False
     # Node-local, never hashed: why a failed request failed. Replay re-derives it.
     failure_reason: str = ""
+    # Node-local, never hashed: why the request ended (END_REASON_*). Set at
+    # ready, because the hashed state does not say why, and kept only by a
+    # release. Replay re-derives it.
+    end_reason: str = ""
 
     @property
     def body_hash(self) -> bytes:
@@ -1214,7 +1228,7 @@ class ApprovalRequestLifecycleManager:
             if entry.expire_at_height <= height
         )
         for rid in lapsed:
-            self.rule_change_requests[rid].status = STATUS_EXPIRED
+            self.resolve_rule_change(rid, STATUS_EXPIRED)
         return sorted(expired + lapsed)
 
     # -- rule-change requests -----------------------------------------------
@@ -1255,6 +1269,24 @@ class ApprovalRequestLifecycleManager:
             filled[slot] = vote.voter_pubkey
         return filled
 
+    def vote_completes_with_a_decline(self, request_id: bytes, vote: TransferVote) -> bool:
+        """True when this vote is the last declared approver's answer and some
+        answer, this vote included, is a decline. No mutation."""
+        entry = self.rule_change_requests.get(request_id)
+        if entry is None:
+            return False
+        slot = next(
+            (s for s, pk in sorted(entry.approvers.items()) if pk == vote.voter_pubkey),
+            None,
+        )
+        if slot is None:
+            return False
+        declined = set(entry.declined)
+        if not vote.approve:
+            declined.add(slot)
+        answered = set(entry.voted) | declined | {slot}
+        return bool(declined) and answered >= set(entry.approvers)
+
     def commit_rule_change_vote(self, vote: TransferVote) -> Optional[int]:
         """Record a vote on a rule-change request; the slot it landed in, or None."""
         entry = self.rule_change_requests.get(vote.request_id)
@@ -1278,6 +1310,7 @@ class ApprovalRequestLifecycleManager:
         if entry is None or entry.status != STATUS_OPEN or entry.ready:
             return False
         entry.ready = True
+        entry.end_reason = END_REASON_APPROVED
         return True
 
     def mark_escape_due_ready(self, height: int) -> List[bytes]:
@@ -1290,6 +1323,7 @@ class ApprovalRequestLifecycleManager:
         )
         for rid in due:
             self.rule_change_requests[rid].ready = True
+            self.rule_change_requests[rid].end_reason = END_REASON_ESCAPE
         return due
 
     def ready_rule_change_ids(self) -> List[bytes]:
@@ -1364,6 +1398,10 @@ class ApprovalRequestLifecycleManager:
             return False
         entry.status = status
         entry.failure_reason = reason
+        if status == STATUS_DECLINED:
+            entry.end_reason = END_REASON_DECLINED
+        elif status != STATUS_EXECUTED:
+            entry.end_reason = ""
         return True
 
     def resolve_open_rule_changes_for_sender(
@@ -1454,5 +1492,6 @@ class ApprovalRequestLifecycleManager:
                 "expire_at_height": entry.expire_at_height,
                 "status": entry.status,
                 "failure_reason": entry.failure_reason,
+                "end_reason": entry.end_reason,
             })
         return rows

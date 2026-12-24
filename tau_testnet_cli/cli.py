@@ -1949,6 +1949,9 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
     ]
     if row.get("failure_reason"):
         lines.append(f"{indent}  why it failed: {row['failure_reason']}")
+    if row.get("end_reason"):
+        lines.append(f"{indent}  why it ended: {row['end_reason']}")
+    is_open = row.get("status", "open") == "open"
     body = row.get("body") or ""
     if row.get("offer_id"):
         lines.append(f"{indent}  offer: {row['offer_id']}")
@@ -1973,7 +1976,8 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
     escape = row.get("escape_height")
     lines.append(
         f"{indent}  created at height {row.get('created_height', '?')}, "
-        + (f"time escape at height {escape}, " if escape is not None
+        + ("" if not is_open
+           else f"time escape at height {escape}, " if escape is not None
            else "no time escape, ")
         + f"expires at height {row.get('expire_at_height', '?')}"
     )
@@ -1988,6 +1992,8 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
                 )
             else:
                 lines.append(f"{indent}    i{slot}: {info}")
+    elif not is_open:
+        lines.append(f"{indent}  approvers: none")
     else:
         lines.append(
             f"{indent}  approvers: none ("
@@ -2151,7 +2157,7 @@ def _add_approval_subparsers(sub) -> None:
 
     p_no = asub.add_parser(
         "decline", parents=common,
-        help="Decline to sign a transfer or rule-change request (does NOT cancel it)",
+        help="Decline to sign a transfer or rule-change request (a final decline can end the request)",
     )
     _key_group(p_no)
     p_no.add_argument("request_id", help="Request id (64 hex)")
@@ -2271,7 +2277,7 @@ def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
     return text
 
 
-def _print_rule_change_preview(data: dict) -> None:
+def _print_rule_change_preview(data: dict, has_approvers: bool) -> None:
     print(f"kind: {data.get('kind_name', '?')}")
     judge = data.get("judge_level")
     if data.get("judge_status") == "invalid":
@@ -2303,6 +2309,9 @@ def _print_rule_change_preview(data: dict) -> None:
     delay = data.get("escape_delay_blocks")
     if data.get("escape_eligible") and delay is not None:
         print(f"time escape: releases {delay} blocks after the request is mined")
+    if has_approvers and not data.get("executes_immediately"):
+        print("decline: once every approver answered, one decline ends the request "
+              "when the judging rule still blocks")
     new_slots = data.get("new_body_slots")
     if new_slots is not None:
         print("slots the new body reads (what future changes at that level will need):")
@@ -2334,7 +2343,7 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers,
         print_result(parse_json_response(raw), json_mode=True)
         return EXIT_OK
     data = (parse_json_response(raw) or {}).get("data") or {}
-    _print_rule_change_preview(data)
+    _print_rule_change_preview(data, bool(approvers))
     return EXIT_OK
 
 

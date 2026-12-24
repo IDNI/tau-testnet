@@ -14,6 +14,7 @@ from consensus.admission import TipAdmissionView
 from consensus.approvals import (
     parse_rule_change_request,
     STATUS_CANCELLED,
+    STATUS_DECLINED,
     STATUS_EXECUTED,
     STATUS_EXPIRED,
     STATUS_FAILED,
@@ -250,7 +251,7 @@ def test_the_guard_is_fed_the_kind_the_timestamp_and_the_approver(evaluators):
 
 
 def test_a_decline_is_recorded_leaves_the_slot_empty_and_the_request_open():
-    chain, req = _parked()
+    chain, req = _parked(approvers={18: BOB, 19: CAROL})
     chain.block(_vote(req.request_id, approve=False))
     entry = chain.entry(req)
     assert entry.status == STATUS_OPEN and not entry.ready
@@ -259,7 +260,7 @@ def test_a_decline_is_recorded_leaves_the_slot_empty_and_the_request_open():
 
 
 def test_a_declining_approver_cannot_vote_again():
-    chain, req = _parked()
+    chain, req = _parked(approvers={18: BOB, 19: CAROL})
     chain.block(_vote(req.request_id, approve=False))
     again = _vote(req.request_id, seq=1)
     assert not _admit(again, chain.lm).is_valid
@@ -269,15 +270,15 @@ def test_a_declining_approver_cannot_vote_again():
     assert chain.entry(req).voted == {}
 
 
-def test_a_second_approver_may_still_complete_after_a_decline():
+def test_a_second_approver_may_still_vote_after_a_decline():
     approvers = {18: BOB, 19: CAROL}
     chain, req = _parked(approvers=approvers)
     chain.block(_vote(req.request_id, approve=False))
     chain.block(_vote(req.request_id, sk=SK_CAROL, voter=CAROL))
     entry = chain.entry(req)
     assert entry.voted == {19: CAROL}
-    # The seeded guard reads i18 only, so a slot-19 approval leaves it blocked.
-    assert entry.status == STATUS_OPEN and not entry.ready
+    # The seeded guard reads i18 only, so after the last answer it still blocks.
+    assert entry.status == STATUS_DECLINED and not entry.ready
 
 
 def test_only_a_declared_approver_may_vote_on_a_rule_change_request():
