@@ -363,17 +363,30 @@ class FakeEngine:
 @pytest.fixture
 def fake_engine(monkeypatch):
     """Install a FakeEngine under tau_manager's real (locking) comm paths."""
+    import tau_evaluator_state
     import tau_manager
 
     engine = FakeEngine()
     monkeypatch.setattr(tau_manager, "tau_direct_interface", engine)
     monkeypatch.setattr(tau_manager, "tau_test_mode", False)
     monkeypatch.setattr(tau_manager, "_rules_handler", None)
+    # The stream widths and the service state of an earlier interpreter in this
+    # process do not describe the fake one.
+    monkeypatch.setattr(tau_manager, "_evaluator_state",
+                        tau_evaluator_state.EvaluatorState())
+    monkeypatch.setattr(tau_manager, "_runtime_shrunk_streams", frozenset())
+    monkeypatch.setattr(tau_manager, "_current_prepared_spec", None)
     was_ready = tau_manager.tau_ready.is_set()
+    was_out_of_service = tau_manager.inprocess_out_of_service.is_set()
     tau_manager.tau_ready.set()
+    tau_manager.inprocess_out_of_service.clear()
     yield engine
     if not was_ready:
         tau_manager.tau_ready.clear()
+    if was_out_of_service:
+        tau_manager.inprocess_out_of_service.set()
+    else:
+        tau_manager.inprocess_out_of_service.clear()
 
 
 @pytest.fixture
@@ -485,8 +498,8 @@ def restore_chain_state_maps() -> Iterator[None]:
         yield
 
 
-@pytest.fixture
-def isolated_chain_state(monkeypatch) -> Iterator[None]:
+@contextlib.contextmanager
+def chain_state_globals_restored(monkeypatch) -> Iterator[None]:
     """Later modules read chain_state globals directly, so rebinds and refills must not leak."""
     import chain_state
 
@@ -504,18 +517,33 @@ def isolated_chain_state(monkeypatch) -> Iterator[None]:
         "_genesis_fee_beneficiary",
         "_genesis_application_rules",
         "_genesis_consensus_rules",
+        "_genesis_faucet_amount",
+        "_genesis_approval_slots_active",
+        "_sweep_owed",
+        "_committed_head_hashes",
+        "_dht_client",
     ):
         monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
 
+    # The module changes these in place and never rebinds them.
     shared_dicts = [
         getattr(chain_state, name)
-        for name in ("_balances", "_sequence_numbers", "_last_transfer_ts")
+        for name in ("_balances", "_sequence_numbers", "_last_transfer_ts",
+                     "_refused_blocks")
     ]
     saved = [dict(d) for d in shared_dicts]
-    yield
-    for d, contents in zip(shared_dicts, saved):
-        d.clear()
-        d.update(contents)
+    try:
+        yield
+    finally:
+        for d, contents in zip(shared_dicts, saved):
+            d.clear()
+            d.update(contents)
+
+
+@pytest.fixture
+def isolated_chain_state(monkeypatch) -> Iterator[None]:
+    with chain_state_globals_restored(monkeypatch):
+        yield
 
 
 @pytest.fixture
