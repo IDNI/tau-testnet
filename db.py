@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import logging
@@ -19,6 +20,12 @@ logger = logging.getLogger(__name__)
 # Internal SQLite connection and lock for thread-safety
 _db_conn = None
 _db_lock = threading.Lock()
+
+# The node lock of this process: the open lock file and the real path of its
+# database. A reload of this module keeps the lock that the process holds.
+_node_lock_fd = globals().get("_node_lock_fd")
+_node_lock_path = globals().get("_node_lock_path")
+_node_lock_guard = globals().get("_node_lock_guard") or threading.Lock()
 
 # Expected on-disk schema version. Bump only with an explicit migration path;
 # init_db refuses to start on mismatch instead of silently dropping tables.
@@ -173,9 +180,41 @@ def _normalize_legacy_genesis_row(conn: sqlite3.Connection) -> None:
     except sqlite3.Error:
         logger.warning("Failed to normalize legacy genesis row", exc_info=True)
 
+def take_node_lock(path):
+    """Hold an exclusive lock on `<path>.lock` for the life of the process.
+
+    The kernel frees the lock when the process ends, so the file stays.
+    """
+    global _node_lock_fd, _node_lock_path
+    real_path = os.path.realpath(path)
+    with _node_lock_guard:
+        if _node_lock_fd is not None and _node_lock_path == real_path:
+            return
+        # Two flocks on one file in one process conflict with each other.
+        if _node_lock_fd is not None:
+            os.close(_node_lock_fd)
+            _node_lock_fd = _node_lock_path = None
+        lock_path = real_path + ".lock"
+        try:
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as exc:
+            raise DatabaseError(f"Failed to open the lock {lock_path}: {exc}") from exc
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise DatabaseError(
+                f"Database {path} is in use by another node process "
+                f"(lock {lock_path}). Stop that node first."
+            ) from exc
+        _node_lock_fd, _node_lock_path = fd, real_path
+
+
 def init_db():
     """Initializes the SQLite database, creating necessary tables."""
     global _db_conn
+    take_node_lock(config.STRING_DB_PATH)
     data_dir = os.path.dirname(config.STRING_DB_PATH)
     conn = None
     try:
