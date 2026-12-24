@@ -663,7 +663,8 @@ def _clause_build_error(body, budget):
 class _SignedCopy(NamedTuple):
     """A signed transaction in one request: the digest of its signed bytes,
     the clock time of the request, and the clock time at which the envelope
-    starts to refuse the transaction as expired."""
+    starts to refuse the transaction as expired, or `now` plus or minus
+    `_SIGNED_FAILURE_MAX_SECONDS` when that time is further away."""
     digest: bytes
     now: float
     until: float
@@ -672,8 +673,15 @@ class _SignedCopy(NamedTuple):
 def _signed_copy_at(digest: bytes, expires_at: int, wall: float,
                     now: float) -> _SignedCopy:
     """The copy in a request whose envelope was checked at `wall`, the same
-    moment as `now` of the clause build clock."""
-    # The envelope accepts a copy in the whole second of its expiry.
+    moment as `now` of the clause build clock. `until` stays within
+    `_SIGNED_FAILURE_MAX_SECONDS` of `now`, so any int expiry gives a float."""
+    # The envelope accepts a copy in the whole second of its expiry. An int
+    # compares exactly with a float, so a huge expiry gives a verdict.
+    end = expires_at + 1
+    if end > wall + _SIGNED_FAILURE_MAX_SECONDS:
+        return _SignedCopy(digest, now, now + _SIGNED_FAILURE_MAX_SECONDS)
+    if end < wall - _SIGNED_FAILURE_MAX_SECONDS:
+        return _SignedCopy(digest, now, now - _SIGNED_FAILURE_MAX_SECONDS)
     return _SignedCopy(digest, now, now + expires_at + 1 - wall)
 
 

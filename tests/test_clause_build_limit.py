@@ -1587,3 +1587,98 @@ def test_the_marks_of_a_slow_request_end_when_its_transaction_expires(
     for table in (limits.signed_failures, limits.signed_answers):
         assert table.answer(key, digest, now=until - 0.01) is not None
         assert table.answer(key, digest, now=until) is None
+
+
+# --- a huge expiration_time gives a verdict ----------------------------------
+
+HUGE = 10 ** 400
+
+
+def _expiring_at(kind, expires_at):
+    payload = _payload(kind, fee_limit="1000")
+    if kind == "rule_offer":
+        payload["rule_text"] = _rule(0)
+    payload["expiration_time"] = expires_at
+    return json.dumps(sign_payload(payload, SECRET_KEYS[payload["sender_pubkey"]]))
+
+
+def _dry_run(tx):
+    return sendtx.queue_transaction(tx, propagate=False, dry_run=True,
+                                    skip_tau_eval=False)
+
+
+@pytest.mark.parametrize("kind", ["user_tx", "rule_offer"])
+def test_a_huge_expiration_time_gives_the_verdict_of_a_far_one(
+        node, clock, evaluator, kind):
+    far = _dry_run(_expiring_at(kind, 10 ** 12))
+    sendtx.reset_clause_build_limits()
+    huge = _dry_run(_expiring_at(kind, HUGE))
+    for answer in (far, huge):
+        answer.pop("tx_hash", None)  # the hash covers the expiration_time
+    assert huge == far
+    if kind == "user_tx":
+        assert far["ok"], far
+    else:
+        assert far["code"] == "TX_REJECTED", far
+        assert len(evaluator.validate_calls) == 2
+
+
+def test_a_copy_with_a_huge_expiration_time_is_kept_for_the_fixed_maximum(
+        node, clock, evaluator):
+    tx = _expiring_at("rule_offer", HUGE)
+    first = _dry_run(tx)
+    assert first["code"] == "TX_REJECTED", first
+    clock.now += sendtx._SIGNED_FAILURE_MAX_SECONDS - 1
+    again = _dry_run(tx)
+    skip = {"tau_evaluated", "fee_checked"}
+    assert ({k: v for k, v in again.items() if k not in skip}
+            == {k: v for k, v in first.items() if k not in skip}), again
+    assert len(evaluator.validate_calls) == 1
+    clock.now += 1
+    _dry_run(tx)
+    assert len(evaluator.validate_calls) == 2
+
+
+def test_a_copy_in_another_json_form_gets_the_first_answer(node, clock, evaluator):
+    tx = _expiring_at("rule_offer", HUGE)
+    obj = json.loads(tx)
+    other = json.dumps(obj, sort_keys=True, indent=2)
+    if list(json.loads(other)) == list(obj):
+        other = json.dumps(dict(reversed(list(obj.items()))), indent=2)
+    assert other != tx
+    assert list(json.loads(other)) != list(json.loads(tx))
+    first = _dry_run(tx)
+    assert first["code"] == "TX_REJECTED", first
+    again = _dry_run(other)
+    skip = {"tau_evaluated", "fee_checked"}
+    assert ({k: v for k, v in again.items() if k not in skip}
+            == {k: v for k, v in first.items() if k not in skip}), again
+    assert len(evaluator.validate_calls) == 1
+
+
+NOW = 50.0
+
+
+def _until(expires_at, wall=WALL + 0.25):
+    return sendtx._signed_copy_at(b"d", expires_at, wall, NOW).until
+
+
+def test_the_copy_ends_at_the_expiry_below_the_fixed_maximum():
+    cap = int(sendtx._SIGNED_FAILURE_MAX_SECONDS)
+    for left in (1, 600, cap - 1):
+        expires_at = int(WALL) + left
+        assert _until(expires_at) == NOW + expires_at + 1 - (WALL + 0.25)
+
+
+def test_the_copy_ends_after_the_fixed_maximum_at_most():
+    cap = sendtx._SIGNED_FAILURE_MAX_SECONDS
+    for expires_at in (int(WALL + cap), 10 ** 12, 10 ** 300, HUGE):
+        assert _until(expires_at) == NOW + cap
+
+
+def test_a_past_expiry_keeps_its_end():
+    assert _until(int(WALL) - 1, wall=WALL) == NOW
+    assert _until(int(WALL) - 5, wall=WALL) == NOW - 4
+    cap = sendtx._SIGNED_FAILURE_MAX_SECONDS
+    for expires_at in (0, -(10 ** 12), -HUGE):
+        assert _until(expires_at) == NOW - cap
