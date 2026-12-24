@@ -107,6 +107,7 @@ jobs:
           tests/test_wallet_templates_native.py
           tests/test_rule_change_guard_native.py
           tests/test_policy_parts_native.py
+          tests/test_part_chains_native.py
           tests/test_ruleconflict_unsat_core_native.py
           tests/test_tau_output_determinism.py
           tests/test_apply_lifecycle_branch_native.py

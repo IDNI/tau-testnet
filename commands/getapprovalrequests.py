@@ -83,22 +83,32 @@ def _kind_names() -> dict:
 KIND_NAMES = _kind_names()
 
 
+def delay_value(text):
+    """A stored delay as clients see it: int, "never", or None for none."""
+    if not text:
+        return None
+    return text if text == tau_defs.ESCAPE_NEVER else int(text)
+
+
 def _judge(row: dict, kind: int):
-    """(judge_status, judge_level) at the tip; nulls once the request is resolved."""
+    """(judge_status, judges) at the tip; (None, []) once the request is resolved."""
+    from commands.getapprovalslots import judge_views
     from consensus import sender_policy
     from consensus.facade import TipAdmissionView
 
     if int(row.get("status", 0)) != STATUS_OPEN:
-        return None, None
-    choice = sender_policy.rule_change_judge(
-        TipAdmissionView().clause_for, row["sender_pubkey"], kind
+        return None, []
+    choice = sender_policy.rule_change_judges(
+        TipAdmissionView().clause_for, row["sender_pubkey"], kind,
+        int(row["part"]),
     )
-    level = choice.level if choice.status == sender_policy.JUDGE_PRESENT else None
-    return choice.status, level
+    return choice.status, judge_views(choice.judges)[0]
 
 
 def _rule_change_view(row: dict) -> dict:
     """One rule-change request, as a client wants to see it."""
+    from consensus import sender_policy
+    from consensus.facade import TipAdmissionView
     from consensus.serialization import compute_rule_change_body_hash
 
     approvers = row.get("approvers") or {}
@@ -106,8 +116,13 @@ def _rule_change_view(row: dict) -> dict:
     declined = {int(d) for d in (row.get("declined") or [])}
     kind = int(row["kind"])
     created = int(row.get("created_height", 0))
-    eligible = tau_defs.escape_eligible(kind)
-    judge_status, judge_level = _judge(row, kind)
+    delay = None
+    if int(row.get("status", 0)) == STATUS_OPEN:
+        delay = sender_policy.escape_delay(
+            TipAdmissionView().clause_for, row["sender_pubkey"], kind,
+            int(row["part"]))
+    eligible = delay is not None
+    judge_status, judges = _judge(row, kind)
     return {
         "request_type": "rule_change",
         "request_id": row["request_id"],
@@ -115,8 +130,8 @@ def _rule_change_view(row: dict) -> dict:
         "sender_pubkey": row["sender_pubkey"],
         "kind": kind,
         "kind_name": KIND_NAMES.get(kind, "unknown"),
-        "part": (int(row.get("part", tau_defs.DEFAULT_POLICY_PART))
-                 if tau_defs.kind_target(kind)[0] == 0 else None),
+        "part": int(row["part"]) if tau_defs.kind_target(kind)[0] == 0 else None,
+        "chain": int(row["part"]) if tau_defs.kind_target(kind)[0] else None,
         # Kind 3 shows the exact raw offered text; kinds 1 and 4 the normalized body.
         "body": row.get("body", ""),
         "body_hash": compute_rule_change_body_hash(row.get("body", "")).hex(),
@@ -137,9 +152,10 @@ def _rule_change_view(row: dict) -> dict:
         "target_level": tau_defs.kind_target(kind)[0],
         "escape_eligible": eligible,
         "judge_status": judge_status,
-        "judge_level": judge_level,
-        "escape_height": (created + tau_defs.RULE_CHANGE_DELAY_BLOCKS
-                          if eligible else None),
+        "judges": judges,
+        "escape_blocks": delay_value(row.get("escape")),
+        "escape_delay_blocks": delay,
+        "escape_height": created + delay if eligible else None,
         "expire_at_height": int(row.get("expire_at_height", 0)),
         "status": STATUS_NAMES.get(int(row.get("status", 0)), "unknown"),
         "failure_reason": row.get("failure_reason") or None,
@@ -180,6 +196,7 @@ def _mempool_requests(address: str) -> list:
                 "approve": tx.get("approve"),
                 **({"kind": tx.get("kind")} if "kind" in tx else {}),
                 **({"part": tx.get("part")} if "part" in tx else {}),
+                **({"chain": tx.get("chain")} if "chain" in tx else {}),
             })
     return pending
 

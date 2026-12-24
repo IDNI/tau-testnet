@@ -1937,6 +1937,25 @@ def _is_rule_change_row(row) -> bool:
     return isinstance(row, dict) and row.get("request_type") == "rule_change"
 
 
+def _chain_name(chain: int) -> str:
+    return f"part {chain}" if chain else "account-wide"
+
+
+def _delay_text(delay) -> str:
+    if delay is None or delay == "never":
+        return "never"
+    return f"{delay} blocks"
+
+
+def _requested_delay(kind, asked) -> str:
+    import tau_defs
+
+    if isinstance(kind, int) and 1 <= kind <= tau_defs.RULE_CHANGE_KIND_MAX \
+            and tau_defs.kind_target(kind)[1] == "revoke":
+        return "removes this rule's delay"
+    return "keeps the present delay" if asked is None else _delay_text(asked)
+
+
 def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
     """Readable lines for one rule-change request row."""
     lines = [
@@ -1958,18 +1977,27 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         lines.append(
             f"{indent}  body: {len(body)} chars, hash {row.get('body_hash', '?')}"
         )
+    if row.get("chain") is not None:
+        lines.append(f"{indent}  chain: {_chain_name(row['chain'])}")
     if row.get("target_level") is not None:
-        judge = row.get("judge_level")
         verdict = row.get("judge_status")
+        names = [judge["name"] for judge in row.get("judges") or []]
         if verdict == "invalid":
             tail = ", invalid for the account's current rules"
+        elif verdict == "wait":
+            tail = ", no rule judges it, it releases after the delay"
         elif verdict == "none":
             tail = ", no judge"
-        elif verdict == "judge" and judge is not None:
-            tail = f", judged by R{judge}"
+        elif verdict == "judge" and names:
+            tail = f", judged by {' and '.join(names)}"
         else:
             tail = ""
         lines.append(f"{indent}  targets R{row['target_level']}{tail}")
+    lines.append(f"{indent}  requested delay: "
+                 + _requested_delay(row.get("kind"), row.get("escape_blocks")))
+    if row.get("status") == "open" and "escape_delay_blocks" in row:
+        lines.append(
+            f"{indent}  delay in force: {_delay_text(row['escape_delay_blocks'])}")
     escape = row.get("escape_height")
     lines.append(
         f"{indent}  created at height {row.get('created_height', '?')}, "
@@ -2036,6 +2064,10 @@ def cmd_approval_slots(args: argparse.Namespace) -> int:
         return EXIT_LOCAL
     kind = getattr(args, "kind", None)
     suffix = f" --kind {int(kind)}" if kind is not None else ""
+    for name in ("part", "chain"):
+        value = getattr(args, name, None)
+        if value is not None:
+            suffix += f" --{name} {int(value)}"
     return _simple_query(args, f"getapprovalslots {address}{suffix}")
 
 
@@ -2178,8 +2210,13 @@ def _add_approval_subparsers(sub) -> None:
     p_slots.add_argument("address", nargs="?", help="Address (default: your key's)")
     p_slots.add_argument(
         "--kind", type=int,
-        help="Show the slots of the rule that judges this rule-change kind",
+        help="Show the slots of the rules that judge this rule-change kind",
     )
+    scope = p_slots.add_mutually_exclusive_group()
+    scope.add_argument("--part", type=_policy_part,
+                       help="With --kind 1 to 3: the policy part")
+    scope.add_argument("--chain", type=int,
+                       help="With --kind 4 and up: the chain, 0 for account-wide")
     _key_group(p_slots, required=False)
     p_slots.set_defaults(func=cmd_approval_slots)
 
@@ -2216,6 +2253,13 @@ def _guard_kind(op: str, args: argparse.Namespace) -> int:
     return tau_defs.authority_kind(op, getattr(args, "level", 1))
 
 
+def _guard_chain(args: argparse.Namespace) -> int:
+    import tau_defs
+
+    part = getattr(args, "part", None)
+    return tau_defs.ACCOUNT_CHAIN if part is None else part
+
+
 def _policy_part(text: str) -> int:
     import tau_defs
 
@@ -2227,6 +2271,19 @@ def _policy_part(text: str) -> int:
         raise argparse.ArgumentTypeError(
             f"part must be 1 to {tau_defs.MAX_POLICY_PARTS}")
     return part
+
+
+def _escape_delay(text: str):
+    import tau_defs
+
+    if text == tau_defs.ESCAPE_NEVER:
+        return text
+    if text.isascii() and text.isdigit() \
+            and 1 <= int(text) <= tau_defs.MAX_ESCAPE_DELAY_BLOCKS:
+        return int(text)
+    raise argparse.ArgumentTypeError(
+        f"the delay is 1 to {tau_defs.MAX_ESCAPE_DELAY_BLOCKS} blocks or "
+        f"'{tau_defs.ESCAPE_NEVER}'")
 
 
 def _authority_level(text: str) -> int:
@@ -2273,11 +2330,13 @@ def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
 
 def _print_rule_change_preview(data: dict) -> None:
     print(f"kind: {data.get('kind_name', '?')}")
-    judge = data.get("judge_level")
+    names = [judge["name"] for judge in data.get("judges") or []]
     if data.get("judge_status") == "invalid":
         print("judged by: invalid change for this account's rules")
-    elif judge is not None:
-        print(f"judged by: R{judge}")
+    elif data.get("judge_status") == "wait":
+        print("judged by: no rule judges this change; it releases after the delay")
+    elif names:
+        print(f"judged by: {', '.join(names)}")
     else:
         print("judged by: no judge, executes immediately")
     screen = data.get("screen") or {}
@@ -2287,6 +2346,8 @@ def _print_rule_change_preview(data: dict) -> None:
         print("screen: ok")
     if not data.get("available", True):
         print(f"preview unavailable: {data.get('reason', 'unknown reason')}")
+        for warning in data.get("warnings") or []:
+            print(f"warning: {warning}")
         return
     if data.get("executes_immediately"):
         print("result: executes in the block that carries the request")
@@ -2298,11 +2359,19 @@ def _print_rule_change_preview(data: dict) -> None:
         extra = len(data.get("allowing_subsets") or []) - 1
         if extra > 0:
             print(f"  ({extra} other approving combination(s) also work)")
+    elif data.get("judge_status") == "wait":
+        print("result: parks until the time escape; approvals cannot release it")
     else:
-        print("result: no declared approvers would let the judging rule allow this")
+        print("result: no declared approvers would let the judging rules allow this")
     delay = data.get("escape_delay_blocks")
     if data.get("escape_eligible") and delay is not None:
         print(f"time escape: releases {delay} blocks after the request is mined")
+    elif "escape_delay_blocks" in data:
+        print("delay in force: never; only approvals can release it")
+    print("requested delay: "
+          + _requested_delay(data.get("kind"), data.get("escape_blocks")))
+    for warning in data.get("warnings") or []:
+        print(f"warning: {warning}")
     new_slots = data.get("new_body_slots")
     if new_slots is not None:
         print("slots the new body reads (what future changes at that level will need):")
@@ -2312,17 +2381,28 @@ def _print_rule_change_preview(data: dict) -> None:
             print("  none readable")
 
 
-def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers,
-                         part=1) -> int:
+def _rule_change_draft(args, sender, kind, rule_text, offer_id, approvers,
+                       selector) -> dict:
+    """`selector` is the policy part for kinds 1..3 and the chain for the rest."""
+    import tau_defs
+
+    name = "part" if tau_defs.kind_target(kind)[0] == 0 else "chain"
     draft = {
         "request_type": "rule_change",
         "sender_pubkey": sender,
         "kind": kind,
-        "part": part,
+        name: selector,
         "rule_text": rule_text,
         "offer_id": offer_id,
         "approvers": {str(k): v for k, v in approvers.items()},
     }
+    escape = getattr(args, "escape", None)
+    if escape is not None:
+        draft["escape_blocks"] = escape
+    return draft
+
+
+def _preview_rule_change(args, draft) -> int:
     raw = _send(args, f"getapprovalpreview {json.dumps(draft)}")
     if rpc_mod.is_error_response(raw):
         if args.json:
@@ -2338,8 +2418,41 @@ def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers,
     return EXIT_OK
 
 
+def _ask_about_rule_change(args, draft):
+    """The node's reply without the approver search, or None when it cannot say."""
+    try:
+        raw = _send(
+            args, f"getapprovalpreview {json.dumps({**draft, 'probe': False})}")
+        parsed = parse_json_response(raw)
+        if rpc_mod.is_error_response(raw):
+            error = parsed.get("error") if isinstance(parsed, dict) else None
+            why = (error or {}).get("message") or raw
+        elif isinstance(parsed, dict) \
+                and "escape_delay_blocks" in (parsed.get("data") or {}):
+            return parsed["data"]
+        else:
+            why = "unreadable reply"
+    except (rpc_mod.RpcError, OSError, RuntimeError, ValueError) as exc:
+        why = str(exc)
+    print("warning: could not ask the node about this request "
+          f"({' '.join(str(why).split())}); assuming the default delay",
+          file=sys.stderr)
+    return None
+
+
+def _default_expiry(delay) -> int:
+    """Twice the delay in force, so approvals have as long again as the escape."""
+    import tau_defs
+    from consensus.approvals import MAX_APPROVAL_WINDOW_BLOCKS
+
+    floor = 2 * tau_defs.RULE_CHANGE_DELAY_BLOCKS
+    if delay is None:
+        return floor
+    return min(max(2 * delay, floor), MAX_APPROVAL_WINDOW_BLOCKS)
+
+
 def _submit_rule_change(
-    args: argparse.Namespace, kind: int, rule_text: str, offer_id: str, part: int = 1
+    args: argparse.Namespace, kind: int, rule_text: str, offer_id: str, selector: int
 ) -> int:
     import tau_defs
     from consensus.approvals import (
@@ -2349,18 +2462,23 @@ def _submit_rule_change(
 
     try:
         approvers = _parse_kv_pairs(getattr(args, "approver", None), "approver")
+        _sk, sender = _resolve_signing_key(args)
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-
+    draft = _rule_change_draft(
+        args, sender, kind, rule_text, offer_id, approvers, selector)
     if getattr(args, "preview", False):
-        try:
-            _sk, sender = _resolve_signing_key(args)
-        except _PayloadError as exc:
-            print_error(str(exc))
-            return EXIT_LOCAL
-        return _preview_rule_change(
-            args, sender, kind, rule_text, offer_id, approvers, part)
+        return _preview_rule_change(args, draft)
+
+    level = tau_defs.kind_target(kind)[0]
+    answer = _ask_about_rule_change(args, draft)
+    delay = (tau_defs.default_escape_delay(level) if answer is None
+             else answer.get("escape_delay_blocks"))
+    if args.expire_in is None and args.expire_at_height is None:
+        args.expire_in = _default_expiry(delay)
+    for warning in (answer or {}).get("warnings") or []:
+        print(f"warning: {warning}", file=sys.stderr)
 
     created = {}
 
@@ -2371,10 +2489,10 @@ def _submit_rule_change(
                 f"the expiry is {window} blocks ahead; the most a request may "
                 f"ask for is {MAX_APPROVAL_WINDOW_BLOCKS}"
             )
-        if tau_defs.escape_eligible(kind) and window <= tau_defs.RULE_CHANGE_DELAY_BLOCKS:
+        if delay is not None and window <= delay:
             print(
                 f"warning: this request expires {window} blocks from the next "
-                f"block, before the {tau_defs.RULE_CHANGE_DELAY_BLOCKS}-block "
+                f"block, before the {delay}-block "
                 "time escape, so it can only release through approvals.",
                 file=sys.stderr,
             )
@@ -2387,7 +2505,8 @@ def _submit_rule_change(
             rule_text=rule_text,
             offer_id=offer_id,
             approvers=approvers,
-            part=part,
+            escape_blocks=getattr(args, "escape", None),
+            **{("part" if level == 0 else "chain"): selector},
         )
         request, why = parse_rule_change_request_checked(payload)
         if request is None:
@@ -2408,11 +2527,13 @@ def cmd_policy_guard_set(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    return _submit_rule_change(args, _guard_kind("set", args), body, "")
+    return _submit_rule_change(
+        args, _guard_kind("set", args), body, "", _guard_chain(args))
 
 
 def cmd_policy_guard_revoke(args: argparse.Namespace) -> int:
-    return _submit_rule_change(args, _guard_kind("revoke", args), "", "")
+    return _submit_rule_change(
+        args, _guard_kind("revoke", args), "", "", _guard_chain(args))
 
 
 def cmd_policy_guard_show(args: argparse.Namespace) -> int:
@@ -2434,7 +2555,10 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
         print_result({"address": address, "authority_rules": rules}, json_mode=True)
     elif rules:
         for rule in rules:
-            print(f"R{rule['level']} for {address}:\n{rule['body']}")
+            owner = f"part {rule['chain']} " if rule.get("chain") else ""
+            print(f"{owner}R{rule['level']} for {address}:\n{rule['body']}")
+            if "escape_blocks" in rule:
+                print(f"  escape delay: {_delay_text(rule['escape_blocks'])}")
     else:
         print(f"no authority rules on {address}")
     return EXIT_OK
@@ -2467,6 +2591,8 @@ def cmd_policy_parts(args: argparse.Namespace) -> int:
             "body": entry["body"],
             "clause_sha256": extra.get("clause_sha256"),
             "slots": extra.get("slots") or {},
+            **({"escape_blocks": entry["escape_blocks"]}
+               if "escape_blocks" in entry else {}),
         })
     conflicts = slots_data.get("slot_conflicts") or []
     if args.json:
@@ -2489,6 +2615,8 @@ def cmd_policy_parts(args: argparse.Namespace) -> int:
                 print(f"  slot {slot}: {pubkey}")
         else:
             print("  slots: none readable")
+        if "escape_blocks" in entry:
+            print(f"  escape delay: {_delay_text(entry['escape_blocks'])}")
     for conflict in conflicts:
         print(f"slot {conflict['slot']} conflict:")
         for part, pubkey in sorted(conflict["approvers"].items(), key=lambda kv: int(kv[0])):
@@ -2507,6 +2635,8 @@ def cmd_policy_change_request(args: argparse.Namespace) -> int:
                 raise _PayloadError("--kind accept needs --offer-id")
             offer_id = args.offer_id.strip().lower()
             rule_text = _fetch_offer_text(args, offer_id)
+        elif getattr(args, "escape", None) is not None:
+            raise _PayloadError("--escape cannot be used with --kind revoke")
         elif getattr(args, "body", None) or getattr(args, "file", None) \
                 or getattr(args, "offer_id", None):
             raise _PayloadError("--kind revoke carries no body or offer id")
@@ -2562,11 +2692,10 @@ def _add_policy_subparsers(sub) -> None:
         )
         window = parser.add_mutually_exclusive_group()
         window.add_argument(
-            "--expire-in", type=_block_count, default=default_expire,
+            "--expire-in", type=_block_count, default=None,
             help=(
                 "Blocks the request may land in, from the next one (default: "
-                f"%(default)s; at most {tau_defs.RULE_CHANGE_DELAY_BLOCKS} "
-                "expires it before the time escape)"
+                f"twice the delay in force, at least {default_expire})"
             ),
         )
         window.add_argument("--expire-at-height", type=int,
@@ -2589,6 +2718,20 @@ def _add_policy_subparsers(sub) -> None:
                               help="Set, revoke or show the rule-change guard")
     gsub = p_guard.add_subparsers(dest="guard_command", required=True)
 
+    def _escape_flag(parser):
+        parser.add_argument(
+            "--escape", type=_escape_delay, metavar="N|never",
+            help=(
+                "Escape delay for LATER changes of this rule, not for this "
+                "request; without it the present delay stays"
+            ),
+        )
+
+    def _part_flag(parser):
+        parser.add_argument(
+            "--part", type=_policy_part,
+            help="The chain of this policy part (default: the account-wide chain)")
+
     def _level_flag(parser):
         parser.add_argument(
             "--level", type=_authority_level, default=1,
@@ -2597,17 +2740,20 @@ def _add_policy_subparsers(sub) -> None:
         )
 
     p_gset = gsub.add_parser("set", parents=common,
-                             help="Install an authority rule (kind 4, 6, 8 or 10)")
+                             help="Install an authority rule (the even kinds from 4)")
     _key_group(p_gset)
     _level_flag(p_gset)
+    _part_flag(p_gset)
+    _escape_flag(p_gset)
     _body_flags(p_gset, required=True)
     _request_flags(p_gset)
     p_gset.set_defaults(func=cmd_policy_guard_set)
 
     p_grev = gsub.add_parser("revoke", parents=common,
-                             help="Remove the top authority rule (kind 5, 7, 9 or 11)")
+                             help="Remove the top rule of a chain (the odd kinds from 5)")
     _key_group(p_grev)
     _level_flag(p_grev)
+    _part_flag(p_grev)
     _request_flags(p_grev)
     p_grev.set_defaults(func=cmd_policy_guard_revoke)
 
@@ -2639,6 +2785,7 @@ def _add_policy_subparsers(sub) -> None:
         "--part", type=_policy_part, default=1,
         help=f"Policy part 1 to {tau_defs.MAX_POLICY_PARTS} (default: %(default)s)")
     p_creq.add_argument("--offer-id", help="Offer to accept (64 hex), for --kind accept")
+    _escape_flag(p_creq)
     _request_flags(p_creq)
     p_creq.set_defaults(func=cmd_policy_change_request)
 

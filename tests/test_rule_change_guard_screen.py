@@ -76,7 +76,7 @@ BAD = {
 # --- change_inputs ------------------------------------------------------------
 
 def test_change_inputs_defaults_every_slot_to_zero():
-    out = change_inputs(tau_defs.RULE_CHANGE_KIND_SET_GUARD, 1234, part=1)
+    out = change_inputs(tau_defs.RULE_CHANGE_KIND_SET_GUARD, 1234, part=0)
     slots = {f"i{i}": "0" for i in tau_defs.approval_slot_indices()}
     assert out == {"i1": "4", "i2": "0", "i5": "1234", **slots}
 

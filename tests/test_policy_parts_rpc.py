@@ -253,15 +253,18 @@ def test_accepted_clauses_hold_real_streams_only_and_parts_list_every_part():
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, types.SimpleNamespace(db=db)))
     assert data["accepted_clauses"] == [{"target_stream": 5, "clause_body": BODY_18}]
     assert data["policy_parts"] == [
-        {"part": 1, "body": BODY_18}, {"part": 2, "body": BODY_19}]
-    assert data["authority_rules"] == [{"level": 1, "body": GUARD_BODY}]
+        {"part": 1, "body": BODY_18, "escape_blocks": 1000},
+        {"part": 2, "body": BODY_19, "escape_blocks": 1000}]
+    assert data["authority_rules"] == [
+        {"chain": 0, "level": 1, "body": GUARD_BODY, "escape_blocks": 1000}]
 
 
 def test_an_account_with_only_part_two_has_no_accepted_clause_but_one_part():
     _save([(PART2, BODY_19)])
     data = _data(getruleoffers.execute("getruleoffers " + ALICE, types.SimpleNamespace(db=db)))
     assert data["accepted_clauses"] == []
-    assert data["policy_parts"] == [{"part": 2, "body": BODY_19}]
+    assert data["policy_parts"] == [
+        {"part": 2, "body": BODY_19, "escape_blocks": 1000}]
 
 
 def test_policy_parts_are_empty_without_a_clause():
@@ -352,8 +355,8 @@ def test_an_accept_names_its_part(alice):
     assert _sent(recorded)["part"] == 2
 
 
-@pytest.mark.parametrize("value", ["5", "0", "-1", "x"])
-def test_a_part_outside_one_to_four_is_refused_before_anything_is_sent(alice, value):
+@pytest.mark.parametrize("value", ["9", "0", "-1", "x"])
+def test_a_part_outside_one_to_eight_is_refused_before_anything_is_sent(alice, value):
     recorded = []
     with pytest.raises(SystemExit):
         _run(_request_argv("--kind", "set", "--body", POLICY, "--part", value),
@@ -361,11 +364,11 @@ def test_a_part_outside_one_to_four_is_refused_before_anything_is_sent(alice, va
     assert recorded == []
 
 
-def test_the_guard_commands_send_part_one(alice):
+def test_the_guard_commands_send_the_account_wide_chain(alice):
     recorded = []
     rc, _, err = _run(["policy", "guard", "revoke", "--key", "alice"], [SEQ, SENT], recorded)
     assert rc == 0, err
-    assert _sent(recorded)["part"] == 1
+    assert _sent(recorded)["chain"] == 0 and "part" not in _sent(recorded)
 
 
 @pytest.mark.parametrize("kind", [4, 5, 6, 7, 8, 9, 10, 11])
@@ -373,14 +376,15 @@ def test_the_builder_refuses_a_part_for_a_kind_that_carries_none(kind):
     body = {"rule_text": GUARD} if kind % 2 == 0 else {}
     base = dict(sender_pubkey=ALICE, sequence_number=1, expiration_time=1,
                 expire_at_height=10, kind=kind, **body)
-    assert tx_mod.build_rule_change_request_tx(**base)["part"] == 1
+    tx = tx_mod.build_rule_change_request_tx(**base)
+    assert tx["chain"] == 0 and "part" not in tx
     with pytest.raises(ValueError, match="this kind carries no part"):
         tx_mod.build_rule_change_request_tx(**base, part=2)
 
 
-@pytest.mark.parametrize("part", [0, 5, True, False, "2", 2.0, None])
-def test_the_builder_refuses_a_part_that_is_not_one_to_four(part):
-    with pytest.raises(ValueError, match="part must be 1..4"):
+@pytest.mark.parametrize("part", [0, 9, True, False, "2", 2.0, None])
+def test_the_builder_refuses_a_part_that_is_not_one_to_eight(part):
+    with pytest.raises(ValueError, match="part must be 1..8"):
         tx_mod.build_rule_change_request_tx(
             sender_pubkey=ALICE, sequence_number=1, expiration_time=1,
             expire_at_height=10, kind=1, rule_text=POLICY, part=part)
@@ -397,7 +401,7 @@ def test_the_preview_draft_names_the_part(alice):
     recorded = []
     rc, _, err = _run(
         _request_argv("--kind", "revoke", "--part", "2", "--preview"),
-        [_ok({"kind_name": "revoke_policy", "judge_status": "none", "judge_level": None,
+        [_ok({"kind_name": "revoke_policy", "judge_status": "none", "judges": [],
               "escape_eligible": True, "executes_immediately": True, "available": True,
               "escape_delay_blocks": 1000})], recorded)
     assert rc == 0, err
@@ -551,9 +555,10 @@ def test_an_r1_that_blocks_part_two_only_reports_that_pair_blocked(audit, apply_
     assert {"kind": 1, "part": 1} in result["allowed"]
     assert {"kind": 1, "part": 3} in result["allowed"]
     assert {"kind": 1, "part": 4} in result["allowed"]
+    assert {"kind": 1, "part": 8} in result["allowed"]
     for kind in (2, 3):
         parts = [p["part"] for p in result["allowed"] if p["kind"] == kind]
-        assert parts == [1, 2, 3, 4]
+        assert parts == [1, 2, 3, 4, 5, 6, 7, 8]
     assert result["verdict"] == audit.VERDICT_UNSAFE
 
 

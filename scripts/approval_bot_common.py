@@ -23,6 +23,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import tau_defs  # noqa: E402
+
 logger = logging.getLogger("approval_bot")
 
 # Blocks a vote stays valid for. Short: a vote is only meaningful while the
@@ -34,9 +36,31 @@ VOTE_EXPIRY_BLOCKS = 500
 # its effect under a wall of text the approver will not read.
 BODY_INLINE_LIMIT = 500
 
+_REVOKE_KINDS = frozenset(
+    kind for kind in range(1, tau_defs.RULE_CHANGE_KIND_MAX + 1)
+    if tau_defs.kind_target(kind)[1] == "revoke")
+
 
 def is_rule_change(request: dict) -> bool:
     return request.get("request_type") == "rule_change"
+
+
+def describe_delay(request: dict) -> str:
+    """What approving does to the rule's escape delay, and the delay in force now."""
+    asked = request.get("escape_blocks")
+    if request.get("kind") in _REVOKE_KINDS:
+        change = "removes this rule's delay"
+    elif asked is None:
+        change = "keeps the present delay"
+    elif asked == tau_defs.ESCAPE_NEVER:
+        change = ("sets the delay to never: without the approvers of this rule "
+                  "nobody can change it")
+    else:
+        change = f"sets the delay to {asked} blocks"
+    if request.get("status", "open") != "open":
+        return change
+    now = request.get("escape_delay_blocks")
+    return f"{change} (in force now: {'never' if now is None else f'{now} blocks'})"
 
 
 def describe_rule_change(request: dict) -> str:
@@ -55,20 +79,26 @@ def describe_rule_change(request: dict) -> str:
     ]
     if request.get("part") is not None:
         lines.insert(2, f"  part       {request['part']}")
+    if request.get("chain") is not None:
+        chain = request["chain"]
+        lines.insert(2, f"  chain      {f'part {chain}' if chain else 'account-wide'}")
     if request.get("offer_id"):
         lines.append(f"  offer      {request['offer_id']}")
     if request.get("target_level") is not None:
-        judge = request.get("judge_level")
         verdict = request.get("judge_status")
+        names = [judge["name"] for judge in request.get("judges") or []]
         if verdict == "invalid":
             tail = ", invalid for the account's current rules"
+        elif verdict == "wait":
+            tail = ", no rule judges it, it releases after the delay"
         elif verdict == "none":
             tail = ", no judge"
-        elif verdict == "judge" and judge is not None:
-            tail = f", judged by R{judge}"
+        elif verdict == "judge" and names:
+            tail = f", judged by {' and '.join(names)}"
         else:
             tail = ""
         lines.append(f"  targets    R{request['target_level']}{tail}")
+    lines.append(f"  delay      {describe_delay(request)}")
     escape = request.get("escape_height")
     lines += [
         f"  body       {shown}",

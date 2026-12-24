@@ -29,9 +29,18 @@ on net balances)
        change releases only with its own approver plus the account-wide one.
        A transfer must pass both parts and the refusal names the part;
        `policy parts` shows both bodies.
-    7. Node B ends with the same clause registry, authority rules, policy
-       parts, request statuses, roots and state hash as node A.
-The 1000-block time escape is covered by the mock tests and not mined here.
+    7. A lender's lock on zoe, who has no rule yet: an account-wide guard on
+       slot 22 (the shipped wallet template), part 1 with its own R1 (xavier)
+       and rule, neither ever releasing by time, and part 2 with its own R1
+       (yuri) and a rule with a 4-block delay. A change to a part needs both
+       judges; of one open change to each part, part 2's is written at its
+       escape height and part 1's stays open; a delay the guard cannot hold
+       is refused; `guard show`, `policy parts`, `approval slots` and
+       `--preview` report chains, judges and delays.
+    8. Node B ends with the same clause registry, authority rules with their
+       chains and delays, policy parts, request statuses, roots and state hash
+       as node A.
+The only time escape mined here is the 4-block one.
 
 USAGE
     python scripts/e2e_rule_changes.py provision --dir .local/e2e-rule-changes
@@ -204,6 +213,12 @@ class Rig:
         payload["signature"] = base._bls().Sign(self.keys[who]["sk"], digest).hex()
         return self.a.rpc("sendtx '" + json.dumps(payload, separators=(",", ":")) + "'")
 
+    def mine_even_if_empty(self):
+        """A time escape counts blocks, and an empty mempool makes none."""
+        out = self.a.rpc("createblock allow-empty")
+        self.chain.mined()
+        return out
+
     def mine(self):
         out = self.a.mine()
         self.chain.mined()
@@ -237,14 +252,19 @@ class Rig:
     def policy_parts(self, who, node=None):
         return {p["part"]: p["body"] for p in self.offers(who, node)["policy_parts"]}
 
+    def part_delays(self, who, node=None):
+        return {p["part"]: p["escape_blocks"]
+                for p in self.offers(who, node)["policy_parts"]}
+
     def authority_rules(self, who, node=None):
         rules = self.offers(who, node).get("authority_rules") or []
-        return sorted(({"level": r["level"], "body": r["body"]} for r in rules),
-                      key=lambda r: r["level"])
+        return sorted(
+            ({key: r[key] for key in ("chain", "level", "body", "escape_blocks")}
+             for r in rules), key=lambda r: (r["chain"], r["level"]))
 
     def guard(self, who, node=None):
         return next((r["body"] for r in self.authority_rules(who, node)
-                     if r["level"] == 1), None)
+                     if (r["chain"], r["level"]) == (0, 1)), None)
 
     def cast_vote(self, who, rid):
         from tau_testnet_cli import tx as cli_tx
@@ -412,7 +432,7 @@ def scenario_authority_chain(rig):
     rig.settle(lambda: rig.request(r2_id) is not None, "the R2 request to be mined")
     row = rig.request(r2_id) or {}
     check("the R2 request parks, judged by R1",
-          row.get("status") == "open" and row.get("judge_level") == 1, row)
+          row.get("status") == "open" and [j["level"] for j in row.get("judges") or []] == [1], row)
     check("the kind-6 row reports no escape height", row.get("escape_height") is None, row)
     res = rig.cast_vote("xavier", r2_id)
     check("X's vote on the R2 request is admitted", base.ok(res), res)
@@ -432,7 +452,7 @@ def scenario_authority_chain(rig):
     rig.settle(lambda: rig.request(r1_id) is not None, "the R1 request to be mined")
     row = rig.request(r1_id) or {}
     check("the R1 replacement is judged by R2",
-          row.get("status") == "open" and row.get("judge_level") == 2, row)
+          row.get("status") == "open" and [j["level"] for j in row.get("judges") or []] == [2], row)
 
     rig.cast_vote("xavier", r1_id)
     for _ in range(2):
@@ -454,7 +474,7 @@ def scenario_authority_chain(rig):
     check("getapprovalslots --kind 4 returns R2's slots",
           slots.get("slots") == {"18": pk["yuri"], "19": pk["zoe"]}, slots)
     check("getapprovalslots --kind 4 reports judge level 2",
-          slots.get("judge_level") == 2, slots)
+          [j["level"] for j in slots.get("judges") or []] == [2], slots)
 
 
 PART_1_CAP, PART_2_CAP, PART_2_NEW_CAP = 1000, 200, 300
@@ -593,8 +613,169 @@ def scenario_policy_parts(rig):
           (got, listed.stdout[-300:]))
 
 
+def slot_text(slot, key):
+    return ("always ( (i%d[t]:bv[384] = { #x%s }:bv[384]) ? "
+            "(o5[t]:bv[24] = { #x000001 }:bv[24]) : "
+            "(o5[t]:bv[24] = { #x000000 }:bv[24]) )." % (slot, key))
+
+
+def account_guard_text(key):
+    from wallet_templates import shipped_guard_templates
+    text = shipped_guard_templates()["Guard: account-wide co-signer on slot 22"]
+    assert "a" * 96 in text
+    return text.replace("a" * 96, key)
+
+
+def scenario_part_chains(rig):
+    say("7. A lender's lock: a chain per part beside an account-wide guard")
+    pk = rig.pk
+    zoe = ("--privkey", format(rig.keys["zoe"]["sk"], "064x"))
+    who = {18: "xavier", 19: "yuri", 22: "alice"}
+
+    def approve(*slots):
+        return [arg for slot in slots
+                for arg in ("--approver", f"{slot}={pk[who[slot]]}")]
+
+    def submit(label, *args):
+        proc = rig.cli("policy", *args)
+        rid = next((line.split(":", 1)[1].strip() for line in proc.stdout.splitlines()
+                    if line.startswith("request id:")), None)
+        check(f"the CLI submits the {label} request", proc.returncode == 0 and rid,
+              proc.stdout[-300:] + proc.stderr[-300:])
+        rig.rids[label] = rid
+        rig.settle(lambda: rig.request(rid) is not None, f"the {label} request")
+        return rid
+
+    def vote(rid, name):
+        proc = rig.cli("approval", "approve", rid, "--privkey",
+                       format(rig.keys[name]["sk"], "064x"))
+        check(f"{name}'s `approval approve` is submitted", proc.returncode == 0,
+              proc.stdout[-300:] + proc.stderr[-300:])
+        for _ in range(2):
+            rig.mine()
+        return rig.status(rid)
+
+    def judges(row):
+        return [j["name"] for j in row.get("judges") or []]
+
+    rid = submit("account-wide guard", "guard", "set", *zoe,
+                 "--body", account_guard_text(pk["alice"]), *approve(22))
+    check("a first account-wide guard is written at once",
+          rig.status(rid) == "executed", rig.request(rid))
+
+    rid = submit("part 1 R1", "guard", "set", *zoe, "--part", "1", "--level", "1",
+                 "--escape", "never", "--body", slot_text(18, pk["xavier"]), *approve(22))
+    row = rig.request(rid)
+    check("part 1's R1 is judged by the account-wide R1 alone",
+          row["status"] == "open" and judges(row) == ["account-wide R1"], row)
+    check("the account-wide approver releases part 1's R1",
+          vote(rid, "alice") == "executed", rig.request(rid))
+
+    rid = submit("part 1 rule", "change", "request", *zoe, "--kind", "set",
+                 "--part", "1", "--escape", "never", "--body", cap_text(PART_1_CAP),
+                 *approve(18, 22))
+    row = rig.request(rid)
+    check("part 1's rule is judged by both rules",
+          judges(row) == ["part 1 R1", "account-wide R1"], row)
+    check("part 1's approver alone does not release it",
+          vote(rid, "xavier") == "open", rig.request(rid))
+    check("both approvers release it", vote(rid, "alice") == "executed",
+          rig.request(rid))
+
+    rid = submit("part 2 R1", "guard", "set", *zoe, "--part", "2", "--level", "1",
+                 "--body", slot_text(19, pk["yuri"]), *approve(22))
+    check("the account-wide approver releases part 2's R1",
+          vote(rid, "alice") == "executed", rig.request(rid))
+    rid = submit("part 2 by part 1", "change", "request", *zoe, "--kind", "set",
+                 "--part", "2", "--body", cap_text(PART_2_NEW_CAP), *approve(18, 19, 22))
+    vote(rid, "xavier")
+    check("part 1's approver does not release a change to part 2",
+          vote(rid, "alice") == "open", rig.request(rid))
+    rig.cli("policy", "change", "cancel", *zoe, "--request-id", rid)
+    rig.settle(lambda: rig.status(rid) == "cancelled", "the cancel")
+    check("the change to part 2 ends cancelled", rig.status(rid) == "cancelled",
+          rig.request(rid))
+
+    rid = submit("part 2 rule", "change", "request", *zoe, "--kind", "set",
+                 "--part", "2", "--escape", "4", "--body", cap_text(PART_2_CAP),
+                 *approve(19, 22))
+    vote(rid, "yuri")
+    check("both approvers release part 2's rule", vote(rid, "alice") == "executed",
+          rig.request(rid))
+    delays = rig.part_delays("zoe")
+    check("the registered delays are never and 4", delays == {1: "never", 2: 4}, delays)
+
+    fast = submit("part 2 by time", "change", "request", *zoe, "--kind", "set",
+                  "--part", "2", "--body", cap_text(PART_2_NEW_CAP), *approve(19, 22))
+    escape_height = rig.request(fast).get("escape_height")
+    slow = submit("part 1 open", "change", "request", *zoe, "--kind", "set",
+                  "--part", "1", "--body", cap_text(PART_2_CAP), *approve(18, 22))
+    written_at = None
+    for _ in range(8):
+        if rig.status(fast) == "executed":
+            written_at = rig.a.height()
+            break
+        rig.mine_even_if_empty()
+    check("part 2's change is written at its escape height",
+          written_at == escape_height,
+          (written_at, escape_height, rig.a.height(), rig.status(fast)))
+    for _ in range(3):
+        rig.mine_even_if_empty()
+    check("the chain is well past part 2's escape height",
+          rig.a.height() >= escape_height + 3, (rig.a.height(), escape_height))
+    row = rig.request(slow)
+    check("part 1's change is open with a null escape height",
+          row["status"] == "open" and row["escape_height"] is None, row)
+    proc = rig.cli("policy", "change", "cancel", *zoe, "--request-id", slow)
+    check("the owner cancels it", proc.returncode == 0, proc.stdout + proc.stderr)
+    rig.settle(lambda: rig.status(slow) == "cancelled", "the cancel")
+    check("part 1's change ends cancelled", rig.status(slow) == "cancelled",
+          rig.request(slow))
+
+    refused = rig.cli("policy", "change", "request", *zoe, "--kind", "set",
+                      "--part", "2", "--escape", "5000", "--body", cap_text(PART_2_CAP),
+                      *approve(19, 22))
+    said = refused.stdout + refused.stderr
+    check("a delay the guard cannot hold is refused at admission, naming the guard",
+          refused.returncode != 0 and "raise part 2 R1 first" in said, said[-400:])
+
+    preview = rig.cli("policy", "change", "request", *zoe, "--kind", "set",
+                      "--part", "1", "--body", cap_text(PART_2_CAP), *approve(18, 22),
+                      "--preview")
+    check("--preview names both judges and the delay",
+          preview.returncode == 0
+          and "judged by: part 1 R1, account-wide R1" in preview.stdout
+          and "delay in force: never" in preview.stdout,
+          preview.stdout + preview.stderr)
+
+    shown = rig.cli("policy", "guard", "show", pk["zoe"]).stdout
+    check("`policy guard show` lists all three chains",
+          all(head in shown for head in (
+              f"R1 for {pk['zoe']}", f"part 1 R1 for {pk['zoe']}",
+              f"part 2 R1 for {pk['zoe']}")), shown)
+    check("`policy guard show` prints each delay",
+          shown.count("escape delay: never") == 1
+          and shown.count("escape delay: 1000 blocks") == 2, shown)
+    listed = rig.cli("policy", "parts", pk["zoe"]).stdout
+    check("`policy parts` prints each part's delay",
+          "escape delay: never" in listed and "escape delay: 4 blocks" in listed, listed)
+    for flags, name in ((("--kind", "1", "--part", "2"), "part 2 R1"),
+                        (("--kind", "4", "--chain", "1"), "part 1 R1")):
+        proc = rig.cli("approval", "slots", pk["zoe"], *flags)
+        check(f"`approval slots {' '.join(flags)}` names both judges",
+              name in proc.stdout and "account-wide R1" in proc.stdout,
+              proc.stdout + proc.stderr)
+
+    over = rig.chain.transfer(rig.a, "zoe", base.fresh_address("lock"), 500,
+                              fee_limit="1")
+    message = base.err(over).get("message", "")
+    check("a transfer above part 2's cap is refused and names it",
+          base.blocked_by_policy(over) and message.rstrip().endswith("in policy part 2"),
+          over)
+
+
 def scenario_follower(rig):
-    say("7. Node B replays A's blocks and agrees")
+    say("8. Node B replays A's blocks and agrees")
     rig.mine()
     moved = base.relay(rig.a, rig.b)
     check("B ingests A's blocks", rig.b.head()["block_hash"] == rig.a.head()["block_hash"],
@@ -613,6 +794,16 @@ def scenario_follower(rig):
           rig.policy_parts("yuri", rig.a) == rig.policy_parts("yuri", rig.b)
           and sorted(rig.policy_parts("yuri", rig.b)) == [1, 2],
           (rig.policy_parts("yuri", rig.a), rig.policy_parts("yuri", rig.b)))
+    zoe_rules = rig.authority_rules("zoe", rig.a)
+    check("same authority rules for zoe, with chains and delays",
+          zoe_rules == rig.authority_rules("zoe", rig.b)
+          and [(r["chain"], r["level"]) for r in zoe_rules] == [(0, 1), (1, 1), (2, 1)],
+          (zoe_rules, rig.authority_rules("zoe", rig.b)))
+    check("same policy parts and delays for zoe",
+          rig.policy_parts("zoe", rig.a) == rig.policy_parts("zoe", rig.b)
+          and rig.part_delays("zoe", rig.a) == rig.part_delays("zoe", rig.b)
+          == {1: "never", 2: 4},
+          (rig.part_delays("zoe", rig.a), rig.part_delays("zoe", rig.b)))
     check("same guard", rig.guard("alice", rig.a) == rig.guard("alice", rig.b)
           and bool(rig.guard("alice", rig.b)))
     for name, rid in sorted(rig.rids.items()):
@@ -652,6 +843,7 @@ def run(root: str) -> int:
         scenario_cancel(rig)
         scenario_authority_chain(rig)
         scenario_policy_parts(rig)
+        scenario_part_chains(rig)
         scenario_follower(rig)
     except Exception:
         import traceback

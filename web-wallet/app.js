@@ -516,6 +516,12 @@ function handleServerResponse(msg) {
             }));
             break;
 
+        case 'getapprovalpreview':
+            window.dispatchEvent(new CustomEvent('approvalPreviewResponse', {
+                detail: ok ? { status: 'ok', data: data } : { status: 'error', error: errMsg }
+            }));
+            break;
+
         case 'getapprovalrequests':
             if (ok) renderPolicyRequests(data);
             else log(`getapprovalrequests: ${errMsg}`, 'error');
@@ -2059,7 +2065,7 @@ always (( ((i18[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 # the next level.
 #
 # i1[t]  : kind of change: 1 set o5, 2 revoke o5, 3 accept, 4/5 set/
-#          revoke R1, 6/7 R2, 8/9 R3, 10/11 R4 (bv[24])
+#          revoke R1, 6/7 R2, and so on up to 18/19 R8 (bv[24])
 # i18[t] : approval slot, bv[384]; holds X's public key once X's
 #          signed approval vote is verified, otherwise 0
 # o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
@@ -2073,11 +2079,11 @@ always (((!(i1[t]:bv[24] = { #x000001 }:bv[24]) && !(i1[t]:bv[24] = { #x000003 }
 # ---------------------------------------------------------
 # Every change needs co-signer Z. A change of policy part 1 also needs
 # co-signer X, and a change of part 2 also needs co-signer Y. Parts 3
-# and 4, and every change of this guard itself, need Z alone.
+# to 8, and every change of this guard itself, need Z alone.
 #
-# In a guard, i2 is the policy part a change targets (0 for a change of
-# the guard itself). In a policy, i2 is the balance: never copy a body
-# between a guard and a policy.
+# In a guard, i2 is the policy part a change targets, or whose chain it
+# changes (0 for this guard itself). In a policy, i2 is the balance:
+# never copy a body between a guard and a policy.
 #
 # i2[t]  : the policy part the change targets, bv[24]
 # i18[t] : approval slot, bv[384]; holds X's public key once X's signed
@@ -2090,7 +2096,27 @@ always ( ( (i2[t]:bv[24] = { #x000001 }:bv[24] && !(i18[t]:bv[384] = { #xaaaaaaa
         || (i2[t]:bv[24] = { #x000002 }:bv[24] && !(i19[t]:bv[384] = { #xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb }:bv[384]))
         || !(i20[t]:bv[384] = { #xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc }:bv[384]) )
     ? (o5[t]:bv[24] = { #x000000 }:bv[24])
-    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`
+    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).`,
+
+    "Guard: account-wide co-signer on slot 22": `# ---------------------------------------------------------
+# AN ACCOUNT-WIDE CO-SIGNER
+# ---------------------------------------------------------
+# Use it as the account-wide guard when policy parts have guards of
+# their own. Every change to a policy part then needs this co-signer
+# too, and so does any change to this guard.
+#
+# Slot convention: the guard of a policy part uses i18 to i21, the
+# account-wide guard uses i22 to i25. One account that approves for
+# both must sit in the same slot in both, because a request names each
+# approver only once.
+#
+# i22[t] : approval slot, bv[384]; holds the co-signer's public key once
+#          their signed approval vote is verified, otherwise 0
+# o5[t]  : verdict (bv[24]: 0 = block the change, 1 = allow it)
+# ---------------------------------------------------------
+# Replace the key with the co-signer's 96-character public key hex, then
+# request this guard with them declared as approver for slot 22.
+always ((i22[t]:bv[384] = { #xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }:bv[384]) ? (o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24])).`
 };
 
 function initRuleTemplates() {
@@ -2130,12 +2156,20 @@ const RULE_CHANGE_KINDS = {
     8: 'Set guard R3',
     9: 'Revoke guard R3',
     10: 'Set guard R4',
-    11: 'Revoke guard R4'
+    11: 'Revoke guard R4',
+    12: 'Set guard R5',
+    13: 'Revoke guard R5',
+    14: 'Set guard R6',
+    15: 'Revoke guard R6',
+    16: 'Set guard R7',
+    17: 'Revoke guard R7',
+    18: 'Set guard R8',
+    19: 'Revoke guard R8'
 };
-const MAX_AUTHORITY_LEVELS = 4;
-const MAX_POLICY_PARTS = 4;
+const MAX_AUTHORITY_LEVELS = 8;
+const MAX_POLICY_PARTS = 8;
 
-// Kinds 4..11: set R(L) = 2L+2, revoke R(L) = 2L+3.
+// Kinds 4..19: set R(L) = 2L+2, revoke R(L) = 2L+3.
 function authorityKindFor(op, level) {
     return 2 + 2 * level + (op === 'revoke' ? 1 : 0);
 }
@@ -2175,11 +2209,15 @@ function parseApproverLines(text) {
 // Every consensus-defaulted field is sent explicitly so the signed bytes are the ones the node rebuilds.
 function buildRuleChangeRequestBody(draft) {
     const kind = Number(draft.kind);
-    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 11.");
+    if (!Number.isInteger(kind) || !(kind in RULE_CHANGE_KINDS)) throw new Error("kind must be 1 to 19.");
     const part = draft.part === undefined ? 1 : Number(draft.part);
-    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 4.");
-    if (kind >= 4 && part !== 1) throw new Error("This kind carries no part.");
-    const hasBody = [1, 3, 4, 6, 8, 10].includes(kind);
+    if (!Number.isInteger(part) || part < 1 || part > MAX_POLICY_PARTS) throw new Error("part must be 1 to 8.");
+    const chain = draft.chain === undefined ? 0 : Number(draft.chain);
+    if (!Number.isInteger(chain) || chain < 0 || chain > MAX_POLICY_PARTS) throw new Error("chain must be 0 to 8.");
+    const namesPart = kind <= 3;
+    if (!namesPart && part !== 1) throw new Error("This kind carries no part.");
+    if (namesPart && chain !== 0) throw new Error("This kind carries no chain.");
+    const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
     const ruleText = draft.rule_text || '';
     const offerId = (draft.offer_id || '').trim().toLowerCase();
     if (hasBody && !ruleText.trim()) throw new Error("This kind needs a rule text.");
@@ -2189,10 +2227,18 @@ function buildRuleChangeRequestBody(draft) {
     } else if (offerId) {
         throw new Error("Only an accept carries an offer id.");
     }
+    const escape = draft.escape_blocks;
+    if (escape !== undefined) {
+        if (!hasBody) throw new Error("This kind carries no escape_blocks.");
+        if (escape !== 'never' && !(Number.isInteger(escape) && escape >= 1 && escape <= 9000)) {
+            throw new Error('escape_blocks must be 1 to 9000 or "never".');
+        }
+    }
     return {
+        ...(escape === undefined ? {} : { escape_blocks: escape }),
         tx_type: 'rule_change_request',
         kind: kind,
-        part: part,
+        ...(namesPart ? { part: part } : { chain: chain }),
         rule_text: ruleText,
         offer_id: offerId,
         approvers: draft.approvers || {}
@@ -2233,6 +2279,52 @@ function policyTemplatesForKind(kind) {
     return out;
 }
 
+function parseEscapeField(text) {
+    const value = String(text || '').trim();
+    if (!value) return undefined;
+    if (value === 'never') return value;
+    if (/^[0-9]+$/.test(value) && Number(value) >= 1 && Number(value) <= 9000) return Number(value);
+    throw new Error('Escape delay must be empty, 1 to 9000, or "never".');
+}
+
+// The node's advisory reply about a draft, or null when it cannot be had.
+function policyAskNode(draft) {
+    return new Promise((resolve) => {
+        const finish = (data) => {
+            window.removeEventListener('approvalPreviewResponse', onResp);
+            clearTimeout(timer);
+            resolve(data);
+        };
+        const onResp = (e) => finish(e.detail.status === 'ok' && 'escape_delay_blocks' in e.detail.data
+            ? e.detail.data : null);
+        const timer = setTimeout(() => finish(null), 5000);
+        window.addEventListener('approvalPreviewResponse', onResp);
+        sendRpc("getapprovalpreview " + JSON.stringify({ ...draft, request_type: 'rule_change', probe: false }));
+    });
+}
+
+function ruleChangeChainName(chain) {
+    return chain ? `part ${chain}` : 'account-wide';
+}
+
+function ruleChangeDelayText(delay) {
+    return delay === null || delay === undefined || delay === 'never' ? 'never' : `${delay} blocks`;
+}
+
+function ruleChangeRequestedDelay(kind, asked) {
+    const target = authorityKindTarget(kind);
+    if (kind === 2 || (target && target.op === 'revoke')) return "removes this rule's delay";
+    return asked === null || asked === undefined ? 'keeps the present delay' : ruleChangeDelayText(asked);
+}
+
+function ruleChangeJudgeText(status, judges) {
+    const names = (judges || []).map((j) => j.name).join(' and ');
+    if (status === 'invalid') return "invalid for the account's current rules";
+    if (status === 'wait') return 'no rule judges it, it releases after the delay';
+    if (status === 'none') return 'no judge';
+    return status === 'judge' && names ? `judged by ${names}` : '';
+}
+
 function policyFetchOfferText(offerId) {
     return new Promise((resolve, reject) => {
         const onResp = (e) => {
@@ -2250,10 +2342,11 @@ function policyFetchOfferText(offerId) {
     });
 }
 
-function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
+function formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) {
     let text = `Transaction Type: rule_change_request\n`
         + `Kind: ${RULE_CHANGE_KINDS[body.kind]} (${body.kind})\n`;
     if (body.kind <= 3) text += `Part: ${body.part}\n`;
+    else text += `Chain: ${ruleChangeChainName(body.chain)}\n`;
     if (body.offer_id) text += `Offer: ${body.offer_id}\n`;
     if (body.rule_text) {
         text += body.rule_text.length <= 500
@@ -2261,21 +2354,27 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight) {
             : `Body: ${body.rule_text.length} characters\n`;
     }
     const slots = Object.entries(body.approvers);
-    const eligible = ruleChangeEscapeEligible(body.kind);
+    const delay = answer ? answer.escape_delay_blocks
+        : ruleChangeEscapeEligible(body.kind) ? RULE_CHANGE_DELAY_BLOCKS : null;
+    const eligible = delay !== null;
     text += slots.length
         ? `Approvers:\n${slots.map(([s, k]) => `  i${s}: ${k}`).join('\n')}\n`
         : eligible
             ? `Approvers: none (the request releases at the time escape)\n`
             : `Approvers: none (only the judge's approvals can release this request)\n`;
+    if (answer) text += `Approval: ${ruleChangeJudgeText(answer.judge_status, answer.judges)}\n`;
+    else text += `The node could not be asked; the delay shown is the default and no warnings were checked.\n`;
+    text += `Requested delay: ${ruleChangeRequestedDelay(body.kind, body.escape_blocks)}\n`;
     text += `Expires at height ${expireAtHeight} (${expireIn} blocks from the next block)\n`;
     if (eligible) {
-        text += `Time escape: ${RULE_CHANGE_DELAY_BLOCKS} blocks after it is mined\n`;
-        if (expireIn <= RULE_CHANGE_DELAY_BLOCKS) {
+        text += `Time escape: ${delay} blocks after it is mined\n`;
+        if (expireIn <= delay) {
             text += `WARNING: this expires before the time escape, so it can only release through approvals.\n`;
         }
     } else {
-        text += `No time escape: changes to R2 and above release only through the judge's approvals.\n`;
+        text += `No time escape: this change releases only through the judge's approvals.\n`;
     }
+    for (const warning of (answer && answer.warnings) || []) text += `WARNING: ${warning}\n`;
     return text;
 }
 
@@ -2293,6 +2392,7 @@ async function onSendPolicyRequest() {
         let ruleText = document.getElementById('pc-body').value;
         const offerId = document.getElementById('pc-offer-id').value;
         const part = kind <= 3 ? Number(document.getElementById('pc-part').value) : 1;
+        const chain = kind >= 4 ? Number(document.getElementById('pc-chain').value) : 0;
         const approvers = parseApproverLines(document.getElementById('pc-approvers').value);
         const expireIn = parseInt(document.getElementById('pc-expire-in').value, 10);
         const fee = Number(policyFee.value === '' ? '10' : policyFee.value);
@@ -2301,11 +2401,14 @@ async function onSendPolicyRequest() {
         if (!Number.isInteger(fee) || fee < 0) throw new Error("Fee limit must be a non-negative integer.");
 
         if (kind === 3) ruleText = await policyFetchOfferText(offerId.trim().toLowerCase());
-        const body = buildRuleChangeRequestBody({ kind, part, rule_text: [1, 3, 4, 6, 8, 10].includes(kind) ? ruleText : '', offer_id: offerId, approvers });
+        const hasBody = kind === 1 || kind === 3 || (kind >= 4 && kind % 2 === 0);
+        const escape = hasBody ? parseEscapeField(document.getElementById('pc-escape').value) : undefined;
+        const body = buildRuleChangeRequestBody({ kind, part, chain, escape_blocks: escape, rule_text: hasBody ? ruleText : '', offer_id: offerId, approvers });
         const expireAtHeight = tipHeight + 1 + expireIn;
 
+        const answer = await policyAskNode({ ...body, sender_pubkey: bytesToHex(currentKeyPair.pub) });
         const ok = await customConfirm("Please review the transaction details:\n\n"
-            + formatRuleChangeSummary(body, expireIn, expireAtHeight) + "\nSign and submit?");
+            + formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) + "\nSign and submit?");
         if (!ok) return;
 
         let seq = pendingSequence !== null ? pendingSequence : parseInt(statSequence.textContent);
@@ -2342,6 +2445,21 @@ async function onSendPolicyCancel(requestId) {
     }
 }
 
+function ruleChangeRowText(row) {
+    const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
+    const chain = row.chain === null || row.chain === undefined
+        ? '' : `chain ${ruleChangeChainName(row.chain)}, `;
+    const judge = ruleChangeJudgeText(row.judge_status, row.judges);
+    const escape = row.escape_height === null || row.escape_height === undefined
+        ? 'no time escape' : `escape at ${row.escape_height}`;
+    const inForce = row.status === 'open'
+        ? `, delay in force: ${ruleChangeDelayText(row.escape_delay_blocks)}` : '';
+    return `${chain}targets R${row.target_level}${judge ? `, ${judge}` : ''}`
+        + `, requested delay: ${ruleChangeRequestedDelay(row.kind, row.escape_blocks)}${inForce}`
+        + `, ${escape}, expires at ${row.expire_at_height}`
+        + (states ? `; ${states}` : '; no approvers');
+}
+
 function renderPolicyRequests(data) {
     const list = document.getElementById('pc-requests');
     if (!list) return;
@@ -2361,15 +2479,7 @@ function renderPolicyRequests(data) {
         id.textContent = row.request_id;
         const meta = document.createElement('div');
         meta.className = 'small';
-        const states = Object.entries(row.approvers || {}).map(([s, a]) => `i${s} ${a.state}`).join(', ');
-        const judge = row.judge_status === 'invalid'
-            ? ', invalid for the account\'s current rules'
-            : row.judge_status === 'none' ? ', no judge'
-            : row.judge_status === 'judge' ? `, judged by R${row.judge_level}` : '';
-        const escape = row.escape_height === null || row.escape_height === undefined
-            ? 'no time escape' : `escape at ${row.escape_height}`;
-        meta.textContent = `targets R${row.target_level}${judge}, ${escape}, expires at ${row.expire_at_height}`
-            + (states ? `; ${states}` : '; no approvers');
+        meta.textContent = ruleChangeRowText(row);
         item.append(head, id, meta);
         if (row.failure_reason) {
             const why = document.createElement('div');
@@ -2398,10 +2508,13 @@ function refreshPolicyRequests() {
 
 function updatePolicyKindFields() {
     const kind = Number(document.getElementById('pc-kind').value);
-    document.getElementById('pc-body-group').style.display = [1, 4, 6, 8, 10].includes(kind) ? '' : 'none';
+    document.getElementById('pc-body-group').style.display = kind === 1 || (kind >= 4 && kind % 2 === 0) ? '' : 'none';
     const target = authorityKindTarget(kind);
     document.getElementById('pc-level-group').style.display = target ? '' : 'none';
     document.getElementById('pc-part-group').style.display = kind <= 3 ? '' : 'none';
+    document.getElementById('pc-chain-group').style.display = target ? '' : 'none';
+    document.getElementById('pc-escape-group').style.display =
+        kind === 1 || kind === 3 || (target && target.op === 'set') ? '' : 'none';
     if (target) document.getElementById('pc-level').value = String(target.level);
     document.getElementById('pc-offer-group').style.display = kind === 3 ? '' : 'none';
     const select = document.getElementById('pc-template');
@@ -2433,6 +2546,13 @@ function initPolicyPanel() {
         opt.value = String(part);
         opt.textContent = String(part);
         partSelect.appendChild(opt);
+    }
+    const chainSelect = document.getElementById('pc-chain');
+    for (let chain = 0; chain <= MAX_POLICY_PARTS; chain++) {
+        const opt = document.createElement('option');
+        opt.value = String(chain);
+        opt.textContent = chain ? `Part ${chain}` : 'Account-wide';
+        chainSelect.appendChild(opt);
     }
     const levelSelect = document.getElementById('pc-level');
     for (let level = 1; level <= MAX_AUTHORITY_LEVELS; level++) {

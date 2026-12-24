@@ -21,9 +21,12 @@ ClauseKey = Tuple[str, int]
 
 def clause_corpus_label(acceptor: str, stream: int) -> str:
     """Name of one registry entry in the activation-audit corpus."""
-    level = tau_defs.authority_level(int(stream))
-    if level is not None:
-        return "authority_R%d_%s" % (level, acceptor[:10])
+    slot = tau_defs.authority_slot(int(stream))
+    if slot is not None:
+        chain, level = slot
+        if chain == tau_defs.ACCOUNT_CHAIN:
+            return "authority_R%d_%s" % (level, acceptor[:10])
+        return "authority_part%d_R%d_%s" % (chain, level, acceptor[:10])
     part = tau_defs.policy_part(int(stream))
     if part is not None and part != tau_defs.DEFAULT_POLICY_PART:
         return "clause_%s_o%d_part%d" % (

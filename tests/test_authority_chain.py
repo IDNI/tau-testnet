@@ -42,19 +42,19 @@ def _tx(kind, text=None, offer_id=None):
 
 
 def test_index_level_round_trip():
-    for level in range(1, 5):
+    for level in range(1, 9):
         index = tau_defs.authority_index(level)
-        assert tau_defs.authority_level(index) == level
+        assert tau_defs.authority_slot(index) == (0, level)
         assert tau_defs.is_authority_index(index)
     assert tau_defs.authority_index(1) == tau_defs.RULE_CHANGE_GUARD_INDEX
-    assert tau_defs.authority_index(4) == GUARD - 3
-    for bad in (0, 5, -1, True):
+    assert tau_defs.authority_index(8) == GUARD - 7
+    for bad in (0, 9, -1, True):
         with pytest.raises(ValueError):
             tau_defs.authority_index(bad)
-    assert tau_defs.authority_level(GUARD - 4) is None
-    assert tau_defs.authority_level(5) is None
-    assert tau_defs.authority_level(None) is None
-    assert tau_defs.authority_level(True) is None
+    assert tau_defs.authority_slot(GUARD - 8) is None
+    assert tau_defs.authority_slot(5) is None
+    assert tau_defs.authority_slot(None) is None
+    assert tau_defs.authority_slot(True) is None
     assert not tau_defs.is_authority_index(5)
 
 
@@ -64,28 +64,32 @@ def test_kind_target_round_trip_and_bounds():
     assert tau_defs.kind_target(3) == (0, "accept")
     assert tau_defs.kind_target(tau_defs.RULE_CHANGE_KIND_SET_GUARD) == (1, "set")
     assert tau_defs.kind_target(tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD) == (1, "revoke")
-    for level in range(1, 5):
+    for level in range(1, 9):
         assert tau_defs.kind_target(tau_defs.authority_kind("set", level)) == (level, "set")
         assert tau_defs.kind_target(tau_defs.authority_kind("revoke", level)) == (level, "revoke")
     assert tau_defs.authority_kind("set", 1) == 4
     assert tau_defs.authority_kind("revoke", 4) == 11
-    for bad in (0, 12, -1, True, None):
+    assert tau_defs.authority_kind("revoke", 8) == 19
+    for bad in (0, 20, -1, True, None):
         with pytest.raises(ValueError):
             tau_defs.kind_target(bad)
-    for args in (("set", 0), ("set", 5), ("accept", 1)):
+    for args in (("set", 0), ("set", 9), ("accept", 1)):
         with pytest.raises(ValueError):
             tau_defs.authority_kind(*args)
 
 
 def test_authority_kind_predicate():
-    assert [k for k in range(0, 13) if tau_defs.is_authority_kind(k)] == list(range(4, 12))
+    assert [k for k in range(0, 21) if tau_defs.is_authority_kind(k)] == list(range(4, 20))
 
 
-def test_escape_eligible_follows_target_level():
+def test_default_escape_delay_follows_target_level():
+    def delay(kind):
+        return tau_defs.default_escape_delay(tau_defs.kind_target(kind)[0])
+
     for kind in range(1, 6):
-        assert tau_defs.escape_eligible(kind)
+        assert delay(kind) == tau_defs.RULE_CHANGE_DELAY_BLOCKS
     for kind in range(6, 12):
-        assert not tau_defs.escape_eligible(kind)
+        assert delay(kind) is None
 
 
 @pytest.mark.parametrize("kind", range(1, 12))
@@ -117,7 +121,7 @@ def test_request_shape_by_kind(kind):
 
 
 def test_kinds_outside_range_refused_at_parse():
-    for kind in (0, 12, 100, -1):
+    for kind in (0, 20, 100, -1):
         req, why = parse_rule_change_request_checked(_tx(kind, CLAUSE))
         assert req is None and "kind" in why
 
@@ -127,13 +131,13 @@ def test_set_policy_and_set_guard_keep_their_checks():
     assert parse_rule_change_request_checked(_tx(6, "always ( o6[t]:bv[16] = { #x0001 }:bv[16] )."))[0] is not None
 
 
-# Ids of part-1 requests: sender ab*48, seq 7, expire 123, approvers {18: cd*48}.
+# Ids of part-1 (kinds 1..3) and account-wide (kinds 4, 5) requests: sender ab*48, seq 7, expire 123, approvers {18: cd*48}.
 PINNED_IDS = {
-    1: "18a54a0d10309abf894c53f783d548d8c56e7d7d46b16058b76ddaaffb1aae40",
-    2: "fa3eaa47602396d1fce5e3c24cfadbd6846d51a0a2cc7eaf515249be553c4508",
-    3: "73cca57266c164dadc9412bd7b7c646310178bf413b8c3b3fc71053e3b24b493",
-    4: "e5d0219b9f991c1763274977e26d589238d05388062db1a69039f76fe01ba044",
-    5: "fe96189c6f940177edf0647429f70ae8ce650d8e5ebcd8aa7896b54887a8b41a",
+    1: "6b47aac53f0a7ea9d3bb45659def25b7d9327f993a2966791cecd839ea0249fd",
+    2: "3c0632f128f79cecf6a91eaef1954eb34bbc2f08777ac0e332cc54bb4b1ffb66",
+    3: "4af122dad9c6cfe07569880bafbe742cfe1145243e250a4fd46cb60562ba400d",
+    4: "0307f61657f6b235c106ed34cf474632e41bbd1134d4640de6550489adb7cb0c",
+    5: "6bf98975a930cccf49fdca30498e35096ca850127d317244fb226430b6ffdf67",
 }
 
 
@@ -141,7 +145,8 @@ PINNED_IDS = {
 def test_request_ids_are_pinned_for_original_kinds(kind):
     text = "always (o5[t]:bv[24] = { #x1 }:bv[24])." if kind in (1, 3, 4) else ""
     offer = "cd" * 32 if kind == 3 else ""
-    req = RuleChangeRequest("ab" * 48, 7, kind, 1, text, offer, {18: "cd" * 48}, 123)
+    req = RuleChangeRequest("ab" * 48, 7, kind, 1 if kind <= 3 else 0, text, offer,
+                            {18: "cd" * 48}, 123)
     assert req.request_id_hex == PINNED_IDS[kind]
 
 
@@ -155,9 +160,9 @@ class _Chain:
 
     def __call__(self, sender, index):
         self.lookups.append(index)
-        level = tau_defs.authority_level(index)
-        if level is not None and level <= self.top:
-            return f"body{level}"
+        slot = tau_defs.authority_slot(index)
+        if slot is not None and slot[0] == 0 and slot[1] <= self.top:
+            return f"body{slot[1]}"
         if index == tau_defs.USER_POLICY_STREAM_INDEX and self.r0:
             return "r0"
         return None
@@ -171,6 +176,10 @@ def _expected(top, target, op):
     if top == 0:
         return "none"
     return min(target + 1, top)
+
+
+def _part(target):
+    return 1 if target == 0 else 0
 
 
 def _kind(target, op):
@@ -189,7 +198,7 @@ CELLS = [
 @pytest.mark.parametrize("top,target,op", CELLS)
 def test_judge_matrix(top, target, op):
     chain = _Chain(top)
-    choice = sender_policy.rule_change_judge(chain, ALICE, _kind(target, op))
+    choice = sender_policy.rule_change_judges(chain, ALICE, _kind(target, op), _part(target))
     want = _expected(top, target, op)
     if want == "invalid":
         assert choice.status == sender_policy.JUDGE_INVALID and choice.reason
@@ -197,15 +206,15 @@ def test_judge_matrix(top, target, op):
         assert choice.status == sender_policy.JUDGE_NONE
     else:
         assert choice.status == sender_policy.JUDGE_PRESENT
-        assert choice.level == want
-        assert choice.body == f"body{want}"
-    assert len(chain.lookups) <= tau_defs.MAX_AUTHORITY_LEVELS + 1
+        assert [(j.level, j.body) for j in choice.judges] == [(want, f"body{want}")]
+    # One chain's levels, then R1 of each chain.
+    assert len(chain.lookups) <= tau_defs.MAX_AUTHORITY_LEVELS + tau_defs.MAX_POLICY_PARTS + 2
 
 
-@pytest.mark.parametrize("kind", [0, 12, 99])
+@pytest.mark.parametrize("kind", [0, 20, 99])
 def test_invalid_kind_is_invalid_without_lookups(kind):
     chain = _Chain(2)
-    choice = sender_policy.rule_change_judge(chain, ALICE, kind)
+    choice = sender_policy.rule_change_judges(chain, ALICE, kind, 1)
     assert choice.status == sender_policy.JUDGE_INVALID
     assert chain.lookups == []
 
@@ -221,7 +230,7 @@ def test_blocked_decides_invalid_before_evaluating(top, target, op, monkeypatch)
     monkeypatch.setattr(sender_policy, "clause_blocks", boom)
     chain = _Chain(top)
     blocked, detail = sender_policy.rule_change_blocked(
-        chain, ALICE, _kind(target, op), 0, part=1, pool="t")
+        chain, ALICE, _kind(target, op), 0, part=_part(target), pool="t")
     want = _expected(top, target, op)
     if want == "invalid":
         assert blocked and detail and calls == []
@@ -235,10 +244,11 @@ def test_scan_stops_at_first_missing_level():
     def clause_for(sender, index):
         return "x" if index in (tau_defs.authority_index(1), tau_defs.authority_index(3)) else None
 
-    assert sender_policy.authority_top(clause_for, ALICE) == 1
+    assert sender_policy.authority_top(clause_for, ALICE, 0) == 1
 
 
 def test_direct_door_judged_by_r1_when_present():
     chain = _Chain(1)
-    choice = sender_policy.rule_change_judge(chain, ALICE, 1)
-    assert (choice.status, choice.level, choice.body) == (sender_policy.JUDGE_PRESENT, 1, "body1")
+    choice = sender_policy.rule_change_judges(chain, ALICE, 1, 1)
+    assert choice.status == sender_policy.JUDGE_PRESENT
+    assert [(j.level, j.body) for j in choice.judges] == [(1, "body1")]
