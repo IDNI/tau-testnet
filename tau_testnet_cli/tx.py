@@ -17,6 +17,7 @@ from py_ecc.bls import G2Basic
 
 import tau_defs
 from commands.sendtx import _get_signing_message_bytes
+from consensus.governance import validate_activation_height
 from wallet import _parse_privkey
 
 from tau_testnet_cli import rpc as rpc_mod
@@ -113,8 +114,9 @@ def build_consensus_rule_update_tx(
         isinstance(r, str) for r in rule_revisions
     ):
         raise ValueError("rule_revisions must be a list of strings")
-    if not isinstance(activate_at_height, int) or activate_at_height < 1:
-        raise ValueError("activate_at_height must be a positive integer")
+    height_error = validate_activation_height(activate_at_height)
+    if height_error:
+        raise ValueError(f"activate_at_height {height_error}")
 
     payload: dict[str, Any] = {
         "tx_type": "consensus_rule_update",

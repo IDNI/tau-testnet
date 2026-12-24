@@ -90,6 +90,38 @@ class TestMempoolAdmission:
         assert not res.is_valid
         assert "Invalid or missing 'activate_at_height'" in res.error
 
+    @pytest.mark.parametrize("height", [2**63, 2**64 - 1, 2**64])
+    def test_activate_at_height_above_store_limit_rejected(self, tip_view, height):
+        res = validate_mempool_admission(get_update_tx(activate_at=height), tip_view)
+        assert not res.is_valid
+        assert "Invalid or missing 'activate_at_height'" in res.error
+
+    def test_activate_at_height_store_limit_accepted(self, tip_view):
+        res = validate_mempool_admission(get_update_tx(activate_at=2**63 - 1), tip_view)
+        assert res.is_valid, res.error
+
+    @pytest.mark.parametrize("value", ["x", True, 0, 1025])
+    def test_max_rule_txs_per_block_patch_rejected(self, tip_view, value):
+        tx = get_update_tx(patch={"max_rule_txs_per_block": value})
+        res = validate_mempool_admission(tx, tip_view)
+        assert not res.is_valid
+        assert "Unsupported max_rule_txs_per_block inside host_contract_patch" in res.error
+
+    @pytest.mark.parametrize("value", [1, 1024])
+    def test_max_rule_txs_per_block_patch_accepted(self, tip_view, value):
+        tx = get_update_tx(patch={"max_rule_txs_per_block": value})
+        res = validate_mempool_admission(tx, tip_view)
+        assert res.is_valid, res.error
+
+    def test_every_patch_key_checks_its_value_type(self, tip_view):
+        from consensus.admission import _check_host_contract_patch
+        from consensus.governance import HOST_CONTRACT_PATCH_KEYS
+
+        wrong_type = object()
+        for key in sorted(HOST_CONTRACT_PATCH_KEYS):
+            err = _check_host_contract_patch({key: wrong_type}, tip_view.active_validators)
+            assert err, f"{key} accepts a value of the wrong type"
+
     def test_empty_rule_revisions_rejected(self, tip_view):
         tx = get_update_tx(revisions=[])
         res = validate_mempool_admission(tx, tip_view)

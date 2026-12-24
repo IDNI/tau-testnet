@@ -16,6 +16,7 @@ from .governance import (
     DEFAULT_MAX_RULE_TXS_PER_BLOCK,
     normalize_validator_set,
     is_tau_authoritative_eligibility_mode,
+    validate_activation_height,
 )
 from . import faucet, fees
 from .lanes import user_tx_carries_rule
@@ -2181,7 +2182,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
                     fragment_error = revision_fragment_error(update.rule_revisions)
                     width_error = revision_policy_width_error(update.rule_revisions)
-                    if min_activation is not None and update.activate_at_height < min_activation:
+                    height_error = validate_activation_height(update.activate_at_height)
+                    if height_error:
+                        tx_receipt["logs"].append(
+                            f"Update ignored (activate_at_height: {height_error})"
+                        )
+                    elif min_activation is not None and update.activate_at_height < min_activation:
                         tx_receipt["logs"].append(
                             "Update ignored (activation delay breached): "
                             f"{update.activate_at_height} < {min_activation}"

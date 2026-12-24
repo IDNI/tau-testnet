@@ -1,6 +1,7 @@
 import json
 
 import api_response
+from consensus.governance import validate_activation_height
 from consensus.serialization import compute_update_id
 
 
@@ -38,10 +39,10 @@ def execute(raw_command: str, container):
             "activate_at_height must be integer, not float.",
             "INVALID_PARAMS",
         )
-    if not isinstance(h, int) or h < 1 or h > 0xFFFFFFFFFFFFFFFF:
+    if validate_activation_height(h):
         return api_response.error_response(
             "getupdateid",
-            "activate_at_height must be integer in range 1..2^64-1.",
+            "activate_at_height must be integer in range 1..2^63-1.",
             "INVALID_PARAMS",
         )
 

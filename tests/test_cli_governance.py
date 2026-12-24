@@ -248,3 +248,23 @@ def test_gov_propose_invalid_input_exits_4(tmp_path, monkeypatch):
     )
     assert rc == 4
     assert "json" in err.lower()
+
+
+def _build_update_tx(height):
+    return tx_mod.build_consensus_rule_update_tx(
+        sender_pubkey="a" * 96,
+        sequence_number=0,
+        expiration_time=1,
+        expire_at_height=10,
+        rule_revisions=["always."],
+        activate_at_height=height,
+    )
+
+
+def test_build_update_tx_accepts_store_limit_height():
+    assert _build_update_tx(2**63 - 1)["activate_at_height"] == 2**63 - 1
+
+
+def test_build_update_tx_refuses_height_above_store_limit():
+    with pytest.raises(ValueError, match="activate_at_height must be at most"):
+        _build_update_tx(2**63)

@@ -80,6 +80,8 @@ from consensus.governance import (
     HOST_CONTRACT_PATCH_KEYS,
     validate_fee_beneficiary,
     validate_approval_slots_active,
+    validate_max_rule_txs_per_block,
+    validate_activation_height,
     validate_shared_rule_limits,
     SharedRuleLimits,
 )
@@ -727,6 +729,10 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
         err = validate_fee_beneficiary(patch["fee_beneficiary"])
         if err:
             return f"Unsupported fee_beneficiary inside host_contract_patch: {err}"
+    if "max_rule_txs_per_block" in patch:
+        err = validate_max_rule_txs_per_block(patch["max_rule_txs_per_block"])
+        if err:
+            return f"Unsupported max_rule_txs_per_block inside host_contract_patch: {err}"
     if "shared_rule_limits" in patch:
         err = validate_shared_rule_limits(patch["shared_rule_limits"])
         if err:
@@ -787,8 +793,8 @@ def validate_consensus_rule_update_payload(tx: Dict, tip_view: TipAdmissionView)
         )
 
     h_activate = tx.get("activate_at_height")
-    if not isinstance(h_activate, int) or h_activate < 1 or h_activate > 0xFFFFFFFFFFFFFFFF:
-        return format_error("Invalid or missing 'activate_at_height'. Must be integer inside range (1 <= x < 2^64).")
+    if validate_activation_height(h_activate):
+        return format_error("Invalid or missing 'activate_at_height'. Must be integer inside range (1 <= x < 2^63).")
         
     patch = tx.get("host_contract_patch")
     if patch is not None:

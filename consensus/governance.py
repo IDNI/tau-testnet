@@ -189,6 +189,22 @@ def validate_max_rule_txs_per_block(value: Any) -> Optional[str]:
     return None
 
 
+# Largest height the SQLite block store holds in one INTEGER column.
+MAX_ACTIVATION_HEIGHT = 2**63 - 1
+
+
+def validate_activation_height(value: Any) -> Optional[str]:
+    """Return an error string if `value` is not a storable activation
+    height, else None."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return "must be an integer"
+    if value < 1:
+        return "must be at least 1"
+    if value > MAX_ACTIVATION_HEIGHT:
+        return f"must be at most {MAX_ACTIVATION_HEIGHT}"
+    return None
+
+
 INT_LIMIT_MAX = 2**31 - 1
 
 

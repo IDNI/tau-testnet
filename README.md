@@ -552,7 +552,7 @@ submitted ──(quorum reached)──> scheduled ──(height ≥ activate_at_
 ```
 
 - **Quorum** — promotion to `scheduled` needs votes ≥ `approval_threshold` = ⌈2N/3⌉ (`supermajority`) or N/2+1 (`majority`), where N is the **current** active validator set and the policy comes from genesis (bound into the state hash). A validator cannot vote twice (votes are a set); only active validators count — a non-validator vote inside a block is a deterministic no-op, and a forged one is rejected at apply.
-- **Activation delay** — enforced at admission **and** at block application: `activate_at_height ≥ inclusion_height + N`. A crafted block cannot reach quorum and activate in the same block.
+- **Activation delay** — enforced at admission **and** at block application: `activate_at_height ≥ inclusion_height + N`. A crafted block cannot reach quorum and activate in the same block. The highest valid `activate_at_height` is 2^63-1: admission refuses a larger one and block application does not record it.
 - **Expiry** — a pending update whose `activate_at_height` arrives before quorum is archived, not activated.
 - **Safety** — a revision that fails to compile is rejected at admission (isolated staging compile) and again at activation; an activated rule emitting an invalid `o9` halts progress until further governance (see [Security & risk model](#security--risk-model)). Governance txs still require a valid signature, sequence, and expiration; they carry fee 0 and therefore sort **below** any paid user tx.
 

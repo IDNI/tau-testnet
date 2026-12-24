@@ -210,3 +210,34 @@ def test_block_verify_consensus_proof_genesis_exempt():
     )
     genesis.consensus_proof = None
     assert genesis.verify_consensus_proof() is True
+
+
+# --------------------------------------------------------------------------- #
+# activate_at_height upper bound enforced in the engine block path
+# --------------------------------------------------------------------------- #
+
+def test_activation_height_above_store_limit_is_soft_no_op():
+    for height in (2**63, 2**64):
+        lm = _make_lm([V1, V2, V3])
+        seqs = {}
+        engine = TauConsensusEngine()
+        snap = TauStateSnapshot(state_hash="0" * 64, tau_bytes=b"", metadata={})
+        result = engine.apply(
+            snap, [_update_tx(height)], 1_000_000_000,
+            target_balances={}, target_sequences=seqs,
+            target_lifecycle=lm, block_height=10,
+        )
+        assert lm.pending_updates == set()
+        assert lm.update_payloads == {}
+        tx_id = f"u_{height}_a"
+        assert [t["tx_id"] for t in result.accepted_transactions] == [tx_id]
+        assert result.rejected_transactions == []
+        assert seqs.get(V1) == 1
+        logs = result.receipts[tx_id]["logs"]
+        assert any("Update ignored (activate_at_height: must be at most" in l for l in logs), logs
+
+
+def test_activation_height_store_limit_is_recorded():
+    lm = _make_lm([V1, V2, V3])
+    _apply_update(lm, _update_tx(2**63 - 1), block_height=10)
+    assert len(lm.pending_updates) == 1

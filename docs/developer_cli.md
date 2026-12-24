@@ -402,6 +402,7 @@ tau-testnet update-id --inline '{"rule_revisions":["always."],"activate_at_heigh
 
 The input must be a JSON object with `rule_revisions`, `activate_at_height`,
 and optionally `host_contract_patch` (object or `null`/omitted).
+`activate_at_height` is an integer in the range 1..2^63-1.
 
 > The inline payload flag is named `--inline` (not `--json`) to avoid
 > colliding with the global `--json` output-mode flag.

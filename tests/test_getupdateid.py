@@ -68,13 +68,24 @@ def test_getupdateid_float_height():
 def test_getupdateid_zero_height():
     response = _call({"rule_revisions": ["a"], "activate_at_height": 0})
     assert response["status"] == "error"
-    assert "1..2^64-1" in response["error"]["message"]
+    assert "1..2^63-1" in response["error"]["message"]
 
 
 def test_getupdateid_negative_height():
     response = _call({"rule_revisions": ["a"], "activate_at_height": -1})
     assert response["status"] == "error"
-    assert "1..2^64-1" in response["error"]["message"]
+    assert "1..2^63-1" in response["error"]["message"]
+
+
+def test_getupdateid_height_store_limit_ok():
+    response = _call({"rule_revisions": ["a"], "activate_at_height": 2**63 - 1})
+    assert response["status"] == "ok"
+
+
+def test_getupdateid_height_above_store_limit_refused():
+    response = _call({"rule_revisions": ["a"], "activate_at_height": 2**63})
+    assert response["status"] == "error"
+    assert "1..2^63-1" in response["error"]["message"]
 
 
 def test_getupdateid_string_height():
