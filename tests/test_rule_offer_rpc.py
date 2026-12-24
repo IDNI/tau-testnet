@@ -580,6 +580,174 @@ def test_a_failed_retire_still_answers_and_frees_the_gate(
     getruleconflict._COMPILE_GATE.release()
 
 
+def _report(container, offer_id=None):
+    oid = offer_id or _offer_id()
+    return _call(getruleconflict, f"getruleconflict {oid}", container)["data"]
+
+
+def _assert_real_result(data):
+    layers = _layers(data)
+    assert layers["compile"] == {"layer": "compile", "status": "ok"}
+    assert layers["unrealizable"] == {
+        "layer": "unrealizable", "status": "clean", "warnings": []}
+    assert data["verdict"] == "clean"
+
+
+def test_a_report_from_a_busy_gate_is_not_cached(container, conflict_evaluator):
+    conflict_evaluator.set_core(clause_body_v1(RULE), [])
+    _seed(offers=[_offer_row()])
+    assert getruleconflict._COMPILE_GATE.acquire(blocking=False)
+    try:
+        first = _report(container)
+    finally:
+        getruleconflict._COMPILE_GATE.release()
+    for name in ("compile", "unrealizable"):
+        assert _layers(first)[name]["status"] == "unknown"
+        assert _layers(first)[name]["retry"] is True
+    assert getruleconflict._CACHE == {}
+    _assert_real_result(_report(container))
+    assert len(conflict_evaluator.validate_calls) == 1
+    assert len(conflict_evaluator.core_calls) == 1
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(getruleconflict, "_now", lambda: now[0])
+    return now
+
+
+def test_a_timeout_report_is_kept_for_five_minutes():
+    assert getruleconflict._TIMEOUT_REPORT_SECONDS == 300
+
+
+@pytest.mark.parametrize("layer", ["compile", "unrealizable"])
+def test_a_timeout_report_is_cached_for_a_short_time(
+        container, conflict_evaluator, clock, layer):
+    from tau_speculation import WorkerTimeout
+
+    calls = []
+
+    def _slow(body, *, timeout=None):
+        calls.append(body)
+        raise WorkerTimeout("worker gave no answer within 30s")
+
+    method = "validate" if layer == "compile" else "unsat_core"
+    conflict_evaluator.set_core(clause_body_v1(RULE), [])
+    setattr(conflict_evaluator, method, _slow)
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)[layer]["status"] == "unknown"
+    assert _layers(first)[layer]["retry"] is True
+    assert first["verdict"] == "warn"
+    clock[0] += getruleconflict._TIMEOUT_REPORT_SECONDS - 1
+    assert _report(container) == first
+    assert calls == [clause_body_v1(RULE)]
+    validated = len(conflict_evaluator.validate_calls)
+
+    clock[0] += 1
+    delattr(conflict_evaluator, method)
+    _assert_real_result(_report(container))
+    assert len(conflict_evaluator.validate_calls) == validated + 1
+    assert len(getruleconflict._CACHE) == 1
+    assert next(iter(getruleconflict._CACHE.values())).expires is None
+
+
+@pytest.mark.parametrize("layer", ["compile", "unrealizable"])
+@pytest.mark.parametrize("name", ["WorkerLost", "SpeculationError", "RuntimeError"])
+def test_a_report_with_no_answer_of_the_worker_is_not_cached(
+        container, conflict_evaluator, layer, name):
+    error = RuntimeError("gone") if name == "RuntimeError" else _speculation_error(name)
+
+    def _fail(body, *, timeout=None):
+        raise error
+
+    method = "validate" if layer == "compile" else "unsat_core"
+    conflict_evaluator.set_core(clause_body_v1(RULE), [])
+    setattr(conflict_evaluator, method, _fail)
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)[layer]["status"] == "unknown"
+    assert _layers(first)[layer]["retry"] is True
+    if layer == "compile":
+        assert _layers(first)["unrealizable"]["retry"] is True
+        assert conflict_evaluator.core_calls == []
+    assert first["verdict"] == "warn"
+    assert getruleconflict._CACHE == {}
+    delattr(conflict_evaluator, method)
+    _assert_real_result(_report(container))
+
+
+def test_a_report_with_no_engine_verdict_is_not_cached(container, conflict_evaluator):
+    body = clause_body_v1(RULE)
+    conflict_evaluator.set_core(body, None)
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)["unrealizable"]["status"] == "unknown"
+    assert _layers(first)["unrealizable"]["retry"] is True
+    assert "retry" not in _layers(first)["compile"]
+    assert getruleconflict._CACHE == {}
+    conflict_evaluator.set_core(body, [])
+    _assert_real_result(_report(container))
+
+
+@pytest.mark.parametrize("case", ["clean", "conflict", "does_not_build", "warning"])
+def test_a_report_with_a_verdict_is_cached(container, conflict_evaluator, case):
+    body = clause_body_v1(RULE)
+    core = ["always o5[t]:bv[24] = { 1 }:bv[24]", "always o5[t]:bv[24] = { 0 }:bv[24]"]
+    if case == "clean":
+        conflict_evaluator.set_core(body, [])
+    elif case == "conflict":
+        conflict_evaluator.set_core(body, core)
+    elif case == "does_not_build":
+        conflict_evaluator.fail_build(body, "type mismatch")
+        conflict_evaluator.set_core(body, core)
+    else:
+        conflict_evaluator.set_core(body, core, ["sub-check timed out"])
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    second = _report(container)
+    assert second == first
+    assert not any("retry" in layer for layer in first["layers"])
+    assert conflict_evaluator.validate_calls == [body]
+    assert conflict_evaluator.core_calls == [body]
+
+
+def test_a_report_with_a_fixed_engine_no_verdict_is_cached(container, conflict_evaluator):
+    from tau_policy import PolicyCore
+
+    conflict_evaluator.unsat_core = lambda body, *, timeout=None: (
+        conflict_evaluator.core_calls.append(body)
+        or PolicyCore(core=None, error="Syntax Error"))
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)["unrealizable"]["status"] == "unknown"
+    assert "retry" not in _layers(first)["unrealizable"]
+    assert _report(container) == first
+    assert conflict_evaluator.core_calls == [clause_body_v1(RULE)]
+
+
+def test_a_report_of_the_mock_with_no_verdict_is_cached(container, conflict_evaluator):
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)["unrealizable"]["status"] == "unknown"
+    assert "retry" not in _layers(first)["unrealizable"]
+    assert _report(container) == first
+    assert conflict_evaluator.core_calls == [clause_body_v1(RULE)]
+
+
+def test_a_report_of_an_offer_with_no_clause_is_cached(container, conflict_evaluator):
+    bad = "always ( o5[t] = 1 ). always ( o5[t] = 0 )."
+    oid = _offer_id(text=bad)
+    _seed(offers=[_offer_row(offer_id=oid, rule_text=bad)])
+    first = _report(container, oid)
+    assert _layers(first)["unrealizable"]["status"] == "unknown"
+    assert "retry" not in _layers(first)["unrealizable"]
+    assert [(e.data, e.expires) for e in getruleconflict._CACHE.values()] == [
+        (first, None)]
+    assert _report(container, oid) == first
+
+
 def test_conflict_report_flags_a_bad_shape(container):
     _seed(offers=[_offer_row(rule_text="always ( o5[t] = 1 ). always ( o5[t] = 0 ).")])
     oid = _offer_id(text="always ( o5[t] = 1 ). always ( o5[t] = 0 ).")

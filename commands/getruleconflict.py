@@ -33,6 +33,8 @@ than a guess.
 import logging
 import re
 import threading
+import time
+from typing import NamedTuple
 
 import api_response
 import chain_state
@@ -40,7 +42,7 @@ import config
 import db
 import tau_defs
 from consensus import sender_policy
-from tau_speculation import WorkerLost
+from tau_speculation import WorkerLost, WorkerTimeout
 from consensus.rule_offers import (
     ALLOWED_TARGET_STREAMS,
     RuleOfferShapeError,
@@ -69,6 +71,20 @@ _POOL = "conflict"
 _CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 64
+# The key does not hold the cause of a retry, so a report with a retry layer is
+# not cached. A worker timeout is kept for a short time, so that repeated calls
+# for one slow offer do not hold the compile gate again and again.
+_TIMEOUT_REPORT_SECONDS = 300
+_now = time.monotonic
+
+_RETRY_TIMEOUT = "timeout"
+_RETRY_OTHER = "other"
+
+
+class _Entry(NamedTuple):
+    data: dict
+    expires: float | None
+
 
 _WIDTH_RE = re.compile(r"\b([io])(\d+)\s*\[[^\]]*\]\s*:\s*bv\[\s*(\d+)\s*\]")
 
@@ -85,27 +101,42 @@ def _stream_widths(text: str) -> dict:
     return widths
 
 
-def _layer(name, status, detail=None, **extra):
+def _layer(name, status, detail=None, *, retry=False, **extra):
+    """`retry` marks a layer with no verdict that a later call can change."""
     entry = {"layer": name, "status": status}
     if detail:
         entry["detail"] = detail
+    if retry:
+        entry["retry"] = True
     entry.update(extra)
     return entry
 
 
 def _cache_get(key):
     with _CACHE_LOCK:
-        return _CACHE.get(key)
+        entry = _CACHE.get(key)
+        if entry is None:
+            return None
+        if entry.expires is not None and _now() >= entry.expires:
+            del _CACHE[key]
+            return None
+        return entry.data
 
 
-def _cache_put(key, value):
+def _cache_put(key, value, *, seconds=None):
+    """`seconds` is None for a report that holds until the key changes."""
+    expires = None if seconds is None else _now() + seconds
     with _CACHE_LOCK:
         if len(_CACHE) >= _CACHE_MAX:
             _CACHE.clear()
-        _CACHE[key] = value
+        _CACHE[key] = _Entry(value, expires)
 
 
-def _compile_layer(body, timeout, layers, escalate) -> bool | None:
+def _retry_cause(exc) -> str:
+    return _RETRY_TIMEOUT if isinstance(exc, WorkerTimeout) else _RETRY_OTHER
+
+
+def _compile_layer(body, timeout, layers, escalate, retry_causes) -> bool | None:
     """Append the compile layer; return whether the clause builds, or None
     when the worker gave no answer."""
     try:
@@ -116,7 +147,8 @@ def _compile_layer(body, timeout, layers, escalate) -> bool | None:
         )
     except (Exception, WorkerLost) as exc:  # noqa: BLE001
         logger.warning("Conflict-check compile failed", exc_info=True)
-        layers.append(_layer("compile", "unknown", str(exc)))
+        layers.append(_layer("compile", "unknown", str(exc), retry=True))
+        retry_causes.add(_retry_cause(exc))
         escalate(VERDICT_WARN)
         return None
     if builds:
@@ -127,15 +159,17 @@ def _compile_layer(body, timeout, layers, escalate) -> bool | None:
     return bool(builds)
 
 
-def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
+def _unrealizable_layer(body, builds, timeout, layers, escalate, retry_causes) -> None:
     """Append the unrealizable layer: `clean` only on an empty core.
 
     A clause that does not build still gets a core: the core names the
-    conjuncts that make it fail."""
+    conjuncts that make it fail. With no compile answer, the cause of the
+    compile layer holds for this layer too."""
     if builds is None:
         layers.append(_layer(
             "unrealizable", "unknown",
             "The policy worker gave no compile answer, so no core was computed.",
+            retry=True,
         ))
         escalate(VERDICT_WARN)
         return
@@ -145,7 +179,8 @@ def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
         )
     except (Exception, WorkerLost) as exc:  # noqa: BLE001
         logger.warning("Conflict-check unsat core failed", exc_info=True)
-        layers.append(_layer("unrealizable", "unknown", str(exc)))
+        layers.append(_layer("unrealizable", "unknown", str(exc), retry=True))
+        retry_causes.add(_retry_cause(exc))
         escalate(VERDICT_WARN)
         return
     warnings = list(result.warnings)
@@ -156,7 +191,10 @@ def _unrealizable_layer(body, builds, timeout, layers, escalate) -> None:
         layers.append(_layer(
             "unrealizable", "unknown",
             strip_ansi(result.error) or "The engine gave no verdict.",
+            retry=result.retry,
         ))
+        if result.retry:
+            retry_causes.add(_RETRY_OTHER)
         escalate(VERDICT_WARN)
     elif result.core:
         detail = ("These conjuncts of the clause cannot hold together: "
@@ -239,6 +277,7 @@ def execute(raw_command: str, container):
         return api_response.success_response(_CMD, cached)
 
     layers = []
+    retry_causes = set()
     verdict = VERDICT_CLEAN
 
     def escalate(level):
@@ -356,14 +395,15 @@ def execute(raw_command: str, container):
         escalate(VERDICT_WARN)
     elif not _COMPILE_GATE.acquire(blocking=False):
         busy = "Another conflict check is compiling; retry shortly."
-        layers.append(_layer("compile", "unknown", busy))
-        layers.append(_layer("unrealizable", "unknown", busy))
+        layers.append(_layer("compile", "unknown", busy, retry=True))
+        layers.append(_layer("unrealizable", "unknown", busy, retry=True))
+        retry_causes.add(_RETRY_OTHER)
         escalate(VERDICT_WARN)
     else:
         try:
             timeout = min(getattr(config, "COMM_TIMEOUT", 60) or 60, 30)
-            builds = _compile_layer(body, timeout, layers, escalate)
-            _unrealizable_layer(body, builds, timeout, layers, escalate)
+            builds = _compile_layer(body, timeout, layers, escalate, retry_causes)
+            _unrealizable_layer(body, builds, timeout, layers, escalate, retry_causes)
         finally:
             # A check with no core call keeps its worker and the stream widths
             # of its build, so each path ends the check with no worker.
@@ -384,5 +424,8 @@ def execute(raw_command: str, container):
         "layers": layers,
         "supported_target_streams": sorted(ALLOWED_TARGET_STREAMS),
     }
-    _cache_put(cache_key, data)
+    if not any(layer.get("retry") for layer in layers):
+        _cache_put(cache_key, data)
+    elif retry_causes == {_RETRY_TIMEOUT}:
+        _cache_put(cache_key, data, seconds=_TIMEOUT_REPORT_SECONDS)
     return api_response.success_response(_CMD, data)

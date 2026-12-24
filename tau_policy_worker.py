@@ -34,6 +34,22 @@ _ERROR_LIMIT = 2000
 
 _STREAM_WIDTH = re.compile(r"\b([io])(\d+)\[[^\]]*\]\s*:\s*bv\[(\d+)\]")
 
+# Engine code labels that depend only on the spec text: a second call gets the
+# same answer. Each other label can come from a limit, a child process or the
+# engine state, so a second call can give a verdict.
+_FIXED_TEXT_CODES = frozenset({
+    "Parse error.", "Type error.", "Invalid argument.", "Missing type information.",
+    "Invalid input stream.", "Invalid output stream.", "Unknown character class.",
+    "Unsupported operation.", "Unsatisfiable.",
+})
+# Info band labels: timings and counts that come with each run, not a cause.
+_NOTE_CODES = frozenset({"Info.", "Time.", "Memory.", "Count.", "Scope."})
+
+
+def _no_verdict_can_change(code_names) -> bool:
+    causes = set(code_names or ()) - _NOTE_CODES
+    return not causes or not causes <= _FIXED_TEXT_CODES
+
 
 class _InterpreterCache:
     """Recency-ordered cache. Pinned entries are never evicted, so the cache may
@@ -207,6 +223,8 @@ class _PolicyWorker:
         if core is None:
             out["error"] = ("\n".join(summary["errors"])
                             or _diag(cap.text, report))[:_ERROR_LIMIT]
+            out["retry"] = _no_verdict_can_change(
+                getattr(report, "code_names", None))
         return out
 
     def stats(self) -> dict:

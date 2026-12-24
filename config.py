@@ -80,20 +80,44 @@ class TimeoutSettings:
     # tau_native.admission_compile_timeout also caps it at comm_timeout.
     admission_budget: int = 60
     # Per Tau request while this node builds a block, so one slow transaction is
-    # deferred instead of stalling the miner. Block-level work and replays have no deadline.
+    # deferred instead of stalling the miner. Other requests get the worker
+    # request ceiling.
     mining_budget: int = 60
     # Per Tau request while applying a received block; below mining_budget it
     # would refuse an honest miner's block.
     validation_ceiling: int = 600
+    # Per request to a Tau worker that has no own limit: genesis, replays and
+    # block-level work. None takes effective_worker_request_ceiling, so a raised
+    # validation_ceiling alone never makes a node refuse to start.
+    worker_request_ceiling: Optional[int] = None
+
+    @property
+    def effective_worker_request_ceiling(self) -> int:
+        """The set value, else three validation ceilings and at least 1800 s,
+        for a genesis build on a busy machine."""
+        if self.worker_request_ceiling is not None:
+            return self.worker_request_ceiling
+        return max(1800, 3 * self.validation_ceiling)
 
     def validate(self) -> None:
         for name, value in asdict(self).items():
+            label = f"'{name}'"
+            if name == "worker_request_ceiling":
+                if value is None:
+                    continue
+                label += f" ({_env_name('timeouts', name)})"
             if value <= 0:
-                raise ConfigurationError(f"Timeout '{name}' must be greater than zero (got {value}).")
+                raise ConfigurationError(f"Timeout {label} must be greater than zero (got {value}).")
         if self.validation_ceiling < self.mining_budget:
             raise ConfigurationError(
                 f"Timeout 'validation_ceiling' ({self.validation_ceiling}) must not be "
                 f"below 'mining_budget' ({self.mining_budget})."
+            )
+        if self.effective_worker_request_ceiling < self.validation_ceiling:
+            raise ConfigurationError(
+                f"{_env_name('timeouts', 'worker_request_ceiling')} "
+                f"({self.worker_request_ceiling}) must not be below "
+                f"{_env_name('timeouts', 'validation_ceiling')} ({self.validation_ceiling})."
             )
 
 
@@ -352,6 +376,7 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_ADMISSION_BUDGET": ("timeouts", "admission_budget", int),
     "TAU_MINING_BUDGET": ("timeouts", "mining_budget", int),
     "TAU_VALIDATION_CEILING": ("timeouts", "validation_ceiling", int),
+    "TAU_WORKER_REQUEST_CEILING": ("timeouts", "worker_request_ceiling", int),
     "TAU_CLIENT_WAIT_TIMEOUT": ("timeouts", "client_wait_timeout", int),
     "TAU_SHUTDOWN_TIMEOUT": ("timeouts", "shutdown_timeout", int),
     "TAU_DB_PATH": ("database", "path", str),
@@ -510,6 +535,12 @@ def _deep_merge(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, An
     return base
 
 
+def _env_name(section: str, key: str) -> str:
+    """The environment variable that sets `key` of `section`."""
+    return next(env_key for env_key, (its_section, its_key, _) in _ENV_VALUE_CASTERS.items()
+                if (its_section, its_key) == (section, key))
+
+
 def _coerce_env_value(env_key: str, raw: str, caster: Any) -> Any:
     try:
         return caster(raw)
@@ -586,7 +617,7 @@ def _sync_legacy_exports(current: Settings) -> None:
     global HOST, PORT, BUFFER_SIZE, MAX_RPC_COMMAND_BYTES
     global TAU_PROGRAM_FILE, TAU_READY_SIGNAL, COMM_DEBUG_PATH
     global PROCESS_TIMEOUT, COMM_TIMEOUT, CLIENT_WAIT_TIMEOUT, SHUTDOWN_TIMEOUT, ADMISSION_BUDGET
-    global MINING_BUDGET, VALIDATION_CEILING
+    global MINING_BUDGET, VALIDATION_CEILING, WORKER_REQUEST_CEILING
     global STRING_DB_PATH
     global BOOTSTRAP_PEERS, NETWORK_ID, NETWORK_LISTEN, PEERSTORE_PATH, peerstore_path
     global DHT_RECORD_TTL, DHT_VALIDATOR_NAMESPACES, DHT_BOOTSTRAP_PEERS
@@ -612,6 +643,7 @@ def _sync_legacy_exports(current: Settings) -> None:
     ADMISSION_BUDGET = current.timeouts.admission_budget
     MINING_BUDGET = current.timeouts.mining_budget
     VALIDATION_CEILING = current.timeouts.validation_ceiling
+    WORKER_REQUEST_CEILING = current.timeouts.effective_worker_request_ceiling
 
     STRING_DB_PATH = current.database.path
 
@@ -688,6 +720,7 @@ __all__ = [
     "ADMISSION_BUDGET",
     "MINING_BUDGET",
     "VALIDATION_CEILING",
+    "WORKER_REQUEST_CEILING",
     "STRING_DB_PATH",
     "BOOTSTRAP_PEERS",
     "NETWORK_ID",
