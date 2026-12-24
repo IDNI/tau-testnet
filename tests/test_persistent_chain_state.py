@@ -10,8 +10,6 @@ GENESIS = "data/genesis.json"
 
 @pytest.fixture(autouse=True)
 def isolated_store(temp_database, isolated_chain_state, monkeypatch):
-    for name in ("_sweep_owed", "_committed_head_hashes"):
-        monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
     monkeypatch.setattr(chain_state, "_refused_blocks", {})
 
 
