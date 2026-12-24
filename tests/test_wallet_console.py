@@ -9,6 +9,7 @@ import os
 sys.path.append(os.getcwd())
 import tau_defs
 import wallet
+from bls_keys import getnetwork_response
 
 class TestWalletConsole(unittest.TestCase):
     def setUp(self):
@@ -40,10 +41,12 @@ class TestWalletConsole(unittest.TestCase):
         self.mock_args.operations_json = None
         
         mock_rpc.return_value = "SUCCESS" # Mock sequence fetch and send result
-        # Note: rpc_command is called twice: getsequence, then sendtx
-        # We need to handle that.
-        
+        # rpc_command is called three times: getsequence, getnetwork, then
+        # sendtx.
+
         def rpc_side_effect(cmd, host, port):
+            if cmd.startswith("getnetwork"):
+                return getnetwork_response()
             if "getsequence" in cmd:
                 # tip_height rides along with the sequence; the wallet needs it
                 # to set expire_at_height and refuses to send without one.
@@ -61,11 +64,10 @@ class TestWalletConsole(unittest.TestCase):
             wallet.cmd_send(self.mock_args)
             
             # Verify rpc called with correct payload
-            # The second call to rpc_command is the sendtx one
-            self.assertEqual(mock_rpc.call_count, 2)
-            
-            # Get variable args from second call
-            call_args = mock_rpc.call_args_list[1]
+            # The third call to rpc_command is the sendtx one
+            self.assertEqual(mock_rpc.call_count, 3)
+
+            call_args = mock_rpc.call_args_list[2]
             cmd_sent = call_args[0][0] # first arg is cmd string "sendtx '{...}'\r\n"
             
             # Extract JSON
@@ -103,6 +105,8 @@ class TestWalletConsole(unittest.TestCase):
         self.mock_args.expire_in_blocks = expire_in_blocks
 
         def rpc_side_effect(cmd, host, port):
+            if cmd.startswith("getnetwork"):
+                return getnetwork_response()
             if "getsequence" in cmd:
                 return ('{"status":"ok","command":"getsequence","data":'
                         '{"address":"x","sequence_number":5,"tip_height":7}}')
@@ -119,7 +123,7 @@ class TestWalletConsole(unittest.TestCase):
         """Admission refuses expire_at_height <= tip + 1: one block is the
         smallest window, and it must still be a block the tx can land in."""
         sent = self._send_with_expire_in(mock_rpc, 1)
-        sendtx = sent[1]
+        sendtx = next(c for c in sent if c.startswith("sendtx"))
         data = json.loads(sendtx[sendtx.find("'{") + 1:sendtx.rfind("}'") + 1])
         self.assertEqual(data["expire_at_height"], 7 + 1 + 1)
 
@@ -132,3 +136,27 @@ class TestWalletConsole(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestWalletConsoleSignatureVersion(unittest.TestCase):
+    @patch('wallet.rpc_command')
+    def test_send_refuses_a_node_of_another_signature_version(self, mock_rpc):
+        args = MagicMock(host="localhost", port=65432, fee=100, expiry=10,
+                         expire_in_blocks=tau_defs.DEFAULT_TX_EXPIRY_BLOCKS,
+                         privkey="00" * 31 + "01", to=None, amount=None, rule=None,
+                         transfer=None, operation=["100:x"], operations_json=None)
+        answer = json.loads(getnetwork_response())
+        answer["data"]["signature_version"] = "TAU_TX_V2"
+
+        def rpc_side_effect(cmd, host, port):
+            if cmd.startswith("getnetwork"):
+                return json.dumps(answer)
+            if "getsequence" in cmd:
+                return ('{"status":"ok","command":"getsequence","data":'
+                        '{"address":"x","sequence_number":5,"tip_height":7}}')
+            return '{"status":"ok","command":"sendtx","data":{"tx_hash":"txid"}}'
+
+        mock_rpc.side_effect = rpc_side_effect
+        with patch('builtins.print'), self.assertRaisesRegex(RuntimeError, "TAU_TX_V2"):
+            wallet.cmd_send(args)
+        self.assertFalse(any(c[0][0].startswith("sendtx") for c in mock_rpc.call_args_list))

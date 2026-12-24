@@ -11,6 +11,7 @@ import pytest
 
 import db
 import tau_defs
+from bls_keys import chain_verify
 from commands import (
     getapprovalrequest,
     getapprovalrequests,
@@ -24,7 +25,6 @@ from consensus.approvals import (
     parse_rule_change_request_checked,
 )
 from consensus.policy_mock import MockPolicyEvaluator
-from consensus.tx_signing import verify_tx_signature
 from tau_testnet_cli import cli, tx as tx_mod
 
 from test_cli_policy import (  # noqa: F401  (alice is a fixture)
@@ -318,7 +318,7 @@ def test_part_two_reaches_the_signed_payload_and_the_request_id(alice):
     assert rc == 0, err
     tx = _sent(recorded)
     assert tx["part"] == 2
-    assert verify_tx_signature(tx)[0]
+    assert chain_verify(tx)[0]
     request, why = parse_rule_change_request_checked(tx)
     assert request is not None, why
     assert request.part == 2

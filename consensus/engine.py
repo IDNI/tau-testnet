@@ -106,6 +106,7 @@ import tau_session
 
 from errors import (
     BlockchainBug,
+    DatabaseError,
     TauCommunicationError,
     TauEngineBug,
     TauEngineCrash,
@@ -1626,6 +1627,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             return lifecycle_mgr
 
         apply_tx_keys = _tx_keys(transactions)
+        # Block 0 is stored before any block applies, also on a rebuild
+        # or a reorg.
+        genesis_hash = chain_state.get_genesis_hash_bytes()
+        if transactions and genesis_hash is None:
+            # A node-local state, never a verdict: the apply of the block stops.
+            raise DatabaseError("the node has no valid block 0 to verify signatures against")
         for i, tx in enumerate(transactions):
             # One branch per transaction. Its journal child, allocator child and
             # state delta resolve together; a rejection that already stepped the
@@ -1701,7 +1708,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # Replay rejects too: the state hash binds the tx as rejected.
             precheck_rejected = False
             if not hard_reject:
-                sig_ok, sig_reason = verify_tx_signature(tx)
+                sig_ok, sig_reason = verify_tx_signature(tx, genesis_hash)
                 if not sig_ok:
                     logger.error("Tx %s signature rejected at apply: %s", tx_id, sig_reason)
                     accepted_in_block = False
