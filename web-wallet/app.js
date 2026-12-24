@@ -44,8 +44,9 @@ let governanceAdvisory = null;
 const GOV_DEBUG = false;
 let revisionEditors = [];
 
-// Balances/amounts/fees are bv[24] on-chain (commit 519fec0). Max value is
-// 2**24 - 1 = 16777215. Compute with exponentiation, NOT `1 << 24`: JS bitwise
+// A transfer amount, the rule input i2 and the custom fee o8 are bv[24]; an
+// account balance can be larger. Max value is 2**24 - 1 = 16777215.
+// Compute with exponentiation, NOT `1 << 24`: JS bitwise
 // shifts operate on 32-bit ints with a mod-32 shift count, so `1 << N` silently
 // wraps for N >= 32 (e.g. `1 << 64 === 1`).
 const TAU_BV_WIDTH = 24;
@@ -271,7 +272,7 @@ function init() {
     if (btnRefreshAccounts) btnRefreshAccounts.addEventListener('click', refreshKnownAccounts);
 
     if (txAmount) {
-        txAmount.min = "0";
+        txAmount.min = "1";
         txAmount.max = String(MAX_TAU_TRANSFER_AMOUNT);
         txAmount.step = "1";
     }
@@ -722,6 +723,24 @@ function refreshInfo() {
 
 
 
+// The amount text of the transfer to send, or null for no transfer. Amount 0
+// with a rule input sends the rule only. Throws for an amount the node refuses.
+function transferAmountToSend(recipient, amountVal, hasRule) {
+    const amountNum = amountVal === "" ? NaN : Number(amountVal);
+    if (!recipient || !amountVal || (amountNum === 0 && hasRule)) {
+        return null;
+    }
+    // The node parses the text with Python int(): it refuses "1e3" and "1.0".
+    if (!/^-?[0-9]+$/.test(amountVal)) {
+        throw new Error("Amount must be a whole number in decimal digits.");
+    }
+    // The range of check_transfer in consensus/tx_checks.py.
+    if (amountNum < 1 || amountNum > MAX_TAU_TRANSFER_AMOUNT) {
+        throw new Error(`Amount must be between 1 and ${MAX_TAU_TRANSFER_AMOUNT}.`);
+    }
+    return amountVal.toString();
+}
+
 async function onSendTransaction() {
     if (!currentKeyPair) {
         log("No wallet loaded.", "error");
@@ -778,21 +797,16 @@ async function onSendTransaction() {
     // const ruleInput = txRule.value.trim(); // Removed, using pre-check
 
     // 1. Transfer Logic
-    // User Requirement: If amount is 0 and rule is present, don't send the amount (transfer op).
-    const amountNum = amountVal === "" ? NaN : Number(amountVal);
-    const shouldSendTransfer = recipient && amountVal && (amountNum !== 0 || !ruleInputPreCheck);
-
-    if (shouldSendTransfer) {
-        if (!Number.isFinite(amountNum) || !Number.isInteger(amountNum)) {
-            log("Amount must be an integer.", "error");
-            return;
-        }
-        if (amountNum < 0 || amountNum > MAX_TAU_TRANSFER_AMOUNT) {
-            log(`Amount must be between 0 and ${MAX_TAU_TRANSFER_AMOUNT}.`, "error");
-            return;
-        }
+    let transferAmount;
+    try {
+        transferAmount = transferAmountToSend(recipient, amountVal, Boolean(ruleInputPreCheck));
+    } catch (e) {
+        log(e.message, "error");
+        return;
+    }
+    if (transferAmount !== null) {
         // "1" is transfer: [[from, to, amount]]
-        ops["1"] = [[senderPub, recipient, amountVal.toString()]];
+        ops["1"] = [[senderPub, recipient, transferAmount]];
     }
 
     // 2. Rule Logic

@@ -36,7 +36,9 @@ except Exception:
 import config
 import chain_state
 import db
+import tau_defs
 import tau_manager
+import tau_session
 from errors import TauEngineCrash
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
 from commands import sendtx, createblock
@@ -228,6 +230,40 @@ class TestFeeModelNativeE2E(_NativeFeeE2EBase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "INSUFFICIENT_FUNDS")
         self.assertEqual(chain_state.get_balance(poor), 100)
+
+    def test_balance_above_the_i2_width_passes_admission_and_apply(self):
+        start = tau_defs.MAX_TRANSFER_VALUE + 1
+        chain_state._balances[self.sender] = start
+        in_process = tau_manager.communicate_with_tau_multi
+        in_worker = tau_session.WorkerSession.evaluate
+        fed = []
+
+        def spy_in_process(*args, **kwargs):
+            fed.append(kwargs["input_stream_values"])
+            return in_process(*args, **kwargs)
+
+        def spy_in_worker(session, inputs, **kwargs):
+            fed.append(inputs)
+            return in_worker(session, inputs, **kwargs)
+
+        def transfer_i2():
+            values = [step[2] for step in fed if str(step.get(1)) == "100"]
+            fed.clear()
+            return values
+
+        with patch("tau_manager.communicate_with_tau_multi", spy_in_process), \
+                patch.object(tau_session.WorkerSession, "evaluate", spy_in_worker):
+            res = sendtx.queue_transaction(self._tx(100, 50), propagate=False)
+            self.assertTrue(res["ok"], f"queue failed: {res}")
+            admission_i2 = transfer_i2()
+            block_res = createblock.create_block_from_mempool()
+            apply_i2 = transfer_i2()
+
+        self.assertEqual(len(block_res.get("transactions", [])), 1, block_res)
+        self.assertEqual(set(admission_i2), {str(tau_defs.MAX_TRANSFER_VALUE)})
+        self.assertEqual(set(apply_i2), {str(tau_defs.MAX_TRANSFER_VALUE)})
+        self.assertEqual(chain_state.get_balance(self.sender), start - 100 - 10)
+        self.assertEqual(chain_state.get_balance(RECIPIENT), 100)
 
 
 @pytest.mark.skipif(not _NATIVE_TAU, reason="native tau module not available")

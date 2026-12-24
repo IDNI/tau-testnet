@@ -382,8 +382,14 @@ def clause_builds(body, *, pool: str, timeout=_SESSION_DEFAULT) -> tuple[bool, s
 
     Loss or timeout of the evaluator propagates: it says nothing about the clause.
     """
-    result = evaluator(pool).validate(body, timeout=timeout)
+    result = clause_build(body, pool=pool, timeout=timeout)
     return result.ok, result.error
+
+
+def clause_build(body, *, pool: str, timeout=_SESSION_DEFAULT):
+    """The build of `always ( body ).` in the pool's evaluator, as a
+    `tau_policy.PolicyBuild`. Loss or timeout of the evaluator propagates."""
+    return evaluator(pool).validate(body, timeout=timeout)
 
 
 def clause_unsat_core(body, *, pool: str, timeout=_SESSION_DEFAULT):

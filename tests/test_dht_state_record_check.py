@@ -332,14 +332,8 @@ def test_own_head_record_passes_when_the_head_moves_before_the_check(dht, head, 
 
 
 def _set_db_head(block_hash, number):
-    with db._db_lock:
-        db._db_conn.execute(
-            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_hash', ?)",
-            (block_hash,))
-        db._db_conn.execute(
-            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_number', ?)",
-            (str(number),))
-        db._db_conn.commit()
+    db.set_chain_state_value("canonical_head_hash", block_hash)
+    db.set_chain_state_value("canonical_head_number", str(number))
 
 
 @pytest.fixture
@@ -370,17 +364,17 @@ def test_is_canonical_block_of_an_unknown_block_or_with_no_head(stored_chain):
     assert db.is_canonical_block(stored_chain["genesis"].block_hash) is False
 
 
-def test_is_canonical_block_walks_only_at_a_height_with_a_fork(stored_chain, monkeypatch):
+def test_is_canonical_block_walks_no_chain(stored_chain, monkeypatch):
     walked = []
-    walk = db._canonical_confirmation_locked
-    monkeypatch.setattr(db, "_canonical_confirmation_locked",
-                        lambda cur, h, n: walked.append(h) or walk(cur, h, n))
+    for name in ("_canonical_confirmation_locked", "_canonical_path_locked",
+                 "_write_canonical_heights"):
+        monkeypatch.setattr(db, name, lambda *a, name=name: walked.append(name))
 
     assert db.is_canonical_block(stored_chain["a2"].block_hash) is True
     assert db.is_canonical_block(stored_chain["genesis"].block_hash) is True
-    assert walked == []
     assert db.is_canonical_block(stored_chain["a1"].block_hash) is True
-    assert walked == [stored_chain["a1"].block_hash]
+    assert db.is_canonical_block(stored_chain["b1"].block_hash) is False
+    assert walked == []
 
 
 def test_is_canonical_block_with_a_fork_at_the_head_height(stored_chain):
@@ -418,15 +412,6 @@ def test_record_of_a_stored_canonical_block_passes(dht, stored_chain):
     assert _put_state(dht, block.block_hash, _table(BALANCES, SEQUENCES)) is True
 
 
-@pytest.fixture
-def walks(monkeypatch):
-    walked = []
-    walk = db._canonical_confirmation_locked
-    monkeypatch.setattr(db, "_canonical_confirmation_locked",
-                        lambda cur, h, n: walked.append(h) or walk(cur, h, n))
-    return walked
-
-
 def test_record_with_wrong_accounts_runs_no_canonical_test(dht, stored_chain, monkeypatch):
     fork = _block_with_tau_state(dht, 1, stored_chain["genesis"].block_hash, (BALANCES, SEQUENCES))
     tested = []
@@ -436,45 +421,16 @@ def test_record_with_wrong_accounts_runs_no_canonical_test(dht, stored_chain, mo
     assert tested == []
 
 
-def test_repeated_record_of_a_fork_block_walks_once_for_each_head(dht, stored_chain, walks):
-    fork = _block_with_tau_state(dht, 1, stored_chain["genesis"].block_hash, (BALANCES, SEQUENCES))
-
-    assert _put_state(dht, fork.block_hash, _table(BALANCES, SEQUENCES)) is False
-    assert _put_state(dht, fork.block_hash, _table(BALANCES, SEQUENCES)) is False
-    assert walks == [fork.block_hash]
-
-    a3 = Block.create(3, stored_chain["a2"].block_hash, [], "", state_hash="14" * 32, timestamp=7)
-    db.add_block(a3)
-    _set_db_head(a3.block_hash, 3)
-
-    assert _put_state(dht, fork.block_hash, _table(BALANCES, SEQUENCES)) is False
-    assert walks == [fork.block_hash, fork.block_hash]
-
-
-def test_canonical_results_follow_a_reorg_to_a_fork(stored_chain, walks):
+def test_is_canonical_block_after_a_reorg_to_a_fork(stored_chain):
     a1, b1 = stored_chain["a1"].block_hash, stored_chain["b1"].block_hash
     assert (db.is_canonical_block(a1), db.is_canonical_block(b1)) == (True, False)
 
     _set_db_head(b1, 1)
 
     assert (db.is_canonical_block(a1), db.is_canonical_block(b1)) == (False, True)
-    assert walks == [a1, b1, a1, b1]
 
 
-def test_canonical_results_are_bounded_and_drop_the_oldest(stored_chain, walks, monkeypatch):
-    monkeypatch.setattr(db, "CANONICAL_RESULTS_MAX", 2)
-    a1, b1 = stored_chain["a1"].block_hash, stored_chain["b1"].block_hash
-    genesis = stored_chain["genesis"].block_hash
-
-    for block_hash in (a1, b1, genesis):
-        db.is_canonical_block(block_hash)
-
-    assert list(db._canonical_results) == [b1, genesis]
-    assert db.is_canonical_block(a1) is True
-    assert walks == [a1, b1, a1]
-
-
-def test_canonical_results_belong_to_one_database(stored_chain, walks, tmp_path):
+def test_is_canonical_block_in_a_second_database(stored_chain, tmp_path):
     import config
 
     a1 = stored_chain["a1"].block_hash
@@ -483,18 +439,18 @@ def test_canonical_results_belong_to_one_database(stored_chain, walks, tmp_path)
     config.set_database_path(str(tmp_path / "other.sqlite"))
     try:
         db.init_db()
+        assert db.is_canonical_block(a1) is False
         for block in stored_chain.values():
             db.add_block(block)
         _set_db_head(stored_chain["a2"].block_hash, 2)
 
         assert db.is_canonical_block(a1) is True
-        assert walks == [a1, a1]
     finally:
         config.set_database_path(old_path)
         db.init_db()
 
 
-def test_a_genesis_rewrite_drops_the_canonical_results(stored_chain):
+def test_is_canonical_block_after_a_genesis_rewrite(stored_chain):
     genesis = stored_chain["genesis"]
     artifact = Block.create(0, "0" * 64, [], "", state_hash="10" * 32, timestamp=9)
     db.add_block(artifact)

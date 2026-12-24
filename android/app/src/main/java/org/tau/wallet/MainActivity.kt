@@ -59,7 +59,8 @@ class MainActivity : AppCompatActivity() {
     private var publicKeyHex: String? = null
     private val secureRandom = SecureRandom()
 
-    // Balances/amounts/fees are bv[24] on-chain (max 2^24 - 1 = 16777215).
+    // A transfer amount, the rule input i2 and the custom fee o8 are bv[24]
+    // (max 2^24 - 1 = 16777215); an account balance can be larger.
     private val MAX_TRANSFER_AMOUNT = 16_777_215L
 
     private lateinit var sharedPreferences: SharedPreferences

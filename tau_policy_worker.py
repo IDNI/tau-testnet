@@ -51,6 +51,11 @@ def _no_verdict_can_change(code_names) -> bool:
     return not causes or not causes <= _FIXED_TEXT_CODES
 
 
+def _code_names(*reports) -> list:
+    return [name for report in reports if report is not None
+            for name in getattr(report, "code_names", None) or ()]
+
+
 class _InterpreterCache:
     """Recency-ordered cache. Pinned entries are never evicted, so the cache may
     exceed its capacity when every older entry is pinned."""
@@ -152,6 +157,7 @@ class _PolicyWorker:
         if itp is None:
             self.build_failures += 1
             info["error"] = info["diagnostics"][:_ERROR_LIMIT]
+            info["retry"] = _no_verdict_can_change(_code_names(report))
             return None, info
         self.builds += 1
         self._record_widths(text)
@@ -161,11 +167,12 @@ class _PolicyWorker:
         return itp, info
 
     def _step_interpreter(self, itp, inputs: dict, reports: list):
-        """(outputs, asked slots); outputs is None when the engine refuses the step."""
+        """(outputs, asked slots); outputs is None when the engine refuses the step,
+        and asked is None when it refuses to name the input slots."""
         asked, prep = _unwrap(self.tau.get_inputs_for_step(itp))
         reports.append(prep)
         if asked is None:
-            return None, []
+            return None, None
         vals = {slot: str(inputs.get(slot.name, "0")) for slot in asked}
         outs, srep = _unwrap(self.tau.step(itp, vals))
         reports.append(srep)
@@ -185,7 +192,10 @@ class _PolicyWorker:
                 detail = _diag(cap.text, *reports)[:_ERROR_LIMIT]
                 reason = ("clause cannot be evaluated: it reads no input stream"
                           if not asked else detail or "clause cannot be evaluated")
-                return {"ok": False, "phase": "build", **info, "error": reason}
+                # A clause that reads no input stream fails by its text.
+                retry = asked != [] and _no_verdict_can_change(_code_names(*reports))
+                return {"ok": False, "phase": "build", **info, "error": reason,
+                        "retry": retry}
         return {"ok": True, "phase": "build", **info}
 
     def step(self, key: str, text: str, inputs: dict) -> dict:
@@ -197,7 +207,7 @@ class _PolicyWorker:
         with _Capture() as cap:
             outs, asked = self._step_interpreter(itp, inputs, reports)
         self.steps += 1
-        names = [s.name for s in asked]
+        names = [s.name for s in asked or ()]
         info["diagnostics"] = _diag(cap.text, *reports)
         info["report"] = _report_summary(*reports)
         info["capture_complete"] = bool(info["capture_complete"] and cap.complete)
@@ -223,8 +233,7 @@ class _PolicyWorker:
         if core is None:
             out["error"] = ("\n".join(summary["errors"])
                             or _diag(cap.text, report))[:_ERROR_LIMIT]
-            out["retry"] = _no_verdict_can_change(
-                getattr(report, "code_names", None))
+            out["retry"] = _no_verdict_can_change(_code_names(report))
         return out
 
     def stats(self) -> dict:
