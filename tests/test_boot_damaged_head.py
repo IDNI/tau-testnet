@@ -1,5 +1,15 @@
-"""Boot guards for a damaged head row."""
+"""Boot guards for a damaged head row and for a database file in use."""
+import ctypes
+import importlib
 import json
+import os
+import resource
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
 
 import pytest
 
@@ -9,6 +19,171 @@ import db
 from commands import createblock
 
 GENESIS = "data/genesis.json"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CHILD_SECONDS = 60
+
+# The child opens the database the way the node does and holds it open until
+# its stdin closes.
+_OPEN_DB = """
+import sys
+import config, db
+config.set_database_path(sys.argv[1])
+db.init_db()
+print("open", flush=True)
+sys.stdin.read()
+"""
+
+
+def _bound_child():
+    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    resource.setrlimit(resource.RLIMIT_CPU, (CHILD_SECONDS, CHILD_SECONDS))
+    resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+
+
+_SERVER_MAIN = """
+import sys
+sys.argv = ["server.py"]
+import server
+server.main()
+"""
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _open_in_child(path, script=_OPEN_DB, env=None):
+    return subprocess.Popen(
+        [sys.executable, "-c", script, path], cwd=REPO, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, preexec_fn=_bound_child)
+
+
+def _hold(path):
+    holder = _open_in_child(path)
+    ready, _, _ = select.select([holder.stdout], [], [], CHILD_SECONDS)
+    assert ready and holder.stdout.readline() == "open\n", _stop(holder)
+    return holder
+
+
+def _stop(proc):
+    if proc.poll() is None:
+        proc.kill()
+    return proc.communicate(timeout=CHILD_SECONDS)
+
+
+def _run_to_end(proc):
+    try:
+        out, err = proc.communicate(input="", timeout=CHILD_SECONDS)
+    finally:
+        _stop(proc)
+    return proc.returncode, out, err
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the bound uses prctl")
+def test_a_second_node_process_on_one_database_file_is_refused(tmp_path):
+    path = str(tmp_path / "node.sqlite")
+    holder = _hold(path)
+    try:
+        rc, out, err = _run_to_end(_open_in_child(path))
+        assert rc != 0, (out, err)
+        assert "in use by another node process" in err, err
+    finally:
+        _stop(holder)
+    # The kernel frees the lock of a process that dies.
+    rc, out, err = _run_to_end(_open_in_child(path))
+    assert rc == 0 and out == "open\n", (out, err)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the bound uses prctl")
+def test_the_server_start_on_a_database_in_use_gives_one_error_line(tmp_path):
+    path = str(tmp_path / "node.sqlite")
+    # If the lock fails, the child must not use a network or a busy port.
+    env = dict(os.environ, TAU_DB_PATH=path, TAU_DATA_DIR=str(tmp_path / "data"),
+               TAU_HOST="127.0.0.1", TAU_PORT=str(_free_port()),
+               TAU_NETWORK_LISTEN="/ip4/127.0.0.1/tcp/0",
+               TAU_BOOTSTRAP_PEERS="[]", TAU_DHT_BOOTSTRAP="[]",
+               TAU_NETWORK_ISOLATED="true")
+    holder = _hold(path)
+    try:
+        rc, out, err = _run_to_end(_open_in_child(path, _SERVER_MAIN, env))
+    finally:
+        _stop(holder)
+    assert rc == 1, (out, err)
+    assert "Traceback" not in err, err
+    lines = [line for line in err.splitlines() if "CRITICAL" in line]
+    assert len(lines) == 1, err
+    assert f"Database {path} is in use by another node process" in lines[0]
+    # The start stops before the watchdog writes into the data folder.
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the bound uses prctl")
+def test_one_process_moves_its_lock_to_the_new_database(tmp_path, monkeypatch):
+    first, second = str(tmp_path / "a.sqlite"), str(tmp_path / "b.sqlite")
+    db.take_node_lock(first)
+    with monkeypatch.context() as patch:
+        patch.setattr(db.fcntl, "flock",
+                      lambda *_a: pytest.fail("the held lock was taken again"))
+        db.take_node_lock(first)
+    db.take_node_lock(second)
+    rc, out, err = _run_to_end(_open_in_child(first))
+    assert rc == 0 and out == "open\n", (out, err)
+    holder = _hold(first)
+    try:
+        with pytest.raises(db.DatabaseError, match="in use by another node"):
+            db.take_node_lock(first)
+    finally:
+        _stop(holder)
+
+
+def test_a_reload_of_the_db_module_keeps_the_lock_of_the_process(tmp_path):
+    path = str(tmp_path / "node.sqlite")
+    db.take_node_lock(path)
+    conn = db._db_conn
+    importlib.reload(db)
+    db._db_conn = conn
+    db.take_node_lock(path)
+
+
+def _open_lock_files(lock_path):
+    fds = os.listdir("/proc/self/fd")
+    return sum(1 for fd in fds
+               if os.path.realpath(f"/proc/self/fd/{fd}") == lock_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the count reads /proc")
+def test_two_threads_that_take_one_new_lock_at_once_both_succeed(tmp_path):
+    # A race shows only in some rounds, so each round takes a new path.
+    for round_ in range(200):
+        path = os.path.realpath(str(tmp_path / f"node{round_}.sqlite"))
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def take():
+            barrier.wait()
+            try:
+                db.take_node_lock(path)
+            except Exception as exc:  # noqa: BLE001 - the test counts each error
+                errors.append(exc)
+
+        threads = [threading.Thread(target=take) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(CHILD_SECONDS)
+        assert errors == [], (round_, errors)
+        assert db._node_lock_path == path
+        assert _open_lock_files(path + ".lock") == 1, round_
+
+
+def test_a_lock_file_that_cannot_be_made_stops_the_start(tmp_path):
+    (tmp_path / "file").write_text("")
+    path = str(tmp_path / "file" / "node.sqlite")
+    with pytest.raises(db.DatabaseError, match="Failed to open the lock"):
+        db.take_node_lock(path)
 
 
 def _head_hash():
