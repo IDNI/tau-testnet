@@ -2383,13 +2383,11 @@ def get_canonical_blocks_at_or_after_height(block_number: int) -> List[Dict]:
     """
     Returns canonical blocks with block_number >= the given number, ordered by block_number ASC.
     """
-    head = get_canonical_head()
-    if not head:
+    # Start at the head key, not at the hash in the JSON of the head row.
+    head_hash = get_chain_state_value('canonical_head_hash', '')
+    if not head_hash or get_block_by_hash(head_hash) is None:
         return []
-    head_hash = head.get('block_hash')
-    if not head_hash:
-        return []
-        
+
     import config
     path = get_chain_path(head_hash, get_genesis_hash())
     path_hashes = set(path)
