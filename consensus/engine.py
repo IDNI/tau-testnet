@@ -255,6 +255,7 @@ class ConsensusEngine(ABC):
         parent_snapshot: TauStateSnapshot,
         *,
         replay_mode: bool = False,
+        block_bytes: Optional[int] = None,
     ) -> ApplyBlockResult:
         """
         Apply the valid block payload over the active view to produce the next 

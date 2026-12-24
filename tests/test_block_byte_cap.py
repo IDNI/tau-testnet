@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -28,7 +29,7 @@ from block import (
     block_validity_reason,
 )
 from errors import BlockByteCapExceeded
-from consensus.engine import TauConsensusEngine
+from consensus.engine import ConsensusEngine, TauConsensusEngine
 from consensus.state import TauStateSnapshot
 from bls_keys import SK_ALICE, pubkey_hex, sign_header
 
@@ -584,6 +585,19 @@ def test_apply_refuses_a_given_count_over_the_cap(byte_counts):
         TauConsensusEngine().apply_block(
             MagicMock(), blk, _parent_snapshot(), block_bytes=MAX_BLOCK_BYTES + 1)
     assert byte_counts == []
+
+
+def test_abstract_apply_block_takes_block_bytes():
+    # The callers pass block_bytes to each engine, so the base must accept it.
+    abstract = inspect.signature(ConsensusEngine.apply_block).parameters
+    real = inspect.signature(TauConsensusEngine.apply_block).parameters
+    assert abstract["block_bytes"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert abstract["block_bytes"].default is None
+    keywords = [name for name, param in abstract.items()
+                if param.kind is inspect.Parameter.KEYWORD_ONLY]
+    for name in keywords:
+        assert real[name].kind is inspect.Parameter.KEYWORD_ONLY, name
+        assert real[name].default == abstract[name].default, name
 
 
 def test_apply_refuses_block_one_byte_over_cap():
