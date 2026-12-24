@@ -333,26 +333,27 @@ class TestUnresolvableAncestry(DeepChainTestCase):
 
     def test_numbering_break_is_reported_and_never_adopted(self):
         # The lying child arrives first and is stored as an orphan; its parent,
-        # a valid #21, arrives next. The pair must not become a "#30" head.
+        # a valid #21, arrives next. The head moves to #21, never to the "#30".
         parent = self.extend(self.main[-1].block_hash, 20, 1)[0]
         liar = signed_block(SK_CAROL, block_number=30, previous_hash=parent.block_hash,
                             transactions=[], timestamp=BASE_TS + 30)
         self.ingest([liar], expect='orphan')
         self.ingest([parent])
-        with self.assertLogs('chain_state', level='WARNING') as logs:
-            self.assertIsNone(chain_state.maybe_update_canonical_head())
+        with self.assertLogs('chain_state', level='WARNING') as logs, quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertIn(liar.block_hash[:16], logs.output[0])
         self.assertIn("corrupt", logs.output[0])
-        self.assertEqual(self.head(), self.main[-1].block_hash)
+        self.assertEqual(self.head(), parent.block_hash)
 
         with self.assertLogs('chain_state', level='ERROR') as logs:
             self.assertIsNone(chain_state.reorg_to(liar.block_hash))
         self.assertIn("REFUSED", logs.output[0])
+        self.assertIn("corrupt", logs.output[0])
+        self.assertEqual(self.head(), parent.block_hash)
 
     def test_a_rejected_child_does_not_send_the_head_back_to_an_old_fork(self):
-        # Once the head has a child it is no longer a childless "candidate".
-        # If everything above it is rejected, staying put must still beat the
-        # tip of an old fork further down.
+        # The rejected #30 does not hide its valid parent #21, so #21 must beat
+        # the tip of an old fork further down, also when it is the head.
         stale = self.extend(self.main[4].block_hash, 5, 2, proposer=SK_BOB)
         self.ingest(stale)
         parent = self.extend(self.main[-1].block_hash, 20, 1)[0]
@@ -360,6 +361,34 @@ class TestUnresolvableAncestry(DeepChainTestCase):
                             transactions=[], timestamp=BASE_TS + 30)
         self.ingest([liar], expect='orphan')
         self.ingest([parent])
+        with self.assertLogs('chain_state', level='WARNING'), quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), parent.block_hash)
+        with self.assertLogs('chain_state', level='WARNING'), quiet():
+            self.assertIsNone(chain_state.maybe_update_canonical_head())
+        self.assertEqual(self.head(), parent.block_hash)
+
+    def test_a_head_with_only_refused_blocks_above_it_beats_an_old_fork(self):
+        # A child with the next number takes the head out of the "candidates".
+        # If everything above it is refused, staying put must still beat the
+        # tip of an old fork further down.
+        self.enterContext(patch.object(chain_state, '_refused_blocks', {}))
+        stale = self.extend(self.main[4].block_hash, 5, 2, proposer=SK_BOB)
+        self.ingest(stale)
+        refused = signed_block(SK_ALICE, block_number=21, previous_hash=self.main[-1].block_hash,
+                               transactions=[], timestamp=BASE_TS + 21, state_hash="ab" * 32)
+        liar = signed_block(SK_CAROL, block_number=30, previous_hash=refused.block_hash,
+                            transactions=[], timestamp=BASE_TS + 30)
+        self.ingest([liar], expect='orphan')
+        self.ingest([refused])
+        self.assertNotIn(self.main[-1].block_hash, {h for h, _ in db.get_candidate_heads()})
+        with self.assertLogs('chain_state', level='ERROR') as logs, quiet():
+            self.assertIs(chain_state.maybe_update_canonical_head(), False)
+        self.assertIn("state_hash invariant mismatch", logs.output[0])
+        self.assertEqual(self.head(), self.main[-1].block_hash)
+        # Only a replay with a ready Tau records its refusal. Here it is not.
+        self.assertEqual(chain_state._refused_blocks, {})
+        chain_state._record_refused_block(refused.block_hash)
         with self.assertLogs('chain_state', level='WARNING'), quiet():
             self.assertIsNone(chain_state.maybe_update_canonical_head())
         self.assertEqual(self.head(), self.main[-1].block_hash)

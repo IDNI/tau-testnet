@@ -3122,21 +3122,31 @@ def load_rule_clauses_token() -> str | None:
         return _read_rule_clauses_token()
 
 
+# With many blocks at one height the planner picks the number index: quadratic.
+_CANDIDATE_HEADS_SQL = '''
+    SELECT b.block_hash, b.block_number
+    FROM blocks AS b
+    WHERE NOT EXISTS (
+        SELECT 1 FROM blocks AS child INDEXED BY idx_blocks_prev_hash
+        WHERE child.previous_hash = b.block_hash
+          AND child.block_number = b.block_number + 1
+    )
+'''
+
+
 def get_candidate_heads() -> List[tuple[str, int]]:
     """
-    Returns a list of (block_hash, block_number) for all blocks that do not have any known children.
+    Returns a list of (block_hash, block_number) for all blocks with no known
+    child whose block_number is their own plus one.
+
+    A child with another number is no link of a chain, so a node that stores
+    it ranks its parent as a node that never got it does.
     """
     if _db_conn is None:
         init_db()
     with _db_lock:
         cur = _db_conn.cursor()
-        cur.execute('''
-            SELECT block_hash, block_number 
-            FROM blocks 
-            WHERE block_hash NOT IN (
-                SELECT previous_hash FROM blocks
-            )
-        ''')
+        cur.execute(_CANDIDATE_HEADS_SQL)
         return cur.fetchall()
 
 def get_canonical_head() -> Optional[Dict]:
