@@ -854,7 +854,7 @@ async function onSendTransaction() {
     // --- Build Confirmation Summary ---
     let summaryText = `Please confirm your transaction:\n\n`;
 
-    if (shouldSendTransfer) {
+    if (transferAmount !== null) {
         // Try to find recipient name from address book if saved
         const recName = Object.keys(addressBook).find(name => addressBook[name] === recipient);
         summaryText += `🔹 Transfer:\n  Amount: ${amountVal}\n  To: ${recName ? `${recName} (${recipient.substring(0, 16)}...)` : recipient.substring(0, 24) + '...'}\n\n`;
