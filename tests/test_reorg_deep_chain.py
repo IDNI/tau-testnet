@@ -171,11 +171,7 @@ class TestDeepChainSync(DeepChainTestCase):
         chain = self.extend(self.genesis_hash, 0, DEEP)
         for blk in chain:
             db.add_block(blk)
-        with db._db_lock:
-            db._db_conn.execute(
-                "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_hash', ?)",
-                (chain[-1].block_hash,))
-            db._db_conn.commit()
+        db.set_chain_state_value("canonical_head_hash", chain[-1].block_hash)
 
         served = db.get_canonical_blocks_at_or_after_height(DEEP - 4)
         self.assertEqual([b['block_hash'] for b in served],

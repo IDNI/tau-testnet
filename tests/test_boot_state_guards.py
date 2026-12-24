@@ -37,6 +37,7 @@ def test_a_head_row_with_no_stored_state_refuses_instead_of_rebuilding(node_stat
 def test_a_missing_head_key_does_not_reprovision_genesis(node_state, keep_accounts):
     with db._db_lock:
         db._db_conn.execute("DELETE FROM chain_state WHERE key = 'canonical_head_hash'")
+        db._db_conn.execute("DELETE FROM canonical_heights")
         if not keep_accounts:
             db._db_conn.execute("DELETE FROM accounts")
         db._db_conn.commit()
