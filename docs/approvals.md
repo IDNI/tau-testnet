@@ -238,27 +238,30 @@ The scanner needs confirmed chain history, which no RPC serves today
 
 ## Policy parts
 
-An account can hold up to `MAX_POLICY_PARTS` (4) policy parts. A **part** is one
+An account can hold up to `MAX_POLICY_PARTS` (8) policy parts. A **part** is one
 `o5` clause, written and read like the single policy described above. **Part 1** is
-the policy that a direct `o5` rule or an accepted offer writes; parts 2 to 4 sit in
+the policy that a direct `o5` rule or an accepted offer writes; parts 2 to 8 sit in
 the same registry at their own reserved indices.
 
 A transfer passes only if **every** part allows it. The node tries the parts in
 ascending order and stops at the first that blocks, and the refusal names that part:
 the refusal message ends with `in policy part 2`. A block by part 1 carries no suffix.
-Each part costs one clause step per transfer, so an account with four parts costs
-four evaluations (see [Cost](#cost)).
 
-Parts 2 to 4 are set, revoked or accepted only through a `rule_change_request` that
+All parts of an account together hold at most `MAX_ACCOUNT_POLICY_COMPARISONS`
+(128) comparisons, on top of the 32 of one clause. A change that would pass the total
+is refused: `the policy parts of an account may hold 128 comparisons in all; with
+this change they would hold N`. Each part costs one clause step per transfer (see
+[Cost](#cost)).
+
+Parts 2 to 8 are set, revoked or accepted only through a `rule_change_request` that
 names the `part`. A direct `o5` rule and `rule_offer_accept` always write part 1.
-With no guard, a request for any part executes in the block that carries it.
+With no rule-change guard and no authority chain, a request for any part executes in
+the block that carries it.
 
 A write to any part fails the sender's open transfer requests, as a policy
 replacement does, and leaves the sender's open rule-change requests open.
 
-A guard judges each change by the part it names, so a different approver can hold
-each part: see [What the guard reads and writes](#what-the-guard-reads-and-writes)
-and the per-part guard template under [Wallet templates](#wallet-templates).
+Each part can have guards of its own: see [Authority chains](#authority-chains).
 
 ```bash
 tau-testnet policy change request --key alice --kind set --part 2 --file cap.tau --approver 19=<ypub>
@@ -278,6 +281,10 @@ at the reserved index `0xFFFFFFFF` (`RULE_CHANGE_GUARD_INDEX`) beside the accoun
 `o5` clause, and removed the same way. It is evaluated only for its author. An
 account with no guard behaves exactly as before.
 
+This guard is the **account-wide** one: it judges changes to every policy part. A
+part can also have guards of its own, in a chain for that part; both are described
+under [Authority chains](#authority-chains).
+
 ### What the guard reads and writes
 
 The guard writes `o5` (`0` blocks the change, `1` allows it) and reads only:
@@ -285,11 +292,11 @@ The guard writes `o5` (`0` blocks the change, `1` allows it) and reads only:
 | Stream | Meaning |
 |---|---|
 | `i1` | The kind of change, `bv[24]`, from the table below. |
-| `i2` | The policy part the change targets, `bv[24]`: 1 to 4 for kinds 1 to 3, and 0 for kinds 4 to 11. A guard that reads `i2` must type it `bv[24]` at every mention. |
+| `i2` | `bv[24]`. For kinds 1 to 3, the policy part the change targets (1 to 8). For kinds 4 and up, the chain it targets: the part number for a part's chain, 0 for the account-wide one. A guard that reads `i2` must type it `bv[24]` at every mention. |
 | `i5` | The timestamp of the block that carries the change, as for a transfer. |
 | `i18`–`i25` | The approval slots, `bv[384]`: the approver's public key once their signed vote is verified, `0` while empty. |
 
-In a guard `i2` is the part number. In a policy `i2` is the sender's balance, so a
+In a guard `i2` is the part or chain number. In a policy `i2` is the sender's balance, so a
 body must never be copied between a guard and a policy.
 
 Any other input, any output other than `o5`, a clause that does not write `o5`, or
@@ -301,76 +308,89 @@ widths and shape apply.
 | 1 | set policy | Register an `o5` clause. |
 | 2 | revoke policy | Remove the `o5` clause. |
 | 3 | accept offer | Accept a rule offer as the `o5` clause. |
-| 4 | set guard | Register or replace the guard itself. |
-| 5 | revoke guard | Remove the guard. |
+| 4 | set guard | Register or replace a guard: R1 of the account-wide chain or of a part's chain. |
+| 5 | revoke guard | Remove that guard. |
 
-Because the guard is judged on kind 4 and 5 as well, it protects itself: with a
-guard in force, replacing or removing it needs the same approvals.
+Kinds 6 to 19 set and revoke the rules above a guard (see
+[Authority chains](#authority-chains)). Because the guard is judged on kind 4 and 5
+as well, it protects itself: with a guard in force, replacing or removing it needs
+the same approvals.
 
 ### The two direct doors
 
 Two transactions still change the policy immediately: a `user_tx` carrying an `o5`
-rule in operation `0`, and `rule_offer_accept`. Each consults the guard with every
-slot empty. If the guard blocks, admission returns `RULE_CHANGE_NEEDS_APPROVAL`,
-and block apply records a soft reject with the receipt reason
-`rule_change_needs_approval`; nothing changes and the block stays valid. If it
-allows, the change executes as before. A guard that allows everything with empty
-slots, such as the weaker template below, therefore leaves those kinds open.
+rule in operation `0`, and `rule_offer_accept`. Both write part 1. Each is judged as
+a kind 1, 2 or 3 change of part 1, with every slot empty, by every rule that judges
+such a change. If one blocks, admission returns `RULE_CHANGE_NEEDS_APPROVAL`, and
+block apply records a soft reject with the receipt reason
+`rule_change_needs_approval`; nothing changes and the block stays valid. The same
+happens when no rule judges part 1 and the account has a chain elsewhere (see
+[Which rules judge](#which-rules-judge)). Otherwise the change executes as before. A
+guard that allows everything with empty slots, such as the weaker template below,
+therefore leaves those doors open.
+
+A direct rule or accept leaves the registered escape delay of part 1 as it is. The
+direct neutral rule, which removes part 1, removes its delay too.
 
 ### Requests
 
-`rule_change_request` is the way to make a change that the guard parks.
+`rule_change_request` is the way to make a change that a guard parks.
 
 | Field | Notes |
 |---|---|
-| `kind` | `1`–`5`, as above. |
-| `part` | The policy part, 1 to 4, default 1. Kinds 4 to 11 take part 1 only. It is signed when present, and it is part of the request id. |
-| `rule_text` | Required for kinds 1 and 4. For kind 3, the exact raw text of the offer. Absent for kinds 2 and 5. At most `MAX_RULE_CHANGE_TEXT_BYTES` (8192). The whole request in canonical JSON must also fit `TAU_MAX_RULE_CHANGE_REQUEST_BYTES` (24576), else admission gives `TX_TOO_LARGE`. A JSON escape makes a control or non-ASCII character longer. |
+| `kind` | `1`–`19`, as above and under [Authority chains](#authority-chains). |
+| `part` | Kinds 1 to 3 only: the policy part, 1 to 8, default 1. Kinds 4 and up refuse it. |
+| `chain` | Kinds 4 and up only: 0 (default) for the account-wide chain, 1 to 8 for a part's. Kinds 1 to 3 refuse it. |
+| `escape_blocks` | Kinds that carry a rule text only (1, 3 and the even kinds from 4): the [escape delay](#escape-delay) of the rule being written, an integer 1 to 9000 or `"never"`. Absent leaves the registered delay. |
+| `rule_text` | Required for kind 1 and the even kinds from 4. For kind 3, the exact raw text of the offer. Absent for the other kinds. At most `MAX_RULE_CHANGE_TEXT_BYTES` (8192). The whole request in canonical JSON must also fit `TAU_MAX_RULE_CHANGE_REQUEST_BYTES` (24576), else admission gives `TX_TOO_LARGE`. A JSON escape makes a control or non-ASCII character longer. |
 | `offer_id` | Kind 3 only: the offer being accepted. |
 | `approvers` | Slot to public key, up to 8. A request that names approvers needs approval slots active. May be empty, which leaves the time escape as the only way out. |
 | `expire_at_height` | The height after which the request expires. |
 | `fee_limit` | Charged once, at request time, as for transfer requests. |
 
-It is the only way to set or revoke a guard. The request id is derived from the
-signed fields, so it can be computed before sending, and kind 3 binds the offered
-text into the id.
+`part`, `chain` and `escape_blocks` are signed when present and are part of the
+request id. A request is the only way to set or revoke a guard. The request id is
+derived from the signed fields, so it can be computed before sending, and kind 3
+binds the offered text into the id.
 
 `rule_change_cancel` carries a `request_id`, is signed by the request's sender
 and is feeless. It ends an open request as `cancelled`; anyone else's cancel, an
 unknown id and an already resolved request are refused at admission
 (`NOT_REQUEST_SENDER`, `UNKNOWN_REQUEST`, `REQUEST_RESOLVED`).
 
-With **no guard**, or a guard that allows the change with empty slots, a request
-executes in the block that carries it. Otherwise it parks as `open`.
+A request that every judging rule allows with empty slots, or that nothing has to
+judge, executes in the block that carries it. Otherwise it parks as `open`.
 
 ### Votes and READY
 
 An approver answers with the same `transfer_vote` as for a transfer request, on
 the rule-change request id; the declared approvers and the one-vote rule are
-unchanged. A request is **ready** when the guard in force now allows the change
-with the slots filled so far. That is evaluated when the request is applied and at
-every approving vote. A decline records a refusal and fills nothing.
+unchanged. A request is **ready** when every rule that judges it now allows the
+change with the slots filled so far. That is evaluated when the request is applied
+and at every approving vote. A decline records a refusal and fills nothing.
 
 A ready request is written by the **end-of-block release sweep**, in the block that
 made it ready. The sweep releases ready requests in id order, at most
 `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` (8) per block; the rest wait for the next
 block. Each release re-screens the body, builds the clause, and writes the registry.
-The guard that judges a vote is the one in force at that vote, so replacing the
+The rules that judge a vote are the ones in force at that vote, so replacing a
 guard changes what an existing request needs.
 
 ### The time escape
 
-A request that is still `open` becomes ready on its own `RULE_CHANGE_DELAY_BLOCKS`
-(1000) blocks after it was mined, whatever the slots hold, and the sweep then
-releases it. This is the way out when an approver is lost or unwilling: without it,
-a guard naming a key nobody holds would freeze the policy for good. The cost is
-that a thief who cannot get approvals can also wait the delay out, which gives the
-owner that long to notice and cancel.
+A request that is still `open` can also become ready by time: once the **escape
+delay** in force has passed since it was mined, whatever the slots hold, and the
+sweep then releases it. The delay is `RULE_CHANGE_DELAY_BLOCKS` (1000) blocks unless
+a rule registers another; some rules never release by time (see
+[Escape delay](#escape-delay)). This is the way out when an approver is lost or
+unwilling. The cost is that a thief who cannot get approvals can also wait the delay
+out, which gives the owner that long to notice and cancel.
 
 A request that expires before its escape height expires without releasing. The CLI
-therefore defaults `--expire-in` to 2000 blocks, twice the delay, so a request it
-sends can use the escape, and warns when a shorter window rules it out. The window
-is capped by `MAX_APPROVAL_WINDOW_BLOCKS`.
+asks the node for the delay in force and defaults `--expire-in` to twice that delay,
+at least 2000 and at most 10000 blocks, or 2000 when the delay is `never`. It warns
+when `--expire-in` or `--expire-at-height` rules the escape out. The window is capped
+by `MAX_APPROVAL_WINDOW_BLOCKS`.
 
 ### Cancel and the owner/thief stalemate
 
@@ -390,14 +410,15 @@ change makes stale:
 | Kind released | Also fails (`failed`) |
 |---|---|
 | 1, 2, 3 | The sender's open transfer requests, as any policy replacement does. Rule-change requests are untouched. The release writes the part the request names. |
-| 4, 5 | The sender's other open rule-change requests, which were judged by a guard that no longer exists. Transfer requests are untouched. |
+| 4 and up | The sender's other open rule-change requests for the same chain (see [Sibling invalidation](#sibling-invalidation)). Transfer requests are untouched. |
 
 A release can also fail: the body no longer passes the screen or does not build, a
-revoke finds nothing to revoke, or an offered rule was accepted, rejected or has
-expired in the meantime. The request becomes `failed`, nothing is
-written, no sibling is failed, and the block stays valid; every node reaches the same
-result. Admission builds a request's clause before queueing the request; the release
-builds it again, and a failure there fails the request without failing the block.
+revoke finds nothing to revoke, a registered delay would no longer hold, or an
+offered rule was accepted, rejected or has expired in the meantime. The request
+becomes `failed`, nothing is written, no sibling is failed, and the block stays
+valid; every node reaches the same result. Admission builds a request's clause before
+queueing the request; the release builds it again, and a failure there fails the
+request without failing the block.
 
 ### Limits
 
@@ -410,41 +431,59 @@ per block, and a request that fails counts toward that cap.
 
 - `getapprovalrequests <address> [in|out|all]` and `getapprovalrequest <id>` return
   rule-change requests alongside transfer requests. A rule-change row has
-  `request_type: "rule_change"`, `kind`, `kind_name`, `body` (for kind 3, the exact
-  offered text), `body_hash`, `offer_id`, `approvers` with each slot's state
-  (`awaiting`, `approved`, `declined`), `voted`, `declined`, `ready`,
-  `created_height`, `escape_height`, `expire_at_height`, `status`
-  (`open`, `executed`, `expired`, `failed` or `cancelled`) and `failure_reason`.
+  `request_type: "rule_change"`, `kind`, `kind_name`, `part` (kinds 1 to 3, else
+  null), `chain` (kinds 4 and up, else null), `body` (for kind 3, the exact offered
+  text), `body_hash`, `offer_id`, `approvers` with each slot's state (`awaiting`,
+  `approved`, `declined`), `voted`, `declined`, `ready`, `created_height`,
+  `target_level`, `judge_status`, `judges`, `escape_blocks` (the delay the request
+  asks for: a number, `"never"` or null), `escape_delay_blocks` (the delay in force,
+  null for never), `escape_eligible`, `escape_height` (null for never),
+  `expire_at_height`, `status` (`open`, `executed`, `expired`, `failed` or
+  `cancelled`) and `failure_reason`. On a resolved row `judge_status` is null,
+  `judges` is empty, `escape_eligible` is false and `escape_delay_blocks` and
+  `escape_height` are null.
   `failure_reason` is a string on a request that failed after it was queued, and
   null otherwise:
   - `another authority change for this account was written at height H (request <id>)`:
-    a release of kinds 4 to 11 failed this request (see
+    a release of kinds 4 and up failed this request (see
     [Sibling invalidation](#sibling-invalidation));
-  - `could not be written at release: <problem>`: the release found the body no
-    longer passes the screen, or nothing left to revoke;
+  - `could not be written at release: <problem>`: the release found the change no
+    longer passes its checks;
   - `the account's authority chain changed; no rule judges this request any more`.
 
   The reason is node-local and advisory: it is not part of any committed root, so
   another node may show null for the same request, and so does a request that failed
   before the node recorded reasons. The CLI prints it as `why it failed: …` and the
   wallet as `Why it failed: …`.
-- `getapprovalpreview` accepts `"request_type": "rule_change"` with `kind`,
-  `rule_text`, `offer_id` and `approvers`, and reports whether the change would
-  execute at once, which approvers it needs, the screen result and the escape
-  delay. It is advisory and node-local.
-- `getruleoffers <address>` and `getapprovalslots <address>` return the account's
-  guard as `authority_rules` (level 1); the guard is not listed with the account's
-  `accepted_clauses`.
-- A rule-change row also carries `part`: the part a kind 1 to 3 request names, and
-  null for kinds 4 to 11.
-- `getapprovalslots <address>` returns `parts`, one entry per registered part with
-  its `part`, `clause_sha256`, `slots` and `unreadable`. `slots` is the union over
-  the parts. A slot that two parts give to different accounts is left out of it and
-  listed in `slot_conflicts` as `{"slot": N, "approvers": {"<part>": "<pubkey>"}}`.
+- `judges` lists the rules that judge a change, the part's own rule first:
+  `{"chain", "level", "name", "slots", "unreadable"}`, where `name` is such as
+  `part 1 R1` or `account-wide R1`. `judge_status` is `judge`, `none` (nothing has to
+  judge), `wait` (nothing judges and the change releases only by time) or `invalid`.
+- `getapprovalpreview` accepts `"request_type": "rule_change"` with `kind`, `part` or
+  `chain`, `rule_text`, `offer_id`, `approvers`, `escape_blocks` and `probe`. It
+  reports the screen result, `judge_status`, `judges`, the merged `slots` and
+  `slot_conflicts` of the judges, `new_body_slot_conflicts` (between a new authority
+  rule and the rules it would judge beside), `warnings` (sentences for the sender),
+  `escape_blocks`, `escape_delay_blocks`, `escape_eligible`, `escape_height`, and
+  whether the change would execute at once and which approvers it needs. With
+  `"probe": false` it skips the search over approver subsets and its candidate limit,
+  and the fields of that search are null. It is advisory and node-local.
+- `getapprovalslots <address> --kind K [--part P | --chain C]` returns the judges of
+  that change, with `slots` and `slot_conflicts`. `--part` goes with kinds 1 to 3
+  (default 1) and `--chain` with kinds 4 and up (default 0). `--request-id R` does
+  the same for an existing request.
+- `getapprovalslots <address>` returns `parts`, one entry per registered policy part
+  with its `part`, `clause_sha256`, `slots` and `unreadable`. `slots` is the union
+  over the parts. A slot that two parts give to different accounts is left out of it
+  and listed in `slot_conflicts` as `{"slot": N, "approvers": {"<part>": "<pubkey>"}}`.
   `clause_sha256` is the SHA-256 of the part bodies in ascending part order, joined
-  by a newline, so an account with one part has the same value as before.
-- `getruleoffers <address>` lists the parts as `policy_parts`: `[{"part", "body"}]`
-  in ascending part order, part 1 included. `accepted_clauses` lists part 1 only.
+  by a newline, so an account with one part has the same value as before. It also
+  lists every rule of every chain as `authority_rules: [{chain, level, body}]`.
+- `getruleoffers <address>` lists the parts as `policy_parts`
+  (`[{"part", "body", "escape_blocks"}]`, part 1 included) and the rules as
+  `authority_rules` (`[{"chain", "level", "body", "escape_blocks"}]`), where
+  `escape_blocks` is the delay in force, a number or `"never"`. `accepted_clauses`
+  lists part 1 only.
 - `getruleconflict` states that accepting an offer replaces part 1 only, and lists
   the other parts as `other_parts`.
 
@@ -462,17 +501,26 @@ tau-testnet policy parts [<address>] [--json]
 tau-testnet policy change cancel  --key alice --request-id <request_id>
 ```
 
-`--part N` (1 to 4, default 1) names the policy part of a `--kind set`, `revoke` or
-`accept` request. `policy parts` lists the parts of an address with their bodies and
-readable slots, and names any slot that two parts give to different accounts.
-`approval request --auto` refuses when the parts conflict on a slot and asks for
-`--approver SLOT=PUBKEY`; `approval preview` warns and leaves the slot out.
+`change request --part N` (1 to 8, default 1) names the policy part of a `--kind
+set`, `revoke` or `accept` request. `guard set` and `guard revoke` take `--part N`
+for the chain of that part and `--level L` (default 1) for the rule of that chain;
+without `--part` they change the account-wide chain. `--escape N|never` on `guard
+set` and `change request` sets the [escape delay](#escape-delay) of the rule being
+written, for **later** changes of it; a revoke takes none. `guard show` prints every
+rule of every chain with its delay, `policy parts` lists the parts with their
+bodies, readable slots and delays, and `approval slots` takes `--part` or `--chain`
+with `--kind`. `approval request --auto` refuses when the parts conflict on a slot
+and asks for `--approver SLOT=PUBKEY`; `approval preview` warns and leaves the slot
+out.
 
 `--body` takes the clause text inline instead of `--file`. Each request command
 accepts `--preview` (ask the node what it would need and send nothing),
-`--dry-run` (sign and print), `--fee`, `--expire-in` (default 2000) and
-`--expire-at-height`, and prints the request id. `--kind accept` fetches the offered
-text from the node, which keeps it only as node-local data.
+`--dry-run` (sign and print), `--fee`, `--expire-in` and `--expire-at-height`, and
+prints the request id. Before it builds a request the command asks the node about it
+(`probe: false`), prints the node's `warnings` to stderr and uses the delay in force
+for the default expiry; if the node cannot answer, it says so on one line, assumes
+the default delay and goes on. `--kind accept` fetches the offered text from the
+node, which keeps it only as node-local data.
 
 Without `--fee`, the command asks the node for a fee estimate. If the node refuses
 the transaction at admission, for example with `RULE_CHANGE_NEEDS_APPROVAL` or
@@ -494,10 +542,16 @@ A rule change is never decided by a transfer criterion:
 
 ### Wallet templates
 
-The web wallet's Policy Change Request panel and the guard templates in its
-editor menu cover four guards. The panel has a Policy part selector, shown for
-kinds 1 to 3, and each request row shows its part. Replace each placeholder key
-with the co-signer's 96-character public key hex and declare the approvers for
+The web wallet's Policy Change Request panel has a Policy part selector for kinds 1
+to 3, a "Whose guard" selector (account-wide or a part) and a level selector for
+the kinds that set or revoke a rule, and a field for the escape delay of later
+changes. Before it asks for confirmation it asks the node about the request and
+shows the chain, the judges, the delay in force, the requested delay and the node's
+warnings; if the node does not answer it says so and lets the user go on. Each
+request row shows its part or chain, its judges and both delays.
+
+The guard templates in the editor menu cover five guards. Replace each placeholder
+key with the co-signer's 96-character public key hex and declare the approvers for
 the slots shown.
 
 | Template | Slots | Effect |
@@ -505,45 +559,51 @@ the slots shown.
 | Any policy change needs co-signer X | `i18` | Every kind is blocked until X has voted. |
 | 2 of 3 co-signers for any policy change | `i18`, `i19`, `i20` | Every kind is blocked until any two of the three have voted. |
 | Revoking needs a co-signer (weaker) | `i18` | Setting a policy (kind 1), accepting an offer (kind 3) and replacing R1 (kind 4) are allowed with no approval; every other kind needs X. |
-| One approver per policy part, plus an account-wide one | `i18`, `i19`, `i20` | Every change needs Z (`i20`). A change of part 1 also needs X (`i18`), and a change of part 2 also needs Y (`i19`). Parts 3 and 4, and every change of the guard itself, need Z alone. |
+| One approver per policy part, plus an account-wide one | `i18`, `i19`, `i20` | One account-wide guard that reads `i2`. Every change needs Z (`i20`). A change of part 1 or of its chain also needs X (`i18`), and a change of part 2 or of its chain also needs Y (`i19`). Parts 3 to 8, and every change of the account-wide chain, need Z alone. |
+| Account-wide co-signer on slot 22 | `i22` | Every kind is blocked until the co-signer has voted. Meant for the account-wide guard beside guards of single parts (see [Slots](#slots)). |
 
 The weaker template does **not** stop a thief: they can replace the policy with a
 permissive one, or replace R1 itself, and then drain the account. Use it
-only to stop accidental or lone revocations. See
-[Authority chains](#authority-chains) for what it judges at each level.
+only to stop accidental or lone revocations. At R1 it lets R2 be created only with
+X; at R2 or above it protects nothing below it, because it allows replacing R1
+without approval, and R1 judges the policy.
 
 ## Authority chains
 
 One guard can be the weakest point of an account: whoever can change the guard can
 remove it. An **authority chain** puts a second rule above the first, and a third
-above that, up to four levels. Each level protects the one below it.
+above that, up to `MAX_AUTHORITY_LEVELS` (8) levels. Each level protects the one
+below it. An account has one **account-wide** chain and one chain for each policy
+part, all optional.
 
 ### Shape
 
-R0 is the account's `o5` policy, registered at index 5. The authority rules are
-registered at the reserved indices below the guard index: R(L) lives at
-`0xFFFFFFFF - (L - 1)`, for L = 1 to 4. R1 is the guard of the previous section.
-Levels are contiguous: R(L) exists only while R(L-1) does. The highest present level
-is the account's **top**. An account with no authority rule behaves exactly as before.
+R0 is a policy part. R(L) of a chain is its L-th authority rule. In the account-wide
+chain it is registered at `0xFFFFFFFF - (L - 1)`, so account-wide R1 is the guard of
+the previous section. In the chain of part P it is registered at
+`0xFFFE0000 + 256 * P + L`. Levels are contiguous: R(L) of a chain exists only
+while R(L-1) of that chain does. The highest present level is the chain's **top**.
 
-Every authority rule is written like the guard: it reads `i1`, `i5` and the slots
-`i18`–`i25`, writes `o5`, and is judged for its author only.
+Every authority rule is written like the guard: it reads `i1`, `i2`, `i5` and the
+slots `i18`–`i25`, writes `o5`, and is judged for its author only.
 
 | `i1` | Kind | Change |
 |---|---|---|
-| 1 | set policy | Register the `o5` clause (R0). |
-| 2 | revoke policy | Remove the `o5` clause. |
-| 3 | accept offer | Accept a rule offer as the `o5` clause. |
-| 4, 5 | set, revoke R1 | Register or replace R1; remove R1. |
+| 1 | set policy | Register the `o5` clause of a part (R0). |
+| 2 | revoke policy | Remove it. |
+| 3 | accept offer | Accept a rule offer as that clause. |
+| 4, 5 | set, revoke R1 | Register or replace R1 of a chain; remove it. |
 | 6, 7 | set, revoke R2 | As above for R2. |
-| 8, 9 | set, revoke R3 | As above for R3. |
-| 10, 11 | set, revoke R4 | As above for R4. |
+| … | … | … |
+| 18, 19 | set, revoke R8 | As above for R8. |
 
-For L = 1 to 4, setting R(L) is kind `2L + 2` and revoking it is kind `2L + 3`.
+For L = 1 to 8, setting R(L) is kind `2L + 2` and revoking it is kind `2L + 3`. The
+chain is named by the request's `chain`, the part by its `part`, and either is what
+`i2` holds.
 
-### Validity and the judge
+### Which rules judge
 
-A change is checked for validity first, against the chain as it stands:
+A change is checked for validity first, against the chain it targets:
 
 - setting R(L) needs L no higher than top + 1, so a level cannot be skipped;
 - revoking R(L) needs L equal to top, so a rule cannot be removed from under the one
@@ -551,73 +611,108 @@ A change is checked for validity first, against the chain as it stands:
 
 An invalid change is refused at admission and fails when it is applied.
 
-A valid change is judged by **R(min(target + 1, top))**, where the target is 0 for
-kinds 1 to 3 and L for the kinds that set or revoke R(L). Changes to the policy are
-judged by R1; changes to R1 by R2; and so on, until the top, which judges itself and
-the creation of the level above it. With no authority rule at all, nothing judges
-and the change executes at once. Only the judge's body is evaluated, with the slots
-the request declares.
+A valid change is judged by up to two rules, and **both must allow it**:
 
-A request is judged against the chain in force at each vote, so creating or removing
-a level changes what an existing request needs.
+- **R(min(target + 1, top))** of the chain it targets, where the target is 0 for
+  kinds 1 to 3 (the chain of the part) and L for the kinds that set or revoke R(L).
+  Changes to a part are judged by its R1; changes to its R1 by its R2; and so on,
+  until the top, which judges itself and the creation of the level above it.
+- **account-wide R1**, for a change that targets a part or a part's chain. A change
+  of the account-wide chain is judged by that chain alone.
 
-### The escape follows the target
+When neither exists and the account has a chain somewhere, the change **waits**: it
+parks and releases after `RULE_CHANGE_DELAY_BLOCKS`, and can be cancelled until
+then. When the account has no chain at all, nothing judges and the change executes
+at once. So the first guards of several parts, sent in one block, are all written at
+once. A request is judged against the rules in force at each vote, so creating or
+removing a level changes what an existing request needs.
 
-The time escape of the previous section applies by what a change targets, not by who
-judges it. Kinds 1 to 5, which change the policy or R1, can still be released after
-`RULE_CHANGE_DELAY_BLOCKS` (1000) blocks. Kinds 6 to 11, which change R2 and above,
-**never escape**: only the judge's approvals release them. A row for such a request
-reports `escape_eligible: false` and a null `escape_height`.
+### Escape delay
+
+Each rule, R(L) of a chain or a policy part, has a delay after which an open change
+**of that rule** releases without approvals:
+
+| Target | Default |
+|---|---|
+| a policy part, or R1 | `RULE_CHANGE_DELAY_BLOCKS` (1000) |
+| R2 and above | never |
+
+A set or accept request can register another with `escape_blocks`: 1 to
+`MAX_ESCAPE_DELAY_BLOCKS` (9000) blocks, or `"never"`. It is the delay of **later**
+changes of that rule, not of the request that sets it.
+
+- The delay **in force** counts, also for requests that are already open. Changing
+  it is a change of the rule it is on, so it needs the approvals of that rule's
+  judges.
+- A revoke removes the registered delay. Registering the default removes it too.
+- A change that no rule judges waits 1000 blocks whatever is registered.
+- A rule's delay may not be longer than the delay of a rule above it in its chain,
+  `never` being the longest. For a part without a chain, the account-wide rules are
+  the ones above it. A part with no rule above it at all may have at most 1000
+  blocks. A set or accept that would break this is refused, with `the delay of
+  <rule above> is shorter than the delay of <rule>; raise <rule above> first` (or
+  `… in this request`), or `<part> has no rule above it, so its delay may be at most
+  1000 blocks`. So raise the guard first, then the rule it guards.
+- A request can release by time only if it expires after its escape height. Its
+  window is at most `MAX_APPROVAL_WINDOW_BLOCKS` (10000).
+
+The delay counts blocks, so it does not advance while the chain makes none.
+
+A row for a change that never releases by time has `escape_eligible: false` and a
+null `escape_height`.
 
 ### Sibling invalidation
 
-A release of any authority write (kinds 4 to 11) fails the sender's other open
-rule-change requests, because they were judged by rules that may no longer exist.
-Transfer requests are untouched. Pending requests are discarded, not re-judged, and
-must be sent again.
+A release of an authority write (kinds 4 and up) fails other open rule-change
+requests of the sender, because they were judged by rules that may no longer exist:
+
+- a write to the **account-wide** chain fails all of them;
+- a write to the chain of part P fails those that name part P or chain P.
+
+A policy write (kinds 1 to 3) fails no rule-change request. Transfer requests are
+untouched. A failed request is not judged again; send it again if still wanted.
+
+Releases in one block run in request id order, so the result of two authority
+writes in one block can depend on that order:
+
+- an account-wide guard and a part's first guard: if the account-wide one is written
+  first, the part's guard fails; in the other order both are written;
+- a part's guard and that part's rule: if the guard is written first, the rule
+  fails; in the other order both are written.
+
+Send these in **separate blocks**. The first guards of different parts can share a
+block.
+
+### Slots
+
+A request names each approver once, so the rules that judge one change must agree on
+where each approver sits. The convention: guards of a part use `i18`–`i21`, the
+account-wide guard uses `i22`–`i25`, and an account that approves for both sits in
+the same slot in both. Two kinds of conflict exist between judging rules:
+
+- one slot read for two different keys: a vote fills the slot once, so the rules
+  cannot both be satisfied;
+- one key read in two slots: a request can name that account in one of them only.
+
+Approvals may then never be able to release such a change. The node lists both in
+`slot_conflicts` and leaves the slot or key out of `slots`, and a preview warns
+before the rule is written.
 
 ### Finding the slots
 
-The slots a change needs belong to the rule that judges it, which is not always the
-rule it replaces.
-
-- `getapprovalslots <address> --kind K` returns the slots read by the judge of kind
-  K, `judge_status` (`none`, `judge` or `invalid`) and `judge_level`.
-- `getapprovalslots <address> --request-id R` does the same for an existing request,
-  and for a request with a fixed target level, that level's slots.
-- `getruleoffers` and `getapprovalslots` list every authority rule as
-  `authority_rules: [{level, body}]`; they are not listed with `accepted_clauses`.
-- Each rule-change row carries `target_level`, `judge_status`, `judge_level` and
-  `escape_eligible`, and `escape_height`, which is null above R1.
-
-### CLI
+The slots a change needs belong to the rules that judge it, which are not always
+the rule it replaces. Ask before declaring anyone:
 
 ```bash
-tau-testnet policy guard set    --level 2 --key alice --file r2.tau --approver 18=<ypub> --approver 19=<zpub>
-tau-testnet policy guard revoke --level 2 --key alice
-tau-testnet policy guard show   [<address>]
+tau-testnet approval slots <address> --kind 1 --part 2
+tau-testnet approval slots <address> --kind 4 --chain 1
 ```
-
-`--level N` (1 to 4, default 1) selects the level to set or revoke; `guard show`
-prints every level present. The request commands print the judging level and warn
-when a request has no escape.
-
-### Wallet
-
-The Policy Change Request panel has a level selector for the kinds that set or
-revoke an authority rule, and shows the judging level and the escape for each
-request. The guard templates apply to whichever level they are installed at. The
-weaker template allows kinds 1, 3 and 4 without anyone, so:
-
-- at R1 it protects against lone revocations only: creating R2 needs X, but
-  replacing R1 does not, and neither does setting a policy;
-- at R2 or above it protects nothing below it, because it allows replacing R1
-  without approval, and R1 judges the policy.
 
 ### Example: recovery keys
 
 Alice guards her policy with co-signer X. She wants a second layer, so that a lost
-X can be replaced, but only with the agreement of two recovery keys, Y and Z.
+X can be replaced, but only with the agreement of two recovery keys, Y and Z. All
+rules here are in the account-wide chain.
 
 **Step 1. R1: X must approve every change.** This is the first template in the
 [wallet table](#wallet-templates), registered with `guard set` (level 1). X is
@@ -648,16 +743,17 @@ yet. Ask which slots that judge reads before declaring anyone:
 tau-testnet approval slots <alice-address> --kind 6
 ```
 
-It reports `judge_level` 1 and slot 18. Alice declares X there; X approves.
+It reports the judge `account-wide R1` and slot 18. Alice declares X there; X
+approves.
 
 ```bash
 tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
 tau-testnet approval approve --key x <request_id>
 ```
 
-The request row shows `judge_level: 1` and a null `escape_height`: kinds 6 to 11
-never escape, so only X can release it. When it is written, R2 is the top and R1 is
-no longer the account's last line of defence.
+The request row shows that judge and a null `escape_height`: a change of R2 never
+releases by time, so only X can release it. When it is written, R2 is the top and R1
+is no longer the account's last line of defence.
 
 **Step 3. X loses their key.** Alice requests a replacement of R1 (kind 4) that
 names a new co-signer, X2, in the new body (`r1-new.tau`, the same text as step 1
@@ -672,35 +768,87 @@ tau-testnet approval approve --key y <request_id>
 tau-testnet approval approve --key z <request_id>
 ```
 
-The row shows `judge_level: 2` and an `escape_height` 1000 blocks after the request
-was mined. Y and Z fill slots 18 and 19, so the request is ready and is written in
-the block of the second vote. X is not a declared approver, so a vote from X's old
-key is refused (`NOT_AN_APPROVER`) and would fill nothing. The release fails
+The row shows the judge `account-wide R2` and an `escape_height` 1000 blocks after
+the request was mined. Y and Z fill slots 18 and 19, so the request is ready and is
+written in the block of the second vote. X is not a declared approver, so a vote from
+X's old key is refused (`NOT_AN_APPROVER`) and would fill nothing. The release fails
 Alice's other open rule-change requests; send them again if still wanted.
 
 R2 protects against a quick replacement of R1, not against a patient one. A request
-for kind 4 or 5 is still released by the 1000-block time escape, whoever holds the
-key. The window is the protection: the owner sees the request and can cancel it
+for kind 4 or 5 is still released by the time escape, whoever holds the key. The
+window is the protection: the owner sees the request and can cancel it
 (`tau-testnet policy change cancel --key alice --request-id <request_id>`) before
-the escape height. Changes to R2 itself, with no escape, are the ones that need Y
-and Z.
+the escape height. Register `--escape never` on R1 to close that way, after which
+only approvals change it.
+
+### Example: a lender's lock
+
+A borrower's part 1 holds a rule the lender wrote, and it must stay until the lender
+agrees. The borrower's co-signer A holds the account-wide guard (slot 22), the
+lender L holds part 1 (slot 18). The texts are the
+[account-wide co-signer template](#wallet-templates) with `<apub>` (`account.tau`),
+and:
+
+```tau
+always ( (i18[t]:bv[384] = { #x<lpub> }:bv[384])
+    ? (o5[t]:bv[24] = { #x000001 }:bv[24])
+    : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).
+```
+
+(`lender.tau`, part 1's R1) and the lender's rule, here a cap of 1000 (`cap.tau`):
+
+```tau
+always ( (i1[t]:bv[24] > { #x0003e8 }:bv[24])
+    ? (o5[t]:bv[24] = { #x000000 }:bv[24])
+    : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).
+```
+
+The order matters: a rule's delay may not be longer than its guard's, so the guard
+gets `never` before the rule does. The account-wide guard comes first, and on an
+account with no rule it is written at once.
+
+```bash
+tau-testnet policy guard set --key borrower --file account.tau --approver 22=<apub>
+tau-testnet policy guard set --key borrower --part 1 --level 1 --escape never \
+    --file lender.tau --approver 22=<apub>
+tau-testnet approval approve --key a <request_id>
+tau-testnet policy change request --key borrower --kind set --part 1 --escape never \
+    --file cap.tau --approver 18=<lpub> --approver 22=<apub>
+tau-testnet approval approve --key lender <request_id>
+tau-testnet approval approve --key a <request_id>
+```
+
+Part 1's R1 is judged by the account-wide R1 alone, because part 1 has no rule yet.
+The rule is judged by both, so L's vote alone does not release it. From now on a
+change of part 1 or of its R1 needs L and A, and never releases by time.
+
+The account-wide R1 keeps the default delay here, so whoever holds the borrower's key
+can still replace it after 1000 blocks unless the request is cancelled. That does not
+release part 1: its own R1 still has to approve every change of it. Add
+`--escape never` to the first command to close that way too.
 
 ### Risks
 
-- **R1 can still escape.** Changes to R1 are kinds 4 and 5, which escape after 1000
-  blocks even when R2 judges them. R2 protects R1 against a quick replacement, not
-  against a patient one.
-- **A top rule at R2 or above can freeze.** Kinds 6 to 11 never escape. If the
-  approvers a top rule needs are lost, that level can never be replaced or revoked.
-  Keep the approvers of R2 and above in better custody than those of R1.
+- **Without an account-wide guard, empty places can be filled.** Whoever holds the
+  key can fill an empty part, or add an account-wide guard, after 1000 blocks unless
+  the request is cancelled. A rule that blocks everything then freezes the account.
+- **An account-wide guard does not lend its delay.** It judges a change in an empty
+  part or to a part without a guard, but the delay in force is that of the rule being
+  written, which has none yet: a new rule in an empty part and a first guard on a
+  part release after 1000 blocks, even when the account-wide R1 is `never`. Watch
+  for open requests and cancel.
+- **R1 can still escape.** A change to R1 releases after its delay even when R2
+  judges it, unless R1 registers `never`.
+- **`never` with lost approvers cannot be undone.** Rules at R2 and above never
+  release by time unless they register a number, and any rule that registers `never`
+  is in the same position. If the approvers it needs are lost, it can never be
+  replaced or revoked. Keep those approvers in better custody.
 - **A top rule that allows its own parent with no approval is a takeover.** An
-  attacker creates a permissive R(top+1) at once and owns the account. The cutover
-  audit flags this as UNSAFE.
-- **Sibling invalidation can discard pending requests.** Every release of kinds 4
-  to 11 fails the sender's other open rule-change requests.
-- **Policy-worker cost.** Each level is a registered clause with its own worker
-  build, and each judge evaluation costs a clause step. Four levels per account
-  multiply the registry and the evaluation work; keep bodies small.
+  attacker creates a permissive R(top+1) at once and owns the chain. The cutover
+  audit flags this as UNSAFE for the account-wide chain.
+- **Sibling invalidation can discard pending requests.**
+- **Policy-worker cost.** Each rule is a registered clause with its own worker
+  build, and each judge evaluation costs a clause step. Keep bodies small.
 
 ### Cutover
 
@@ -733,7 +881,8 @@ replay's own output goes to `<work-dir>/replay.log`; stderr shows one line,
    with block, transaction index, sender and kind. The old code ignored them as
    invalid; the new code applies them, so a non-empty list changes history.
 4. **Audit the installed bodies.** The tool lists every authority entry in the
-   registry, and classifies each account's top body with the real engine, with empty
+   registry, including the rules of part chains, which it does not classify. It
+   classifies each account's account-wide top body with the real engine, with empty
    slots and the timestamp of the block after the tip. UNSAFE means the body allows
    creating the next level with zero approvals while blocking some other kind it
    judges; OPEN means it blocks nothing, as it did before; SAFE is anything else.
@@ -755,7 +904,7 @@ replay's own output goes to `<work-dir>/replay.log`; stderr shows one line,
 | Stream | Width | Role |
 |---|---|---|
 | `i1` | `bv[24]` | transfer amount |
-| `i2` | `bv[24]` | sender balance in a policy; the policy part a change targets in a rule-change guard |
+| `i2` | `bv[24]` | sender balance in a policy; in a rule-change guard, the policy part (kinds 1 to 3) or the chain (kinds 4 and up, 0 = account-wide) a change targets |
 | `i3` / `i4` | `bv[384]` | sender / recipient pubkey |
 | `i12` | `bv[384]` | sender pubkey — set by the node; a clause body must not reference it |
 | `i18`–`i25` | `bv[384]` | approval slots: node-written, clause-readable, `0` = no vote |
@@ -836,9 +985,12 @@ the width the clause declared for that stream, the transfer is blocked.
 | `MAX_RULE_CHANGE_TEXT_BYTES` | `8192` | Size of a rule-change request's `rule_text`. |
 | `RULE_CHANGE_DELAY_BLOCKS` | `1000` | Blocks after which an open rule-change request is ready with no approvals. |
 | `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` | `8` | Rule-change requests the end-of-block sweep writes per block. |
-| `RULE_CHANGE_GUARD_INDEX` | `0xFFFFFFFF` | Registry index of an account's rule-change guard. |
-| `MAX_POLICY_PARTS` | `4` | Policy parts an account can hold; a transfer must pass each one. |
-| `MAX_APPROVAL_WINDOW_BLOCKS` | `10_000` | CLI `--expire-in` defaults to `1000`. |
+| `RULE_CHANGE_GUARD_INDEX` | `0xFFFFFFFF` | Registry index of the account-wide R1. |
+| `MAX_AUTHORITY_LEVELS` | `8` | Levels of one authority chain. |
+| `MAX_ESCAPE_DELAY_BLOCKS` | `9000` | Longest registered escape delay. |
+| `MAX_POLICY_PARTS` | `8` | Policy parts an account can hold; a transfer must pass each one. |
+| `MAX_ACCOUNT_POLICY_COMPARISONS` | `128` | Comparisons over all policy parts of one account. |
+| `MAX_APPROVAL_WINDOW_BLOCKS` | `10_000` | Longest window of a request; CLI `--expire-in` defaults to `1000`, and for rule-change requests to [twice the delay](#the-time-escape). |
 | `MAX_CUSTOM_INPUTS_PER_REQUEST` | `8` | Indices ≥ 26. |
 | `MAX_CUSTOM_INPUT_BYTES` | `256` | Per entry. |
 | `MAX_VOTE_REASON_BYTES` | `256` | Signed and merkle-covered, but excluded from the approval-state root. |
@@ -856,7 +1008,9 @@ Measured on the reference engine build, so approximate. A transfer from an
 account that has a clause costs one clause evaluation: about 3 ms for a small
 clause and about 10 ms at the 32-comparison limit. Building a clause on first use
 takes about 0.07 s at 8 comparisons and about 0.4 s at 32. None of these depends
-on how many accounts hold clauses.
+on how many accounts hold clauses. An account with several parts costs one
+evaluation per part: at the 128-comparison limit, eight parts take about a tenth
+longer than four.
 
 ## Error codes
 
@@ -878,24 +1032,33 @@ on how many accounts hold clauses.
 | `REQUEST_EXPIRED` | `expire_at_height` passed before the vote. |
 | `REQUEST_RESOLVED` | Already `executed` or `failed`. |
 | `UNKNOWN_REQUEST` | No such request id. |
-| `RULE_CHANGE_NEEDS_APPROVAL` | The sender's rule-change guard blocks a direct `o5` change (op-0 rule or offer accept) with empty slots. Block apply gives the receipt reason `rule_change_needs_approval`. |
+| `RULE_CHANGE_NEEDS_APPROVAL` | A direct `o5` change (op-0 rule or offer accept) that a judging rule blocks with empty slots, or that no rule judges on an account with a chain (`No rule judges this change: send it as a rule-change request, which releases after 1000 blocks.`). Block apply gives the receipt reason `rule_change_needs_approval`. |
 | `INVALID_RULE_CHANGE_REQUEST` | A `rule_change_request` is malformed, its body fails the screen or does not build, its precondition fails (nothing to revoke, or the offer is not open, not addressed to the sender, or its text does not match), it names approvers while approval slots are inactive, or it breaks the authority chain's validity rules. The chain reasons are listed below the table. |
 | `INVALID_RULE_CHANGE_CANCEL` | A `rule_change_cancel` is malformed. |
 | `NOT_REQUEST_SENDER` | Only the request's sender may cancel it. |
 
 An `INVALID_RULE_CHANGE_REQUEST` that breaks the rules of an [authority chain](#authority-chains) carries one of these reasons:
 
-- `R{L} needs R{L-1} first`: a level was skipped; set the lower level first.
+- `R{L} needs R{L-1} first`: a level was skipped; set the lower level first. In a
+  part's chain the text ends `in the part P chain`, as the next one does.
 - `only the top rule R{top} can be revoked`: revoke from the top down.
 - `there is no registered R{L} authority rule to revoke`: that level is not installed.
-- `there is no registered rule-change guard to revoke`: the same for R1.
-- `kind must be 1..11`: the kind is outside the table.
+- `there is no registered rule-change guard to revoke`: the same for account-wide R1.
+- `there is no registered part P R{L} authority rule to revoke`: the same in a part's chain.
+- `kind must be 1..19`: the kind is outside the table.
+- the delay texts of [Escape delay](#escape-delay).
 
-A request that names a `part` can also be refused with one of these reasons:
+A request that names a `part`, a `chain` or `escape_blocks` can also be refused with
+one of these reasons:
 
-- `part must be an integer 1..4`: the part is not an integer in range.
-- `this kind carries no part`: kinds 4 to 11 take part 1 only.
+- `part must be an integer 1..8`, `chain must be an integer 0..8`: out of range.
+- `this kind carries no part`, `this kind carries no chain`: the field belongs to
+  the other kinds.
+- `this kind carries no escape_blocks`: the kind carries no rule text.
+- `escape_blocks must be an integer 1..9000 or "never"`.
 - `there is no registered policy part N to revoke`: that part is not registered.
+- `the policy parts of an account may hold 128 comparisons in all; with this change
+  they would hold N`.
 
 ## Activation
 
@@ -972,8 +1135,6 @@ that it cannot check.
   it costs `C(M,N)` terms, so the 32-comparison clause limit and the 16384-byte
   `TAU_MAX_USER_TX_BYTES` gossip cap put the practical ceiling near `M<=5` at
   `N=3`. Nothing ships to help you write one.
-- **Per-part escape settings.** A part cannot be locked against the time escape, so
-  a lock on one part delays its owner by `RULE_CHANGE_DELAY_BLOCKS` and no more.
 - **Approvers attaching data**, beyond the decline reason.
 - **Real Google Identity / OAuth.** The bot is Google-Authenticator-compatible
   TOTP, which is the actual mechanism; no Google API is contacted.

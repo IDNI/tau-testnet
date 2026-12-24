@@ -547,35 +547,44 @@ and limits are in [approvals.md](approvals.md#guarding-policy-changes).
 tau-testnet policy guard set --key alice --file guard.tau --approver 18=<xpub>
 tau-testnet policy guard revoke --key alice
 tau-testnet policy guard show <address>
+tau-testnet policy guard set --key alice --part 2 --level 1 --escape never --file guard2.tau --approver 22=<apub>
 tau-testnet policy change request --key alice --kind set --file policy.tau --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind revoke --approver 18=<xpub>
 tau-testnet policy change request --key alice --kind accept --offer-id <offer_id>
-tau-testnet policy change request --key alice --kind set --part 2 --file policy.tau --approver 19=<ypub>
+tau-testnet policy change request --key alice --kind set --part 2 --escape never --file policy.tau --approver 19=<ypub>
 tau-testnet policy parts <address>
 tau-testnet policy change cancel --key alice --request-id <request_id>
 ```
 
-`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1;
-`--level N` (1 to 4) sets or revokes a higher authority rule instead, and `guard
-show` lists every level present. `change request --kind` is `set`, `revoke` or
-`accept`. All request commands take `--body`
-in place of `--file`, `--fee`, `--expire-in N` (default 2000 blocks, so the
-1000-block time escape can apply), `--expire-at-height`, `--preview` (ask the node,
-send nothing) and `--dry-run`, and print the request id. `cancel` is feeless.
-They exit like the other transaction commands.
+`guard set` and `guard revoke` are rule-change requests of kind 4 and 5 at level 1.
+`--level N` (1 to 8) sets or revokes a higher authority rule instead, and `--part N`
+(1 to 8) works on the chain of that policy part; without it the account-wide chain
+is meant. `guard show` lists every rule of every chain with its escape delay.
+`change request --kind` is `set`, `revoke` or `accept`, and `--part N` (default 1)
+names the policy part. `--escape N|never` (1 to 9000 blocks) on `guard set` and
+`change request` is the escape delay for later changes of the rule being written; a
+revoke takes none.
 
-The slots a change needs belong to the rule that judges it, which is not always the
-rule it replaces. Ask the node before declaring approvers:
+All request commands take `--body` in place of `--file`, `--fee`, `--expire-in N`,
+`--expire-at-height`, `--preview` (ask the node, send nothing) and `--dry-run`, and
+print the request id. Without `--expire-in` and `--expire-at-height`, a request
+expires after twice the delay in force, at least 2000 and at most 10000 blocks, so
+the time escape can apply. `cancel` is feeless. They exit like the other transaction
+commands.
+
+The slots a change needs belong to the rules that judge it, which are not always
+the rule it replaces. Ask the node before declaring approvers:
 
 ```bash
-tau-testnet approval slots <address> --kind K
-tau-testnet policy guard set --level 2 --key alice --file r2.tau --approver 18=<xpub>
+tau-testnet approval slots <address> --kind 1 --part 2
+tau-testnet approval slots <address> --kind 4 --chain 1
+tau-testnet policy guard set --key alice --level 2 --file r2.tau --approver 18=<xpub>
 ```
 
 Without `--fee`, the commands ask the node for a fee estimate. If the node refuses
 the transaction at admission, they print `error: the node refused this transaction:
 <CODE message>`; the hint to give `--fee` appears only when the node produced no
-estimate. Levels, judges, escapes and a worked example are in
+estimate. Levels, judges, escape delays and worked examples are in
 [approvals.md](approvals.md#authority-chains).
 
 ## Retractable transfers
