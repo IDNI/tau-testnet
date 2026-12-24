@@ -155,7 +155,7 @@ CLI_BAD_VALUES = [
     # Import accepts the key with mining off. --miner turns mining on
     # for reload_settings.
     ("reload-miner", {"TAU_MINING_ENABLED": "false", "TAU_MINER_PUBKEY": "abc"},
-     ["node", "run", "--miner", "--isolated"], "miner_pubkey must be a 96-character hex string"),
+     ["node", "run", "--miner", "--isolated"], "miner_pubkey must be a 96-character lowercase hex string"),
 ]
 
 

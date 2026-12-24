@@ -592,6 +592,8 @@ def _store_canonical_block():
     import db
 
     block = _next_block(_next_snapshot())
+    # The rebuild parses the row, and a row after genesis needs a proof.
+    block.consensus_proof = "0" * 192
     db.add_block(block)
     db.set_chain_state_value("canonical_head_hash", block.block_hash)
     return block

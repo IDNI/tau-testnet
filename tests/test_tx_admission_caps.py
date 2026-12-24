@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import block as block_mod
 import tau_defs
 from bls_keys import FAR_FUTURE, SK_ALICE, SK_BOB, pubkey_hex, sign_tx
 from commands import sendtx
@@ -133,6 +134,46 @@ def test_admission_does_not_cap_a_user_tx_at_its_gossip_cap():
     assert _blob_size(tx) > protocols.TAU_MAX_USER_TX_BYTES
     verdict = sendtx._check_tx_envelope(tx)
     assert verdict is None or verdict["code"] != "TX_TOO_LARGE"
+
+
+def _user_tx_of_block_size(size, unit="x"):
+    """A signed user_tx whose JSON in a block is `size` bytes, padded with `unit`."""
+    def build(padding):
+        return sign_tx(dict(_user_tx(1), padding=padding))
+
+    room = size - len(json.dumps(build("")))
+    unit_bytes = len(json.dumps(unit)) - 2
+    tx = build(unit * (room // unit_bytes) + "x" * (room % unit_bytes))
+    assert len(json.dumps(tx)) == size
+    return tx
+
+
+@pytest.mark.parametrize("unit", ["x", "é", "\U0001f30d"], ids=["ascii", "escape", "surrogate_pair"])
+def test_admission_accepts_a_user_tx_that_fills_the_biggest_block(unit):
+    tx = _user_tx_of_block_size(block_mod.max_transaction_json_bytes(), unit)
+    assert sendtx._check_tx_envelope(tx) is None
+    blk = block_mod.Block.create(
+        2**64 - 1, "0" * 64, [tx], ALICE, timestamp=2**64 - 1, consensus_proof="c" * 192,
+    )
+    assert block_mod.block_storage_json_bytes(blk) == block_mod.MAX_BLOCK_BYTES
+    assert block_mod.block_validity_reason(blk) is None
+
+
+@pytest.mark.parametrize("unit", ["x", "é", "\U0001f30d"], ids=["ascii", "escape", "surrogate_pair"])
+def test_admission_refuses_a_user_tx_one_byte_over_an_empty_block(unit):
+    limit = block_mod.max_transaction_json_bytes()
+    verdict = sendtx._check_tx_envelope(_user_tx_of_block_size(limit + 1, unit))
+    assert verdict["code"] == "TX_TOO_LARGE"
+    assert verdict["details"] == {"size": limit + 1, "limit": limit}
+
+
+def test_an_admitted_user_tx_at_the_limit_is_kept_by_the_producer():
+    from commands.createblock import _fit_transactions_to_byte_cap
+
+    tx = _user_tx_of_block_size(block_mod.max_transaction_json_bytes())
+    kept, _, ids, size = _fit_transactions_to_byte_cap(
+        [tx], [tx], [1], block_number=2**64 - 1, timestamp=2**64 - 1)
+    assert (kept, ids, size) == ([tx], [1], block_mod.MAX_BLOCK_BYTES)
 
 
 def _cancel_of_size(size):

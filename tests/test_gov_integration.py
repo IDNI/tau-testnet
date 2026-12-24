@@ -781,8 +781,9 @@ def test_rebuild_state_aborts_on_fee_rule_error():
             "proposer_pubkey": "a" * 96
         },
         "transactions": [],
-        "consensus_proof": {},
-        "block_hash": correct_hash
+        "consensus_proof": "c" * 192,
+        "block_hash": correct_hash,
+        "tx_ids": [],
     }
 
     with _patch("db.get_canonical_blocks_at_or_after_height", return_value=[mock_block_data]):

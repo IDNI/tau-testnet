@@ -1019,7 +1019,7 @@ def test_a_budget_overrun_in_a_transaction_still_names_the_mining_budget(caplog)
 
 def _ingest_raising(enabled_owner, caplog, make, tx=None):
     def apply(self, active_view, block, parent, *, session=None, replay_mode=False,
-              proposal=None):
+              proposal=None, block_bytes=None):
         if tx is not None:
             proposal.transaction(tx)
         raise make()

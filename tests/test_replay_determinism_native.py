@@ -271,7 +271,7 @@ def mine(height, txs):
         block_number=height, previous_hash=state["prev_hash"], transactions=txs,
         proposer_pubkey=V1, state_hash="", timestamp=state["ts"],
     )
-    candidate.consensus_proof = {"signature": "00" * 48}
+    candidate.consensus_proof = "00" * 96
 
     dry_engine = TauConsensusEngine()
     parent_snapshot = _parent_snapshot_from_globals()
