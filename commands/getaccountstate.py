@@ -22,6 +22,7 @@ import logging
 from datetime import datetime, timezone
 
 import api_response
+from commands.address import parse_address
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,9 @@ def execute(raw_command: str, container):
         return api_response.error_response(
             "getaccountstate", "Usage: getaccountstate <address>", "INVALID_PARAMS"
         )
-    address = parts[1]
+    address, error = parse_address("getaccountstate", parts[1])
+    if error:
+        return error
 
     try:
         chain_balance, faucet_pending = container.chain_state.get_committed_balance_view(address)

@@ -13,9 +13,8 @@ import tau_defs
 from consensus.rule_offers import (
     ALLOWED_TARGET_STREAMS,
     STATUS_OFFERED,
-    RuleOfferShapeError,
-    normalize_acceptor_pubkey,
 )
+from commands.address import parse_address
 
 _CMD = "getruleoffers"
 
@@ -84,12 +83,9 @@ def execute(raw_command: str, container):
             _CMD, f"Usage: {_CMD} <address> [in|out|all]", "INVALID_PARAMS"
         )
 
-    try:
-        address = normalize_acceptor_pubkey(parts[1])
-    except RuleOfferShapeError as exc:
-        return api_response.error_response(
-            _CMD, f"Invalid address: {exc}", "INVALID_PARAMS"
-        )
+    address, error = parse_address(_CMD, parts[1])
+    if error:
+        return error
 
     role = parts[2].lower() if len(parts) > 2 else "all"
     if role not in ("in", "out", "all"):
