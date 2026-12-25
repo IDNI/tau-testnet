@@ -199,8 +199,8 @@ class _RestoreWorker:
             return self._cond.wait_for(lambda: not self._jobs and not self._busy, timeout)
 
     def wait_for_rebuild(self, timeout: float) -> bool:
-        """Block until no rebuild blocks the rule checks. False after `timeout`
-        seconds and at the stop of the node."""
+        """Block until no rebuild blocks the checks that read the journal. False
+        after `timeout` seconds and at the stop of the node."""
         with self._cond:
             ended = self._cond.wait_for(
                 lambda: self._stopping or not rule_checks_blocked(), timeout)
@@ -247,8 +247,8 @@ def wait_for_mempool_restore(timeout: Optional[float] = None) -> bool:
 
 
 def wait_for_rebuild(timeout: float) -> bool:
-    """Block the mempool restore until no rebuild blocks the rule checks. False
-    after `timeout` seconds and at the stop of the node."""
+    """Block the mempool restore until no rebuild blocks the checks that read the
+    journal. False after `timeout` seconds and at the stop of the node."""
     return _restore_worker.wait_for_rebuild(timeout)
 
 
@@ -2312,7 +2312,8 @@ def get_committed_rules_in_force(address_hex: str, *, all_clauses: bool = False)
 
 
 def _block_rule_checks() -> None:
-    """Call inside `_committed_state_held`, before the stored journal moves."""
+    """Block each check that reads the journal: a rule check or a Tau step.
+    Call inside `_committed_state_held`, before the stored journal moves."""
     global _rule_checks_blocked
     with _sequence_lock:
         _rule_checks_blocked = True
@@ -2320,7 +2321,8 @@ def _block_rule_checks() -> None:
 
 def rule_checks_blocked() -> bool:
     """True while a rebuild makes the journal, the owner or the in-process engine
-    differ from the held state. A staged replay does so only from its swap on."""
+    differ from the held state. No check that reads them, a rule check or a Tau
+    step, has a verdict then. A staged replay blocks only from its swap on."""
     with _sequence_lock:
         return _rule_checks_blocked
 
@@ -2369,8 +2371,8 @@ def get_committed_spendable_balance(address_hex: str) -> int:
 def _committed_state_held():
     """Keep the committed state for admission and RPC reads while a rebuild rewrites it."""
     global _committed_state, _rebuild_depth, _rebuilds_ended, _rule_checks_blocked
-    # With no isolated admission, a rule check reads the in-process engine, and
-    # the replay runs on that engine from its start.
+    # With no isolated admission, a rule check and a Tau step read the
+    # in-process engine, and the replay runs on that engine from its start.
     blocks_from_the_start = not tau_admission.enabled()
     # The window keeps the start of a rebuild out of a sweep that runs.
     with admission_window(), _balance_lock, _sequence_lock, _rules_lock:

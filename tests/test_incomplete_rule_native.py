@@ -413,6 +413,66 @@ def test_the_restore_waits_for_the_journal_of_a_rebuild(replayable, monkeypatch)
     assert calls[0].result() == {"restored": [compute_tx_hash(tx) for tx in txs], "dropped": {}}
 
 
+class RestoreKeptARefusedTransfer(AssertionError):
+    """The restore put back a transfer that sendtx refuses on the same tip."""
+
+
+def _signed(sk, pk, ops, seq):
+    tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": seq,
+          "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
+          "fee_limit": "100000", "operations": ops}
+    tx["signature"] = bls.Sign(sk, hashlib.sha256(
+        _get_signing_message_bytes(tx)).digest()).hex()
+    return tx
+
+
+def _recipient(tag):
+    return bls.SkToPk(bls.KeyGen(tag.encode().ljust(32, b"_"))).hex()
+
+
+def _restore_judges_like_sendtx(orphan, code):
+    from block import compute_tx_hash
+    judged = sendtx.queue_transaction(json.dumps(orphan), propagate=False, dry_run=True)
+    assert not judged["ok"] and judged["code"] == code, judged
+    result = sendtx.readmit_orphaned_transactions([orphan])
+    if compute_tx_hash(orphan) in result["restored"]:
+        raise RestoreKeptARefusedTransfer(result)
+    assert result == {"restored": [], "dropped": {compute_tx_hash(orphan): code}}
+    assert db.count_mempool_txs() == 0
+
+
+# The sender is blocked when its own custom input i17 is 7.
+OWN_CLAUSE = ("always ( (i17[t]:bv[24] = { #x000007 }:bv[24]) "
+              "? (o5[t]:bv[24] = { #x000000 }:bv[24]) "
+              ": (o5[t]:bv[24] = { #x000001 }:bv[24]) ).")
+
+
+def test_restore_drops_a_transfer_that_the_tip_policy_blocks(authority, mining):
+    from commands import createblock
+    sk, pk = _sender("restore_own_clause")
+    sent = sendtx.queue_transaction(json.dumps(_signed(sk, pk, {"0": OWN_CLAUSE}, 0)),
+                                    propagate=False)
+    assert sent["ok"], sent
+    assert "error" not in createblock.create_block_from_mempool()
+    assert db.count_mempool_txs() == 0
+
+    orphan = _signed(sk, pk, {"1": [[pk, _recipient("own_clause_to"), "2"]], "17": "7"}, 1)
+    _restore_judges_like_sendtx(orphan, "TX_REJECTED")
+
+
+def test_restore_drops_a_transfer_that_the_tip_balance_cannot_cover(authority, mining):
+    from commands import createblock
+    sk, pk = _sender("restore_funds")
+    spend = _signed(sk, pk, {"1": [[pk, _recipient("funds_sink"), "900000"]]}, 0)
+    sent = sendtx.queue_transaction(json.dumps(spend), propagate=False)
+    assert sent["ok"], sent
+    assert "error" not in createblock.create_block_from_mempool()
+    assert db.count_mempool_txs() == 0
+
+    orphan = _signed(sk, pk, {"1": [[pk, _recipient("funds_to"), "500000"]]}, 1)
+    _restore_judges_like_sendtx(orphan, "INSUFFICIENT_FUNDS")
+
+
 def test_complete_rule_passes_checktx_and_sendtx(authority):
     sk, pk = _sender("complete_rule")
     tx = _tx(sk, pk, COMPLETE)
@@ -421,3 +481,106 @@ def test_complete_rule_passes_checktx_and_sendtx(authority):
     sent = sendtx.queue_transaction(json.dumps(tx), propagate=False)
     assert sent["ok"], sent
     assert db.count_mempool_txs() == 1
+
+
+def _mine_rule(tag, rule):
+    from commands import createblock
+    sk, pk = _sender(tag)
+    sent = sendtx.queue_transaction(json.dumps(_tx(sk, pk, rule)), propagate=False)
+    assert sent["ok"], sent
+    assert "error" not in createblock.create_block_from_mempool()
+    assert db.count_mempool_txs() == 0
+
+
+def test_restore_drops_a_custom_input_that_the_tip_rule_refuses(authority, mining):
+    sk, pk = _sender("restore_custom_input")
+    orphan = _signed(sk, pk, {"31": "70000"}, 0)
+    judged = sendtx.queue_transaction(json.dumps(orphan), propagate=False, dry_run=True)
+    assert judged["ok"], "the custom input is valid on the old tip"
+
+    # The tip declares i31 as bv[16], so 70000 does not fit.
+    _mine_rule("restore_custom_tip", NARROW)
+    _restore_judges_like_sendtx(orphan, "TX_REJECTED")
+
+
+def test_restore_drops_a_transfer_that_the_tip_o5_clause_blocks(authority, mining):
+    from block import compute_tx_hash
+    from commands import createblock
+    sk, pk = _sender("restore_o5_clause")
+    blocked_to = _recipient("o5_blocked_to")
+    clause = ("always ( (i4[t]:bv[384] = { #x%s }:bv[384]) "
+              "? (o5[t]:bv[24] = { #x000000 }:bv[24]) "
+              ": (o5[t]:bv[24] = { #x000001 }:bv[24]) )." % blocked_to)
+    sent = sendtx.queue_transaction(json.dumps(_signed(sk, pk, {"0": clause}, 0)),
+                                    propagate=False)
+    assert sent["ok"], sent
+    assert "error" not in createblock.create_block_from_mempool()
+
+    blocked = _signed(sk, pk, {"1": [[pk, blocked_to, "2"]]}, 1)
+    _restore_judges_like_sendtx(blocked, "TX_REJECTED")
+
+    allowed = _signed(sk, pk, {"1": [[pk, _recipient("o5_allowed_to"), "2"]]}, 1)
+    judged = sendtx.queue_transaction(json.dumps(allowed), propagate=False, dry_run=True)
+    assert judged["ok"] and int(judged["estimated_fee"]) > 0, judged
+    result = sendtx.readmit_orphaned_transactions([allowed])
+    assert result == {"restored": [compute_tx_hash(allowed)], "dropped": {}}
+    assert db.get_mempool_entry(compute_tx_hash(allowed))["estimated_fee"] == \
+        int(judged["estimated_fee"])
+
+
+def test_no_tau_step_reads_the_journal_of_a_rebuild(replayable, monkeypatch):
+    """sendtx refuses each kind during the switch, and the restore waits for its end."""
+    from block import compute_tx_hash
+    kinds = {
+        "transfer": lambda pk: {"1": [[pk, _recipient("switch_to"), "2"]]},
+        "custom": lambda _pk: {"17": "7"},
+        "fee_only": lambda _pk: {},
+    }
+
+    def txs(tag):
+        senders = [(ops, *_sender(f"switch_{tag}_{name}")) for name, ops in kinds.items()]
+        return [_signed(sk, pk, ops(pk), 0) for ops, sk, pk in senders]
+
+    sent, orphans = txs("sent"), txs("orphan")
+    _fork_without_narrow()
+    answers, restores = [], []
+
+    def probe():
+        answers.extend(_Call(lambda tx=tx: _send(tx)).result() for tx in sent)
+        if not restores:
+            restores.append(_Call(lambda: sendtx.readmit_orphaned_transactions(orphans)))
+            restores[0].thread.join(3)
+        assert restores[0].results == [], "the restore waits"
+
+    try:
+        _reorg_with(probe, monkeypatch)
+    finally:
+        for call in restores:
+            call.thread.join(60)
+    assert [a.get("code") for a in answers] == ["ADMISSION_UNAVAILABLE"] * 6, answers
+    assert restores[0].result() == {"restored": [compute_tx_hash(tx) for tx in orphans],
+                                    "dropped": {}}
+    for tx in orphans:
+        assert db.get_mempool_entry(compute_tx_hash(tx))["estimated_fee"] > 0
+    assert all(_send(tx)["ok"] for tx in sent)
+
+
+def test_restore_leaves_the_standby_to_sendtx(authority, monkeypatch):
+    import tau_admission
+    from block import compute_tx_hash
+    calls = []
+    monkeypatch.setattr(tau_admission._standby, "take",
+                        lambda **kw: calls.append("take"))
+    monkeypatch.setattr(tau_admission._standby, "refill",
+                        lambda **kw: calls.append("refill"))
+    sk, pk = _sender("restore_standby")
+    orphan = _tx(sk, pk, WIDE)
+    result = sendtx.readmit_orphaned_transactions([orphan])
+    assert result == {"restored": [compute_tx_hash(orphan)], "dropped": {}}
+    assert calls == []
+
+    other_sk, other_pk = _sender("send_standby")
+    judged = sendtx.queue_transaction(json.dumps(_tx(other_sk, other_pk, WIDE)),
+                                      propagate=False, dry_run=True)
+    assert judged["ok"], judged
+    assert calls == ["take", "refill"]

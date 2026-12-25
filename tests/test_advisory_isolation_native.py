@@ -222,6 +222,7 @@ def test_every_in_process_stepping_site_in_the_node_is_classified():
         ("consensus/engine.py", "_apply_block"),
         ("commands/createblock.py", "execute_batch"),
         ("commands/sendtx.py", "_queue_transaction"),
+        ("commands/sendtx.py", "_evaluate_steps"),
         ("commands/sendtx.py", "step_multi"),
         ("commands/getapprovalpreview.py", "_step"),
         # the in-process session the not-enabled engine path uses
@@ -235,6 +236,7 @@ def test_every_in_process_stepping_site_in_the_node_is_classified():
         ("chain_state.py", "tick_governance"): "tau_authority.owner().enabled",
         ("consensus/engine.py", "_apply_block"): "proposal",
         ("commands/sendtx.py", "_queue_transaction"): "admission_tau.isolated",
+        ("commands/sendtx.py", "_evaluate_steps"): "admission_tau.isolated",
         ("commands/sendtx.py", "step_multi"): "if not self.isolated",
         ("commands/getapprovalpreview.py", "_step"): "tau_admission.enabled()",
     }

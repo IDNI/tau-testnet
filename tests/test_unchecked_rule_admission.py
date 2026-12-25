@@ -408,15 +408,18 @@ def rebuild():
 
 @pytest.fixture
 def isolated(checks, monkeypatch):
-    """The rule check of a node with isolated admission: it reads the journal."""
+    """The rule check of a node with isolated admission: it reads the journal.
+    The value is the real `step_multi`, which this fixture replaces."""
     def revise(self, _rule_text):
         error = checks.run(self.budget)
         return {"accepted": error is None, "diagnostics": error}
 
+    real_step = sendtx._AdmissionTau.step_multi
     monkeypatch.setattr(tau_admission, "enabled", lambda: True)
     monkeypatch.setattr(sendtx._AdmissionTau, "revise", revise)
     monkeypatch.setattr(sendtx._AdmissionTau, "step_multi",
                         lambda *_a, **_kw: {1: "0", 5: "1", 8: "0", 9: "0"})
+    return real_step
 
 
 def _assert_refused_for_a_reorg(sent):
@@ -532,29 +535,118 @@ def test_a_refusal_across_a_rebuild_that_ended_is_checked_again(
 @pytest.mark.parametrize("kind", HELD_KINDS)
 @pytest.mark.parametrize("before", [True, False])
 def test_a_rule_check_on_the_held_state_ignores_a_running_rebuild(checks, rebuild, kind, before):
-    tx = _kind_tx(kind)
+    """A refusal of the rule check stays. The fee query of a kind that pays a
+    fee needs the journal, so only a revision enters the mempool."""
     if before:
         rebuild.start()
-    else:
-        checks.steps = [rebuild.start, lambda: None]
-    sent = _send(tx)
-    assert sent["ok"], sent
+
+    def refuse():
+        if not before:
+            rebuild.start()
+        return COMPILE_ERROR
+
+    checks.steps = [refuse, lambda: None]
+    assert _send(_kind_tx(kind))["code"] == "TX_REJECTED"
     assert checks.count == 1
-    assert db.count_mempool_txs() == 1
+    sent = _send(_kind_tx(kind))
+    assert checks.count == 2
+    if kind == "consensus_rule_update":
+        assert sent["ok"], sent
+        assert db.count_mempool_txs() == 1
+    else:
+        _assert_refused_for_a_reorg(sent)
 
 
 @pytest.mark.parametrize("kind", HELD_KINDS)
 def test_a_rebuild_that_ended_starts_a_second_check_of_each_kind(checks, rebuild, kind):
-    """Another rebuild runs at the window, and the first one still counts."""
+    """Another rebuild runs at the window of a revision, and the first one still
+    counts. It would refuse the fee query of each other kind."""
     def one_ends_and_one_starts():
         rebuild.start()
         rebuild.end()
-        rebuild.start()
+        if kind == "consensus_rule_update":
+            rebuild.start()
 
     checks.steps = [one_ends_and_one_starts, lambda: None]
     sent = _send(_kind_tx(kind))
     assert sent["ok"], sent
     assert checks.count == 2
+
+
+STEP_OPERATIONS = {
+    "transfer": {"1": [[SENDER, OTHER, "100"]]},
+    "custom input": {"17": "7"},
+    "fee only": {},
+}
+
+
+@pytest.fixture
+def steps(isolated, monkeypatch):
+    """The Tau steps of a node with isolated admission. `run` gives the fee of a step."""
+    state = SimpleNamespace(count=0, run=lambda: "3")
+
+    def step(inputs, recheck):
+        state.count += 1
+        return {1: str(inputs.get(1, "0")), 5: "1", 8: "0", 9: state.run()}
+
+    monkeypatch.setattr(sendtx._AdmissionTau, "step_multi", isolated)
+    monkeypatch.setattr(sendtx._AdmissionTau, "_ctx", lambda _self: SimpleNamespace(step=step))
+    monkeypatch.setattr(sendtx, "_sender_clause_blocks", lambda *_a: (False, ""))
+    return state
+
+
+@pytest.mark.parametrize("name", STEP_OPERATIONS)
+def test_a_rebuild_before_a_tau_step_saves_the_step(steps, rebuild, name):
+    tx = _kind_tx("user_rule", operations=STEP_OPERATIONS[name])
+    rebuild.start()
+    _assert_refused_for_a_reorg(_send(tx))
+    assert steps.count == 0
+    rebuild.end()
+    assert _send(tx)["ok"], "the same bytes pass after the reorg"
+
+
+@pytest.mark.parametrize("fee", ["3", "60"])
+@pytest.mark.parametrize("name", STEP_OPERATIONS)
+def test_a_rebuild_that_starts_during_a_tau_step_gives_no_verdict(steps, rebuild, name, fee):
+    def start():
+        rebuild.start()
+        return fee
+
+    steps.run = start
+    _assert_refused_for_a_reorg(
+        _send(_kind_tx("user_rule", operations=STEP_OPERATIONS[name])))
+    assert steps.count == 1
+
+
+@pytest.mark.parametrize("first, last, code", [
+    ("2", "3", None), ("60", "3", None), ("2", "60", "FEE_LIMIT_TOO_LOW")])
+@pytest.mark.parametrize("name", STEP_OPERATIONS)
+def test_a_rebuild_across_a_tau_step_starts_a_second_check(
+        steps, rebuild, name, first, last, code):
+    """The verdict and the fee of the row come from the last check."""
+    def across():
+        rebuild.start()
+        rebuild.end()
+        steps.run = lambda: last
+        return first
+
+    steps.run = across
+    sent = _send(_kind_tx("user_rule", operations=STEP_OPERATIONS[name]))
+    assert sent.get("code") == code, sent
+    if code is None:
+        assert db.get_mempool_entry(sent["tx_hash"])["estimated_fee"] == 3
+
+
+@pytest.mark.parametrize("name", STEP_OPERATIONS)
+def test_a_rebuild_stops_each_step_of_the_in_process_engine(checks, rebuild, monkeypatch, name):
+    """The replay itself runs on that engine, so no swap is needed."""
+    fed = []
+    monkeypatch.setattr(tau_manager, "communicate_with_tau", lambda **kw: fed.append(kw))
+    monkeypatch.setattr(tau_manager, "communicate_with_tau_multi", lambda **kw: fed.append(kw))
+    rebuild.replay()
+    _assert_refused_for_a_reorg(
+        _send(_kind_tx("user_rule", operations=STEP_OPERATIONS[name])))
+    assert fed == []
 
 
 def test_the_plain_checktx_keeps_its_verdict_during_a_rebuild(checks, rebuild):
