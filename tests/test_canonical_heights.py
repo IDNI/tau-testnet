@@ -23,6 +23,7 @@ import tau_manager
 from chain_state import GENESIS_BALANCE
 from block import Block
 from bls_keys import SK_ALICE, pubkey_hex
+from conftest import every_header_passes
 
 FUNDED_ACCOUNT = pubkey_hex(SK_ALICE)
 BAD_HASH = "f" * 64
@@ -49,8 +50,7 @@ class CanonicalHeightsTestCase(unittest.TestCase):
         chain_state.load_genesis("data/genesis.json")
         chain_state._genesis_accounts_state = {FUNDED_ACCOUNT: GENESIS_BALANCE}
         chain_state._balances[FUNDED_ACCOUNT] = GENESIS_BALANCE
-        self.enterContext(patch(
-            'consensus.engine.TauConsensusEngine.verify_block_header', return_value=True))
+        self.enterContext(every_header_passes())
         self.enterContext(patch.object(tau_manager.tau_ready, 'wait', return_value=False))
         self.genesis_hash = db.get_genesis_hash()
 

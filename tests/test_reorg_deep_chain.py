@@ -39,6 +39,7 @@ import tau_staging
 from chain_state import GENESIS_BALANCE
 from block import Block, compute_tx_hash
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_payload, signed_block
+from conftest import every_header_passes
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = pubkey_hex(SK_CAROL)
@@ -97,8 +98,7 @@ class DeepChainTestCase(unittest.TestCase):
         chain_state._balances[FUNDED_ACCOUNT] = GENESIS_BALANCE
 
 
-        self.enterContext(patch(
-            'consensus.engine.TauConsensusEngine.verify_block_header', return_value=True))
+        self.enterContext(every_header_passes())
         # Tau never comes up here. Answer the engine's readiness waits the way
         # they would end anyway (not ready) instead of sitting out 5 s on every
         # block that carries a transaction.

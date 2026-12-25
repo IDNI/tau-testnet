@@ -19,18 +19,18 @@ import db
 import chain_state
 import tau_manager
 from block import Block
+from bls_keys import SK_MALLORY, pubkey_hex, signed_block
 
-PROPOSER = "a" * 96
+PROPOSER = pubkey_hex(SK_MALLORY)
 TIMESTAMP = 1_700_000_001
 GENESIS_TEMPLATE = os.path.join(
     project_root, "networks", "tau-testnet-v2", "genesis.json")
 
 
 def _block_1(genesis_hash, state_hash):
-    return Block.create(
-        block_number=1, previous_hash=genesis_hash,
-        transactions=[],
-        proposer_pubkey=PROPOSER, timestamp=TIMESTAMP, state_hash=state_hash,
+    return signed_block(
+        SK_MALLORY, block_number=1, previous_hash=genesis_hash,
+        transactions=[], timestamp=TIMESTAMP, state_hash=state_hash,
     )
 
 
@@ -44,6 +44,7 @@ class TestRebuildApprovalSlots(unittest.TestCase):
         with open(GENESIS_TEMPLATE, encoding="utf-8") as fh:
             genesis = json.load(fh)
         genesis["consensus_meta"]["mechanism_specific_metadata"]["approval_slots_active"] = True
+        genesis["consensus_meta"]["active_validators"].append(PROPOSER)
         self.genesis_fd, self.genesis_path = tempfile.mkstemp(suffix='.json')
         with os.fdopen(self.genesis_fd, "w", encoding="utf-8") as fh:
             json.dump(genesis, fh)
