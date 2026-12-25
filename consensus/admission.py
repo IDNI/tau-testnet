@@ -70,7 +70,13 @@ from consensus.retractable import (
     parse_retractable_transfer,
     validate_park_shape,
 )
-from consensus.tx_checks import check_transfer, validate_bls_pubkey
+from consensus.tx_checks import (
+    MAX_TRANSFERS_PER_TX,
+    check_transfer,
+    transfer_count_error,
+    transfer_item_error,
+    validate_bls_pubkey,
+)
 from consensus.tx_form import known_tx_type, tx_field, tx_type_of
 from consensus.governance import (
     normalize_validator_delta,
@@ -90,7 +96,6 @@ logger = logging.getLogger(__name__)
 # DoS bounds enforced at mempool admission (phase 1, before any expensive compile).
 MAX_RULE_REVISIONS = 32
 MAX_RULE_REVISIONS_BYTES = 196608   # 192 KiB total UTF-8, nests under the 262144 wire cap
-MAX_TRANSFERS_PER_TX = 64
 MAX_CUSTOM_INPUT_STREAMS = 16
 
 # Input stream(s) the native fee/application path MOCKS to "0" during block apply
@@ -480,14 +485,15 @@ def validate_user_tx_reserved_domains(
         return format_error("Missing or invalid 'operations' in user_tx.")
 
     transfers = operations.get("1")
-    if isinstance(transfers, list) and len(transfers) > MAX_TRANSFERS_PER_TX:
-        return format_error(f"user_tx exceeds MAX_TRANSFERS_PER_TX ({len(transfers)} > {MAX_TRANSFERS_PER_TX}).")
     if isinstance(transfers, list):
+        count_error = transfer_count_error(transfers)
+        if count_error:
+            return format_error(count_error)
         for index, transfer_entry in enumerate(transfers):
             err = check_transfer(transfer_entry, tx.get("sender_pubkey"))
             if err:
                 return format_error(
-                    f"Transaction invalid. Transfer #{index + 1}: {err}",
+                    f"Transaction invalid. {transfer_item_error(index, err)}",
                     code="TX_INVALID",
                 )
     custom_stream_count = sum(1 for k in operations if str(k).isdigit() and int(k) not in (0, 1))

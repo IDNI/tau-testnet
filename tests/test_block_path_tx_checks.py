@@ -26,7 +26,11 @@ from bls_keys import (
     sign_tx,
 )
 from chain_state import compute_accounts_hash
-from consensus.admission import TipAdmissionView, validate_user_tx_reserved_domains
+from consensus.admission import (
+    MAX_TRANSFERS_PER_TX,
+    TipAdmissionView,
+    validate_user_tx_reserved_domains,
+)
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
@@ -193,7 +197,7 @@ def test_a_multi_transfer_tx_with_one_oversized_leg_is_refused(engine):
     tx = _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "10"], [ALICE, CAROL, "16777221"]])
     reason, detail = apply_tx_error(tx)
     assert reason == APPLY_REASON_TRANSFER
-    assert "transfer #2" in detail
+    assert "Transfer #2" in detail
     result = _apply(engine, [tx], balances)
     assert result.accepted_transactions == []
     assert _reason(result, "tx") == APPLY_REASON_TRANSFER
@@ -374,7 +378,8 @@ def _block_txs():
     ]
 
 
-def _apply_block(*, proposal_mode):
+def _apply_block(*, proposal_mode, txs=None, replay_mode=False):
+    txs = _block_txs() if txs is None else txs
     lm = ConsensusLifecycleManager(active_validators=[PROPOSER])
     alice_start = tau_defs.MAX_TRANSFER_VALUE + 1000
     parent = TauStateSnapshot(
@@ -392,7 +397,7 @@ def _apply_block(*, proposal_mode):
     view = ActiveConsensusView(target_height=HEIGHT, consensus_rules="",
                                active_validators=[bytes.fromhex(PROPOSER)])
     block = Block.create(block_number=HEIGHT, previous_hash="0" * 64,
-                         transactions=_block_txs(), proposer_pubkey=PROPOSER,
+                         transactions=txs, proposer_pubkey=PROPOSER,
                          timestamp=1_700_000_000)
     engine = TauConsensusEngine(state_store=MagicMock())
     engine._state_store.commit.side_effect = lambda snap: snap
@@ -413,9 +418,9 @@ def _apply_block(*, proposal_mode):
             result = engine.apply_block(view, block, parent, session=session,
                                         proposal=proposal)
         else:
-            result = engine.apply_block(view, block, parent)
+            result = engine.apply_block(view, block, parent, replay_mode=replay_mode)
     sealed = Block.create(block_number=HEIGHT, previous_hash="0" * 64,
-                          transactions=_block_txs(), proposer_pubkey=PROPOSER,
+                          transactions=txs, proposer_pubkey=PROPOSER,
                           timestamp=1_700_000_000,
                           state_hash=result.next_snapshot.state_hash)
     return by_label(result, block.transactions), sealed
@@ -435,3 +440,117 @@ def test_proposal_and_direct_apply_give_the_same_block_hash(temp_database):
             ALICE: alice_start - 100, CAROL: 100, MALLORY: 0}
     assert proposed.next_snapshot.state_hash == direct.next_snapshot.state_hash
     assert proposed_block.block_hash == direct_block.block_hash
+
+
+# --- the transfer count, at admission and at apply ----------------------------
+
+def _many(count, *, tx_id="many", seq=0, fee_limit="0"):
+    return _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "1"]] * count,
+                     tx_id=tx_id, seq=seq, fee_limit=fee_limit)
+
+
+def _count_text(count):
+    return f"user_tx exceeds MAX_TRANSFERS_PER_TX ({count} > {MAX_TRANSFERS_PER_TX})."
+
+
+def test_the_transfer_limit_has_one_definition():
+    from consensus import admission, tx_checks
+    assert admission.MAX_TRANSFERS_PER_TX is tx_checks.MAX_TRANSFERS_PER_TX
+    assert MAX_TRANSFERS_PER_TX == 64
+
+
+@pytest.mark.parametrize("count", [MAX_TRANSFERS_PER_TX + 1, 5000])
+def test_admission_and_apply_refuse_too_many_transfers_with_one_text(count):
+    tx = _many(count)
+    admission = validate_user_tx_reserved_domains(tx, _tip_view())
+    assert admission.is_valid is False
+    assert admission.error == _count_text(count)
+    assert apply_tx_error(tx) == (APPLY_REASON_TRANSFER, _count_text(count))
+
+
+def test_the_count_comes_before_the_items_at_admission_and_at_apply():
+    transfers = [[ALICE, ALICE, "1"]] + [[ALICE, CAROL, "1"]] * MAX_TRANSFERS_PER_TX
+    tx = _transfer(ALICE, SK_ALICE, transfers)
+    count = MAX_TRANSFERS_PER_TX + 1
+    assert validate_user_tx_reserved_domains(tx, _tip_view()).error == _count_text(count)
+    assert apply_tx_error(tx) == (APPLY_REASON_TRANSFER, _count_text(count))
+
+
+def test_a_transfer_value_that_is_no_list_keeps_its_text_at_apply():
+    tx = _transfer(ALICE, SK_ALICE, "x" * 5000)
+    assert apply_tx_error(tx) == (APPLY_REASON_TRANSFER, "transfers (key '1') must be a list")
+
+
+def test_admission_and_apply_take_transfers_at_the_limit():
+    tx = _many(MAX_TRANSFERS_PER_TX)
+    assert validate_user_tx_reserved_domains(tx, _tip_view()).is_valid
+    assert apply_tx_error(tx) is None
+
+
+def test_admission_and_apply_give_one_text_for_a_bad_transfer():
+    tx = _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "10"], [ALICE, ALICE, "1"]])
+    reason, detail = apply_tx_error(tx)
+    assert reason == APPLY_REASON_TRANSFER
+    assert detail == "Transfer #2: 'to' address is the sender"
+    admission = validate_user_tx_reserved_domains(tx, _tip_view())
+    assert admission.code == "TX_INVALID"
+    assert admission.error == f"Transaction invalid. {detail}"
+
+
+@pytest.mark.parametrize("count", [MAX_TRANSFERS_PER_TX + 1, 5000])
+def test_too_many_transfers_are_refused_before_tau_and_pay_no_fee(count):
+    balances, sequences = {ALICE: 100_000}, {}
+    with patch("tau_manager.tau_ready") as ready, \
+         patch("tau_manager.communicate_with_tau_multi", side_effect=_tau_multi(FEE)) as tau_multi, \
+         patch("tau_manager.communicate_with_tau", return_value="ok"):
+        ready.is_set.return_value = True
+        store = MagicMock()
+        store.commit.side_effect = lambda snap: snap
+        result = _apply(TauConsensusEngine(state_store=store),
+                        [_many(count, fee_limit="100")], balances, sequences=sequences)
+    assert result.accepted_transactions == []
+    assert _reason(result, "many") == APPLY_REASON_TRANSFER
+    assert result.receipts["many"]["fee_charged"] == 0
+    assert balances == {ALICE: 100_000}
+    assert sequences.get(ALICE, 0) == 0
+    assert tau_multi.call_count == 0
+
+
+def _count_block_txs(count):
+    return [
+        _transfer(ALICE, SK_ALICE, [[ALICE, CAROL, "100"]], tx_id="genuine"),
+        _many(count, seq=1),
+    ]
+
+
+@pytest.mark.parametrize("count", [MAX_TRANSFERS_PER_TX + 1, 5000])
+def test_a_block_with_too_many_transfers_applies_the_same_live_and_on_replay(
+        temp_database, count):
+    alice_start = tau_defs.MAX_TRANSFER_VALUE + 1000
+    runs = [
+        _apply_block(proposal_mode=True, txs=_count_block_txs(count)),
+        _apply_block(proposal_mode=False, txs=_count_block_txs(count)),
+        _apply_block(proposal_mode=False, txs=_count_block_txs(count), replay_mode=True),
+    ]
+    for result, _ in runs:
+        assert result.accepted_tx_ids == ["genuine"]
+        assert result.invalid_tx_ids == ["many"]
+        many = next(o for o in result.outcomes if o.tx_id == "many")
+        assert (many.status, many.reason, many.receipt_logs) == (
+            "invalid", APPLY_REASON_TRANSFER, [f"Error: {_count_text(count)}"])
+        assert result.next_snapshot.metadata["balances"] == {
+            ALICE: alice_start - 100, CAROL: 100, MALLORY: 0}
+    assert len({r.next_snapshot.state_hash for r, _ in runs}) == 1
+    assert len({b.block_hash for _, b in runs}) == 1
+
+
+@pytest.mark.parametrize("replay_mode", [False, True])
+def test_a_block_with_transfers_at_the_limit_keeps_its_state(temp_database, replay_mode):
+    alice_start = tau_defs.MAX_TRANSFER_VALUE + 1000
+    result, _ = _apply_block(proposal_mode=False, replay_mode=replay_mode,
+                             txs=_count_block_txs(MAX_TRANSFERS_PER_TX))
+    assert result.accepted_tx_ids == ["genuine", "many"]
+    assert result.invalid_tx_ids == []
+    assert result.next_snapshot.metadata["balances"] == {
+        ALICE: alice_start - 100 - MAX_TRANSFERS_PER_TX,
+        CAROL: 100 + MAX_TRANSFERS_PER_TX, MALLORY: 0}
