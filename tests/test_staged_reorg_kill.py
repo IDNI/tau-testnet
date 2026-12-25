@@ -153,7 +153,8 @@ def _run_child(extra_env, nodeid, kill_at=None):
            sys.executable, "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", nodeid]
     proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            preexec_fn=_die_with_parent)
+                            preexec_fn=_die_with_parent
+                            if sys.platform.startswith("linux") else None)
     lines, killed, pending = [], False, b""
     deadline = time.monotonic() + CHILD_SECONDS
     try:

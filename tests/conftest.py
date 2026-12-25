@@ -442,16 +442,13 @@ def node_state(tmp_path, monkeypatch, fake_engine):
 
 
 @pytest.fixture()
-def temp_database(tmp_path) -> Iterator[str]:
+def temp_database(tmp_path, monkeypatch) -> Iterator[str]:
     """Provide a temporary SQLite database path and ensure cleanup."""
     original_path = config.STRING_DB_PATH
     db_path = tmp_path / "node.sqlite"
     config.set_database_path(str(db_path))
 
-    if getattr(db, "_db_conn", None) is not None:
-        db._db_conn.close()
-        db._db_conn = None
-
+    monkeypatch.setattr(db, "_db_conn", None)
     db.init_db()
     yield str(db_path)
 
@@ -474,6 +471,10 @@ def node_globals_restored(isolated_chain_state, monkeypatch) -> Iterator[None]:
     monkeypatch.setattr(db, "_db_conn", db._db_conn)
     monkeypatch.setattr(config, "MINER_PUBKEY",
                         getattr(config, "MINER_PUBKEY", None), raising=False)
+    monkeypatch.setattr(config, "MINER_PUBKEYS",
+                        getattr(config, "MINER_PUBKEYS", None), raising=False)
+    monkeypatch.setattr(config, "MINER_PRIVKEY",
+                        getattr(config, "MINER_PRIVKEY", None), raising=False)
     yield
 
 
@@ -572,13 +573,7 @@ def isolate_db(tmp_path) -> Iterator[None]:
     orig_env = os.environ.get("TAU_DB_PATH")
     os.environ["TAU_DB_PATH"] = str(tmp_path / "p2p_test.db")
 
-    # Close any existing connection before reloading to avoid leaks
-    if getattr(db_module, "_db_conn", None):
-        try:
-            db_module._db_conn.close()
-        except Exception:
-            pass
-
+    prev_conn = getattr(db_module, "_db_conn", None)
     importlib.reload(config_module)
     importlib.reload(db_module)
     importlib.reload(chain_state_module)
@@ -603,6 +598,7 @@ def isolate_db(tmp_path) -> Iterator[None]:
         os.environ["TAU_DB_PATH"] = orig_env
     importlib.reload(config_module)
     importlib.reload(db_module)
+    db_module._db_conn = prev_conn
 
 
 # --------------------------------------------------------------------------

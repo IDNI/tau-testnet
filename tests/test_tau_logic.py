@@ -74,8 +74,7 @@ class TestTauLogic(unittest.TestCase):
                 os.remove(cls._db_path)
             except OSError:
                 pass
-        if getattr(db, "_db_conn", None):
-            db._db_conn.close()
+        cls.addClassCleanup(cls._restore_db_conn, db._db_conn)
         db._db_conn = None
         db.init_db()
 
@@ -138,6 +137,12 @@ class TestTauLogic(unittest.TestCase):
                 print(f"[ERROR] Failed to load rule {rf}: {e}")
 
         print("[INFO] Rules loaded.")
+
+    @staticmethod
+    def _restore_db_conn(prev_conn):
+        if db._db_conn is not None:
+            db._db_conn.close()
+        db._db_conn = prev_conn
 
     @classmethod
     def _restore_environ(cls):

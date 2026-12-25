@@ -674,7 +674,8 @@ def test_the_failure_reason_does_not_change_the_state_root():
     assert len(set(roots)) == 1
 
 
-def test_a_database_from_before_the_failure_reason_column_is_upgraded(tmp_path):
+def test_a_database_from_before_the_failure_reason_column_is_upgraded(
+        tmp_path, monkeypatch):
     import sqlite3
 
     import config
@@ -697,9 +698,7 @@ def test_a_database_from_before_the_failure_reason_column_is_upgraded(tmp_path):
     old.close()
 
     original = config.STRING_DB_PATH
-    if getattr(db, "_db_conn", None) is not None:
-        db._db_conn.close()
-        db._db_conn = None
+    monkeypatch.setattr(db, "_db_conn", None)
     config.set_database_path(str(path))
     try:
         db.init_db()
