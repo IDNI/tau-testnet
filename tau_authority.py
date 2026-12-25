@@ -93,10 +93,9 @@ def rebuild_mode_from_env(value):
 def _end_session(session, what: str) -> None:
     """Dispose `session`. A dispose that fails must not hide the error that led
     to it."""
-    try:
-        session.dispose()
-    except (Exception, tau_speculation.WorkerLost):
-        logger.warning("could not dispose %s", what, exc_info=True)
+    import tau_session
+
+    tau_session.end_session(session, what)
 
 
 class AuthoritativeTauOwner:
@@ -116,6 +115,10 @@ class AuthoritativeTauOwner:
         # takes the authority out of service: a stale proposal from an earlier
         # loan, disposed while a newer one borrows, holds a different worker.
         self._borrower = None
+        # The worker on loan until the loan ends: a promotion serves the worker
+        # of the proposal, or an error ends the worker while no proposal
+        # holds it.
+        self._lent = None
         # Set once, at startup, when this node's authority is worker-backed.
         # Everything that has a choice between "the owner" and "the old
         # in-process path" asks this, and once it is True there is no choice:
@@ -159,24 +162,29 @@ class AuthoritativeTauOwner:
             self.state = UNAVAILABLE
             self.reason = reason
             self._borrower = None
+            self._lent = None
             # An owner that is not serving describes nothing. Keeping the old
             # descriptor would make the next start compare the committed journal
             # against the evaluator it is rebuilding precisely because that
             # evaluator is gone -- and refuse to rebuild.
             self.descriptor = None
-            if self._ready is not None:
-                try:
-                    self._ready.clear()
-                except Exception:
-                    logger.error("could not clear readiness", exc_info=True)
+            self._clear_ready()
             self.generation += 1
             logger.warning("authoritative evaluator unavailable: %s", reason)
+
+    def _clear_ready(self) -> None:
+        if self._ready is not None:
+            try:
+                self._ready.clear()
+            except Exception:
+                logger.error("could not clear readiness", exc_info=True)
 
     def _serve(self, session, descriptor=None) -> None:
         self._session = session
         self.state = ACTIVE
         self.reason = None
         self._borrower = None
+        self._lent = None
         if descriptor is not None:
             self.descriptor = descriptor
         if self._ready is not None:
@@ -191,9 +199,23 @@ class AuthoritativeTauOwner:
         interrupt, it ends here unless this owner serves it by then."""
         try:
             yield
-        except BaseException:
-            if session is not None and session is not self._session:
-                _end_session(session, "an evaluator that nothing serves")
+        except BaseException as exc:
+            if session is None or session is self._session:
+                raise
+            # Read with no lock: only the thread that holds `session` can have
+            # it lent, and another thread can only end that loan.
+            lent = session is self._lent
+            try:
+                # First, because the dispose can wait for seconds.
+                if lent:
+                    self._out_of_service_after(exc, ended=session)
+            finally:
+                try:
+                    _end_session(session, "an evaluator that nothing serves")
+                finally:
+                    # Again, because an interrupt can stop the first call.
+                    if lent:
+                        self._out_of_service_after(exc, ended=session)
             raise
 
     @contextlib.contextmanager
@@ -203,14 +225,36 @@ class AuthoritativeTauOwner:
         old, self._session = self._session, None
         try:
             yield
+        except BaseException as exc:
+            try:
+                self._out_of_service_after(exc)
+            finally:
+                # Again, because an interrupt can stop the first call.
+                self._out_of_service_after(exc)
+            raise
         finally:
             if old is not None and old is not self._session:
                 _end_session(old, "the superseded evaluator")
 
+    def _out_of_service_after(self, exc, ended=None) -> None:
+        """After an error, an owner that serves no worker says so. A worker on
+        loan that no error `ended` still serves its proposal."""
+        try:
+            with self._lock:
+                if ended is not None and ended is self._lent:
+                    self._lent = None
+                if (self.state in (ACTIVE, LENT) and self._session is None
+                        and self._lent is None):
+                    self.mark_unavailable(f"no evaluator serves after the error {exc!r}")
+        except Exception:
+            logger.error("could not take the evaluator out of service", exc_info=True)
+
     def dispose(self) -> None:
         with self._lock:
             session, self._session = self._session, None
+            self._lent = None
             self.state = UNINITIALIZED
+            self._clear_ready()
             if session is not None:
                 try:
                     session.dispose()
@@ -255,6 +299,10 @@ class AuthoritativeTauOwner:
                     "the proposal has already released its evaluator; promotion "
                     "is one-shot"
                 )
+            if proposal is not None and proposal is self._borrower:
+                # A reset can have replaced the lent worker. The loan now stands
+                # for this one, so an error that ends it ends the loan.
+                self._lent = worker
             # The proposal gave the worker up, so its dispose cannot end it.
             with self._ended_on_error(worker):
                 if prepared.worker is not None and worker is not prepared.worker:
@@ -530,6 +578,7 @@ class AuthoritativeTauOwner:
                 if set(needs.plain) & set(plan.interned):
                     return None
             self._session = None
+            self._lent = session
             self.state = LENT
             self.reason = f"lent to {label}"
             self.generation += 1

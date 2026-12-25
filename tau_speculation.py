@@ -478,8 +478,10 @@ class ForkedSpeculationSession(SpeculationSession):
                     signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
                 except OSError:
                     pass
-        self._wait(5.0)
-        self._release_result()
+        try:
+            self._wait(5.0)
+        finally:
+            self._release_result()
         return None
 
     def _release_result(self) -> None:
@@ -493,9 +495,10 @@ class ForkedSpeculationSession(SpeculationSession):
                     except Exception:
                         pass
             with self._pid_lock:
-                if self._pidfd is not None:
-                    os.close(self._pidfd)
-                    self._pidfd = None
+                # The field first: a closed number in it can name another file.
+                pidfd, self._pidfd = self._pidfd, None
+                if pidfd is not None:
+                    os.close(pidfd)
         finally:
             self._lock.release()
 

@@ -366,6 +366,7 @@ class ProposalContext:
         the same point. The worker that gets promoted is the collapsed one.
         """
         import tau_journal as _tau_journal
+        import tau_session
 
         self._check_usable()
         if self._respawn is None:
@@ -379,26 +380,23 @@ class ProposalContext:
         normalized = [(t, p) for t, p in normalized if t.strip()]
 
         fresh = self._respawn(self.plan)
-        for text, persist in normalized:
-            fresh.apply_rule(text, record=False, accumulate=persist)
-            receipt = fresh.last_receipt() or {}
-            if not receipt.get("accepted"):
-                try:
-                    fresh.dispose()
-                except Exception:
-                    pass
-                raise ProposalPoisoned(
-                    f"reset could not apply a unit: {receipt.get('outcome')}"
-                )
+        with tau_session.ended_on_error(fresh, "a reset evaluator that nothing holds"):
+            for text, persist in normalized:
+                fresh.apply_rule(text, record=False, accumulate=persist)
+                receipt = fresh.last_receipt() or {}
+                if not receipt.get("accepted"):
+                    raise ProposalPoisoned(
+                        f"reset could not apply a unit: {receipt.get('outcome')}"
+                    )
         old, self.session = self.session, fresh
-        self._bind_session()
-        self.journal.record(_tau_journal.RESET, phase=_tau_journal.PHASE_SPECULATIVE,
-                            units=normalized, outcome=f"RESET:{len(normalized)}")
-        if old is not None and old is not fresh:
-            try:
-                old.dispose()
-            except Exception:
-                pass
+        try:
+            self._bind_session()
+            self.journal.record(_tau_journal.RESET,
+                                phase=_tau_journal.PHASE_SPECULATIVE,
+                                units=normalized, outcome=f"RESET:{len(normalized)}")
+        finally:
+            if old is not None and old is not fresh:
+                tau_session.end_session(old, "the evaluator that a reset replaced")
 
     def replan(self, required_plain) -> None:
         """Extend the representation and rebuild, keeping the accepted prefix.

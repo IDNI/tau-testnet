@@ -19,6 +19,7 @@ engine did before, with the calls named and recorded.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -573,6 +574,27 @@ class WorkerSession(EvaluatorSession):
             or normalized.get("outcome") in _ACCEPTED
         )
         return normalized
+
+
+def end_session(session, what: str) -> None:
+    """Dispose `session`. A dispose that fails must not hide the error that led
+    to it."""
+    import tau_speculation
+
+    try:
+        session.dispose()
+    except (Exception, tau_speculation.WorkerLost):
+        logger.warning("could not dispose %s", what, exc_info=True)
+
+
+@contextlib.contextmanager
+def ended_on_error(session, what: str):
+    """`session` ends after an error of the block, also an interrupt."""
+    try:
+        yield session
+    except BaseException:
+        end_session(session, what)
+        raise
 
 
 def replay_entries(session, entries, *, respawn, expected=None,
