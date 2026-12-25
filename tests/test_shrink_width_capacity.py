@@ -212,7 +212,7 @@ def test_the_standby_disposes_its_session_on_a_width_step(reexec_calls, monkeypa
     import tau_authority
     import tau_reconstruction
 
-    anchor = {"journal_head": "h", "journal_sequence": 1, "epoch": 0}
+    anchor = {"journal_head": "h", "journal_sequence": 1, "epoch": 0, "plan_json": "{}"}
     store = SimpleNamespace(committed_anchor=lambda rows=False: dict(anchor))
     monkeypatch.setattr(tau_authority, "owner", lambda: SimpleNamespace(store=store))
 
@@ -256,7 +256,7 @@ def test_the_standby_keeps_a_usable_session(monkeypatch):
     import tau_authority
     import tau_reconstruction
 
-    anchor = {"journal_head": "h", "journal_sequence": 1, "epoch": 0}
+    anchor = {"journal_head": "h", "journal_sequence": 1, "epoch": 0, "plan_json": "{}"}
     store = SimpleNamespace(committed_anchor=lambda rows=False: dict(anchor))
     monkeypatch.setattr(tau_authority, "owner", lambda: SimpleNamespace(store=store))
     monkeypatch.setattr(tau_reconstruction, "plan_representation",

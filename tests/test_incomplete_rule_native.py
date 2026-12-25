@@ -606,12 +606,15 @@ def _stat(name):
     return tau_admission.stats.get(name, 0)
 
 
-def _commit_block(owner, *, rules=(), amounts=(7,)):
-    """One block through the commit path: `rules`, then one transfer step for each amount."""
+def _commit_block(owner, *, rules=(), amounts=(7,), reset=None):
+    """One block through the commit path: the `reset` units, `rules`, then one
+    transfer step for each amount."""
     import tau_commit
 
     proposal = owner.build_proposal(candidate_rules=list(rules), cwd=REPO, env=_env(),
                                     lend=False)
+    if reset is not None:
+        proposal.reset(reset)
     branch = proposal.transaction("block")
     for rule in rules:
         proposal.session.apply_rule(rule)
@@ -856,6 +859,52 @@ def test_a_rule_that_conflicts_with_the_plan_gets_a_context_of_its_own(authority
         got = _verdict(rule, base)
         assert (_stat("base_forks"), _stat("opened")) == (forks, opened + 1)
         assert got == _verdict(rule, None)
+
+
+# The history orders i3 and compares i12 only for equality. The candidate makes
+# i12 equal to i3, so only a plan over both rules feeds i12 at full width.
+I3_ORDER = ("always ( i3[t]:bv[384] > { #x" + "cd" * 48 + " }:bv[384]"
+            " -> o31[t]:bv[24] = { #x000001 }:bv[24] ).")
+I12_IS_I3 = ("always ( i12[t]:bv[384] = i3[t]:bv[384]"
+             " -> o33[t]:bv[24] = { #x000001 }:bv[24] ).")
+
+
+# Under the plan of the history alone, a worker that types i12 refuses the
+# revision. After a reset it takes the rule, but it feeds i12 as a short id.
+@pytest.mark.parametrize("reset", [False, True])
+def test_a_rule_with_no_stored_plan_gets_the_verdict_of_a_new_context(authority, reset):
+    import tau_admission
+    import tau_journal
+    genesis = [(e.rule_text, True) for e in tau_journal.journal_from_rows(
+        db.committed_journal_entries()).entries() if e.rule_text]
+    _commit_block(authority, rules=[I12_EQUAL, I3_ORDER])
+    if reset:
+        _commit_block(authority, reset=[*genesis, (I3_ORDER, True)])
+    with db._db_lock, db._db_conn:
+        # No commit path writes a record with no plan, so the test clears
+        # the columns.
+        db._db_conn.execute("UPDATE block_commits_v1 SET plan_id = NULL, plan_json = NULL")
+    sk, pk = _sender("unstored_plan")
+    tx = _signed(sk, pk, {"0": I12_IS_I3, "1": [[pk, _recipient("unstored_to"), "2"]]}, 0)
+
+    def judge():
+        out = sendtx.queue_transaction(json.dumps(tx), propagate=False, dry_run=True)
+        return out["ok"], out.get("code"), out.get("message")
+
+    tau_admission.reset()
+    new = judge()
+    assert new[0], new
+    try:
+        tau_admission.enable_standby(True, cwd=REPO, env=_env())
+        deadline = time.time() + 60
+        while tau_admission._standby._ready is None and time.time() < deadline:
+            time.sleep(0.1)
+        ready = tau_admission._standby._ready[1]
+        hits = _stat("standby_hits")
+        assert judge() == new
+        assert _stat("standby_hits") == hits and _ended(ready)
+    finally:
+        tau_admission.reset()
 
 
 def test_the_base_ends_after_each_pass(authority, monkeypatch):

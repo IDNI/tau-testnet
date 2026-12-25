@@ -526,6 +526,111 @@ def test_a_commit_of_the_same_plan_keeps_the_standby(workers, standby, plan):
         assert ctx._session is waiting
 
 
+# PLAN does not name i12, so a plan made for EQUAL differs from PLAN and from
+# the plan of an empty history. ORDER needs i13 plain, which PLAN interns.
+EQUAL = ("always ( i12[t]:bv[384] = { #x" + "a1" * 48 + " }:bv[384]"
+         " -> o30[t]:bv[24] = { #x000001 }:bv[24] ).")
+ORDER = ("always ( i13[t]:bv[384] > { #x" + "cd" * 48 + " }:bv[384]"
+         " -> o31[t]:bv[24] = { #x000001 }:bv[24] ).")
+
+
+def _commit_columns(has_id, has_json):
+    """A commit record that holds PLAN in only the named columns.
+
+    Each commit path writes both columns.
+    """
+    import db
+
+    _commit_plan(PLAN)
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute(
+            "UPDATE block_commits_v1 SET plan_id = ?, plan_json = ?",
+            (PLAN.plan_id if has_id else None, PLAN.to_json() if has_json else None))
+
+
+def _ready_base(monkeypatch):
+    """A built fork base whose worker gives a new `Session` for each fork."""
+    from types import SimpleNamespace
+
+    import tau_speculation
+
+    monkeypatch.setattr(tau_speculation, "fork_unavailable", lambda: None)
+    monkeypatch.setattr(tau_admission, "_fork_worker", lambda session, **_: Session())
+    base = tau_admission.ForkBase()
+    base.prepare()
+    base._held[1].allocation = SimpleNamespace(child=lambda label: None)
+    return base
+
+
+@pytest.mark.parametrize("columns, rules, served", [
+    ((True, True), (), True),
+    ((True, True), (EQUAL,), True),
+    ((True, True), (ORDER,), False),
+    ((False, False), (), True),
+    ((False, False), (EQUAL,), False),
+    ((False, False), (ORDER,), False),
+    ((True, False), (), True),
+    ((True, False), (EQUAL,), False),
+    ((False, True), (), True),
+    ((False, True), (EQUAL,), True),
+    ((False, True), (ORDER,), False),
+], ids=["stored-none", "stored-equal", "stored-order",
+        "unstored-none", "unstored-equal", "unstored-order",
+        "id_only-none", "id_only-equal",
+        "json_only-none", "json_only-equal", "json_only-order"])
+@pytest.mark.parametrize("kind", ["standby", "base"])
+def test_a_ready_worker_serves_only_under_the_plan_of_a_new_context(
+        workers, standby, monkeypatch, kind, columns, rules, served):
+    _commit_columns(*columns)
+    with tau_admission.open_context(candidate_rules=rules, standby=False) as new:
+        plan = new.plan
+    if kind == "standby":
+        tau_admission.enable_standby(True)
+        ready, base = _standby_ready(standby), None
+    else:
+        base = _ready_base(monkeypatch)
+        ready = base._held[1]
+    served_by = "standby_hits" if kind == "standby" else "base_forks"
+    before = tau_admission.stats.get(served_by, 0)
+    with tau_admission.open_context(candidate_rules=rules, base=base) as ctx:
+        assert ctx.plan == plan
+        assert tau_admission.stats.get(served_by, 0) - before == int(served)
+        if kind == "standby":
+            assert (ctx._session is ready) == served
+            assert ready.disposed == (not served)
+        else:
+            # A request that the base cannot serve leaves it to the next one.
+            assert base._held[1] is ready and not ready.disposed
+    if base is not None:
+        base.dispose()
+
+
+def test_a_standby_that_cannot_serve_a_rule_survives_a_failing_dispose(workers, standby):
+    tau_admission.enable_standby(True)
+    old = _standby_ready(standby)
+
+    def dispose():
+        old.disposed = True
+        raise RuntimeError("the worker is already gone")
+
+    old.dispose = dispose
+    with tau_admission.open_context(candidate_rules=(EQUAL,)) as ctx:
+        assert ctx._session is not old and ctx.plan.interned == {12}
+    assert old.disposed
+
+
+def test_each_rule_with_no_stored_plan_starts_one_standby_build(workers, standby):
+    tau_admission.enable_standby(True)
+    _standby_ready(standby)
+    for done in (1, 2):
+        with tau_admission.open_context(candidate_rules=(EQUAL,)):
+            pass
+        _standby_ready(standby)
+        assert _until(lambda: not standby._building)
+        # The first standby, then one context and one refill for each request.
+        assert len(workers.started) == 1 + 2 * done
+
+
 @pytest.mark.parametrize("plan", [NEW_PLAN, PLAN])
 def test_a_block_with_no_entry_during_a_recheck(workers, plan):
     _commit_plan(PLAN)
