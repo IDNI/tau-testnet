@@ -86,6 +86,7 @@ def test_a_main_loop_exception_stops_the_manager_without_a_rebuild(isolated_mana
     monkeypatch.setattr(tau_native, "TauInterface", _Interface)
     with patch.object(db, "init_db"), \
          patch.object(chain_state, "initialize_persistent_state"), \
+         patch.object(chain_state, "publish_memory_view"), \
          patch.object(server, "_start_network_and_websocket", return_value=frozenset()), \
          patch.object(server.socket, "socket", return_value=_FakeSocket()):
         with pytest.raises(KeyboardInterrupt):

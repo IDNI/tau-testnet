@@ -533,6 +533,35 @@ class TestCustomInputUnification(unittest.TestCase):
             self.assertEqual(active[slot], "0")
         self.assertEqual(active_reads, 1)
 
+    def test_i5_of_the_transfer_step_is_the_timestamp_of_the_pinned_head(self):
+        """A head that a block publishes after the pin does not give i5."""
+        import dataclasses
+        import time
+        chain_state.publish_memory_view()
+        published = chain_state.admission_view()
+        # Both heads are ahead of the clock, so i5 is the head timestamp.
+        pinned_ts = int(time.time()) + 10_000
+        pinned = dataclasses.replace(published, head_timestamp=pinned_ts)
+        later = dataclasses.replace(published, head_timestamp=pinned_ts + 10_000)
+        views = iter([pinned])
+        patch('chain_state.admission_view',
+              side_effect=lambda: next(views, later)).start()
+        captured = []
+
+        def mock_multi(input_stream_values=None, **kwargs):
+            captured.append(dict(input_stream_values or {}))
+            return {1: self._tau_defs.TAU_VALUE_ONE}
+        patch('tau_manager.communicate_with_tau', return_value="x1001").start()
+        patch('tau_manager.communicate_with_tau_multi', side_effect=mock_multi).start()
+        patch('tau_manager.tau_ready').start().is_set.return_value = True
+
+        with patch('commands.sendtx.db.add_mempool_tx'):
+            result = sendtx.queue_transaction(
+                self._tx([[self._sender, self._addr_a, "10"]]), propagate=False)
+        self.assertTrue(result["ok"], msg=f"queue failed: {result}")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][5], str(pinned_ts))
+
 
 class TestKey12Rejection(unittest.TestCase):
     """Issue #16 hardening: operations["12"] (sender-pubkey stream) is rejected on

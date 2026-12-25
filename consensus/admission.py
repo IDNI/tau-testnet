@@ -611,12 +611,13 @@ def precheck_scheduled_update(update: Any, active_validators: Optional[Any] = No
     return {"status": "ok", "error": None}
 
 
-def _tip_effective_spec_texts():
+def _tip_effective_spec_texts(view=None):
     """The complete effective spec at the tip, for the activation audit.
 
     Consensus rules, the application-rules accumulation, the builtin rules on
     disk and every stored clause body. Auditing the application rules alone would
-    miss a collision hiding in a consensus revision or a builtin.
+    miss a collision hiding in a consensus revision or a builtin. With an
+    `AdmissionView`, the rules and the clauses come from that one head.
     """
     import chain_state
     import db
@@ -626,11 +627,17 @@ def _tip_effective_spec_texts():
         # The consensus rules, NOT the rules state: the rules state prefers
         # the application accumulation, so it would audit the application
         # rules twice and never look at a consensus revision.
-        texts.append(("consensus_rules", chain_state.get_committed_consensus_rules_state() or ""))
+        consensus_rules = (
+            view.consensus_rules if view is not None
+            else chain_state.get_committed_consensus_rules_state())
+        texts.append(("consensus_rules", consensus_rules or ""))
     except Exception:  # noqa: BLE001 - advisory read
         pass
     try:
-        texts.append(("application_rules", chain_state.get_committed_application_rules_state() or ""))
+        application_rules = (
+            view.application_rules if view is not None
+            else chain_state.get_committed_application_rules_state())
+        texts.append(("application_rules", application_rules or ""))
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -641,7 +648,8 @@ def _tip_effective_spec_texts():
     except Exception:  # noqa: BLE001
         pass
     try:
-        for row in db.load_rule_clauses() or []:
+        rows = view.clauses() if view is not None else db.load_rule_clauses()
+        for row in rows or []:
             texts.append(
                 (clause_corpus_label(str(row["acceptor_pubkey"]), row["target_stream"]),
                  row["clause_body"])

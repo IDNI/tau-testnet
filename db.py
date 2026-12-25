@@ -9,6 +9,7 @@ from contextlib import contextmanager
 
 import config
 import block as block_module
+from consensus.admission_view import ChainPath, JournalAnchor
 from consensus.lanes import LANE_FAST, LANE_SLOW, classify_lane_payload
 from consensus.state import GENESIS_CONSENSUS_ID
 from errors import DatabaseError
@@ -877,33 +878,53 @@ def committed_anchor(rows: bool = True) -> dict:
         init_db()
     with _db_lock:
         cur = _db_conn.cursor()
-        if rows:
-            entries = _journal_rows(cur)
-            head = entries[-1]["link"] if entries else None
-            sequence = entries[-1]["seq"] if entries else 0
-        else:
-            entries = None
-            cur.execute('SELECT link, seq FROM tau_journal_v1 ORDER BY seq DESC LIMIT 1')
-            row = cur.fetchone()
-            head, sequence = (row[0], int(row[1])) if row else (None, 0)
-        epoch = _mapping_epoch(cur)
-        cur.execute('SELECT MAX(id) FROM tau_shrink_ids')
-        row = cur.fetchone()
-        high_water = int(row[0]) if row and row[0] is not None else 0
-        cur.execute('SELECT plan_id, plan_json FROM block_commits_v1 '
-                    'ORDER BY rowid DESC LIMIT 1')
-        row = cur.fetchone()
-        plan_id, plan_json = (row[0], row[1]) if row else (None, None)
+        entries = _journal_rows(cur) if rows else None
+        anchor = _journal_anchor(cur)
     return {
         "rows": entries,
-        "journal_head": head,
-        "journal_sequence": sequence,
-        "epoch": epoch,
-        "high_water": high_water,
+        "journal_head": anchor.journal_head,
+        "journal_sequence": anchor.journal_sequence,
+        "epoch": anchor.epoch,
+        "high_water": anchor.high_water,
         # the representation the committed journal was executed under
-        "plan_id": plan_id,
-        "plan_json": plan_json,
+        "plan_id": anchor.plan_id,
+        "plan_json": anchor.plan_json,
     }
+
+
+def _journal_anchor(cur) -> JournalAnchor:
+    """The committed journal anchor, on a cursor the caller already holds the lock for."""
+    cur.execute('SELECT link, seq FROM tau_journal_v1 ORDER BY seq DESC LIMIT 1')
+    row = cur.fetchone()
+    head, sequence = (row[0], int(row[1])) if row else (None, 0)
+    epoch = _mapping_epoch(cur)
+    cur.execute('SELECT MAX(id) FROM tau_shrink_ids')
+    row = cur.fetchone()
+    high_water = int(row[0]) if row and row[0] is not None else 0
+    cur.execute('SELECT plan_id, plan_json FROM block_commits_v1 '
+                'ORDER BY rowid DESC LIMIT 1')
+    row = cur.fetchone()
+    plan_id, plan_json = (row[0], row[1]) if row else (None, None)
+    return JournalAnchor(journal_head=head, journal_sequence=sequence,
+                         high_water=high_water, epoch=epoch,
+                         plan_id=plan_id, plan_json=plan_json)
+
+
+def head_anchor(head_hash) -> Optional[JournalAnchor]:
+    """The journal anchor of `head_hash`, or None when the last commit record
+    names another tip: then the journal does not describe that head."""
+    global _db_conn
+    if _db_conn is None:
+        init_db()
+    if not head_hash:
+        return None
+    with _db_lock:
+        cur = _db_conn.cursor()
+        cur.execute('SELECT tip FROM block_commits_v1 ORDER BY rowid DESC LIMIT 1')
+        row = cur.fetchone()
+        if row is None or row[0] != head_hash:
+            return None
+        return _journal_anchor(cur)
 
 
 def find_block_commit(execution_id: str):
@@ -1067,11 +1088,13 @@ def commit_prepared_block(*, execution_id, tip, parent, journal_entries,
                  plan_id, plan_json, spec_revision, time_point,
                  int(timestamp if timestamp is not None else _time.time())),
             )
+            anchor = _journal_anchor(cur)
 
         _confirm_rule_clauses(canonical)
 
     return {"committed": True, "execution_id": execution_id, "tip": tip,
-            "journal_head": journal_head, "allocator_digest": allocator_digest}
+            "journal_head": journal_head, "allocator_digest": allocator_digest,
+            "anchor": anchor}
 
 
 def commit_block_and_canonical_state(block, canonical: dict) -> None:
@@ -2110,20 +2133,24 @@ def remove_mempool_by_hashes(tx_hashes: List[str]) -> int:
         logger.debug("Removed %s transactions from mempool by hash", removed)
         return removed
 
-def get_settled_mempool_hashes() -> List[str]:
-    """The hashes of the mempool rows that a canonical block holds."""
+def get_settled_mempool_hashes(at=None) -> List[str]:
+    """The hashes of the mempool rows that a block of the chain holds.
+
+    The chain is the canonical chain, or the chain of `at`: a (head hash, head
+    number) pair or a `ChainPath`."""
     if _db_conn is None:
         init_db()
     with _db_lock:
-        return _settled_mempool_hashes_locked(_db_conn.cursor())
+        return _settled_mempool_hashes_locked(_db_conn.cursor(), at)
 
-def count_settled_pending_mempool_txs() -> int:
-    """The pending rows of `count_mempool_txs` that a canonical block holds."""
+def count_settled_pending_mempool_txs(at=None) -> int:
+    """The pending rows of `count_mempool_txs` that a block of the chain holds.
+    `at` is as in `get_settled_mempool_hashes`."""
     if _db_conn is None:
         init_db()
     with _db_lock:
         cur = _db_conn.cursor()
-        settled = _settled_mempool_hashes_locked(cur)
+        settled = _settled_mempool_hashes_locked(cur, at)
         if not settled:
             return 0
         marks = ",".join("?" for _ in settled)
@@ -2131,39 +2158,74 @@ def count_settled_pending_mempool_txs() -> int:
             f"SELECT COUNT(*) FROM mempool WHERE status='pending' AND tx_hash IN ({marks})",
             tuple(settled)).fetchone()[0]
 
-def _settled_mempool_hashes_locked(cur) -> List[str]:
-    _checked_canonical_head_locked(cur)
-    return [row[0] for row in cur.execute(
-        "SELECT DISTINCT m.tx_hash FROM mempool m "
-        "JOIN tx_index t ON t.tx_hash = m.tx_hash "
-        "JOIN canonical_heights c ON c.height = t.block_number AND c.block_hash = t.block_hash"
-    ).fetchall()]
+def settled_hashes(tx_hashes, at) -> set:
+    """The hashes of `tx_hashes` that a block of the chain of `at` holds.
 
-def _canonical_path_locked(cur, lowest: int) -> Dict[int, str]:
+    Reads only `tx_index` and `blocks`, so a later mempool change does not
+    change the answer. `at` is as in `get_settled_mempool_hashes`."""
+    hashes = list(set(tx_hashes))
+    if not hashes:
+        return set()
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        cur = _db_conn.cursor()
+        marks = ",".join("?" for _ in hashes)
+        indexed = cur.execute(
+            f"SELECT tx_hash, block_hash, block_number FROM tx_index WHERE tx_hash IN ({marks})",
+            tuple(hashes)).fetchall()
+        return _on_chain_locked(cur, indexed, at)
+
+def _settled_mempool_hashes_locked(cur, at=None) -> List[str]:
+    if at is None:
+        _checked_canonical_head_locked(cur)
+        return [row[0] for row in cur.execute(
+            "SELECT DISTINCT m.tx_hash FROM mempool m "
+            "JOIN tx_index t ON t.tx_hash = m.tx_hash "
+            "JOIN canonical_heights c ON c.height = t.block_number AND c.block_hash = t.block_hash"
+        ).fetchall()]
+    indexed = cur.execute(
+        "SELECT m.tx_hash, t.block_hash, t.block_number FROM mempool m "
+        "JOIN tx_index t ON t.tx_hash = m.tx_hash"
+    ).fetchall()
+    return list(_on_chain_locked(cur, indexed, at))
+
+def _on_chain_locked(cur, indexed, at=None) -> set:
+    """The tx hashes of the (tx hash, block hash, block number) rows whose block
+    is on the chain: the canonical chain, or the chain of `at`."""
+    if not indexed:
+        return set()
+    if at is None:
+        _checked_canonical_head_locked(cur)
+        return {tx_hash for tx_hash, block_hash, number in indexed
+                if _canonical_hash_at_locked(cur, number) == block_hash}
+    lowest = min(number for _, _, number in indexed)
+    chain = _chain_path_locked(cur, at, lowest)
+    return {tx_hash for tx_hash, block_hash, number in indexed
+            if chain.get(number) == block_hash}
+
+def _chain_path_locked(cur, at, lowest: int):
+    path = at if isinstance(at, ChainPath) else ChainPath(*at)
+    return path.down_to(lowest, lambda block_hash: _previous_hash_locked(cur, block_hash))
+
+def _previous_hash_locked(cur, block_hash: str) -> Optional[str]:
+    row = cur.execute(
+        "SELECT previous_hash FROM blocks WHERE block_hash = ?", (block_hash,)).fetchone()
+    return None if row is None else row[0]
+
+def _canonical_path_locked(cur, lowest: int):
     """{height: block hash} of the canonical chain, from its head to `lowest`."""
     state = dict(cur.execute(
         "SELECT key, value FROM chain_state "
         "WHERE key IN ('canonical_head_hash', 'canonical_head_number')").fetchall())
     current = state.get("canonical_head_hash")
-    path: Dict[int, str] = {}
     try:
         head_number = int(state["canonical_head_number"])
     except (KeyError, ValueError, TypeError):
-        return path
-    if not current:
-        return path
-    visited = set()
-    for height in range(head_number, lowest - 1, -1):
-        path[height] = current
-        if not current or current in visited:
-            break
-        visited.add(current)
-        row = cur.execute(
-            "SELECT previous_hash FROM blocks WHERE block_hash = ?", (current,)).fetchone()
-        if row is None:
-            break
-        current = row[0]
-    return path
+        return {}
+    if not current or lowest > head_number:
+        return {}
+    return _chain_path_locked(cur, (current, head_number), lowest)
 
 def _write_canonical_heights(conn, head_hash: str, head_number) -> None:
     """Make `canonical_heights` equal to the walk from the head, inside the
@@ -2222,11 +2284,12 @@ def _rewrite_canonical_heights(conn, head_hash: str, head_number: int) -> None:
     conn.execute("DELETE FROM canonical_heights")
     _write_canonical_heights(conn, head_hash, head_number)
 
-def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
+def remove_mempool_stale_sequences(chain_sequences: Dict[str, int], at=None) -> int:
     """Remove each mempool row whose sequence number is below the chain sequence
     of its sender. Returns the number of rows removed.
 
-    A removed row that no canonical block holds is recorded as `evicted`.
+    A removed row that no block of the chain holds is recorded as `evicted`:
+    the canonical chain, or the chain of `at` (as in `get_settled_mempool_hashes`).
     """
     if not chain_sequences:
         return 0
@@ -2252,8 +2315,15 @@ def remove_mempool_stale_sequences(chain_sequences: Dict[str, int]) -> int:
             return 0
         ids = [row_id for row_id, _ in stale]
         cur.execute(f"DELETE FROM mempool WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
-        unsealed = [tx_hash for _, tx_hash in stale
-                    if _canonical_tx_location_locked(cur, tx_hash) is None]
+        if at is None:
+            unsealed = [tx_hash for _, tx_hash in stale
+                        if _canonical_tx_location_locked(cur, tx_hash) is None]
+        else:
+            marks = ",".join("?" for _ in stale)
+            sealed = _on_chain_locked(cur, cur.execute(
+                f"SELECT tx_hash, block_hash, block_number FROM tx_index WHERE tx_hash IN ({marks})",
+                tuple(tx_hash for _, tx_hash in stale)).fetchall(), at)
+            unsealed = [tx_hash for _, tx_hash in stale if tx_hash not in sealed]
         import time as _time
         _record_dropped_locked(cur, unsealed, "evicted", int(_time.time() * 1000))
         _db_conn.commit()

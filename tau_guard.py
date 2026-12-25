@@ -96,6 +96,7 @@ FORBIDDEN_READS = (
     ("chain_state", "get_committed_consensus_rules_state", "committed consensus rules"),
     ("chain_state", "get_committed_rules_state", "committed rules state"),
     ("chain_state", "committed_view", "committed state"),
+    ("chain_state", "admission_view", "committed state"),
     ("tau_manager", "get_canonical_spec", "the authoritative spec"),
 )
 

@@ -791,6 +791,13 @@ class RuleChangeRequestEntry:
         return compute_rule_change_body_hash(self.body)
 
 
+def approvers_json(approvers: Dict[int, str]) -> str:
+    """The approver map as the two request tables store it."""
+    return json.dumps(
+        {str(k): v for k, v in sorted(approvers.items())},
+        sort_keys=True, separators=(",", ":"))
+
+
 # --- The hash-bound entry ---------------------------------------------------
 
 @dataclass
@@ -1382,77 +1389,89 @@ class ApprovalRequestLifecycleManager:
 
     # -- persistence helpers ------------------------------------------------
 
+    @staticmethod
+    def _request_row(rid: bytes, entry: Optional[ApprovalRequestEntry],
+                     status: int) -> Dict[str, Any]:
+        return {
+            "request_id": rid.hex(),
+            "sender_pubkey": entry.sender_pubkey if entry else "",
+            "recipient_pubkey": entry.recipient_pubkey if entry else "",
+            "amount": entry.amount if entry else 0,
+            "expire_at_height": entry.expire_at_height if entry else 0,
+            "approvers_json": approvers_json(entry.approvers if entry else {}),
+            "custom_inputs_json": json.dumps(
+                {str(k): v for k, v in sorted((entry.custom_inputs if entry else {}).items())},
+                sort_keys=True, separators=(",", ":")),
+            "voted_json": json.dumps(
+                {str(k): v for k, v in sorted((entry.voted if entry else {}).items())},
+                sort_keys=True, separators=(",", ":")),
+            "declined_json": json.dumps(sorted(entry.declined if entry else [])),
+            "status": status,
+        }
+
+    def _resolved_request_row(self, rid: bytes) -> Dict[str, Any]:
+        return self._request_row(
+            rid, self.resolved_details.get(rid),
+            self.terminal_status.get(rid, STATUS_FAILED))
+
     def snapshot_requests(self) -> List[Dict[str, Any]]:
         """Rows for the node-local request table, including resolved history."""
-        rows: List[Dict[str, Any]] = []
-        for rid, entry in self.open_requests.items():
-            rows.append({
-                "request_id": rid.hex(),
-                "sender_pubkey": entry.sender_pubkey,
-                "recipient_pubkey": entry.recipient_pubkey,
-                "amount": entry.amount,
-                "expire_at_height": entry.expire_at_height,
-                "approvers_json": json.dumps(
-                    {str(k): v for k, v in sorted(entry.approvers.items())},
-                    sort_keys=True, separators=(",", ":")),
-                "custom_inputs_json": json.dumps(
-                    {str(k): v for k, v in sorted(entry.custom_inputs.items())},
-                    sort_keys=True, separators=(",", ":")),
-                "voted_json": json.dumps(
-                    {str(k): v for k, v in sorted(entry.voted.items())},
-                    sort_keys=True, separators=(",", ":")),
-                "declined_json": json.dumps(sorted(entry.declined)),
-                "status": STATUS_OPEN,
-            })
+        rows = [
+            self._request_row(rid, entry, STATUS_OPEN)
+            for rid, entry in self.open_requests.items()
+        ]
         # Resolved rows KEEP the parties, unlike rule_offers' snapshot_offers,
         # which writes "" for offerer/recipient and thereby drops a resolved
         # offer out of every per-address listing (playbook §7 records this as an
         # unfixed wart). Only the bare id is hash-bound, so retaining the
         # details node-locally touches no hash and keeps history queryable.
-        for rid in sorted(self.resolved):
-            entry = self.resolved_details.get(rid)
-            rows.append({
-                "request_id": rid.hex(),
-                "sender_pubkey": entry.sender_pubkey if entry else "",
-                "recipient_pubkey": entry.recipient_pubkey if entry else "",
-                "amount": entry.amount if entry else 0,
-                "expire_at_height": entry.expire_at_height if entry else 0,
-                "approvers_json": json.dumps(
-                    {str(k): v for k, v in sorted((entry.approvers if entry else {}).items())},
-                    sort_keys=True, separators=(",", ":")),
-                "custom_inputs_json": json.dumps(
-                    {str(k): v for k, v in sorted((entry.custom_inputs if entry else {}).items())},
-                    sort_keys=True, separators=(",", ":")),
-                "voted_json": json.dumps(
-                    {str(k): v for k, v in sorted((entry.voted if entry else {}).items())},
-                    sort_keys=True, separators=(",", ":")),
-                "declined_json": json.dumps(sorted(entry.declined if entry else [])),
-                "status": self.terminal_status.get(rid, STATUS_FAILED),
-            })
+        rows.extend(self._resolved_request_row(rid) for rid in sorted(self.resolved))
         return rows
+
+    def request_row(self, rid: bytes) -> Optional[Dict[str, Any]]:
+        """The row that the request table holds for this id, or None."""
+        # The table writes the resolved rows last and replaces by id.
+        if rid in self.resolved:
+            return self._resolved_request_row(rid)
+        entry = self.open_requests.get(rid)
+        return None if entry is None else self._request_row(rid, entry, STATUS_OPEN)
+
+    def open_transfer_requests(self) -> Dict[bytes, ApprovalRequestEntry]:
+        """The requests that the request table holds in status open."""
+        return {
+            rid: entry for rid, entry in self.open_requests.items()
+            if rid not in self.resolved
+        }
+
+    @staticmethod
+    def _rule_change_row(rid: bytes, entry: RuleChangeRequestEntry) -> Dict[str, Any]:
+        return {
+            "request_id": rid.hex(),
+            "sender_pubkey": entry.sender_pubkey,
+            "kind": entry.kind,
+            "part": entry.part,
+            "body": entry.body,
+            "offer_id": entry.offer_id,
+            "approvers_json": approvers_json(entry.approvers),
+            "voted_json": json.dumps(
+                {str(k): v for k, v in sorted(entry.voted.items())},
+                sort_keys=True, separators=(",", ":")),
+            "declined_json": json.dumps(sorted(entry.declined)),
+            "ready": 1 if entry.ready else 0,
+            "created_height": entry.created_height,
+            "expire_at_height": entry.expire_at_height,
+            "status": entry.status,
+            "failure_reason": entry.failure_reason,
+        }
 
     def snapshot_rule_change_requests(self) -> List[Dict[str, Any]]:
         """Rows for the node-local rule-change table, terminal ones included."""
-        rows: List[Dict[str, Any]] = []
-        for rid, entry in sorted(self.rule_change_requests.items()):
-            rows.append({
-                "request_id": rid.hex(),
-                "sender_pubkey": entry.sender_pubkey,
-                "kind": entry.kind,
-                "part": entry.part,
-                "body": entry.body,
-                "offer_id": entry.offer_id,
-                "approvers_json": json.dumps(
-                    {str(k): v for k, v in sorted(entry.approvers.items())},
-                    sort_keys=True, separators=(",", ":")),
-                "voted_json": json.dumps(
-                    {str(k): v for k, v in sorted(entry.voted.items())},
-                    sort_keys=True, separators=(",", ":")),
-                "declined_json": json.dumps(sorted(entry.declined)),
-                "ready": 1 if entry.ready else 0,
-                "created_height": entry.created_height,
-                "expire_at_height": entry.expire_at_height,
-                "status": entry.status,
-                "failure_reason": entry.failure_reason,
-            })
-        return rows
+        return [
+            self._rule_change_row(rid, entry)
+            for rid, entry in sorted(self.rule_change_requests.items())
+        ]
+
+    def rule_change_row(self, rid: bytes) -> Optional[Dict[str, Any]]:
+        """The row that the rule-change table holds for this id, or None."""
+        entry = self.rule_change_requests.get(rid)
+        return None if entry is None else self._rule_change_row(rid, entry)

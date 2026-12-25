@@ -15,6 +15,15 @@ def compute_state_hash(payload: bytes) -> str:
     return blake3(payload).hexdigest()
 
 
+def restoreable_spec(application_rules: str, consensus_rules: str) -> str:
+    """
+    Returns a Tau-native restoreable spec. The application rules natively encode the
+    entire spec (due to u state retention). No concatenation needed.
+    """
+    app = (application_rules or "").strip()
+    return app if app else (consensus_rules or "").strip()
+
+
 def compute_consensus_meta_hash(
     host_contract: Dict[str, Any],
     active_validators: List[bytes],

@@ -55,10 +55,7 @@ class ClausePlan:
         self._version = registry._version
 
     def full_rows(self) -> List[Dict[str, Any]]:
-        return [
-            {"acceptor_pubkey": acceptor, "target_stream": stream, "clause_body": body}
-            for (acceptor, stream), body in sorted(self._view.items())
-        ]
+        return self._view.snapshot_clauses()
 
     def confirm(self) -> None:
         """Call once the transaction carrying this plan has committed."""
@@ -199,6 +196,13 @@ class ClauseRegistry(MutableMapping):
         return clause_root_from_state(self._count, self._state)
 
     # -- persistence --------------------------------------------------------
+
+    def snapshot_clauses(self) -> List[Dict[str, Any]]:
+        """Rows for the clause table, in key order."""
+        return [
+            {"acceptor_pubkey": acceptor, "target_stream": stream, "clause_body": body}
+            for (acceptor, stream), body in sorted(self.items())
+        ]
 
     def storage_plan(self) -> ClausePlan:
         return ClausePlan(self)
