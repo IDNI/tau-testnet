@@ -4,12 +4,20 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
+from env_settings import (
+    _FLAG_SPACE,
+    _coerce_env_value,
+    env_value,
+    finite_float_setting,
+    flag_setting,
+    positive_float_setting,
+    positive_int_setting,
+)
 from errors import ConfigurationError
 
 
@@ -461,22 +469,6 @@ ENVIRONMENT_OVERRIDES: Dict[str, Dict[str, Any]] = {
 }
 
 
-def finite_float_setting(raw: str) -> float:
-    """A float from an environment value; it must be a finite number."""
-    value = float(raw)
-    if not math.isfinite(value):
-        raise ValueError(f"not a finite number: {raw!r}")
-    return value
-
-
-def positive_float_setting(raw: str) -> float:
-    """A float from an environment value; it must be finite and above 0."""
-    value = finite_float_setting(raw)
-    if value <= 0:
-        raise ValueError(f"not greater than 0: {raw!r}")
-    return value
-
-
 def burst_setting(raw: str) -> float:
     """A connection burst from an environment value; it must be finite and at least 1."""
     value = finite_float_setting(raw)
@@ -498,23 +490,6 @@ def lock_timeout_setting(raw: str) -> float:
     if value < 0:
         raise ValueError(f"less than 0: {raw!r}")
     return value
-
-
-_FLAG_TEXTS = {"true": True, "1": True, "yes": True, "false": False, "0": False, "no": False}
-
-
-# The [[:space:]] set of docker/entrypoint.sh, so both read a flag alike.
-_FLAG_SPACE = " \t\n\r\f\v"
-
-
-def flag_setting(raw: str) -> bool:
-    """A flag from an environment value; an empty value is False."""
-    text = raw.strip(_FLAG_SPACE).lower()
-    if not text:
-        return False
-    if text not in _FLAG_TEXTS:
-        raise ValueError(f"not one of true, 1, yes, false, 0, no: {raw!r}")
-    return _FLAG_TEXTS[text]
 
 
 def private_addrs_setting(raw: str) -> Optional[bool]:
@@ -713,24 +688,6 @@ def _env_name(section: str, key: str) -> str:
                 if (its_section, its_key) == (section, key))
 
 
-def _coerce_env_value(env_key: str, raw: str, caster: Any) -> Any:
-    try:
-        return caster(raw)
-    except Exception as exc:
-        raise ConfigurationError(f"Failed to coerce environment variable {env_key}: {exc}") from exc
-
-
-def env_value(env_key: str, caster: Any, default: Any) -> Any:
-    """Return `default` when `env_key` is unset, else the value that `caster` gives.
-
-    Raises ConfigurationError that names `env_key` when `caster` refuses the value.
-    """
-    raw = os.environ.get(env_key)
-    if raw is None:
-        return default
-    return _coerce_env_value(env_key, raw, caster)
-
-
 def _overrides_from_env() -> Dict[str, Any]:
     overrides: Dict[str, Any] = {}
     for env_key, (section, key, caster) in _ENV_VALUE_CASTERS.items():
@@ -871,6 +828,7 @@ __all__ = [
     "seconds_setting",
     "finite_float_setting",
     "positive_float_setting",
+    "positive_int_setting",
     "burst_setting",
     "lock_timeout_setting",
     "flag_setting",

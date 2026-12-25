@@ -369,6 +369,7 @@ python scripts/gen_genesis.py \
 
 Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** vars must match across all peers on a network. When a number setting gets text that is not a number, `nan` or `inf`, the node stops at start with an error that names the variable. The same is true for each of these values:
 - A flag setting with a text other than `true`, `1`, `yes`, `false`, `0` or `no`. Case and outer ASCII white space do not matter. An empty value is `false` (`auto` for `TAU_ALLOW_PRIVATE_PEER_ADDRS`).
+  The same rule applies to `TAU_FORCE_FRESH_START`, `TAU_RESTORE_RULES_ON_STARTUP`, `TAU_ADMISSION_STANDBY` and `TAU_DEBUG_STEP_IO`. An unset `TAU_RESTORE_RULES_ON_STARTUP` or `TAU_ADMISSION_STANDBY` is `true`.
 - A value of `TAU_BOOTSTRAP_PEERS` or `TAU_DHT_BOOTSTRAP` that is not a JSON list of objects.
 - A value of `TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT` or `TAU_CHAIN_INGEST_LOCK_TIMEOUT` below 0.
 - A value out of the range of its setting, for example `TAU_PORT=70000`.

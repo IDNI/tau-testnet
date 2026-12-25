@@ -32,6 +32,7 @@ from commands import createblock, sendtx  # Import command handlers
 from errors import TauEngineCrash, TauTestnetError
 import tau_logging
 import tau_manager
+import tau_native
 from rate_limit import TokenBucket as _TokenBucket
 
 
@@ -911,12 +912,18 @@ def _run_server(container: ServiceContainer):
     """Runs the main server loop. The caller is responsible for exception handling."""
     logger.info("Bootstrapping server in '%s' environment", container.settings.env)
 
+    # The callbacks below run later, so a bad text stops the start here.
+    force_fresh_start = config.env_value("TAU_FORCE_FRESH_START", config.flag_setting, False)
+    restore_enabled = config.env_value("TAU_RESTORE_RULES_ON_STARTUP", config.flag_setting, True)
+    admission_standby = config.env_value("TAU_ADMISSION_STANDBY", config.flag_setting, True)
+    tau_native.step_io_debug_enabled()
+
     if container.settings.env == "production":
         if config.force_test_requested():
             raise ConfigurationError("TAU_FORCE_TEST=1 is forbidden when TAU_ENV=production.")
-        if os.environ.get("TAU_FORCE_FRESH_START") == "1":
+        if force_fresh_start:
             logger.warning(
-                "TAU_FORCE_FRESH_START=1 with TAU_ENV=production: persisted Tau state will be ignored this boot."
+                "TAU_FORCE_FRESH_START is on with TAU_ENV=production: persisted Tau state will be ignored this boot."
             )
 
     tau_module = container.tau_manager
@@ -970,7 +977,7 @@ def _run_server(container: ServiceContainer):
         # One admission context kept pre-built at the committed head, so a
         # request does not wait for a replay of the journal (see tau_admission).
         import tau_admission
-        if os.environ.get("TAU_ADMISSION_STANDBY", "1") != "0":
+        if admission_standby:
             tau_admission.enable_standby(True)
         # A recheck of a refused step forks it, with no replay of the journal.
         tau_admission.enable_warm_recheck(True)
@@ -978,15 +985,13 @@ def _run_server(container: ServiceContainer):
     # Define the State Restore Callback
     # This will be called by the Tau Manager thread whenever the process comes up (fresh or restart)
     def _restore_callback():
-        restore_flag = os.environ.get("TAU_RESTORE_RULES_ON_STARTUP", "").strip().lower()
-        restore_enabled = restore_flag not in {"0", "false", "no", "off"}
         use_persisted_state = restore_enabled
 
         # Safe Mode Fallback:
-        # If TAU_FORCE_FRESH_START is set (e.g. by tau_manager after a crash),
-        # skip persisted dynamic state and only replay Genesis-derived updates.
-        if os.environ.get("TAU_FORCE_FRESH_START") == "1":
-            logger.warning("TAU_FORCE_FRESH_START=1 detected: Ignoring persisted DB state and replaying only Genesis-derived Tau updates.")
+        # If TAU_FORCE_FRESH_START is set (e.g. by `node run --fresh`), skip
+        # persisted dynamic state and only replay Genesis-derived updates.
+        if force_fresh_start:
+            logger.warning("TAU_FORCE_FRESH_START is on: Ignoring persisted DB state and replaying only Genesis-derived Tau updates.")
             use_persisted_state = False
         elif not restore_enabled:
             logger.info("Persisted Tau restore disabled. Replaying only Genesis-derived Tau updates.")
