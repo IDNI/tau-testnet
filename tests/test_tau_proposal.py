@@ -10,6 +10,10 @@ import tau_allocator as alloc
 import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
+import tau_session
+import tau_speculation
+from consensus.local_errors import is_local_apply_error
+from errors import EvaluatorLost
 
 
 class _FakeSession:
@@ -180,6 +184,112 @@ def test_a_representation_conflict_replans_rather_than_rejecting():
     assert 12 in ctx.plan.plain and 12 not in ctx.plan.interned
     assert rebuilds, "the worker was not rebuilt under the new plan"
     assert len(ctx.journal) == 1, "the accepted prefix was retained"
+
+
+# --- rules that the plan did not see ------------------------------------------
+
+I12_EQUAL = "always ( i12[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384] )."
+I12_ORDER = "always ( i12[t]:bv[384] > { #x" + "ab" * 48 + " }:bv[384] )."
+PLAIN = tr.RepresentationPlan(width=8, plain=frozenset({12}))
+
+
+def _serving(rebuild, planner):
+    """A proposal with one accepted and one refused rule. Its plan keeps i12 short."""
+    ctx = _context(rebuild=rebuild)
+    ctx._planner = planner
+    for rule, end in ((I12_EQUAL, "accept"), ("always (o1[t] = 0).", "reject")):
+        tx = ctx.transaction(rule)
+        tx.journal.record(tj.REVISION, phase=tj.PHASE_SPECULATIVE, rule_text=rule)
+        getattr(tx, end)()
+    return ctx
+
+
+def test_an_unserved_rule_plans_over_the_accepted_prefix_and_replays_it(temp_database):
+    planned, replayed = [], []
+
+    def rebuild(journal, plan):
+        replayed.append(([e.rule_text for e in journal.entries()], plan))
+        return _FakeSession("new")
+
+    ctx = _serving(rebuild, lambda rules: planned.append(rules) or PLAIN)
+    old = ctx.session
+    ctx.serve([I12_ORDER, " ", None])
+    assert planned == [[I12_EQUAL, I12_ORDER]]
+    assert replayed == [([I12_EQUAL], PLAIN)]
+    assert ctx.session.name == "new" and old.disposed
+    assert ctx.plan is PLAIN and not ctx.dirty
+
+
+def test_a_served_rule_starts_no_worker(temp_database):
+    ctx = _context()
+    session, plan = ctx.session, ctx.plan
+    ctx.serve([I12_EQUAL])
+    assert ctx.session is session and ctx.plan is plan and not ctx.dirty
+
+
+def test_a_served_rule_replays_the_prefix_after_a_refused_transaction(temp_database):
+    replayed = []
+
+    def rebuild(journal, plan):
+        replayed.append(([e.rule_text for e in journal.entries()], plan))
+        return _FakeSession("new")
+
+    ctx = _serving(rebuild, planner=None)
+    old, plan = ctx.session, ctx.plan
+    assert ctx.dirty
+    for _ in range(2):
+        ctx.serve([I12_EQUAL])
+        assert replayed == [([I12_EQUAL], plan)]
+        assert ctx.session.name == "new" and old.disposed
+        assert ctx.plan is plan and not ctx.dirty
+
+
+def test_a_failed_replay_under_the_same_plan_is_local_and_ends_the_proposal(temp_database):
+    def rebuild(_journal, _plan):
+        raise tj.DivergenceError("the replay differs")
+
+    ctx = _serving(rebuild, planner=None)
+    with pytest.raises(tr.ReconstructionMismatch) as stop:
+        ctx.serve([I12_EQUAL])
+    assert is_local_apply_error(stop.value)
+    assert ctx.poisoned
+
+
+def test_a_proposal_with_no_planner_stops_with_a_local_error(temp_database):
+    ctx = _context()
+    with pytest.raises(tr.RepresentationConflict) as stop:
+        ctx.serve([I12_ORDER])
+    assert is_local_apply_error(stop.value)
+
+
+@pytest.mark.parametrize("error", [
+    tj.DivergenceError("the replay differs"),
+    tau_session.StepRefusedLocally("the engine stopped"),
+    OSError(28, "No space left on device"),
+], ids=lambda e: type(e).__name__)
+def test_a_failed_replay_under_the_new_plan_is_local_and_ends_the_proposal(
+        temp_database, error):
+    def rebuild(_journal, _plan):
+        raise error
+
+    ctx = _serving(rebuild, lambda _rules: PLAIN)
+    with pytest.raises(Exception) as stop:
+        ctx.serve([I12_ORDER])
+    assert is_local_apply_error(stop.value)
+    assert ctx.poisoned
+    for use in (lambda: ctx.transaction("next"), lambda: ctx.serve([]), lambda: ctx.reset([])):
+        with pytest.raises(tp.ProposalPoisoned):
+            use()
+
+
+def test_a_worker_lost_in_the_replay_ends_the_proposal(temp_database):
+    def rebuild(_journal, _plan):
+        raise tau_speculation.WorkerLost("the worker died")
+
+    ctx = _serving(rebuild, lambda _rules: PLAIN)
+    with pytest.raises(EvaluatorLost), tp.boundary(ctx):
+        ctx.serve([I12_ORDER])
+    assert ctx.poisoned
 
 
 def test_replanning_is_bounded_and_must_make_progress():

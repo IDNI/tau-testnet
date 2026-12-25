@@ -20,6 +20,7 @@ engine did before, with the calls named and recorded.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -58,6 +59,11 @@ class StepRefused(RuntimeError):
     def __init__(self, message, *, diagnostics=""):
         super().__init__(message + (f": {_first_error(diagnostics)}" if diagnostics else ""))
         self.diagnostics = diagnostics
+
+
+class ValueRefused(StepRefused):
+    """The session refused a value that is no number of its stream. The accepted
+    rules and the value alone decide it, so each node gives the same answer."""
 
 
 class StepRefusedLocally(StepRefused):
@@ -275,6 +281,8 @@ class WorkerSession(EvaluatorSession):
         # alongside canonical rules is exactly how the miner ended up feeding
         # full-width rule literals against interned input values.
         self.plan = plan
+        #: Width of each input stream in the rules that this session accepted.
+        self._rule_widths = {}
         # A proposal journal: accepted speculative execution for the candidate
         # block, adopted into the committed record only if the block commits.
         self.journal = journal if journal is not None else tau_journal.Journal(
@@ -357,8 +365,10 @@ class WorkerSession(EvaluatorSession):
         """A session on a fork of this worker, at its current state. This session
         does not change. The fork gets its own `allocation`: with this session's,
         it would intern into an overlay that it does not own."""
-        return WorkerSession(self._spec.fork(), normalize=self._normalize,
-                             allocation=allocation, plan=self.plan)
+        forked = WorkerSession(self._spec.fork(), normalize=self._normalize,
+                               allocation=allocation, plan=self.plan)
+        forked._rule_widths = dict(self._rule_widths)
+        return forked
 
     def dispose(self):
         try:
@@ -394,7 +404,8 @@ class WorkerSession(EvaluatorSession):
         return value
 
     def _named_inputs(self, inputs):
-        inputs = {key: self._single(value) for key, value in (inputs or {}).items()}
+        inputs = {key: self._read_value(key, self._single(value))
+                  for key, value in (inputs or {}).items()}
         if self.plan is not None:
             inputs = self._encode(inputs)
         elif self._normalize is not None:
@@ -408,10 +419,35 @@ class WorkerSession(EvaluatorSession):
             named[name] = self._bare(value)
         return named
 
+    def _read_value(self, key, value):
+        """The one text of an input value that the encoder and the engine get.
+
+        The engine reads only the streams that its simplified spec still needs,
+        and that depends on the plan. The widths of the accepted rules do not, so
+        the session reads each value and refuses one that its stream cannot hold.
+        """
+        import tau_shrink
+        if isinstance(value, tau_shrink.RuntimeEncoded):
+            return value
+        text = self._bare(value)
+        name = key if isinstance(key, str) and key.startswith("i") else f"i{key}"
+        # The engine reads no other form of a name, such as i040, as a stream.
+        stream = re.fullmatch(r"i(0|[1-9][0-9]*)", name)
+        width = self._rule_widths.get(int(stream[1])) if stream else None
+        if width is None:
+            return text
+        number = tau_shrink.stream_number(text, width)
+        if number is None:
+            raise ValueRefused(
+                "the session refused the step's inputs",
+                diagnostics=f"(Error) the value of {name} is no bv[{width}] constant")
+        return str(number)
+
     def _encode(self, inputs):
         """Canonical values in, runtime values out, under THIS session's plan."""
         import tau_shrink
-        declared = self.plan.declared_widths()
+        # A bare number gives no width, and an old or hand-built plan has none.
+        declared = {**self.plan.declared_widths(), **self._rule_widths}
         encoded = {}
         for key, value in (inputs or {}).items():
             index = key
@@ -447,23 +483,24 @@ class WorkerSession(EvaluatorSession):
         # representations: a granted sender's full-width literal never matches its
         # interned input value, and the simulation rejects transfers the
         # authoritative path accepts.
-        import tau_native
+        import tau_reconstruction
         import tau_shrink
         # The engine rejects comments and a missing trailing period; the
         # recorded text stays the caller's, as in the in-process session.
-        engine_text = tau_native.TauInterface.preprocess_spec_text(rule_text)
+        engine_text = tau_reconstruction.engine_text(rule_text)
         exclude = self._excluded_streams(engine_text)
         with self._allocating():
             prepared = tau_shrink.prepare_rule(engine_text, exclude_streams=exclude)
-            if self.plan is not None and not (
-                    set(prepared.shrunk_streams) <= set(self.plan.interned)):
-                import tau_reconstruction
-                raise tau_reconstruction.RepresentationConflict(
-                    "prepared text shrinks "
-                    f"{sorted(set(prepared.shrunk_streams) - set(self.plan.interned))}, "
-                    "which this session feeds plain",
-                    plan=self.plan,
-                )
+            if self.plan is not None:
+                unserved = tau_reconstruction.unserved_streams(
+                    self.plan, engine_text, prepared=prepared)
+                if unserved:
+                    # Another node could get another verdict for it.
+                    raise tau_reconstruction.RepresentationConflict(
+                        "the plan of this session feeds the input streams "
+                        f"{sorted(unserved)} in another form than the rule reads",
+                        required_plain=unserved, plan=self.plan,
+                    )
             runtime_text = prepared.runtime_text
             receipt = self._spec.revise(runtime_text, "apply",
                                         timeout=self.request_budget)
@@ -477,6 +514,8 @@ class WorkerSession(EvaluatorSession):
         # `accepted` is a property on the receipt, not a key: reading it with
         # .get() silently returns None and turns every acceptance into an error.
         accepted = bool(getattr(receipt, "accepted", False)) or outcome in _ACCEPTED
+        if accepted:
+            self._rule_widths.update(tau_shrink.declared_input_widths(engine_text))
         if record:
             self.log.record(StepRecord(kind=RULE, rule_text=rule_text, target=target,
                                        outcome=outcome))
@@ -511,23 +550,8 @@ class WorkerSession(EvaluatorSession):
             report["errors"] = [hint] + list(report.get("errors") or [])
 
     def _excluded_streams(self, rule_text):
-        """Streams this rule must leave at full width under this session's plan.
-
-        EVERY wide stream the plan does not intern -- not just the ones it names
-        plain. `_encode` interns input values only for `plan.interned`, so a
-        stream the plan never mentioned is fed full-width; letting the optimizer
-        shrink it in a candidate anyway typed it bv[8] against 384-bit values.
-        Measured on a lent worker: the first sender-scoped rule shrank i12, and
-        from then on every step feeding i12 was refused by the engine -- no o5
-        verdict, no o9 fee -- and read as "no outputs".
-        """
-        if self.plan is None:
-            return frozenset()
-        import tau_shrink
-        return frozenset(self.plan.plain) | (
-            frozenset(tau_shrink.wide_input_streams(rule_text or ""))
-            - frozenset(self.plan.interned)
-        )
+        """Streams this rule must leave at full width under this session's plan."""
+        return frozenset() if self.plan is None else self.plan.excludes_for(rule_text or "")
 
     def evaluate(self, inputs, *, target=None, source="unknown", multi=False,
                  apply_rules_update=False, record=True):
@@ -651,7 +675,16 @@ def _replay(session, entries, *, respawn, expected, start_at_last_reset):
             observed = (session.last_outcome or {}).get("outputs")
             outcome = (session.last_outcome or {}).get("outcome")
         else:
-            observed = session.evaluate(entry.inputs, multi=True, record=False)
+            try:
+                observed = session.evaluate(entry.inputs, multi=True, record=False)
+            except ValueRefused as exc:
+                # The journal holds only steps that a session took.
+                raise tau_journal.DivergenceError(
+                    f"the replay refused a recorded step, entry {entry.seq}: {exc}") from exc
+            except StepRefused as exc:
+                # The engine can also stop at a limit of this node.
+                raise StepRefusedLocally(
+                    f"the engine did not repeat the step of entry {entry.seq}: {exc}") from exc
             outcome = None
         took = time.monotonic() - entry_began
         if took >= SLOW_REPLAY_SECONDS:

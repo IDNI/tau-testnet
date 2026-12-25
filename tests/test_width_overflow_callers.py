@@ -25,7 +25,7 @@ class _ReExec(BaseException):
 def overflow(monkeypatch):
     seen = []
 
-    def _plan(**_kwargs):
+    def _plan(*_args, **_kwargs):
         raise ts.ShrinkWidthOverflow("id 300 exceeds bv[8]")
 
     def _reexec(exc):
@@ -33,6 +33,7 @@ def overflow(monkeypatch):
         raise _ReExec()
 
     monkeypatch.setattr(tr, "plan_representation", _plan)
+    monkeypatch.setattr(tr, "serves", _plan)
     monkeypatch.setattr(tau_manager, "_handle_width_overflow", _reexec)
     return seen
 
@@ -86,6 +87,16 @@ def test_admission_conflict_check(temp_database, overflow, monkeypatch):
         overflow, lambda: tau_admission._conflicts(plan, [RULE]), monkeypatch)
 
 
+def test_the_plan_check_passes_the_overflow(temp_database, monkeypatch):
+    def _prepare(*_args, **_kwargs):
+        raise ts.ShrinkWidthOverflow("id 300 exceeds bv[8]")
+
+    monkeypatch.setattr(ts, "prepare_rule", _prepare)
+    plan = tr.RepresentationPlan(width=8, interned=frozenset({4}), widths=((4, 384),))
+    with pytest.raises(ts.ShrinkWidthOverflow):
+        tr.serves(plan, [RULE])
+
+
 def test_admission_plan(temp_database, overflow, monkeypatch):
     import tau_admission
 
@@ -102,6 +113,14 @@ def test_authority_committed_plan(temp_database, overflow):
     store = SimpleNamespace(latest_block_commit=lambda: None)
     owner = _owner(store)
     _assert_reexec(overflow, lambda: owner._committed_plan(store, tj.Journal()))
+
+
+def test_authority_journal_check(overflow, monkeypatch):
+    monkeypatch.setattr(ts, "prepare_rule", tr.serves)
+    journal = tj.Journal()
+    journal.record(tj.REVISION, phase="apply", rule_text=RULE)
+    plan = tr.RepresentationPlan(width=8, interned=frozenset({4}), widths=((4, 384),))
+    _assert_reexec(overflow, lambda: _owner()._check_journal_plan(plan, journal))
 
 
 def test_authority_proposal(temp_database, overflow):

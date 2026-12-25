@@ -303,23 +303,30 @@ def _speculative_proposal(candidate_rules=()):
     import tau_journal
     import tau_proposal
     import tau_reconstruction
-    try:
+
+    def _plan_with(rules):
         with tau_manager.reexec_on_width_overflow():
-            plan = tau_reconstruction.plan_representation(
-                history_rules=units, candidate_rules=list(candidate_rules),
+            return tau_reconstruction.plan_representation(
+                history_rules=units, candidate_rules=list(rules),
             )
+
+    try:
+        plan = _plan_with(candidate_rules)
     except Exception as exc:
         logger.warning("createblock: could not plan a representation (%s); "
                        "simulating in-process", exc)
         return None
 
-    snapshot = tau_allocator.DbMappingSnapshot()
+    # Every worker of the proposal uses the one allocator. With an own one, a
+    # replay could give a value another id than the proposal gives it later.
+    allocator = tau_allocator.Allocator(tau_allocator.DbMappingSnapshot(),
+                                        width=tau_shrink.allocator_width(plan),
+                                        label="proposal")
 
     def _spawn(replay_trace, current_plan, allocation=None, on_spawn=None):
         session = tau_session.WorkerSession.spawn(
             baseline, trace=replay_trace, plan=current_plan,
-            allocation=allocation or tau_allocator.Allocator(
-                snapshot, width=tau_shrink.allocator_width(current_plan), label="proposal"),
+            allocation=allocation or allocator,
         )
         if on_spawn is not None:
             on_spawn(session)
@@ -352,10 +359,10 @@ def _speculative_proposal(candidate_rules=()):
     return tau_proposal.ProposalContext(
         session=session,
         journal=tau_journal.Journal(authoritative=False),
-        allocator=tau_allocator.Allocator(snapshot, width=tau_shrink.allocator_width(plan),
-                                          label="proposal"),
+        allocator=allocator,
         plan=plan, rebuild=rebuild, label="miner",
         respawn=lambda current_plan: _spawn([], current_plan),
+        planner=_plan_with,
     )
 
 

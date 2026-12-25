@@ -9,6 +9,7 @@ truth and no way to say which is right.
 The rule these tests exist to hold: failing to reconstruct or promote means
 UNAVAILABLE. It never means "serve the in-process interpreter instead".
 """
+import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -18,6 +19,9 @@ import db
 import tau_authority as auth
 import tau_commit as tc
 import tau_journal as tj
+import tau_manager
+import tau_reconstruction as tr
+import tau_shrink as ts
 
 
 class _Spec:
@@ -230,6 +234,63 @@ def test_a_corrupt_committed_journal_is_a_mismatch_not_a_retry(temp_database):
     with pytest.raises(auth.AuthorityMismatch, match="journal"):
         owner.reconstruct_from_committed()
     assert owner.state == auth.UNAVAILABLE
+
+
+# --- the stored plan serves each rule of the journal --------------------------
+
+I12_EQUAL = "always ( i12[t]:bv[384] = { #x" + "ab" * 48 + " }:bv[384] )."
+I12_ORDER = "always ( i12[t]:bv[384] > { #x" + "cd" * 48 + " }:bv[384] )."
+I12_SHORT = tr.RepresentationPlan(width=8, interned=frozenset({12}), widths=((12, 384),))
+
+
+def _journal(*entries):
+    """A text is a revision, a list is a reset to these units, a dict is a step."""
+    journal = tj.Journal()
+    for entry in entries:
+        if isinstance(entry, str):
+            journal.record(tj.REVISION, phase="apply", rule_text=entry)
+        elif isinstance(entry, list):
+            journal.record(tj.RESET, phase="apply", units=[(text, True) for text in entry])
+        else:
+            journal.record(tj.STEP, phase="apply", inputs=entry)
+    return journal
+
+
+@pytest.mark.parametrize("entries, seq", [
+    ((), None),
+    (({5: "1"},), None),
+    ((I12_EQUAL, {5: "1"}), None),
+    ((I12_EQUAL, I12_ORDER), 2),
+    # The replay starts at the last reset.
+    ((I12_ORDER, [I12_EQUAL], {5: "1"}), None),
+    (([I12_ORDER], [I12_EQUAL]), None),
+    ((I12_EQUAL, [I12_EQUAL, I12_ORDER]), 2),
+    (([I12_EQUAL], {5: "1"}, I12_ORDER), 3),
+])
+def test_the_start_names_the_entry_with_a_rule_that_the_stored_plan_does_not_serve(
+        monkeypatch, entries, seq):
+    def locked(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    # The check reads no id table.
+    for name in ("shrink_mapping_epoch", "get_max_shrink_id", "lookup_shrink_id"):
+        monkeypatch.setattr(db, name, locked)
+    check = auth.AuthoritativeTauOwner._check_journal_plan
+    if seq is None:
+        check(I12_SHORT, _journal(*entries))
+        return
+    with pytest.raises(auth.AuthorityMismatch) as refused:
+        check(I12_SHORT, _journal(*entries))
+    assert f"the rule of entry {seq}: input streams [12]" in str(refused.value)
+
+
+def test_the_check_of_the_start_has_the_ids_of_the_process_width(monkeypatch):
+    """A re-exec cannot make the width of the plan bigger, so it would never end."""
+    monkeypatch.setattr(ts, "_current_shrink_width", 16)
+    monkeypatch.setattr(tau_manager, "_handle_width_overflow",
+                        lambda exc: pytest.fail(f"a re-exec: {exc}"))
+    rules = [I12_EQUAL.replace("ab" * 48, f"{n:096x}") for n in range(1, 301)]
+    auth.AuthoritativeTauOwner._check_journal_plan(I12_SHORT, _journal(*rules))
 
 
 # --- no in-process block application once the owner is enabled ----------------

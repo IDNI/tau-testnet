@@ -721,7 +721,9 @@ python scripts/audit_authority_cutover.py data/node.db --work-dir work/audit \
 
 Run it with the native engine environment and without a shell `timeout`. The
 replay's own output goes to `<work-dir>/replay.log`; stderr shows one line,
-`replay narration: <path>`, so `--json` leaves stdout as clean JSON.
+`replay narration: <path>`, so `--json` leaves stdout as clean JSON. The README part
+[Updating a chain that exists](../README.md#updating-a-chain-that-exists) says what
+each replay result means and what to do next.
 
 1. **Fix the cutover tip and pause production.** Choose the block height the upgrade
    is based on and stop block production, so the audited chain is the one that

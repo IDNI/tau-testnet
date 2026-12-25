@@ -711,7 +711,7 @@ def test_the_fee_estimate_follows_admission(node):
 
 
 @pytest.mark.parametrize("error, kind", [
-    (tr.RepresentationConflict("the plan feeds i31 plain"), tau_admission.NodeCannotJudge),
+    (tr.RepresentationConflict("the plan feeds i31 plain"), tau_admission.AdmissionUnavailable),
     (tau_shrink.ShrinkTypeConflict("i31 is typed shrunk"), tau_admission.NodeCannotJudge),
     (RuntimeError("the worker is lost"), tau_admission.AdmissionUnavailable),
 ])

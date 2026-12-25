@@ -99,6 +99,14 @@ class ProposalPoisoned(RuntimeError):
     """
 
 
+class UnitRefused(RuntimeError):
+    """The evaluator refused a unit of a collapse.
+
+    Every node collapses to the same units, so this is a verdict on the block. It
+    is no `ProposalPoisoned`, because that class names a fault of this node.
+    """
+
+
 class TxBranch:
     """A transaction's private deltas, committed together or discarded whole."""
 
@@ -242,7 +250,10 @@ class ProposalContext:
     """The owner of everything a candidate block touches before it commits."""
 
     def __init__(self, *, session, journal, allocator, plan, descriptor=None,
-                 rebuild=None, lifecycle=None, label="proposal", respawn=None):
+                 rebuild=None, lifecycle=None, label="proposal", respawn=None,
+                 planner=None):
+        #: Gives one plan over the committed history and the rules that it gets.
+        self._planner = planner
         self.session = session
         self.journal = journal
         self.allocator = allocator
@@ -379,17 +390,20 @@ class ProposalContext:
         normalized = [(t, p) for t, p in normalized if t.strip()]
 
         fresh = self._respawn(self.plan)
-        for text, persist in normalized:
-            fresh.apply_rule(text, record=False, accumulate=persist)
-            receipt = fresh.last_receipt() or {}
-            if not receipt.get("accepted"):
-                try:
-                    fresh.dispose()
-                except Exception:
-                    pass
-                raise ProposalPoisoned(
-                    f"reset could not apply a unit: {receipt.get('outcome')}"
-                )
+        try:
+            for text, persist in normalized:
+                fresh.apply_rule(text, record=False, accumulate=persist)
+                receipt = fresh.last_receipt() or {}
+                if not receipt.get("accepted"):
+                    raise UnitRefused(
+                        f"reset could not apply a unit: {receipt.get('outcome')}"
+                    )
+        except BaseException:
+            try:
+                fresh.dispose()
+            except Exception:
+                pass
+            raise
         old, self.session = self.session, fresh
         self._bind_session()
         self.journal.record(_tau_journal.RESET, phase=_tau_journal.PHASE_SPECULATIVE,
@@ -400,14 +414,45 @@ class ProposalContext:
             except Exception:
                 pass
 
+    def serve(self, rules) -> None:
+        """Make sure that the plan of this proposal serves `rules`.
+
+        A governance activation brings rules that the plan never saw. When the
+        plan feeds a stream of them in another form than the rule reads, plan
+        again over the committed history, the accepted prefix and `rules`, and
+        replay the prefix on a new worker. The allocator stays, so each value
+        keeps the id that it has. It also replays the prefix when a refused
+        transaction stepped the worker.
+
+        A failure is node-local and gives no verdict.
+        """
+        self._check_usable()
+        texts = [str(rule) for rule in rules if rule and str(rule).strip()]
+        if not tau_reconstruction.serves(self.plan, texts):
+            if self._planner is None:
+                raise tau_reconstruction.RepresentationConflict(
+                    "the plan does not serve the rules, and this proposal cannot plan again",
+                    plan=self.plan)
+            prefix = [e.rule_text for e in self.journal.entries()
+                      if e.kind == tau_journal.REVISION and e.rule_text]
+            self.plan = self._planner(prefix + texts)
+            self.mark_dirty("the plan does not serve the activated rules")
+        # A refused last transaction leaves its rule and steps in the worker.
+        if not self._dirty:
+            return
+        try:
+            self.reconstruct()
+        except tau_journal.DivergenceError as exc:
+            raise tau_reconstruction.ReconstructionMismatch(
+                f"the replay under a new plan differs from the journal: {exc}") from exc
+
     def replan(self, required_plain) -> None:
         """Extend the representation and rebuild, keeping the accepted prefix.
 
-        A rule discovered DURING apply -- an accepted offer, an activated
-        governance revision -- can need a representation the
-        current worker cannot express. That is not a transaction rejection: the
-        accepted journal and allocation plan are retained, the plan is widened,
-        and the accepted prefix is replayed.
+        A rule discovered DURING apply -- an accepted offer -- can need a
+        representation the current worker cannot express. That is not a
+        transaction rejection: the accepted journal and allocation plan are
+        retained, the plan is widened, and the accepted prefix is replayed.
         """
         self._check_usable()
         self._retries += 1

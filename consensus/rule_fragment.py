@@ -184,6 +184,49 @@ def _lex_ref(text: str, name: str, name_end: int, bracket_end: int) -> _Token:
     return ("ref", (name[0], int(name[1:])), close + 1)
 
 
+def _type_after(tokens: List[_Token], pos: int) -> Optional[str]:
+    """The width of the complete `:bv[N]` at `pos`, or None."""
+    shape = [(t[0], t[1]) for t in tokens[pos:pos + 5]]
+    if (len(shape) == 5 and shape[0] == ("op", ":") and shape[1] == ("ident", "bv")
+            and shape[2] == ("op", "[") and shape[3][0] == "num" and shape[4] == ("op", "]")):
+        return str(shape[3][1])
+    return None
+
+
+def one_spelling(text: str) -> Optional[str]:
+    """`text` with one form for each token and each typed operand, or None when
+    the screen cannot read the tokens. A reader of the result sees the operands
+    that the screen sees, whatever spaces the author wrote."""
+    body = text.rstrip(_WS)
+    period = body.endswith(".")
+    try:
+        tokens = _tokenize(body[:-1] if period else body)
+    except RuleFragmentError:
+        return None
+    out: List[str] = []
+    pos = 0
+    while pos < len(tokens):
+        kind, value, _ = tokens[pos]
+        pos += 1
+        if kind in ("op", "ident"):
+            out.append(str(value))
+            continue
+        if kind == "ref":
+            shown = f"{value[0]}{value[1]}[t]"
+        elif kind == "lit":
+            shown = "{ " + str(value)[1:-1].strip() + " }"
+        else:
+            shown = str(value)
+        width = _type_after(tokens, pos)
+        if width is not None:
+            if shown == "0":
+                shown = "{ 0 }"
+            shown += f":bv[{width}]"
+            pos += 5
+        out.append(shown)
+    return " ".join(out) + ("." if period else "")
+
+
 class _Node:
     __slots__ = (
         "nodes", "depth", "comparisons", "literal",

@@ -104,6 +104,15 @@ class RepresentationPlan:
         """Streams the optimizer must leave alone under this plan."""
         return frozenset(self.plain)
 
+    def excludes_for(self, text: str) -> frozenset:
+        """Streams that the rule `text` must leave at full width under this plan.
+
+        Every wide stream that the plan does not intern, also one that it never
+        names: the session feeds each of them at full width.
+        """
+        import tau_shrink
+        return self.plain | (tau_shrink.wide_input_streams(text) - self.interned)
+
     def declared_widths(self) -> dict:
         return dict(self.widths or ())
 
@@ -162,6 +171,66 @@ def _streams_with_two_widths(rules) -> set:
     return {s for s, ws in _widths_by_stream(rules).items() if len(ws) > 1}
 
 
+def engine_text(rule_text) -> str:
+    """The text that the engine gets for `rule_text`, at full width."""
+    import tau_native
+    return tau_native.TauInterface.preprocess_spec_text(str(rule_text or ""))
+
+
+def _scratch(width, label):
+    """An allocator that writes nothing to the id table.
+
+    Its snapshot reads the whole table, so one check shares one allocator.
+    """
+    import tau_allocator
+    return tau_allocator.Allocator(tau_allocator.DbMappingSnapshot(), width=width, label=label)
+
+
+def serves(plan, rules) -> bool:
+    """Whether `plan` feeds each input stream of `rules` in the form that the rule reads.
+
+    Raises ShrinkWidthOverflow when the process width is too small for the
+    constants of all `rules` together.
+    """
+    import tau_shrink
+    scratch = _scratch(tau_shrink.allocator_width(plan), "plan check")
+    return not any(unserved_streams(plan, engine_text(rule), scratch) for rule in rules)
+
+
+def unserved_streams(plan, text, scratch=None, *, prepared=None, strict=False) -> frozenset:
+    """Input streams of the rule that `plan` feeds in another form than the rule reads.
+
+    `text` is an `engine_text`. `prepared` is its preparation under
+    `plan.excludes_for(text)`. Without it, this makes one with the allocator
+    `scratch`. A rule that nobody can prepare then gives each stream that it
+    names and the plan interns. With `strict`, it raises the error of the
+    preparation instead.
+    Raises ShrinkWidthOverflow when the process width is too small.
+    """
+    import tau_shrink
+
+    held = tau_shrink.input_streams(text) & plan.interned
+    if prepared is None:
+        if not held:
+            # The preparation shrinks no stream that the plan does not intern.
+            return frozenset()
+        try:
+            with tau_shrink.speculative_allocation(allocator=scratch):
+                prepared = tau_shrink.prepare_rule(
+                    text, exclude_streams=plan.excludes_for(text))
+        except tau_shrink.ShrinkWidthOverflow:
+            raise
+        except Exception:
+            if strict:
+                raise
+            return held
+    declared = tau_shrink.declared_input_widths(text)
+    widths = plan.declared_widths()
+    wrong = {s for s in held if s not in prepared.shrunk_streams
+             or (plan.widths is not None and declared.get(s) != widths.get(s))}
+    return frozenset(wrong | (prepared.shrunk_streams - plan.interned))
+
+
 def plan_representation(*, history_rules=(), candidate_rules=(), width=None):
     """Choose ONE representation for committed history and the candidate together.
 
@@ -170,7 +239,6 @@ def plan_representation(*, history_rules=(), candidate_rules=(), width=None):
     history alone and meeting the candidate afterwards reproduces the conflict
     the whole design exists to avoid.
     """
-    import tau_allocator
     import tau_shrink
 
     if width is None:
@@ -180,9 +248,8 @@ def plan_representation(*, history_rules=(), candidate_rules=(), width=None):
     # optimizer would shrink; running it against the live allocator would intern
     # every address it inspects, moving the committed mapping the reconstruction
     # is about to be anchored to.
-    scratch = tau_allocator.Allocator(tau_allocator.DbMappingSnapshot(),
-                                      width=width, label="planner")
-    texts = [str(t) for t in list(history_rules) + list(candidate_rules)
+    scratch = _scratch(width, "planner")
+    texts = [engine_text(t) for t in list(history_rules) + list(candidate_rules)
              if t and str(t).strip()]
     # The engine types a bare reference with no width source by itself, so a
     # shrunk feed of that stream, or of its equality partners, cannot match it.
@@ -210,13 +277,18 @@ def plan_representation(*, history_rules=(), candidate_rules=(), width=None):
             grown |= set(prepared.wide_streams_unshrunk)
         added, plain = grown - plain, grown
         # Excluding a stream that no rule shrinks leaves every shrink set as it is.
-        if not added & interned:
-            break
-    # A stream that must be plain anywhere is plain everywhere.
-    interned -= plain
-    return RepresentationPlan(width=width, interned=frozenset(interned),
-                              plain=frozenset(plain),
-                              widths=_declared_widths(interned, texts))
+        if added & interned:
+            continue
+        # A stream that must be plain anywhere is plain everywhere.
+        interned -= plain
+        plan = RepresentationPlan(width=width, interned=frozenset(interned),
+                                  plain=frozenset(plain),
+                                  widths=_declared_widths(interned, texts))
+        unserved = frozenset().union(*(unserved_streams(plan, t, scratch) for t in texts))
+        if not unserved:
+            return plan
+        # Each is in `interned`, so `plain` grows until no stream is left.
+        plain |= unserved
 
 
 @dataclass(frozen=True)

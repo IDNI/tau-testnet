@@ -374,6 +374,59 @@ python scripts/gen_genesis.py \
 - Transfer amounts are `bv[24]` → capped at **16,777,215** per step; `--base-fee` likewise (0–16777215).
 - **Adding a validator after launch:** an existing validator proposes a `consensus_rule_update` with `host_contract_patch.validator_additions`; once it reaches the vote quorum (`supermajority` = ⌈2N/3⌉ by default, or `majority`) it activates. Removal works symmetrically.
 
+### Updating a chain that exists
+
+An update can change the result of some blocks. Its entry in `CHANGELOG.md` starts with `Breaking:`. All nodes of the network must take such an update together. Nodes with different versions can give different results for the same block, and the network then splits.
+
+This version is such an update. It judges some rules and some input values in another way than an older version. Check the chain before you update its nodes.
+
+**Step 1: replay a copy of the database before the update.**
+
+1. Stop the block production, so that the chain that you check is the chain that you update.
+2. Install the new version with the native engine in a separate folder. Do not start a node there.
+3. Run the replay tool in that folder. It opens the database of the node read-only and works on a copy. `TAU_DB_PATH` names the database. In the Docker image it is `/data/node.db`.
+
+```bash
+TAU_FORCE_TEST=0 python scripts/audit_authority_cutover.py <node.db> \
+    --work-dir <empty folder> --genesis <genesis.json of the chain>
+```
+
+| Output | Meaning | Next step |
+| --- | --- | --- |
+| `result: PASS` | Each block has the same result in the new version. | Update all nodes together. The chain needs no reset for this change. |
+| `replay: FAILED at block N:` with `state_hash invariant mismatch`, `header verification failed` or `fee rule failure: ...` | The new version refuses block N. In rare cases, a fault of this node or a damaged database gives the same text. | Run the tool again, on the database of another node if there is one. When it stops at the same block with the same text, reset the chain. |
+| `replay: FAILED at block N:` with any other reason, for example `evaluation failed: ...`, `header check stopped by a node-local error: ...` or `commit failed: ...` | The tool could not judge the chain. This says nothing about the chain. | Run the tool again. When the same text stays, run it on the database of another node. Do not update the nodes and do not reset the chain before the tool gives another result. |
+| `audit cannot run: ...` | The tool could not finish its check. There is no result. | Remove the cause that the line names. Run the tool again. |
+
+`result: FAIL` after a line `replay: ok through block N` comes from another check of the tool. [Cutover](docs/approvals.md#cutover) describes these checks and the other options.
+
+**Step 2: start each node with the new version.** At the start, the node replays its journal. The journal is the record of the rules and steps that its Tau engine ran. When the journal is good, the node starts as usual. Else it stops, and its error message holds `the committed journal does not reconstruct:`. One of these two texts can follow:
+
+- `the stored plan does not serve the rule of entry N: input streams [...]`. The older version ran a rule in a wrong form on this node. The blocks can still be good.
+  1. Stop the node. Make a copy of the database file, and of the files with the same name and the end `-wal` or `-shm`, if they exist. A rebuild with no error replaces the journal, and only the copy keeps the old one.
+  2. Start the node one time with `TAU_REBUILD_JOURNAL=discard`. The node makes a new journal from its stored blocks and checks each block.
+  3. When each block has the right result, the node starts at the same head. Remove the variable for the next start.
+- `the replay refused a recorded step, entry N: ...`. The journal of this node holds an input value that its stream cannot hold. The value usually comes from a block of the chain. Make the copy and start the node one time with `TAU_REBUILD_JOURNAL=discard`, as above. When each block has the right result, the node starts. Else the rebuild stops at a block, as the next part says.
+
+When a rebuild finds a block with a wrong result, it stops with `journal rebuild stopped at block N:` and one of the reasons `state_hash invariant mismatch`, `header verification failed` or `fee rule failure: ...`. It changes nothing in the database, so the old journal stays. Each later start without the variable then shows the first message again, which names `TAU_REBUILD_JOURNAL=discard`. Another `discard` stops at the same block. Two cases are possible:
+
+- Step 1 gave `result: PASS`, or a node that joined the same chain with the new version and an empty database shows a `head_number` of N or more in `tau-testnet governance`. The chain is good, and the fault is on this node. The chain needs no reset.
+  1. Do the next steps only when another node has the chain. When no other node has it, keep the database in its place and run the tool of step 1 on it again. When the tool gives `result: PASS`, check that the node uses the same Tau engine and the same `genesis.json` as the tool.
+  2. Stop this node. Move its database file and its `-wal` and `-shm` files to another folder.
+  3. Join again as in [Join the Tau Testnet](#join-the-tau-testnet). For another network, use its own `genesis.json`, network id and bootstrap peers. The node gets all blocks from its peers and checks each one.
+  4. The new database does not have the waiting transactions of the old one. Send your own transactions again if they are not in a block.
+- Step 1 stopped at the same block with the same text, also on the database of another node if there is one. Only a chain reset helps.
+
+When you do not know which case it is, run the tool of step 1 on the database of another node. Do not reset the chain before that.
+
+A rebuild can also stop with `journal rebuild stopped at block N: evaluation failed: ...`. This says nothing about the chain, and it changes nothing in the database. Start the node again with `TAU_REBUILD_JOURNAL=discard`. The same applies to each other reason, for example `header check stopped by a node-local error: ...`, `genesis re-commit failed: ...`, `commit failed: ...` or `the swap failed: ...`. When the same text stays, remove the cause that it names. If you find no cause and another node has the chain, move the database and join again, as in the first case above. Do not reset the chain for such a text. Only after `the rebuild is committed, but the switch failed: ...` is the new journal already in the database. The next start then uses it.
+
+**Chain reset.** A reset starts a new chain from a new genesis. All balances, rules and blocks of the old chain are gone.
+
+- The operator of the network makes a new genesis with another genesis hash and gives it to every node. For the hosted testnet, this is a new `networks/tau-testnet-v2/genesis.json` in this repository.
+- On each node, stop the node and update the repository or the Docker image. Move the database file and its `-wal` and `-shm` files to another folder. Then join again as in [Join the Tau Testnet](#join-the-tau-testnet).
+- A node does not start with the database of another genesis, and it refuses a peer with another genesis hash.
+
 ---
 
 ## Configuration reference (`TAU_*` env vars)
@@ -423,7 +476,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | **`TAU_BLOCK_SIGNATURE_SCHEME`** | `bls_g2` | Block signature algorithm. |
 | `TAU_GOVERNANCE_OPEN_ADMISSION` | `false` | Allow non-validators into governance (keep off in public). |
 
-Operational extras: `TAU_MAX_MEMPOOL_TXS` (5000), `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` (0.1; slow-lane share of the mempool), `TAU_BLOCK_MAX_RULE_TXS` (8; proposer-side rule budget, never above the consensus ceiling), `TAU_MAX_CONNECTIONS` (200), `TAU_RATE_LIMIT_PER_PEER` (2.0/s), `TAU_COMM_TIMEOUT` (60s; watchdog kills a stalled in-process interpreter; also the limit on each advisory worker request), `TAU_MINING_BUDGET` (60s; per Tau request while this node builds a block; an overrun defers that transaction), `TAU_VALIDATION_CEILING` (600s; per Tau request while applying a received block; an overrun leaves the block for a later retry), `TAU_WORKER_REQUEST_CEILING` (unset: three times `TAU_VALIDATION_CEILING`, at least 1800s; a set value must not be below `TAU_VALIDATION_CEILING`; per request to a Tau worker that has no other limit, such as genesis, a replay or block-level work, for the write of the request and the read of the answer together; an overrun stops the worker as a lost worker, and the log line names the setting), `TAU_WS_ALLOWED_ORIGINS`, `TAU_WS_CERT_PATH`/`TAU_WS_KEY_PATH` (WSS), `TAU_FORCE_FRESH_START` (crash recovery). See `config.py` for the full list.
+Operational extras: `TAU_MAX_MEMPOOL_TXS` (5000), `TAU_MEMPOOL_RULE_LANE_MAX_FRACTION` (0.1; slow-lane share of the mempool), `TAU_BLOCK_MAX_RULE_TXS` (8; proposer-side rule budget, never above the consensus ceiling), `TAU_MAX_CONNECTIONS` (200), `TAU_RATE_LIMIT_PER_PEER` (2.0/s), `TAU_COMM_TIMEOUT` (60s; watchdog kills a stalled in-process interpreter; also the limit on each advisory worker request), `TAU_MINING_BUDGET` (60s; per Tau request while this node builds a block; an overrun defers that transaction), `TAU_VALIDATION_CEILING` (600s; per Tau request while applying a received block; an overrun leaves the block for a later retry), `TAU_WORKER_REQUEST_CEILING` (unset: three times `TAU_VALIDATION_CEILING`, at least 1800s; a set value must not be below `TAU_VALIDATION_CEILING`; per request to a Tau worker that has no other limit, such as genesis, a replay or block-level work, for the write of the request and the read of the answer together; an overrun stops the worker as a lost worker, and the log line names the setting), `TAU_WS_ALLOWED_ORIGINS`, `TAU_WS_CERT_PATH`/`TAU_WS_KEY_PATH` (WSS), `TAU_FORCE_FRESH_START` (crash recovery), `TAU_REBUILD_JOURNAL` (see [Updating a chain that exists](#updating-a-chain-that-exists)). See `config.py` for the full list.
 
 ---
 
@@ -544,7 +597,7 @@ Fees are sourced from the Tau consensus rules and votable by validators — no s
 - **Total:** `total_fee = Σ over the tx's Tau steps of (o9 + o8)` — one step per transfer; a transfer-less `user_tx` is charged one fee-query step. Multi-transfer txs pay N× by design.
 - **`fee_limit` is a cap.** Rejected (at admission and in-block) if `total_fee > fee_limit`; the sender pays `total_fee`, not the cap. Every tx carries a valid `fee_limit`; **only `user_tx` is charged** (validators never need funds to govern).
 - **Credited to** `block.header.proposer_pubkey`, or to a governance-set `fee_beneficiary` when one is active — a `host_contract_patch` carrying `"fee_beneficiary": "<96-hex>"` routes the levy to a fixed account (e.g. a treasury); `"proposer"` reverts to the default. Pinnable at genesis with `--fee-beneficiary`, readable from `getgovernance`. A patch activating at height H governs H+1 onward, because height transitions run after transactions execute. **Charge-on-inclusion:** a fee-rejected tx pays nothing (no writes, no nonce bump). Sender must cover `Σ transfers + total_fee`.
-- **Determinism note:** during block application the node feeds real values on `i1` (amount), `i3`/`i4` (from/to pubkeys `bv[384]`), `i5` (block timestamp), `i12` (sender pubkey) and the tx's custom inputs. **`i2` (balance) is the sender's balance at the parent block**, frozen for the whole block, so proposer and verifier agree and a balance-reading **policy** (`o5`) rule is deterministic — a min-balance floor is expressible (issue #20). Two transfers from one sender in a block see the same pre-block balance, so a floor does not compound within it. Admission evaluates `i2` against the current head, which is advisory in the same sense as `i5`; that drift only matters for fees, so rule text reading `i2` is rejected when it also writes `o8`, and consensus `o9` revisions reading `i2` stay rejected. `i3`/`i4`/`i5` are immutable-per-transfer / consensus-injected, hence identical at admission and apply, and may be read freely. A fee rule fences on its author's `i12`; a policy clause needs no scope, so it gates on `i4`/`i5` and tiers on `i1`. Admission error `FEE_LIMIT_TOO_LOW` returns the computed `required_fee`.
+- **Determinism note:** during block application the node feeds real values on `i1` (amount), `i3`/`i4` (from/to pubkeys `bv[384]`), `i5` (block timestamp), `i12` (sender pubkey) and the tx's custom inputs. The node refuses a step when a value is no number that its stream can hold. The accepted rules give the width of the stream. This applies also when no rule needs the value. **`i2` (balance) is the sender's balance at the parent block**, frozen for the whole block, so proposer and verifier agree and a balance-reading **policy** (`o5`) rule is deterministic — a min-balance floor is expressible (issue #20). Two transfers from one sender in a block see the same pre-block balance, so a floor does not compound within it. Admission evaluates `i2` against the current head, which is advisory in the same sense as `i5`; that drift only matters for fees, so rule text reading `i2` is rejected when it also writes `o8`, and consensus `o9` revisions reading `i2` stay rejected. `i3`/`i4`/`i5` are immutable-per-transfer / consensus-injected, hence identical at admission and apply, and may be read freely. A fee rule fences on its author's `i12`; a policy clause needs no scope, so it gates on `i4`/`i5` and tiers on `i1`. Admission error `FEE_LIMIT_TOO_LOW` returns the computed `required_fee`.
 - **Mempool priority** is by admission-time estimate (`estimated_fee DESC, fee_limit DESC, received_at ASC`); inflating `fee_limit` does not buy priority.
 - **Limitations:** percentage fees are **not yet confirmed expressible** — flat fees and comparison-ladder tiers are what this node has actually exercised. The long-standing claim was that the deployed tau-lang does not verify multiplication, but `bf_mul`/`bf_div`/`bf_shl`/`bf_shr` are all in the grammar, so that premise is unverified rather than established. `tests/test_o9_arithmetic_probe_native.py` settles it against the real engine; it needs native bindings built for the interpreter running the suite. Note a computed `o9` needs no width change — the live rule is already `bv[24]`, and Tau arithmetic unifies operands within one bv family. User rule text referencing `o6`/`o7`/`o9` is rejected at admission, as is a **fee** rule reading `i2`.
 
