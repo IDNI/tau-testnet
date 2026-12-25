@@ -400,7 +400,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | Var | Default | Meaning |
 | --- | --- | --- |
 | `TAU_MINING_ENABLED` | `true` | Run the internal block proposer. Set `false` for read nodes. **The standalone Docker image overrides this to `false`**, so the quickstart node does not mine; pass `-e TAU_MINING_ENABLED=true` to mine. |
-| `TAU_MINER_PUBKEY` | _(test key)_ | 96-hex validator public key. |
+| `TAU_MINER_PUBKEY` | _(test key)_ | 96-hex validator public key. The node strips and lowercases it, and also each key of `TAU_MINER_PUBKEYS` and the key in the pubkey file. |
 | `TAU_MINER_PRIVKEY` / `_PATH` | — / `data/test_miner.key` | 64-hex signing key (direct value wins over path). |
 | `TAU_ALLOW_REMOTE_CREATEBLOCK` | `false` | Allow non-loopback `createblock` RPC (leave off). |
 
@@ -513,7 +513,7 @@ state_hash = BLAKE3(
 
 ## Cryptography & signatures
 
-- **Scheme:** BLS12-381 **`G2Basic`** (IETF basic scheme, DST `…G2_XMD:SHA-256_SSWU_RO_NUL_`). Public keys are **G1, 48 bytes / exactly 96 lowercase hex**; signatures are **G2, 96 bytes / exactly 192 lowercase hex**. Any other spelling of the signature is refused with `INVALID_SIGNATURE`, and any other spelling of `sender_pubkey` with `TX_INVALID`. The same rule applies to each other key in a transaction: the `to` address of a transfer, `recipient_pubkey` and each approver key. Admission refuses another spelling, and block apply refuses it with the receipt reason `invalid_transfer` or `invalid_recipient_key`. Private keys are 32 bytes / 64 hex. `TAU_BLOCK_SIGNATURE_SCHEME=bls_g2` is descriptive metadata — the scheme is fixed in code.
+- **Scheme:** BLS12-381 **`G2Basic`** (IETF basic scheme, DST `…G2_XMD:SHA-256_SSWU_RO_NUL_`). Public keys are **G1, 48 bytes / exactly 96 lowercase hex**; signatures are **G2, 96 bytes / exactly 192 lowercase hex**. Any other spelling of the signature is refused with `INVALID_SIGNATURE`, and any other spelling of `sender_pubkey` with `TX_INVALID`. The same rule applies to each other key in a transaction: the `to` address of a transfer, `recipient_pubkey` and each approver key. Admission refuses another spelling, and block apply refuses it with the receipt reason `invalid_transfer` or `invalid_recipient_key`. The header check refuses a block whose `proposer_pubkey` is another spelling. Private keys are 32 bytes / 64 hex. `TAU_BLOCK_SIGNATURE_SCHEME=bls_g2` is descriptive metadata — the scheme is fixed in code.
 - **Validation:** transaction signatures and block header proofs are verified by `consensus/bls.py` on `py_arkworks_bls12381`, which rejects non-canonical point encodings and the **point at infinity** and runs public-key and signature **subgroup checks**. Transaction ingest additionally requires `sender_pubkey` and both transfer addresses to be valid G1 public keys (`TX_INVALID` otherwise). Malformed signatures fail closed (`INVALID_SIGNATURE`). A malformed `sender_pubkey` or transfer address fails closed with `TX_INVALID`, and any other malformed key with the refusal code of its transaction type.
 - **Verified twice:** every transaction signature is checked at admission and again at block apply, for every transaction type. At apply a bad signature rejects only that transaction (receipt reason `invalid_signature`) and the block stays valid.
 - **Signed payloads:**

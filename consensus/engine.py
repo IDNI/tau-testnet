@@ -97,7 +97,7 @@ from consensus.tx_checks import apply_tx_error
 from consensus.tx_form import known_tx_type, tx_field
 from consensus import bls
 from consensus.clause_registry import clause_corpus_label
-from consensus.tx_signing import verify_tx_signature
+from consensus.tx_signing import PUBKEY_HEX, verify_tx_signature
 import tau_native
 import tau_advisory
 import tau_guard
@@ -691,6 +691,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # Phase 1 Legacy Signature: (block)
             block = args[0] if len(args) > 0 else kwargs.get("block")
             proof_result = args[1] if len(args) > 1 and isinstance(args[1], dict) else kwargs.get("proof_result", {"proof_ok": True})
+
+        # The proposer key can be the fee account, so one key has one spelling.
+        if block is not None and getattr(block.header, "block_number", None) != 0:
+            proposer = getattr(block.header, "proposer_pubkey", None)
+            if not isinstance(proposer, str) or not PUBKEY_HEX.fullmatch(proposer):
+                logger.warning(
+                    "Consensus: block #%s proposer_pubkey is not 96 lowercase hex digits",
+                    block.header.block_number,
+                )
+                return False
 
         if block and not block.consensus_proof:
             logger.warning("Consensus: Block #%s has no consensus proof", block.header.block_number)
