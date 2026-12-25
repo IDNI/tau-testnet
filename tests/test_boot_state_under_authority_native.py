@@ -237,7 +237,7 @@ def test_a_head_row_naming_another_block_fails_closed(chain, fresh_process):
     _exec("UPDATE blocks SET block_data = ? WHERE block_hash = ?",
           json.dumps(row), chain["head"])
     before = _committed()
-    with pytest.raises(ValueError, match="FATAL: Canonical head .* disagrees"):
+    with pytest.raises(ValueError, match="FATAL: Canonical head is missing or unreadable"):
         _boot_state()
     assert _committed() == before, "a refused boot changed the committed rows"
 

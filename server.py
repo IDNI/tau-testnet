@@ -28,8 +28,9 @@ from network import NetworkListenError, NetworkService
 # Project modules
 import json
 import api_response
+import db
 from commands import createblock, sendtx  # Import command handlers
-from errors import TauEngineCrash, TauTestnetError
+from errors import DatabaseError, TauEngineCrash, TauTestnetError
 import tau_logging
 import tau_manager
 from rate_limit import TokenBucket as _TokenBucket
@@ -1221,7 +1222,13 @@ def main():
             "open_governance_admission is enabled with non-empty bootstrap peers; "
             "unsafe for a networked node."
         )
-    
+
+    # The watchdog start removes the status file of a node that runs.
+    try:
+        db.take_node_lock(config.STRING_DB_PATH)
+    except DatabaseError as exc:
+        logger.critical("%s", exc)
+        sys.exit(1)
     _start_watchdog()
     container = ServiceContainer.build(overrides={"logger": logger, "ephemeral_identity": args.ephemeral_identity})
     tau_module = container.tau_manager

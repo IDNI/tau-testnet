@@ -377,7 +377,7 @@ Defaults shown; set via environment or `tau-testnet node run` flags. **Bold** va
 | **`TAU_NETWORK_ID`** | `tau-local` | Consensus network identifier. |
 | `TAU_HOST` | `127.0.0.1` | TCP API bind address. |
 | `TAU_PORT` | `65432` | TCP API port (WebSocket = `+1` = 65433). |
-| `TAU_DB_PATH` | `node.db` | SQLite database path. |
+| `TAU_DB_PATH` | `node.db` | SQLite database path. A second node on the same file stops at the start. The node keeps the lock file `<path>.lock` next to the real database file. |
 | `TAU_PROGRAM_FILE` | `genesis.tau` | Application Tau rules program. |
 | `TAU_FORCE_TEST` | `0` | `1` = mock Tau (test only; refused in `production`). |
 | `TAU_USE_DIRECT_BINDINGS` | — | `1` = use native tau-lang bindings (default in Docker). |

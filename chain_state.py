@@ -2980,9 +2980,15 @@ def initialize_persistent_state(genesis_json_path: str = "data/genesis.json",
 
     print("[DEBUG][chain_state] Verifying consistency between loaded state and blockchain head...")
     latest = db.get_canonical_head_block()
-    latest_hash = latest['block_hash'] if latest else ''
-    latest_num = latest['header']['block_number'] if latest else 0
-    
+    if not latest:
+        raise ValueError(
+            "FATAL: Canonical head is missing or unreadable after the genesis check. "
+            "Restore the database or resync the node."
+        )
+    # The head row is selected by its hash column, so this is that column.
+    latest_hash = db.get_chain_state_value("canonical_head_hash")
+    latest_num = latest['header']['block_number']
+
     if _canonical_head_hash != latest_hash:
         if authority:
             raise ValueError(

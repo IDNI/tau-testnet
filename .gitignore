@@ -80,6 +80,10 @@ coverage.xml
 *.db-shm
 *.sqlite-wal
 *.sqlite-shm
+# Node lock next to the database
+*.db.lock
+*.sqlite.lock
+*.sqlite3.lock
 
 # Android
 /android/app/build/
