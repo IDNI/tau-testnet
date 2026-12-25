@@ -78,15 +78,23 @@ class WorkerTimeout(WorkerLost):
 
 
 class _Deadline:
-    """The end of one request: its write and its read share it."""
+    """The end of one request, or of one call that makes several requests:
+    they share it."""
 
-    def __init__(self, limit, setting=None):
+    def __init__(self, limit, setting=None, clock=None):
         self.limit = limit
         self.setting = setting
-        self._end = time.monotonic() + max(limit, 0.0)
+        self._clock = time.monotonic if clock is None else clock
+        self._end = self._clock() + max(limit, 0.0)
 
     def left(self) -> float:
-        return max(self._end - time.monotonic(), 0.0)
+        return max(self._end - self._clock(), 0.0)
+
+    def timeout(self, what: str) -> WorkerTimeout:
+        """The timeout of `what`. It names the full limit and its setting."""
+        named = f" ({self.setting})" if self.setting else ""
+        return WorkerTimeout(f"{what} within {self.limit:g}s{named}",
+                             limit=self.limit, setting=self.setting)
 
     def wait(self, fd: int, event: int, what: str) -> None:
         """Block until `fd` is ready for `event`. WorkerTimeout at the deadline.
@@ -98,9 +106,7 @@ class _Deadline:
         except (OSError, ValueError) as exc:
             raise WorkerLost(f"worker channel unusable: {exc}") from exc
         if not ready:
-            named = f" ({self.setting})" if self.setting else ""
-            raise WorkerTimeout(f"worker {what} within {self.limit:g}s{named}",
-                                limit=self.limit, setting=self.setting)
+            raise self.timeout(f"worker {what}")
 
 
 def _why_unusable(resp: dict) -> str:
