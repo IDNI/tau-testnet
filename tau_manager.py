@@ -536,6 +536,12 @@ def defer_width_reexec(exc: "tau_shrink.ShrinkWidthOverflow") -> None:
         timer.start()
 
 
+def width_reexec_pending() -> bool:
+    """Whether a deferred width re-exec waits to run."""
+    with _deferred_width_lock:
+        return _deferred_width_overflow is not None
+
+
 def clear_width_reexec_claim() -> None:
     _width_reexec_claim.owed = False
 

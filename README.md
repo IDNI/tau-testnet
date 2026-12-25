@@ -760,17 +760,42 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
 - After a reorg, the node checks the transactions of the lost branch again on the new
   tip, with the checks of `sendtx`: the rule, the custom inputs, the transfers, the fee
   limit and the funds. It checks each transaction alone. It drops a transaction that a
-  check refuses there, or that it cannot check at that time. `gettxstatus` gives the code
-  of the drop. A restored transaction gets its estimated fee on the new tip.
+  check refuses there. `gettxstatus` gives the code of the drop. A restored transaction
+  gets its estimated fee on the new tip.
   A transaction that is still in the mempool stays there with no new check.
-  When another reorg switches the node at that time, a check that runs a Tau step waits
-  for the end of the switch. All these waits of one restore take at most 10 minutes
-  together. The time of the checks does not count.
+  When another queued transaction of the same sender has the same sequence number,
+  the queued transaction stays, and the node drops the transaction of the lost branch
+  with `INVALID_SEQUENCE`.
+  From the reorg until the end of the check, `gettxstatus` gives `restoring` for the
+  transaction, also when an earlier drop of it has a record.
   The check runs on its own thread after the reorg, so the sync and the block
   production do not wait for it.
+- When the node cannot check a transaction of the lost branch now, it checks it again
+  later. When all 4 admission slots are busy, the check waits for a free slot and uses
+  no try. When Tau is not ready, the check of a rule waits for Tau and uses no try. On a
+  node with isolated admission, the checks of the other senders go on in that time.
+  When another reorg switches the node, a check that runs a Tau step waits for the end of
+  the switch and uses no try. A transaction with no Tau step does not wait for it.
+  After another failure of the node, for example a lost Tau worker or a time-out after
+  a full admission budget, the check waits one admission budget, and the third such
+  failure drops the transaction. The later transactions of the same sender wait with
+  it. After 10 admission budgets from the reorg (10 minutes with the default budget),
+  the node checks the transaction no more. It drops the transaction with the code of
+  its last check, unless a client sent it again and it is in the mempool. An
+  unchecked transaction gets one check also after that time, when the node can do
+  it. Each reorg checks at most `TAU_REORG_RESTORE_MAX_VERIFY`
+  of its own transactions, the first sequences of each sender first, and drops the
+  others with `RESTORE_LIMIT`. The waiting transactions of an earlier reorg do not
+  count. While a transaction waits, `gettxstatus` gives `restoring`. The node keeps the
+  waiting transactions only in
+  memory: a stop or a restart of the node loses them, and they get no drop record.
+  After that, `gettxstatus` gives an older drop record of the hash, or `unknown`.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
-  Send the transaction again after the node is back.
+  Send the transaction again after the node is back. When the restore after a reorg
+  meets such a transaction, or the node owes that restart, the restore checks no more
+  transactions. It drops each transaction that is not restored with
+  `ADMISSION_UNAVAILABLE`, so `gettxstatus` gives that code after the restart.
 - The `hello version=N` handshake stays plain text (versions 1 and 2).
 
 **`createblock`** takes one optional argument: `createblock allow-empty`. Block production is
@@ -817,7 +842,8 @@ For a wallet view that accounts for queued sends, use the additive commands
 
 - **`gettxstatus <tx_hash>`** — lifecycle of a transaction by hash. `data.status`
   is one of `queued` (in the mempool, incl. reserved-for-mining), `confirmed`
-  (with `block_hash`/`block_number`/`confirmations`), `expired`, `evicted`,
+  (with `block_hash`/`block_number`/`confirmations`), `restoring` (the node checks
+  a transaction of a branch that a reorg replaced; poll again), `expired`, `evicted`,
   `rejected`, or `unknown`. `unknown` is a normal answer, not an error.
 
 `sendtx` returns the computed `tx_hash` in its success `data`, so a wallet can

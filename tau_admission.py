@@ -57,6 +57,31 @@ class AdmissionTimeout(AdmissionUnavailable):
     """The request ran out of its end-to-end budget and its worker was killed."""
 
 
+class JournalReplaced(AdmissionUnavailable):
+    """A chain rebuild replaces the journal that the request reads, so its
+    verdict would count for nothing."""
+
+
+class AdmissionBusy(AdmissionUnavailable):
+    """The node did no work for the request: no context slot was free. A later
+    try on the same node can judge it."""
+
+
+#: The internal `retry` of a node-side refusal. WAIT (no free slot), READY (Tau
+#: is not ready) and REBUILD (a rebuild blocks the journal): the node did no
+#: work, and the request waits for that. AGAIN: the try failed, a later counts.
+RETRY_WAIT = "wait"
+RETRY_READY = "ready"
+RETRY_REBUILD = "rebuild"
+RETRY_AGAIN = "again"
+
+
+class NodeCannotJudge(AdmissionUnavailable):
+    """This node cannot judge the request on this head: only its shrunk
+    evaluator refuses a step, or its plan cannot represent a rule. Another try
+    on the same head gives the same answer."""
+
+
 class EstimateBusy(AdmissionUnavailable):
     """The fee estimate slot is taken. The caller retries; it does not queue."""
 
@@ -90,6 +115,38 @@ STANDBY_BUDGET_FACTOR = 3
 #: so a burst of submissions must queue for a slot rather than fork without bound.
 MAX_CONCURRENT = 4
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+#: `held` is True while this thread keeps a slot for its next request.
+_reserved = threading.local()
+
+
+def reserve_slot(timeout: float) -> bool:
+    """Keep a context slot for the next request of this thread. False when
+    no slot got free in `timeout`. A caller that waits for slots apart from the
+    budget of its requests waits here, and gives the slot back with
+    `release_reserved_slot` when no request used it."""
+    if getattr(_reserved, "held", False):
+        return True
+    if not _slots.acquire(timeout=max(0.0, timeout)):
+        return False
+    _reserved.held = True
+    return True
+
+
+def release_reserved_slot() -> None:
+    if getattr(_reserved, "held", False):
+        _reserved.held = False
+        _slots.release()
+
+
+def _take_slot(timeout: float):
+    """Take the reserved slot of this thread, or a slot that gets free in
+    `timeout`, and return its release. AdmissionBusy when none is free."""
+    if getattr(_reserved, "held", False):
+        _reserved.held = False
+        return _slots.release
+    if not _slots.acquire(timeout=max(0.0, timeout)):
+        raise AdmissionBusy("every admission context is busy")
+    return _slots.release
 
 #: Fee estimates run apart from admission, one at a time, so a burst of
 #: estimates cannot hold the slots or the standby that sendtx needs.
@@ -207,8 +264,13 @@ class AdmissionContext:
     # --- evaluation ---------------------------------------------------------------
 
     def _operational(self, exc):
+        import tau_reconstruction
+        import tau_shrink
         if self._deadline is not None and self._deadline.expired:
             return AdmissionTimeout(f"{self.label}: the admission budget ran out")
+        if isinstance(exc, (tau_reconstruction.RepresentationConflict,
+                            tau_shrink.ShrinkTypeConflict)):
+            return NodeCannotJudge(f"{self.label}: the plan cannot represent the rule: {exc}")
         return AdmissionUnavailable(f"{self.label}: {exc}")
 
     def _check(self):
@@ -295,7 +357,7 @@ class AdmissionContext:
         finally:
             if session is not None:
                 session.dispose()
-        raise AdmissionUnavailable(
+        raise NodeCannotJudge(
             f"{self.label}: only the shrunk evaluator refuses the step") from refused
 
     # --- disposal -----------------------------------------------------------------
@@ -329,6 +391,36 @@ def _anchor_key(anchor) -> tuple:
     # A block with no journal entry can store a new plan.
     return (anchor.get("journal_head"), anchor.get("journal_sequence"),
             anchor.get("epoch"), anchor.get("plan_id"))
+
+
+def _committed_key(store=None):
+    """The `_anchor_key` of the committed head now, or None when it cannot be read."""
+    try:
+        import tau_authority
+        return _anchor_key((store or tau_authority.owner().store)
+                           .committed_anchor(rows=False))
+    except Exception:
+        return None
+
+
+def _fork_worker(session, *, allocation, label):
+    """A fork of the kept worker `session`, or None when the worker refuses to
+    fork and lives. WorkerLost when the worker is gone: the caller drops it."""
+    import tau_speculation
+
+    missing = tau_speculation.fork_unavailable()
+    if missing is not None:
+        return None
+    try:
+        return session.fork(allocation=allocation)
+    except tau_speculation.SpeculationError as exc:
+        logger.info("%s worker did not fork: %s", label, exc)
+        return None
+    except tau_speculation.WorkerLost:
+        raise
+    except Exception as exc:
+        # The caller logs the label.
+        raise tau_speculation.WorkerLost(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _conflicts(plan, candidate_rules) -> bool:
@@ -433,9 +525,24 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store, plan=None,
                                             "epoch", "high_water", "plan_id")}, plan
 
 
+def _build_kept(seconds, *, label, **build):
+    """`_build` for a worker that is kept after the build: its deadline of
+    `seconds` ends with the build. AdmissionTimeout when it ran out."""
+    deadline = _Deadline(seconds)
+    try:
+        session, anchor, plan = _build(label=label, deadline=deadline, **build)
+    finally:
+        # Before the worker is kept: a live timer would later kill it.
+        expired = deadline.stop()
+    if expired:
+        session.dispose()
+        raise AdmissionTimeout(f"{label}: the build ran out of time as it finished")
+    return session, anchor, plan
+
+
 def open_context(*, candidate_rules=(), budget=None, label="admission",
                  cwd=None, env=None, store=None, estimate=False,
-                 precheck=None, standby=True) -> AdmissionContext:
+                 precheck=None, standby=True, base=None) -> AdmissionContext:
     """A fresh context at the committed head, for ONE request.
 
     `precheck` runs after the request gets its slot and before it takes the
@@ -451,32 +558,48 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
 
     With `standby=False` the request also builds its own context and starts no
     refill, so a background caller leaves the standby to the next sendtx.
+
+    A `base` (a ForkBase) replaces the standby: the request forks it, and builds
+    its own context only when the base cannot serve. The owner of a base waits
+    for slots itself, so such a request takes the reserved slot of its thread
+    or a free one at once, else it raises AdmissionBusy. The precheck and the
+    base build run after the slot and before the budget of the request starts:
+    a busy node builds no base, and a late slot shortens no budget.
     """
-    use_standby = standby and not estimate
-    deadline = _Deadline(default_budget() if budget is None else budget)
-    if estimate:
-        if not _estimate_slot.acquire(blocking=False):
-            deadline.cancel()
-            raise EstimateBusy("another fee estimate is running")
-        release = _estimate_slot.release
-    else:
-        if not _slots.acquire(timeout=deadline.remaining()):
-            deadline.cancel()
-            raise AdmissionUnavailable("every admission context is busy")
-        release = _slots.release
+    use_standby = standby and not estimate and base is None
+    budget = default_budget() if budget is None else budget
+    deadline = None
+    release = None
     try:
+        if estimate:
+            deadline = _Deadline(budget)
+            if not _estimate_slot.acquire(blocking=False):
+                raise EstimateBusy("another fee estimate is running")
+            release = _estimate_slot.release
+        elif base is not None:
+            release = _take_slot(0.0)
+        else:
+            deadline = _Deadline(budget)
+            release = _take_slot(deadline.remaining())
         verdict = precheck() if precheck is not None else None
         if verdict is not None:
             raise RequestRefused(verdict)
-        taken = _standby.take(store=store, candidate_rules=candidate_rules) \
-            if use_standby else None
+        if base is not None:
+            base.prepare()
+            deadline = _Deadline(budget)
+            taken = base.fork(candidate_rules=candidate_rules, label=label)
+        elif use_standby:
+            taken = _standby.take(store=store, candidate_rules=candidate_rules)
+        else:
+            taken = None
         if taken is not None:
             session, anchor, plan = taken
             try:
                 deadline.watch(session)
             except AdmissionTimeout:
                 raise
-            _count("standby_hits")
+            if base is None:
+                _count("standby_hits")
         else:
             session, anchor, plan = _build(
                 candidate_rules=candidate_rules, label=label, deadline=deadline,
@@ -494,7 +617,8 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
         release = None
         return context
     except BaseException:
-        deadline.cancel()
+        if deadline is not None:
+            deadline.cancel()
         raise
     finally:
         if release is not None:
@@ -532,13 +656,7 @@ class _Standby:
         if entry is None:
             return None
         key, session, anchor, plan = entry
-        current = None
-        try:
-            import tau_authority
-            current = _anchor_key((store or tau_authority.owner().store)
-                                  .committed_anchor(rows=False))
-        except Exception:
-            current = None
+        current = _committed_key(store)
         usable = False
         try:
             usable = current == key and not _conflicts(plan, candidate_rules)
@@ -562,22 +680,13 @@ class _Standby:
             generation = self._generation
 
         def _run():
-            deadline = _Deadline(STANDBY_BUDGET_FACTOR * default_budget())
             try:
-                try:
-                    session, anchor, plan = _build(
-                        candidate_rules=(), label="admission-standby",
-                        deadline=deadline, cwd=cwd, env=env, store=store,
-                    )
-                finally:
-                    # Before the context is stored: a live timer would later
-                    # kill the standby that is waiting for a request.
-                    expired = deadline.stop()
-                if expired:
-                    session.dispose()
-                    raise AdmissionTimeout("the standby budget ran out as the build finished")
+                session, anchor, plan = _build_kept(
+                    STANDBY_BUDGET_FACTOR * default_budget(), label="admission-standby",
+                    candidate_rules=(), cwd=cwd, env=env, store=store,
+                )
             except (Exception, WorkerLost) as exc:
-                if deadline.expired:
+                if isinstance(exc, AdmissionTimeout):
                     logger.warning("admission standby build ran out of time: %s", exc)
                 else:
                     logger.info("admission standby not built: %s", exc)
@@ -632,6 +741,134 @@ class _Standby:
 
 
 _standby = _Standby()
+
+
+# --- a base worker that each request of a batch forks -------------------------
+
+#: A base that is lost this often ends for its batch: no peer or client input
+#: ends it, so a host that keeps killing it gets no more builds.
+BASE_LOSSES_PER_BATCH = 2
+
+class ForkBase:
+    """One worker at the committed head, under the plan of a new context, for a
+    batch of requests on one thread. Each request forks it, so the batch replays
+    the journal once, and no step of one request reaches the next one.
+
+    The base takes no step. It builds while the first request that needs it
+    holds its slot, so a busy node builds no base. Its build has the deadline
+    of a warm build, not the budget of one request. The owner disposes it
+    after the batch, also before it waits for a slot. When the base cannot
+    serve, a request builds its own context.
+
+    A chain rebuild makes the base worthless, also when the journal then has the
+    same head again. `rebuild_mark` gives a mark before a build, and
+    `rebuild_overlaps(mark)` is true when a rebuild ran at or after that mark.
+    """
+
+    def __init__(self, *, store=None, cwd=None, env=None, rebuild_mark=None,
+                 rebuild_overlaps=None):
+        import tau_speculation
+
+        self._store, self._cwd, self._env = store, cwd, env
+        self._mark = rebuild_mark or (lambda: 0)
+        self._overlaps = rebuild_overlaps or (lambda _mark: False)
+        # (anchor key, session, anchor, plan, the plan is the stored one, mark)
+        self._held = None
+        self._losses = 0
+        # A failed build ends the base for the batch.
+        self._failed = tau_speculation.fork_unavailable() is not None
+
+    def _end(self, why) -> None:
+        """No base for the rest of the batch: each request builds its own context."""
+        logger.warning("admission base ends for this batch: %s", why)
+        self.dispose()
+        self._failed = True
+
+    def _stop_on_rebuild(self, mark) -> None:
+        if self._overlaps(mark):
+            self.dispose()
+            raise JournalReplaced("a rebuild replaces the journal of the admission base")
+
+    def prepare(self) -> None:
+        """Build the base when none is at the committed head. JournalReplaced
+        while a rebuild blocks the journal, or when one overlaps the build."""
+        if self._failed:
+            return
+        mark = self._mark()
+        key = _committed_key(self._store)
+        self._stop_on_rebuild(mark)
+        if key is None:
+            # No fork could ever be checked against the head.
+            self._end("the committed head cannot be read")
+            return
+        if (self._held is not None and self._held[0] == key
+                and not self._overlaps(self._held[-1])):
+            return
+        self.dispose()
+        try:
+            session, anchor, plan = _build_kept(
+                _warm_build_seconds(), label="admission-base", candidate_rules=(),
+                cwd=self._cwd, env=self._env, store=self._store)
+        except (Exception, WorkerLost) as exc:
+            # The rebuild can be the reason: the next request may build again.
+            self._stop_on_rebuild(mark)
+            logger.warning("admission base not built; each request builds its own "
+                           "context: %s", exc)
+            self._failed = True
+            return
+        # With no stored plan, a candidate changes the plan of a new context.
+        stored = anchor.get("plan_id") is not None
+        self._held = (_anchor_key(anchor), session, anchor, plan, stored, mark)
+        _count("base_builds")
+        self._stop_on_rebuild(mark)
+
+    def fork(self, *, candidate_rules=(), label="admission"):
+        """(session, anchor, plan) on a fork at the committed head, or None.
+        JournalReplaced when a rebuild ran since the build of the base."""
+        held = self._held
+        if held is None:
+            return None
+        key, session, anchor, plan, stored, mark = held
+        current = _committed_key(self._store)
+        self._stop_on_rebuild(mark)
+        if current is None:
+            self._end("the committed head cannot be read")
+            return None
+        if key != current:
+            self.dispose()
+            return None
+        if candidate_rules and (not stored or _conflicts(plan, candidate_rules)):
+            return None
+        try:
+            child = _fork_worker(session, allocation=session.allocation.child(label),
+                                 label="admission base")
+        except WorkerLost as exc:
+            self._losses += 1
+            if self._losses >= BASE_LOSSES_PER_BATCH:
+                self._end(f"lost {self._losses} times, last: {exc}")
+            else:
+                logger.warning("admission base lost: %s", exc)
+                self.dispose()
+            return None
+        if child is None:
+            return None
+        _count("base_forks")
+        return child, anchor, plan
+
+    def dispose(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            try:
+                held[1].dispose()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.dispose()
+        return False
 
 
 # --- a warm worker for the recheck of a refused step --------------------------
@@ -711,11 +948,15 @@ class _WarmRecheck:
     def fork(self, *, width, head, seq, allocation):
         """A session on a fork at the committed (`head`, `seq`), or None.
 
-        None also starts a build when no worker of `width` exists.
+        None also starts a build when no worker of `width` exists and the
+        platform can fork a worker.
         """
         import tau_speculation
 
         if not self.enabled:
+            return None
+        # A worker that can never fork is not worth its process.
+        if tau_speculation.fork_unavailable() is not None:
             return None
         # A follow can hold the lock for long. The recheck then takes the
         # fresh path, under its own timer.
@@ -729,17 +970,16 @@ class _WarmRecheck:
             if (warm[1], warm[2]) != (head, seq):
                 return None
             try:
-                child = warm[0].fork(allocation=allocation)
-            except tau_speculation.SpeculationError as exc:
-                logger.info("warm recheck worker did not fork: %s", exc)
-                return None
-            except (Exception, tau_speculation.WorkerLost) as exc:
+                child = _fork_worker(warm[0], allocation=allocation, label="warm recheck")
+            except tau_speculation.WorkerLost as exc:
                 logger.warning("warm recheck worker lost: %s", exc)
                 self._drop(width)
                 self._start(width)
                 return None
         finally:
             self._lock.release()
+        if child is None:
+            return None
         _count("warm_forks")
         return child
 
@@ -760,18 +1000,9 @@ class _WarmRecheck:
 
         plan, scratch = recheck_representation(width, label="warm-recheck")
         try:
-            deadline = _Deadline(_warm_build_seconds())
-            try:
-                session, anchor, _ = _build(
-                    candidate_rules=(), label="warm-recheck", deadline=deadline,
-                    cwd=self._cwd, env=self._env, store=None, plan=plan,
-                    allocator=scratch)
-            finally:
-                # Before the worker is kept: a live timer would later kill it.
-                expired = deadline.stop()
-            if expired:
-                session.dispose()
-                raise AdmissionTimeout("the warm build ran out as it finished")
+            session, anchor, _ = _build_kept(
+                _warm_build_seconds(), label="warm-recheck", candidate_rules=(),
+                cwd=self._cwd, env=self._env, store=None, plan=plan, allocator=scratch)
         except (Exception, tau_speculation.WorkerLost) as exc:
             logger.info("warm recheck worker not built: %s", exc)
             with self._lock:

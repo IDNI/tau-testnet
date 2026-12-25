@@ -32,6 +32,7 @@ import config
 import db
 import chain_state
 import tau_manager
+import tau_shrink
 from py_ecc.bls import G2Basic
 from block import Block, compute_tx_hash
 from commands import gettxstatus, sendtx
@@ -106,14 +107,19 @@ def compile_mock(compile_result):
 
 @contextlib.contextmanager
 def rule_checks(compile_result, *, ready=True):
-    """The rule checks and the in-process Tau steps of a node with no test switch."""
+    """The rule checks and the in-process Tau steps of a node with no test switch.
+    With `ready` None, the test sets `tau_manager.tau_ready` itself."""
     import tau_native
     compile_ = (compile_result if isinstance(compile_result, MagicMock)
                 else compile_mock(compile_result))
-    with patch.object(tau_manager, "is_force_test_enabled", return_value=False), \
-            patch.object(tau_manager.tau_ready, "is_set", return_value=ready), \
-            patch.object(tau_manager, "communicate_with_tau_multi", side_effect=_echo_multi), \
-            patch.object(tau_native, "compile_revisions_isolated_subprocess", compile_):
+    with contextlib.ExitStack() as stack:
+        if ready is not None:
+            stack.enter_context(patch.object(tau_manager.tau_ready, "is_set", return_value=ready))
+        stack.enter_context(patch.object(tau_manager, "is_force_test_enabled", return_value=False))
+        stack.enter_context(patch.object(tau_manager, "communicate_with_tau_multi",
+                                         side_effect=_echo_multi))
+        stack.enter_context(patch.object(tau_native, "compile_revisions_isolated_subprocess",
+                                         compile_))
         yield compile_
 
 
@@ -146,9 +152,9 @@ def restore_with_rule_checks(compile_result):
     compile_ = compile_mock(compile_result)
     readmit = sendtx.readmit_orphaned_transactions
 
-    def checked(txs):
+    def checked(txs, **kw):
         with rule_checks(compile_):
-            return readmit(txs)
+            return readmit(txs, **kw)
 
     with patch.object(sendtx, "readmit_orphaned_transactions", side_effect=checked):
         yield compile_
@@ -163,6 +169,108 @@ def quiet():
 def _echo_multi(**kw):
     vals = kw.get("input_stream_values") or {}
     return {1: str(vals.get(1, "0")), 5: "1", 8: "0", 9: "0"}
+
+
+#: The admission budget of the tests of the restore waits, in seconds.
+BUDGET = 10.0
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class FakeBases:
+    """The restore base of a worker-backed node with no Tau worker. The
+    admission slots are real. A fork answers each step with `step`."""
+
+    def __init__(self):
+        self.built = 0
+        self.forks = 0
+        self.alive = set()
+        self.step = lambda inputs: _echo_multi(input_stream_values=inputs)
+
+    def prepare(self, base):
+        if id(base) not in self.alive:
+            self.built += 1
+            self.alive.add(id(base))
+
+    def fork(self, base, *, candidate_rules=(), label="admission"):
+        self.forks += 1
+        bases = self
+
+        class Fork:
+            def evaluate(self, inputs, multi=True, record=False):
+                return bases.step(inputs)
+
+            def dispose(self):
+                pass
+
+        return Fork(), {"journal_head": "head", "journal_sequence": 1}, types.SimpleNamespace(width=8)
+
+    def dispose(self, base):
+        self.alive.discard(id(base))
+
+
+@contextlib.contextmanager
+def isolated_restore(bases, clock, *, ready=True):
+    """The restore of a worker-backed node: real slots, `bases`, `clock`, and
+    the budget BUDGET. Only the restore runs with the rule checks, and
+    `ready` as in `rule_checks`."""
+    import tau_admission
+    readmit = sendtx.readmit_orphaned_transactions
+
+    def checked(txs, **kw):
+        with rule_checks(None, ready=ready):
+            return readmit(txs, **kw)
+
+    with patch.object(tau_admission, "enabled", return_value=True), \
+            patch.object(tau_admission, "default_budget", return_value=BUDGET), \
+            patch.object(tau_admission.ForkBase, "prepare", lambda b: bases.prepare(b)), \
+            patch.object(tau_admission.ForkBase, "fork", lambda b, **kw: bases.fork(b, **kw)), \
+            patch.object(tau_admission.ForkBase, "dispose", lambda b: bases.dispose(b)), \
+            patch.object(sendtx, "_restore_clock", clock), \
+            patch.object(chain_state, "RESTORE_WAIT_STEP_SECONDS", 0.01), \
+            patch.object(sendtx, "readmit_orphaned_transactions", side_effect=checked):
+        yield
+
+
+class HeldSlots:
+    """Admission slots that this test holds, as other requests would."""
+
+    def __init__(self):
+        import tau_admission
+        self._slots = tau_admission._slots
+        self.count = 0
+
+    def take(self, n):
+        for _ in range(n):
+            assert self._slots.acquire(blocking=False), "a slot is held by someone else"
+            self.count += 1
+
+    def take_all(self):
+        import tau_admission
+        self.take(tau_admission.MAX_CONCURRENT - self.count)
+
+    def free(self):
+        while self.count:
+            self.count -= 1
+            self._slots.release()
+
+
+def hashes(entries):
+    return [e.tx_hash for e in entries]
+
+
+def submit_orphans(worker, txs):
+    """Give `txs` to the restore thread, with the hold of a reorg."""
+    worker.submit(worker.hold(txs, [compute_tx_hash(tx) for tx in txs if isinstance(tx, dict)]))
 
 
 MINER_PRIVKEY = "11cebd90117355080b392cb7ef2fbdeff1150a124d29058ae48b19bebecd4f09"
@@ -440,6 +548,16 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         super().setUp()
         self.make_prefix_the_tip()
 
+    def test_the_cap_keeps_the_first_sequences_of_each_sender(self):
+        alice = [transfer(SK_ALICE, CAROL, 1, seq) for seq in range(2)]
+        bob = [transfer(SK_BOB, CAROL, 1, seq) for seq in range(2)]
+        with patch.object(config, "REORG_RESTORE_MAX_VERIFY", 3):
+            result = sendtx.readmit_orphaned_transactions([bob[1], alice[1], bob[0], alice[0]])
+        # The input starts with a transaction of BOB, so BOB comes first.
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx) for tx in bob + alice[:1]],
+                                  "dropped": {compute_tx_hash(alice[1]): "RESTORE_LIMIT"},
+                                  "deferred": []})
+
     def test_restore_drops_transfer_with_invalid_recipient_key(self):
         bad = transfer(SK_ALICE, ZERO_PUBKEY, 1, 0)
         good = transfer(SK_BOB, CAROL, 1, 0)
@@ -493,6 +611,9 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertEqual(result["restored"], [compute_tx_hash(genuine)])
         self.assertEqual(len(result["dropped"]), 2)
         self.assertTrue(self.in_mempool(genuine))
+        with self.assertNoLogs("commands.sendtx", level="WARNING"):
+            result = sendtx.readmit_orphaned_transactions(["a" * 64, None, 7])
+        self.assertEqual(result, {"restored": [], "dropped": {}, "deferred": []})
 
     def test_restore_compiles_a_consensus_revision_on_the_tip(self):
         """A consensus_rule_update gets the staging compile of sendtx."""
@@ -523,7 +644,7 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertTrue(validate.called)
         self.assertEqual(self.row(update)[2], LANE_SLOW)
 
-    def test_restore_while_tau_is_not_ready_drops_each_rule(self):
+    def test_restore_while_tau_is_not_ready_waits_with_each_transaction(self):
         rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
         plain = transfer(SK_BOB, CAROL, 1, 0)
         update = sign({
@@ -536,50 +657,80 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
             "rule_revisions": ["always ( o6[t]:bv[16] = { 0 }:bv[16] )."],
             "activate_at_height": 1000,
         }, SK_FUNDER)
-        with patch("consensus.admission._open_governance_admission", return_value=True), \
+        clock = FakeClock()
+        governance = patch("consensus.admission._open_governance_admission", return_value=True)
+        with governance, patch.object(sendtx, "_restore_clock", clock), \
                 rule_checks(None, ready=False) as compile_:
             result = sendtx.readmit_orphaned_transactions([rule, plain, update])
 
+        # The rule meets a node that did no work: the pass ends there.
         compile_.assert_not_called()
-        self.assertEqual(result["restored"], [compute_tx_hash(plain)])
-        self.assertEqual(result["dropped"], {
-            compute_tx_hash(rule): "ADMISSION_UNAVAILABLE",
-            compute_tx_hash(update): "ADMISSION_UNAVAILABLE",
-        })
-        self.assertTrue(self.in_mempool(plain))
-        self.assertFalse(self.in_mempool(rule) or self.in_mempool(update))
-        self.assertEqual(self.status(rule)["reason"], "ADMISSION_UNAVAILABLE")
+        self.assertEqual((result["restored"], result["dropped"]), ([], {}))
+        self.assertEqual(hashes(result["deferred"]),
+                         [compute_tx_hash(tx) for tx in (rule, plain, update)])
+        # Without isolated admission, each check needs Tau: all wait for it.
+        self.assertEqual([(e.waits_for, e.tries) for e in result["deferred"]],
+                         [("ready", 0)] * 3)
+        self.assertFalse(self.in_mempool(rule) or self.in_mempool(plain))
+        self.assertEqual(self.status(rule)["status"], "unknown")
 
-    def test_restore_drops_a_rule_whose_compile_cannot_run(self):
+        with governance, patch.object(sendtx, "_restore_clock", clock), \
+                rule_checks(None) as compile_:
+            result = sendtx.readmit_orphaned_transactions(result["deferred"])
+        self.assertEqual(compile_.call_count, 2)
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx) for tx in (rule, plain, update)],
+                                  "dropped": {}, "deferred": []})
+
+    def test_restore_tries_a_rule_whose_compile_cannot_run_3_times(self):
         import tau_native
         lost = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
         late = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
         failures = [tau_native.NativeTauUnavailable("spawn failed"),
-                    tau_native.RuleCompileTimeout("budget spent")]
-        with rule_checks(failures):
+                    tau_native.RuleCompileTimeout("budget spent")] * 3
+        clock = FakeClock()
+        import tau_admission
+        with rule_checks(failures) as compile_, patch.object(sendtx, "_restore_clock", clock), \
+                patch.object(tau_admission, "default_budget", return_value=BUDGET):
             result = sendtx.readmit_orphaned_transactions([lost, late])
+            for tries in (1, 2):
+                self.assertEqual((result["restored"], result["dropped"]), ([], {}))
+                self.assertEqual([e.tries for e in result["deferred"]], [tries, tries])
+                self.assertEqual({e.due for e in result["deferred"]}, {clock.now + BUDGET})
+                # Before its time, no try.
+                again = sendtx.readmit_orphaned_transactions(result["deferred"])
+                self.assertEqual(compile_.call_count, 2 * tries)
+                self.assertEqual(hashes(again["deferred"]), hashes(result["deferred"]))
+                clock.advance(BUDGET)
+                result = sendtx.readmit_orphaned_transactions(again["deferred"])
 
-        self.assertEqual(result["restored"], [])
-        self.assertEqual(result["dropped"], {
+        self.assertEqual(compile_.call_count, 6)
+        self.assertEqual(result, {"restored": [], "deferred": [], "dropped": {
             compute_tx_hash(lost): "ADMISSION_UNAVAILABLE",
             compute_tx_hash(late): "ADMISSION_TIMEOUT",
-        })
+        }})
+        self.assertEqual(self.status(late)["reason"], "ADMISSION_TIMEOUT")
 
-    def test_restore_drops_a_clause_rule_whose_evaluator_is_lost(self):
+    def test_restore_tries_a_clause_rule_whose_evaluator_is_lost_again(self):
         from consensus import sender_policy
         from tau_speculation import WorkerLost
         # An o5 rule registers a clause, and a clause rule carries no transfer.
         clause = transfer(SK_ALICE, CAROL, 1, 0)
         clause["operations"] = {}
         with_rule(clause, "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
-        with rule_checks(None), \
+        clock = FakeClock()
+        with rule_checks(None), patch.object(sendtx, "_restore_clock", clock), \
                 patch.object(sender_policy, "clause_builds",
-                             side_effect=WorkerLost("evaluator lost")) as builds:
+                             side_effect=[WorkerLost("evaluator lost"), (True, None)]) as builds:
             result = sendtx.readmit_orphaned_transactions([clause])
+            self.assertEqual(builds.call_count, 1, result)
+            self.assertEqual((result["restored"], result["dropped"]), ([], {}))
+            self.assertEqual([(e.tries, e.last[0]) for e in result["deferred"]],
+                             [(1, "ADMISSION_UNAVAILABLE")])
+            clock.advance(result["deferred"][0].due - clock.now)
+            result = sendtx.readmit_orphaned_transactions(result["deferred"])
 
-        self.assertEqual(builds.call_count, 1, result)
-        self.assertEqual(result, {"restored": [],
-                                  "dropped": {compute_tx_hash(clause): "ADMISSION_UNAVAILABLE"}})
+        self.assertEqual(result, {"restored": [compute_tx_hash(clause)], "dropped": {},
+                                  "deferred": []})
 
     def test_restore_checks_again_when_the_head_moves(self):
         rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
@@ -590,7 +741,7 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
             result = sendtx.readmit_orphaned_transactions([rule])
 
         self.assertEqual(compile_.call_count, 2)
-        self.assertEqual(result, {"restored": [compute_tx_hash(rule)], "dropped": {}})
+        self.assertEqual(result, {"restored": [compute_tx_hash(rule)], "dropped": {}, "deferred": []})
 
     def test_a_moved_head_checks_only_the_open_transaction_again(self):
         first = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
@@ -604,22 +755,26 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertEqual(compile_.call_count, 3)
         self.assertEqual(result["restored"], [compute_tx_hash(first), compute_tx_hash(second)])
 
-    def test_restore_gives_up_on_a_head_that_keeps_moving(self):
+    def test_restore_tries_again_later_on_a_head_that_keeps_moving(self):
         rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
         plain = transfer(SK_BOB, CAROL, 1, 0)
         heads = itertools.count()
-        with rule_checks(None) as compile_, \
+        clock = FakeClock()
+        with rule_checks(None) as compile_, patch.object(sendtx, "_restore_clock", clock), \
                 patch.object(chain_state, "get_committed_head_hash",
                              side_effect=lambda: f"h{next(heads)}"):
             result = sendtx.readmit_orphaned_transactions([rule, plain])
 
         self.assertEqual(compile_.call_count, sendtx._HEAD_ATTEMPTS)
-        self.assertEqual(result["restored"], [])
-        self.assertEqual(result["dropped"], {
-            compute_tx_hash(rule): "ADMISSION_UNAVAILABLE",
-            compute_tx_hash(plain): "ADMISSION_UNAVAILABLE",
-        })
+        self.assertEqual((result["restored"], result["dropped"]), ([], {}))
+        self.assertEqual([(e.tries, e.last[0]) for e in result["deferred"]],
+                         [(1, "ADMISSION_UNAVAILABLE")] * 2)
         self.assertFalse(self.in_mempool(rule) or self.in_mempool(plain))
+
+        with rule_checks(None), patch.object(sendtx, "_restore_clock", clock):
+            clock.advance(max(e.due for e in result["deferred"]) - clock.now)
+            result = sendtx.readmit_orphaned_transactions(result["deferred"])
+        self.assertEqual(result["restored"], [compute_tx_hash(rule), compute_tx_hash(plain)])
 
 
 def fee_steps(fee):
@@ -640,7 +795,7 @@ class TestRestoreRunsTheStepsOfSendtx(ReorgRestoreTestCase):
         result = sendtx.readmit_orphaned_transactions([tx])
         tx_hash = compute_tx_hash(tx)
         self.assertEqual(sent.get("code"), code, sent)
-        self.assertEqual(result, {"restored": [], "dropped": {tx_hash: code}})
+        self.assertEqual(result, {"restored": [], "dropped": {tx_hash: code}, "deferred": []})
         self.assertFalse(self.in_mempool(tx))
         self.assertEqual(self.status(tx)["reason"], code)
 
@@ -683,28 +838,47 @@ class TestRestoreRunsTheStepsOfSendtx(ReorgRestoreTestCase):
         with rule_checks(None), fee_steps(10):
             result = sendtx.readmit_orphaned_transactions([first, second])
         self.assertEqual(result, {"restored": [compute_tx_hash(first), compute_tx_hash(second)],
-                                  "dropped": {}})
+                                  "dropped": {}, "deferred": []})
         self.assertEqual([self.row(tx)[1] for tx in (first, second)], [10, 10])
 
-    def test_a_tau_step_that_cannot_run_drops_the_transfer(self):
+    def test_a_tau_step_that_cannot_run_waits_or_drops_the_transfer(self):
         import tau_admission
         failures = [
-            (tau_admission.AdmissionUnavailable("Tau is not ready"), "ADMISSION_UNAVAILABLE"),
-            (tau_admission.AdmissionTimeout("the budget is used"), "ADMISSION_TIMEOUT"),
-            (tau_admission.StepRefused("the engine refuses the step"), "TX_REJECTED"),
+            (tau_admission.AdmissionBusy("every admission context is busy"),
+             "ADMISSION_UNAVAILABLE", "wait"),
+            (tau_admission.AdmissionUnavailable("the worker is lost"), "ADMISSION_UNAVAILABLE",
+             "again"),
+            (tau_admission.AdmissionTimeout("the budget is used"), "ADMISSION_TIMEOUT", "again"),
+            (tau_admission.NodeCannotJudge("only the shrunk evaluator refuses the step"),
+             "ADMISSION_UNAVAILABLE", None),
+            (tau_admission.WidthStep("the shrink width grows"), "ADMISSION_UNAVAILABLE", None),
+            (tau_admission.StepRefused("the engine refuses the step"), "TX_REJECTED", None),
         ]
-        for amount, (failure, code) in enumerate(failures, start=1):
-            with self.subTest(code=code), rule_checks(None), \
+        for amount, (failure, code, retry) in enumerate(failures, start=1):
+            tx = transfer(SK_ALICE, CAROL, amount, 0)
+            with self.subTest(code=code, retry=retry), rule_checks(None), \
                     patch.object(tau_admission, "enabled", return_value=True), \
                     patch.object(tau_admission, "open_context", side_effect=failure):
-                self.judged_alike(transfer(SK_ALICE, CAROL, amount, 0), code)
+                if retry is None:
+                    self.judged_alike(tx, code)
+                    continue
+                sent = sendtx.queue_transaction(json.dumps(tx), propagate=False, dry_run=True)
+                result = sendtx.readmit_orphaned_transactions([tx])
+            self.assertEqual((sent["code"], sent["retry"]), (code, retry))
+            self.assertNotIn("retry", sendtx.public_result(sent))
+            self.assertEqual((result["restored"], result["dropped"]), ([], {}))
+            (entry,) = result["deferred"]
+            self.assertEqual((entry.last[0], entry.tries, entry.waits_for),
+                             (code, int(retry == "again"), "wait" if retry == "wait" else None))
+            self.assertEqual(self.status(tx)["status"], "unknown")
 
     def test_an_exception_before_the_steps_drops_the_transfer(self):
         tx = transfer(SK_ALICE, CAROL, 1, 0)
         with patch.object(sendtx, "_admission_timestamp", side_effect=RuntimeError("clock")), \
                 self.assertLogs("commands.sendtx", level="ERROR"):
             result = sendtx.readmit_orphaned_transactions([tx])
-        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(tx): "INTERNAL_ERROR"}})
+        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(tx): "INTERNAL_ERROR"},
+                                  "deferred": []})
 
     def test_a_moved_head_runs_the_transfer_step_again(self):
         tx = transfer(SK_ALICE, CAROL, 1, 0)
@@ -716,7 +890,7 @@ class TestRestoreRunsTheStepsOfSendtx(ReorgRestoreTestCase):
                              side_effect=lambda: next(heads)):
             result = sendtx.readmit_orphaned_transactions([tx])
         self.assertEqual(steps.call_count, 2)
-        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}, "deferred": []})
 
     def test_the_restored_row_has_the_estimated_fee_of_sendtx(self):
         tx = transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7")
@@ -812,7 +986,8 @@ class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
 
     def assert_only_first_dropped(self, result, first, *others):
         self.assertEqual(result, {"restored": [compute_tx_hash(tx) for tx in others],
-                                  "dropped": {compute_tx_hash(first): "INTERNAL_ERROR"}})
+                                  "dropped": {compute_tx_hash(first): "INTERNAL_ERROR"},
+                                  "deferred": []})
         self.assertFalse(self.in_mempool(first))
         self.assertEqual(self.status(first)["reason"], "INTERNAL_ERROR")
         self.assertTrue(all(self.in_mempool(tx) for tx in others))
@@ -873,7 +1048,7 @@ class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
         self.assertEqual(result, {"restored": [], "dropped": {
             compute_tx_hash(first): "INTERNAL_ERROR",
             compute_tx_hash(second): "INVALID_SEQUENCE",
-        }})
+        }, "deferred": []})
 
     def test_a_moved_head_does_not_change_the_drop_of_a_failed_orphan(self):
         first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
@@ -898,7 +1073,8 @@ class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
         with patch.object(chain_state, "admission_window", window_that_fails_on_exit):
             result = self.restore([kept, refused])
         self.assertEqual(result, {"restored": [compute_tx_hash(kept)],
-                                  "dropped": {compute_tx_hash(refused): "INSUFFICIENT_FUNDS"}})
+                                  "dropped": {compute_tx_hash(refused): "INSUFFICIENT_FUNDS"},
+                                  "deferred": []})
         self.assertTrue(self.in_mempool(kept))
 
     def test_an_error_with_a_queued_row_counts_it_as_restored(self):
@@ -923,7 +1099,7 @@ class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
         with patch.object(db, "get_mempool_entry", side_effect=second_read_fails), \
                 patch.object(sendtx, "_restore_verdict", side_effect=sendtx_comes_first):
             result = self.restore([tx])
-        self.assertEqual(result, {"restored": [tx_hash], "dropped": {}})
+        self.assertEqual(result, {"restored": [tx_hash], "dropped": {}, "deferred": []})
         self.assertEqual(len(reads), 3, "the check, the window, the read after the error")
         self.assertIsNone(db.get_dropped_tx(tx_hash))
 
@@ -931,7 +1107,7 @@ class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
         first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
         with fail_for("get_mempool_entry", compute_tx_hash(first)):
             result = self.restore([first, second])
-        self.assertEqual(result, {"restored": [compute_tx_hash(second)], "dropped": {}})
+        self.assertEqual(result, {"restored": [compute_tx_hash(second)], "dropped": {}, "deferred": []})
         self.assertIsNone(db.get_dropped_tx(compute_tx_hash(first)))
 
     def test_an_error_of_the_drop_record_still_returns_the_verdicts(self):
@@ -939,7 +1115,8 @@ class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
         with patch.object(db, "record_dropped_txs", side_effect=RuntimeError("disk")), \
                 self.assertLogs("commands.sendtx", level="ERROR") as logs:
             result = self.restore([tx])
-        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(tx): "INSUFFICIENT_FUNDS"}})
+        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(tx): "INSUFFICIENT_FUNDS"},
+                                  "deferred": []})
         self.assertIn("Could not record dropped orphaned transactions", "\n".join(logs.output))
 
     def test_the_log_of_an_unexpected_error_names_the_restore_and_the_hash(self):
@@ -1004,7 +1181,7 @@ class TestRestoreSkipsAQueuedRow(ReorgRestoreTestCase):
                                   wraps=sendtx._restore_verdict) as judge:
                     result = sendtx.readmit_orphaned_transactions([tx])
                 judge.assert_not_called()
-                self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+                self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}, "deferred": []})
                 self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
                 self.assertTrue(self.in_mempool(tx))
 
@@ -1018,7 +1195,7 @@ class TestRestoreSkipsAQueuedRow(ReorgRestoreTestCase):
         with patch.object(sendtx, "_restore_verdict", side_effect=sendtx_comes_first) as judge:
             result = sendtx.readmit_orphaned_transactions([tx])
         judge.assert_called_once()
-        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}, "deferred": []})
         self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
         self.assertTrue(self.in_mempool(tx))
 
@@ -1038,8 +1215,8 @@ class TestRestoreSkipsAQueuedRow(ReorgRestoreTestCase):
         results = []
         readmit = sendtx.readmit_orphaned_transactions
 
-        def recorded(txs):
-            results.append(readmit(txs))
+        def recorded(txs, **kw):
+            results.append(readmit(txs, **kw))
             return results[-1]
 
         b2 = self.block(2, self.prefix.block_hash, [won], PROPOSER_B)
@@ -1053,7 +1230,7 @@ class TestRestoreSkipsAQueuedRow(ReorgRestoreTestCase):
         self.assertEqual(chain_state.get_sequence_number(ALICE), 1)
         self.assertTrue(chain_state._sweep_owed)
 
-        self.assertEqual(results, [{"restored": [lost_hash], "dropped": {}}])
+        self.assertEqual(results, [{"restored": [lost_hash], "dropped": {}, "deferred": []}])
         self.assertIsNone(db.get_dropped_tx(lost_hash))
         self.assertTrue(self.in_mempool(lost))
 
@@ -1061,6 +1238,867 @@ class TestRestoreSkipsAQueuedRow(ReorgRestoreTestCase):
             self.assertTrue(chain_state.settle_owed_sweep())
         self.assertFalse(self.in_mempool(lost))
         self.assertEqual(db.get_dropped_tx(lost_hash)["reason"], "evicted")
+
+
+class TestRestoreWaitsForABusyNode(ReorgRestoreTestCase):
+    """One pass at a time, on a worker-backed node, with a fake clock."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
+        self.bases, self.clock, self.slots = FakeBases(), FakeClock(), HeldSlots()
+        self.enterContext(isolated_restore(self.bases, self.clock))
+        self.addCleanup(self.slots.free)
+
+    def readmit(self, txs, **kw):
+        return sendtx.readmit_orphaned_transactions(txs, **kw)
+
+    def test_a_busy_node_ends_the_pass_with_no_base_and_no_later_check(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.slots.take_all()
+        with patch.object(sendtx, "_restore_verdict", wraps=sendtx._restore_verdict) as checks, \
+                self.assertLogs("commands.sendtx", level="INFO") as logs:
+            result = self.readmit([first, second])
+        self.assertIn("checks 2 orphaned transactions again later", "\n".join(logs.output))
+        self.assertEqual(checks.call_count, 1)
+        self.assertEqual((self.bases.built, self.bases.forks), (0, 0))
+        self.assertEqual((result["restored"], result["dropped"]), ([], {}))
+        self.assertEqual([(e.tries, e.waits_for, e.last[0]) for e in result["deferred"]],
+                         [(0, "wait", "ADMISSION_UNAVAILABLE")] * 2)
+        self.assertEqual(sendtx.restore_next_pass(result["deferred"]),
+                         (sendtx.RESTORE_WAIT_BUDGETS * BUDGET, "wait"))
+
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [compute_tx_hash(first), compute_tx_hash(second)],
+                                  "dropped": {}, "deferred": []})
+        self.assertEqual((self.bases.built, self.bases.forks, self.bases.alive), (1, 2, set()))
+
+    def test_the_later_transactions_of_a_sender_wait_with_its_first(self):
+        first, second = transfer(SK_ALICE, CAROL, 7, 0), transfer(SK_ALICE, CAROL, 1, 1)
+        other = transfer(SK_BOB, CAROL, 2, 0)
+        lost = []
+
+        def step(inputs):
+            if inputs.get(1) == "7" and not lost:
+                lost.append(inputs)
+                raise RuntimeError("the fork child is lost")
+            return _echo_multi(input_stream_values=inputs)
+
+        self.bases.step = step
+        with patch.object(sendtx, "_restore_verdict", wraps=sendtx._restore_verdict) as checks:
+            result = self.readmit([first, second, other])
+        self.assertEqual(checks.call_count, 2)
+        self.assertEqual(result["restored"], [compute_tx_hash(other)])
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(first), compute_tx_hash(second)])
+        self.assertEqual([(e.tries, e.due, e.last[0]) for e in result["deferred"]],
+                         [(1, self.clock.now + BUDGET, "ADMISSION_UNAVAILABLE"),
+                          (0, self.clock.now + BUDGET, "ADMISSION_UNAVAILABLE")])
+        self.assertEqual(sendtx.restore_next_pass(result["deferred"]), (BUDGET, None))
+
+        self.clock.advance(BUDGET)
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [compute_tx_hash(first), compute_tx_hash(second)],
+                                  "dropped": {}, "deferred": []})
+
+    def test_a_first_transaction_dropped_at_the_limit_leaves_a_gap_to_the_next(self):
+        first, second = transfer(SK_ALICE, CAROL, 7, 0), transfer(SK_ALICE, CAROL, 1, 1)
+
+        def step(inputs):
+            if inputs.get(1) == "7":
+                raise RuntimeError("the fork child is lost")
+            return _echo_multi(input_stream_values=inputs)
+
+        self.bases.step = step
+        result = self.readmit([first, second])
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [], "deferred": [], "dropped": {
+            compute_tx_hash(first): "ADMISSION_UNAVAILABLE",
+            compute_tx_hash(second): "INVALID_SEQUENCE",
+        }})
+
+    def test_a_node_that_stays_busy_drops_at_the_limit_with_the_last_code(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        result = self.readmit([tx])
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET - 1)
+        result = self.readmit(result["deferred"])
+        self.assertEqual((result["dropped"], hashes(result["deferred"])), ({}, [compute_tx_hash(tx)]))
+        self.clock.advance(1)
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [], "deferred": [],
+                                  "dropped": {compute_tx_hash(tx): "ADMISSION_UNAVAILABLE"}})
+        status = self.status(tx)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "ADMISSION_UNAVAILABLE"))
+        self.assertEqual(self.bases.built, 0)
+
+    def test_a_transaction_behind_the_end_of_a_pass_is_dropped_at_its_limit(self):
+        old, new = transfer(SK_BOB, CAROL, 2, 0), transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        result = self.readmit([old])
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET - 5)
+        # The new orphan comes first in the pass and ends it.
+        result = self.readmit([new] + result["deferred"])
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(new), compute_tx_hash(old)])
+        self.clock.advance(10)
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result["dropped"], {compute_tx_hash(old): "ADMISSION_UNAVAILABLE"})
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(new)])
+
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result["restored"], [compute_tx_hash(new)])
+
+    def test_a_transaction_kept_at_its_limit_is_dropped_with_its_own_last_code(self):
+        import tau_admission
+        late, busy = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        with patch.object(tau_admission, "open_context",
+                          side_effect=tau_admission.AdmissionTimeout("the budget is used")):
+            (entry,) = self.readmit([late])["deferred"]
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+        # The new orphan of BOB comes first and ends the pass on a busy node.
+        self.slots.take_all()
+        result = self.readmit([busy, entry])
+        self.assertEqual(result["dropped"], {compute_tx_hash(late): "ADMISSION_TIMEOUT"})
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(busy)])
+
+    def test_a_transaction_that_expires_during_the_wait_is_dropped(self):
+        # Valid while the next block is 2; dead once it is 3.
+        late = transfer(SK_ALICE, CAROL, 1, 0, expire_at_height=3)
+        self.slots.take_all()
+        result = self.readmit([late])
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(late)])
+        self.ingest([self.block(2, self.prefix.block_hash, [], PROPOSER_B)])
+        self.make_prefix_the_tip()
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [], "deferred": [],
+                                  "dropped": {compute_tx_hash(late): "TX_EXPIRED"}})
+        self.assertEqual(self.status(late)["status"], "expired")
+
+    def test_a_client_that_sends_the_transaction_again_restores_it(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        result = self.readmit([tx])
+        db.add_mempool_tx(json.dumps(tx), compute_tx_hash(tx), int(time.time() * 1000))
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}, "deferred": []})
+        self.assertEqual(self.bases.forks, 0)
+
+    def test_a_queued_transaction_with_the_same_sequence_drops_the_orphan(self):
+        orphan, later = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_ALICE, CAROL, 2, 1)
+        rival = transfer(SK_ALICE, CAROL, 9, 0)
+        self.slots.take_all()
+        result = self.readmit([orphan, later])
+        db.add_mempool_tx(json.dumps(rival), compute_tx_hash(rival), int(time.time() * 1000))
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        # The later sequence of the sender follows the new row.
+        self.assertEqual(result, {"restored": [compute_tx_hash(later)], "deferred": [],
+                                  "dropped": {compute_tx_hash(orphan): "INVALID_SEQUENCE"}})
+        self.assertTrue(self.in_mempool(rival) and self.in_mempool(later))
+        self.assertFalse(self.in_mempool(orphan))
+        status = self.status(orphan)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "INVALID_SEQUENCE"))
+        self.assertIn("Another transaction with sequence 0", status["detail"])
+
+    def test_a_transaction_with_the_sequence_of_a_restored_orphan_is_refused(self):
+        orphan, rival = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_ALICE, CAROL, 9, 0)
+        self.assertEqual(self.readmit([orphan])["restored"], [compute_tx_hash(orphan)])
+        answer = sendtx.queue_transaction(json.dumps(rival), propagate=False)
+        self.assertEqual(answer["code"], "INVALID_SEQUENCE")
+        self.assertTrue(self.in_mempool(orphan))
+        self.assertFalse(self.in_mempool(rival))
+
+    def test_a_block_that_takes_the_new_row_during_the_wait_drops_the_orphan(self):
+        orphan, rival = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_ALICE, CAROL, 9, 0)
+        self.slots.take_all()
+        result = self.readmit([orphan])
+        db.add_mempool_tx(json.dumps(rival), compute_tx_hash(rival), int(time.time() * 1000))
+        self.ingest([self.block(2, self.prefix.block_hash, [rival], PROPOSER_B)])
+        self.make_prefix_the_tip()
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [], "deferred": [],
+                                  "dropped": {compute_tx_hash(orphan): "INVALID_SEQUENCE"}})
+        self.assertIn("was used on the winning branch",
+                      db.get_dropped_tx(compute_tx_hash(orphan))["reject_detail"])
+
+    def test_a_pass_with_the_transactions_of_two_reorgs(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.slots.take_all()
+        (entry,) = self.readmit([first])["deferred"]
+        limit = entry.limit
+        self.clock.advance(5)
+        result = self.readmit([entry, second, first])
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(first), compute_tx_hash(second)])
+        self.assertIs(result["deferred"][0], entry)
+        self.assertEqual([e.limit for e in result["deferred"]], [limit, limit + 5])
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result["restored"], [compute_tx_hash(first), compute_tx_hash(second)])
+
+    def test_the_cap_of_a_reorg_counts_only_its_own_transactions(self):
+        cap = 2
+        self.enterContext(patch.object(config, "REORG_RESTORE_MAX_VERIFY", cap))
+        first = [transfer(SK_ALICE, CAROL, 1, seq) for seq in range(cap)]
+        second = [transfer(SK_BOB, CAROL, 1, seq) for seq in range(cap + 1)]
+        self.slots.take_all()
+        waiting = self.readmit(first)["deferred"]
+        self.assertEqual(len(waiting), cap)
+        self.clock.advance(5)
+        # The second reorg brings the transactions of the first one again.
+        result = self.readmit(waiting + first + second)
+        self.assertEqual(result["dropped"], {compute_tx_hash(second[-1]): "RESTORE_LIMIT"})
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(tx) for tx in first + second[:-1]])
+        self.assertEqual(result["deferred"][:cap], waiting)
+        self.assertEqual({e.limit for e in result["deferred"][cap:]}, {waiting[0].limit + 5})
+
+        self.slots.free()
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx) for tx in first + second[:-1]],
+                                  "dropped": {}, "deferred": []})
+
+    def test_a_checked_transaction_gets_no_new_check_at_its_limit(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        result = self.readmit([tx])
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+        self.slots.free()
+        with patch.object(sendtx, "_restore_verdict", wraps=sendtx._restore_verdict) as checks:
+            result = self.readmit(result["deferred"])
+        self.assertEqual(checks.call_count, 0)
+        self.assertEqual(result, {"restored": [], "deferred": [],
+                                  "dropped": {compute_tx_hash(tx): "ADMISSION_UNAVAILABLE"}})
+
+    def test_the_limit_counts_from_the_reorg(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        (entry,) = self.readmit([tx], arrival=self.clock.now - 5)["deferred"]
+        self.assertEqual(entry.limit, self.clock.now - 5 + sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+
+    def test_a_transaction_of_a_late_pass_gets_one_check_after_its_limit(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        late = self.clock.now - sendtx.RESTORE_WAIT_BUDGETS * BUDGET - 1
+        self.assertEqual(self.readmit([tx], arrival=late),
+                         {"restored": [compute_tx_hash(tx)], "dropped": {}, "deferred": []})
+
+        other = transfer(SK_BOB, CAROL, 1, 0)
+        self.slots.take_all()
+        with patch.object(sendtx, "_restore_verdict", wraps=sendtx._restore_verdict) as checks:
+            result = self.readmit([other], arrival=late)
+        self.assertEqual(checks.call_count, 1)
+        self.assertEqual(result, {"restored": [], "deferred": [],
+                                  "dropped": {compute_tx_hash(other): "ADMISSION_UNAVAILABLE"}})
+
+    def test_a_waiting_transaction_that_the_client_sent_again_is_restored_at_its_limit(self):
+        busy, kept = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        new = transfer(SK_FUNDER, CAROL, 3, 2)
+        self.slots.take_all()
+        result = self.readmit([busy, kept])
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(busy), compute_tx_hash(kept)])
+        db.add_mempool_tx(json.dumps(kept), compute_tx_hash(kept), int(time.time() * 1000))
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET - 5)
+        # The orphan of a new reorg comes first and ends each later pass.
+        result = self.readmit([new] + result["deferred"])
+        self.clock.advance(5)
+        result = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [compute_tx_hash(kept)],
+                                  "dropped": {compute_tx_hash(busy): "ADMISSION_UNAVAILABLE"},
+                                  "deferred": result["deferred"]})
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(new)])
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(kept)))
+        self.assertEqual(self.status(kept)["status"], "queued")
+
+    def test_a_request_on_a_base_takes_its_slot_before_the_base_and_its_budget(self):
+        import tau_admission
+        calls = []
+        take, deadline = tau_admission._take_slot, tau_admission._Deadline
+        with patch.object(tau_admission, "_take_slot",
+                          side_effect=lambda t: calls.append(("slot", t)) or take(t)), \
+                patch.object(tau_admission, "_Deadline",
+                             side_effect=lambda s: calls.append(("budget", s)) or deadline(s)), \
+                patch.object(tau_admission.ForkBase, "prepare", lambda b: calls.append("base")):
+            context = tau_admission.open_context(
+                base=tau_admission.ForkBase(), budget=5, precheck=lambda: calls.append("precheck"))
+            context.dispose()
+        self.assertEqual(calls, [("slot", 0.0), "precheck", "base", ("budget", 5)])
+
+        # A second reserve keeps the one slot, and a release gives it back.
+        self.addCleanup(tau_admission.release_reserved_slot)
+        self.assertTrue(tau_admission.reserve_slot(0))
+        self.assertTrue(tau_admission.reserve_slot(0))
+        tau_admission.release_reserved_slot()
+        tau_admission.release_reserved_slot()
+        self.slots.take_all()
+        self.assertFalse(tau_admission.reserve_slot(0))
+        self.slots.free()
+
+        # A reserved slot serves the next request of its thread, once.
+        self.assertTrue(tau_admission.reserve_slot(0))
+        self.slots.take(tau_admission.MAX_CONCURRENT - 1)
+        tau_admission.open_context(base=tau_admission.ForkBase()).dispose()
+        self.slots.take(1)
+        with self.assertRaises(tau_admission.AdmissionBusy):
+            tau_admission.open_context(base=tau_admission.ForkBase())
+
+    def width_step_after_two_waits(self, on_reexec, during=contextlib.nullcontext):
+        """A pass, in the context `during()`, in which the first transaction of
+        ALICE needs a wider shrink width. BOB and FUNDER each have a transaction
+        that waits one budget: the one of BOB is in the pass before the width
+        step, and the one of FUNDER after it. Returns the transactions, the
+        result of the pass and the entry of BOB."""
+        first, second = transfer(SK_ALICE, CAROL, 7, 0), transfer(SK_ALICE, CAROL, 1, 1)
+        old_bob, old_funder = transfer(SK_BOB, CAROL, 5, 0), transfer(SK_FUNDER, CAROL, 5, 2)
+        on_chain, queued = transfer(SK_FUNDER, ALICE, FUNDING, 0), transfer(SK_FUNDER, CAROL, 1, 3)
+        width_reexec_on(self, on_reexec)
+        lost = overflowing_step(7)
+
+        def step(inputs):
+            if inputs.get(1) == "5":
+                raise RuntimeError("the fork child is lost")
+            return lost(inputs)
+
+        self.bases.step = step
+        bob_entry, funder_entry = self.readmit([old_bob, old_funder])["deferred"]
+        db.add_mempool_tx(json.dumps(queued), compute_tx_hash(queued), int(time.time() * 1000))
+        forks = self.bases.forks
+        with during():
+            result = self.readmit([bob_entry, first, second, funder_entry, on_chain, queued])
+        # Only the first transaction of ALICE got a check.
+        self.assertEqual(self.bases.forks, forks + 1)
+        txs = types.SimpleNamespace(first=first, second=second, old_bob=old_bob,
+                                    old_funder=old_funder, on_chain=on_chain, queued=queued)
+        return txs, result, bob_entry
+
+    def test_a_width_step_drops_its_transaction_and_records_the_others_with_no_check(self):
+        reexecs = []
+        txs, result, bob_entry = self.width_step_after_two_waits(
+            lambda exc: reexecs.append(drop_codes(txs.first, txs.second, txs.old_bob,
+                                                  txs.old_funder)))
+        dropped = (txs.first, txs.second, txs.old_bob, txs.old_funder)
+        # The transaction on the chain gets no record, and the queued one stays.
+        self.assertEqual(result, {"restored": [compute_tx_hash(txs.queued)], "deferred": [],
+                                  "dropped": {compute_tx_hash(tx): "ADMISSION_UNAVAILABLE"
+                                              for tx in dropped}})
+        self.assertEqual(self.status(txs.second)["reason"], "ADMISSION_UNAVAILABLE")
+        # BOB waited before the width step and gets the text of the restart.
+        self.assertIn("restarts to grow its shrink width",
+                      db.get_dropped_tx(compute_tx_hash(txs.old_bob))["reject_detail"])
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(txs.on_chain)))
+        self.assertEqual(sendtx.restore_next_pass([bob_entry]), (0.0, None))
+        # This thread owns the claim of the width step: it ends the wait.
+        self.assertEqual(reexecs, [])
+        sendtx.restore_give_back_restart()
+        self.assertEqual(reexecs, [{compute_tx_hash(tx): "ADMISSION_UNAVAILABLE"
+                                    for tx in dropped}])
+        sendtx.restore_give_back_restart()
+        self.assertEqual(len(reexecs), 1)
+
+    def test_an_error_of_a_read_before_the_restart_drops_only_that_orphan(self):
+        bob = compute_tx_hash(transfer(SK_BOB, CAROL, 5, 0))
+        with self.assertLogs("commands.sendtx", level="ERROR"):
+            txs, result, _entry = self.width_step_after_two_waits(
+                lambda exc: None, lambda: fail_for("get_canonical_tx_location", bob))
+        self.assertEqual(result["dropped"][bob], "INTERNAL_ERROR")
+        self.assertEqual(result["dropped"][compute_tx_hash(txs.old_funder)],
+                         "ADMISSION_UNAVAILABLE")
+
+
+class RestoreThreadChecks:
+    """Waits of a test on the restore thread of `chain_state`."""
+
+    def tearDown(self):
+        # A pass that runs again and again must fail its test, not read the
+        # database that the tearDown closes.
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=5))
+        super().tearDown()
+
+    def wait_for(self, check, what):
+        end = time.monotonic() + 10
+        while not check():
+            if time.monotonic() > end:
+                self.fail(f"no {what} in 10 s")
+            time.sleep(0.01)
+
+    def deferred(self, count):
+        worker = chain_state._restore_worker
+        self.wait_for(lambda: len(worker._deferred) == count and not worker._busy,
+                      f"{count} deferred transactions")
+        return {e.tx_hash: e for e in worker._deferred}
+
+
+def overflowing_step(amount):
+    """A fork step that needs a wider shrink width for a transfer of `amount`."""
+    def step(inputs):
+        if inputs.get(1) == str(amount):
+            raise tau_shrink.ShrinkWidthOverflow("id 255 exceeds bv[8]", required_id=255)
+        return _echo_multi(input_stream_values=inputs)
+    return step
+
+
+def width_reexec_on(test, on_reexec):
+    """A node that re-execs for a width step, with no timer. The re-exec only
+    calls `on_reexec`."""
+    test.enterContext(patch.object(tau_manager, "tau_test_mode", False))
+    test.enterContext(patch.dict(os.environ, {"TAU_NO_WIDTH_REEXEC": "0"}))
+    test.enterContext(patch.object(tau_manager, "WIDTH_REEXEC_GRACE", 3600.0))
+    test.enterContext(patch.object(tau_manager, "_handle_width_overflow", side_effect=on_reexec))
+    test.addCleanup(tau_manager.reset_deferred_width_reexec)
+
+
+def drop_codes(*txs):
+    return {compute_tx_hash(tx): (db.get_dropped_tx(compute_tx_hash(tx)) or {}).get("reject_code")
+            for tx in txs}
+
+
+def consensus_update(sequence):
+    return sign({
+        "tx_type": "consensus_rule_update",
+        "sender_pubkey": FUNDER,
+        "sequence_number": sequence,
+        "expiration_time": 9999999999,
+        "expire_at_height": 5000,
+        "fee_limit": "0",
+        "rule_revisions": ["always ( o6[t]:bv[16] = { 0 }:bv[16] )."],
+        "activate_at_height": 1000,
+    }, SK_FUNDER)
+
+
+def tau_not_ready_node(test):
+    """A worker-backed node whose in-process Tau is not ready: `test.ready` is
+    `tau_manager.tau_ready`, clear, and the admission slots are free."""
+    test.ready = threading.Event()
+    test.enterContext(patch.object(tau_manager, "tau_ready", test.ready))
+    test.bases, test.clock, test.slots = FakeBases(), FakeClock(), HeldSlots()
+    test.enterContext(isolated_restore(test.bases, test.clock, ready=None))
+    test.enterContext(patch("consensus.admission._open_governance_admission", return_value=True))
+    test.addCleanup(test.slots.free)
+
+
+class TestRestoreWaitsForTau(ReorgRestoreTestCase):
+    """One pass at a time, on a worker-backed node whose Tau is not ready."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
+        tau_not_ready_node(self)
+
+    def readmit(self, txs):
+        with patch.object(sendtx, "_restore_verdict", wraps=sendtx._restore_verdict) as checks:
+            result = sendtx.readmit_orphaned_transactions(txs)
+        return result, checks.call_count
+
+    def test_a_rule_that_waits_for_tau_holds_only_its_sender(self):
+        update, later = consensus_update(2), transfer(SK_FUNDER, CAROL, 1, 3)
+        plain = transfer(SK_BOB, CAROL, 2, 0)
+        result, checks = self.readmit([update, later, plain])
+        # The transfer of BOB forks the committed journal and needs no Tau.
+        self.assertEqual(checks, 2)
+        self.assertEqual((result["restored"], result["dropped"]), ([compute_tx_hash(plain)], {}))
+        self.assertEqual([(e.tx_hash, e.waits_for, e.tries, e.last[0]) for e in result["deferred"]],
+                         [(compute_tx_hash(update), "ready", 0, "ADMISSION_UNAVAILABLE"),
+                          (compute_tx_hash(later), "ready", 0, "ADMISSION_UNAVAILABLE")])
+        self.assertEqual(sendtx.restore_next_pass(result["deferred"]),
+                         (sendtx.RESTORE_WAIT_BUDGETS * BUDGET, "ready"))
+
+        # Tau is still not ready at this pass: no check, and one more wait.
+        result, checks = self.readmit(result["deferred"])
+        self.assertEqual((checks, result["restored"], result["dropped"]), (0, [], {}))
+        self.assertEqual(hashes(result["deferred"]), [compute_tx_hash(update), compute_tx_hash(later)])
+
+        self.ready.set()
+        result, checks = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [compute_tx_hash(update), compute_tx_hash(later)],
+                                  "dropped": {}, "deferred": []})
+
+    def test_a_rule_that_waits_for_tau_is_dropped_at_its_limit_with_its_code(self):
+        update = consensus_update(2)
+        result, _checks = self.readmit([update])
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+        result, checks = self.readmit(result["deferred"])
+        self.assertEqual(result, {"restored": [], "deferred": [],
+                                  "dropped": {compute_tx_hash(update): "ADMISSION_UNAVAILABLE"}})
+        self.assertEqual(checks, 0)
+        self.assertEqual(self.status(update)["reason"], "ADMISSION_UNAVAILABLE")
+
+    def test_the_wait_for_tau_holds_no_slot_and_a_free_slot_serves_first(self):
+        import tau_admission
+
+        def waiting(wait_for):
+            return sendtx.RestoreEntry(tx_hash=wait_for, tx={}, blob="", limit=self.clock.now + 50,
+                                       due=self.clock.now, waits_for=wait_for)
+
+        self.assertEqual(sendtx.restore_next_pass([waiting("ready"), waiting("wait")]),
+                         (50, "wait"))
+        self.assertEqual(sendtx.restore_next_pass([waiting("ready")]), (50, "ready"))
+        started = time.monotonic()
+        self.assertFalse(sendtx.restore_wait_for_node(0.05, "ready"))
+        self.assertGreaterEqual(time.monotonic() - started, 0.04)
+        self.slots.take_all()
+        self.ready.set()
+        # Tau is ready, and no slot is free.
+        self.assertFalse(sendtx.restore_wait_for_node(0.05, "ready"))
+        self.slots.free()
+        self.assertTrue(sendtx.restore_wait_for_node(0.05, "ready"))
+        self.slots.take(tau_admission.MAX_CONCURRENT - 1)
+        self.assertFalse(tau_admission._slots.acquire(blocking=False))
+        sendtx.restore_release_node()
+        self.slots.take(1)
+        # Without isolated admission, the wait is for Tau only.
+        self.ready.clear()
+        with patch.object(tau_admission, "enabled", return_value=False):
+            self.assertFalse(sendtx.restore_wait_for_node(0.01, "wait"))
+            self.ready.set()
+            self.assertTrue(sendtx.restore_wait_for_node(0.01, "wait"))
+
+
+@pytest.mark.restore_thread
+class TestRestoreThreadWaitsForTau(RestoreThreadChecks, ReorgRestoreTestCase):
+    """The restore thread waits for Tau, as a node runs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
+        tau_not_ready_node(self)
+        self.worker = chain_state._restore_worker
+
+    @staticmethod
+    def passes():
+        return sendtx.readmit_orphaned_transactions.call_count
+
+    def test_a_rule_that_waits_for_tau_runs_one_pass_until_tau_is_ready(self):
+        update = consensus_update(2)
+        submit_orphans(self.worker, [update])
+        self.deferred(1)
+        passes = self.passes()
+        # 30 steps of the wait for Tau.
+        time.sleep(0.3)
+        self.assertEqual(self.passes(), passes)
+        # The wait holds no slot.
+        self.slots.take_all()
+        self.slots.free()
+        self.ready.set()
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual(self.passes(), passes + 1)
+        self.assertTrue(self.in_mempool(update))
+
+    def test_a_rule_that_waits_for_tau_is_dropped_at_its_limit(self):
+        update = consensus_update(2)
+        submit_orphans(self.worker, [update])
+        self.deferred(1)
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        status = self.status(update)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "ADMISSION_UNAVAILABLE"))
+
+    def test_a_new_reorg_and_a_stop_end_the_wait_for_tau(self):
+        update, plain = consensus_update(2), transfer(SK_BOB, CAROL, 2, 0)
+        submit_orphans(self.worker, [update])
+        self.deferred(1)
+        passes = self.passes()
+        submit_orphans(self.worker, [plain])
+        self.wait_for(lambda: self.in_mempool(plain), "restore of the new reorg")
+        self.deferred(1)
+        self.assertEqual(self.passes(), passes + 1)
+        self.assertEqual(self.status(update)["status"], "restoring")
+        started = time.monotonic()
+        with self.assertLogs("chain_state", level="WARNING") as logs:
+            self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertIn("1 orphaned transactions are not restored", "\n".join(logs.output))
+        self.assertEqual(self.status(update)["status"], "unknown")
+
+
+class TestRetryStaysOnTheNode(ReorgRestoreTestCase):
+    def test_no_answer_to_a_client_carries_the_retry_key(self):
+        from commands import checktx
+        rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
+        payload = json.dumps(rule)
+        with rule_checks(None, ready=False):
+            queued = sendtx.queue_transaction(payload, propagate=False)
+            sent = sendtx.execute(f"sendtx {payload}", self.container)
+            checked = checktx.execute(f"checktx {payload}", self.container)
+        self.assertEqual((queued["code"], queued["retry"]), ("ADMISSION_UNAVAILABLE", "ready"))
+        self.assertNotIn("retry", sendtx.public_result(queued))
+        for answer in (sent, checked):
+            self.assertIn("ADMISSION_UNAVAILABLE", answer)
+            self.assertNotIn("retry", answer)
+
+
+@pytest.mark.restore_thread
+class TestRestoreThreadWaits(RestoreThreadChecks, ReorgRestoreTestCase):
+    """The restore thread waits for a busy node, as a node runs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.bases, self.clock, self.slots = FakeBases(), FakeClock(), HeldSlots()
+        self.enterContext(isolated_restore(self.bases, self.clock))
+        self.addCleanup(self.slots.free)
+        self.worker = chain_state._restore_worker
+
+    def test_a_width_step_restarts_the_node_after_the_records_of_the_restore(self):
+        first, plain = transfer(SK_ALICE, CAROL, 7, 0), transfer(SK_BOB, CAROL, 2, 0)
+        records = []
+        width_reexec_on(self, lambda exc: records.append(drop_codes(first, plain)))
+        self.bases.step = overflowing_step(7)
+        self.reorg([first, plain])
+        self.wait_for(lambda: records, "width re-exec")
+        # The restore checked only the first transaction, and the restart came
+        # after both records, from the restore thread and not from the timer.
+        self.assertEqual(records, [{compute_tx_hash(first): "ADMISSION_UNAVAILABLE",
+                                    compute_tx_hash(plain): "ADMISSION_UNAVAILABLE"}])
+        self.assertEqual(self.bases.forks, 1)
+        self.assertFalse(tau_manager.width_reexec_pending())
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertFalse(self.in_mempool(first) or self.in_mempool(plain))
+
+    def test_a_width_step_of_another_request_records_the_waiting_transactions(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        reexecs = []
+        width_reexec_on(self, reexecs.append)
+        self.slots.take_all()
+        self.reorg([tx])
+        self.deferred(1)
+        # A sendtx on this thread meets a width step and owes its answer.
+        tau_manager.defer_width_reexec(
+            tau_shrink.ShrinkWidthOverflow("id 255 exceeds bv[8]", required_id=255))
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        status = self.status(tx)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "ADMISSION_UNAVAILABLE"))
+        self.assertEqual((reexecs, self.bases.forks), ([], 0))
+        tau_manager.give_back_width_reexec_claim()
+        self.assertEqual(len(reexecs), 1)
+
+    def test_all_slots_busy_and_then_free(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.slots.take_all()
+        self.reorg([first, second])
+        self.deferred(2)
+        self.assertEqual((self.bases.built, self.bases.forks), (0, 0))
+        self.slots.free()
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertTrue(self.in_mempool(first) and self.in_mempool(second))
+        self.assertEqual((self.bases.built, self.bases.forks, self.bases.alive), (1, 2, set()))
+
+    def test_all_slots_busy_until_the_limit(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        self.reorg([tx])
+        self.deferred(1)
+        self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.05))
+        self.clock.advance(sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        status = self.status(tx)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "ADMISSION_UNAVAILABLE"))
+        self.assertEqual(self.bases.built, 0)
+
+    def test_the_wait_holds_nothing_and_a_block_with_the_transaction_ends_it(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        steps = []
+
+        def lost_once(inputs):
+            steps.append(inputs)
+            if len(steps) == 1:
+                raise RuntimeError("the fork child is lost")
+            return _echo_multi(input_stream_values=inputs)
+
+        self.bases.step = lost_once
+        self.reorg([tx])
+        self.assertEqual(self.deferred(1)[compute_tx_hash(tx)].tries, 1)
+        self.assertEqual((self.bases.built, self.bases.alive), (1, set()))
+        # sendtx gets each slot, and a block applies, while the restore waits.
+        self.slots.take_all()
+        self.slots.free()
+        self.assertTrue(chain_state._chain_lock.acquire(timeout=0))
+        chain_state._chain_lock.release()
+        with chain_state.admission_window():
+            pass
+        self.ingest([self.block(4, self.head(), [tx], PROPOSER_B)])
+        with quiet():
+            chain_state.maybe_update_canonical_head()
+        self.assertEqual(self.status(tx)["status"], "confirmed")
+
+        self.clock.advance(BUDGET)
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual(len(steps), 1)
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
+        self.assertFalse(self.in_mempool(tx))
+
+    def test_a_node_stop_during_the_wait_loses_the_transactions(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.slots.take_all()
+        self.reorg([tx])
+        self.deferred(1)
+        self.assertEqual(self.status(tx)["status"], "restoring")
+        started = time.monotonic()
+        with self.assertLogs("chain_state", level="WARNING") as logs:
+            self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertIn("1 orphaned transactions are not restored", "\n".join(logs.output))
+        self.assertEqual(self.worker._deferred, [])
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
+        # The hold is only in memory, so the stopped worker holds it no more.
+        self.assertEqual(self.status(tx)["status"], "unknown")
+        self.assertFalse(self.worker.holds(compute_tx_hash(tx)))
+
+    def test_a_new_reorg_during_the_wait_joins_it(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.slots.take_all()
+        self.reorg([first])
+        limit = self.deferred(1)[compute_tx_hash(first)].limit
+        self.clock.advance(5)
+        submit_orphans(self.worker, [second, first])
+        entries = self.deferred(2)
+        self.assertEqual([entries[compute_tx_hash(tx)].limit for tx in (first, second)],
+                         [limit, limit + 5])
+        self.slots.free()
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertTrue(self.in_mempool(first) and self.in_mempool(second))
+
+    def behind_a_long_pass(self, first, second, seconds):
+        """Submit `second` while the pass of `first` runs, at the clock time
+        that this returns. The pass ends `seconds` later."""
+        restore, started, go = chain_state._restore_orphaned, threading.Event(), threading.Event()
+
+        def long_pass(pending, *args):
+            if not started.is_set():
+                started.set()
+                go.wait(10)
+            return restore(pending, *args)
+
+        self.make_prefix_the_tip()
+        self.enterContext(patch.object(chain_state, "_restore_orphaned", side_effect=long_pass))
+        submit_orphans(self.worker, [first])
+        self.assertTrue(started.wait(10))
+        submitted = self.clock.now
+        submit_orphans(self.worker, [second])
+        self.clock.advance(seconds)
+        go.set()
+        return submitted
+
+    def test_the_limit_counts_from_the_submit_of_the_reorg(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.slots.take_all()
+        submitted = self.behind_a_long_pass(first, second, 5)
+        entries = self.deferred(2)
+        self.assertEqual(entries[compute_tx_hash(second)].limit,
+                         submitted + sendtx.RESTORE_WAIT_BUDGETS * BUDGET)
+
+    def test_a_reorg_behind_a_pass_longer_than_its_limit_gets_one_check(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        self.behind_a_long_pass(first, second, sendtx.RESTORE_WAIT_BUDGETS * BUDGET + 1)
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertTrue(self.in_mempool(first) and self.in_mempool(second))
+
+
+@pytest.mark.restore_thread
+class TestTheStatusRestoring(RestoreThreadChecks, ReorgRestoreTestCase):
+    """`gettxstatus` gives `restoring` while the restore holds a transaction."""
+
+    def setUp(self):
+        super().setUp()
+        self.bases, self.clock, self.slots = FakeBases(), FakeClock(), HeldSlots()
+        self.enterContext(isolated_restore(self.bases, self.clock))
+        self.addCleanup(self.slots.free)
+        self.worker = chain_state._restore_worker
+
+    def test_a_reorg_holds_its_orphans_from_its_commit(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.adopt_orphan_to_be([tx])
+        with chain_state._chain_lock:
+            self.win_with()
+            # The restore starts only after the release of the chain lock.
+            self.assertEqual(self.status(tx), {"tx_hash": compute_tx_hash(tx),
+                                               "status": "restoring"})
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual(self.status(tx)["status"], "queued")
+        self.assertFalse(self.worker.holds(compute_tx_hash(tx)))
+
+    def test_a_reorg_that_does_not_commit_holds_nothing(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        self.adopt_orphan_to_be([tx])
+        b2 = self.block(2, self.prefix.block_hash, [], PROPOSER_B)
+        b3 = self.block(3, b2.block_hash, [], PROPOSER_B)
+        self.ingest([b2, b3])
+        with patch.object(chain_state, "_rebuild_and_commit", return_value=False):
+            self.assertFalse(chain_state.reorg_to(b3.block_hash))
+        with patch.object(chain_state, "_rebuild_and_commit", side_effect=RuntimeError("x")):
+            with self.assertRaises(RuntimeError):
+                chain_state.reorg_to(b3.block_hash)
+        self.assertFalse(self.worker.holds(compute_tx_hash(tx)))
+        self.assertEqual(self.status(tx)["status"], "confirmed")
+        self.assertEqual(self.status(transfer(SK_BOB, CAROL, 1, 7))["status"], "unknown")
+
+    def test_a_queued_job_and_a_running_pass_answer_at_once(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        restore, started, go = chain_state._restore_orphaned, threading.Event(), threading.Event()
+
+        def long_pass(pending, *args):
+            if not started.is_set():
+                started.set()
+                go.wait(10)
+            return restore(pending, *args)
+
+        self.make_prefix_the_tip()
+        self.enterContext(patch.object(chain_state, "_restore_orphaned", side_effect=long_pass))
+        submit_orphans(self.worker, [first])
+        self.assertTrue(started.wait(10))
+        submit_orphans(self.worker, [second])
+        # Another thread holds the chain lock and the admission window.
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            with chain_state._chain_lock, chain_state.admission_window():
+                held.set()
+                done.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join, 10)
+        self.addCleanup(done.set)
+        self.assertTrue(held.wait(10))
+        began = time.monotonic()
+        self.assertEqual([self.status(tx)["status"] for tx in (first, second)],
+                         ["restoring", "restoring"])
+        self.assertLess(time.monotonic() - began, 1)
+        done.set()
+        go.set()
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual([self.status(tx)["status"] for tx in (first, second)],
+                         ["queued", "queued"])
+
+    def test_a_waiting_transaction_comes_before_its_old_drop_record(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        tx_hash = compute_tx_hash(tx)
+        db.record_dropped_txs([tx_hash], "rejected",
+                              details={tx_hash: ("ADMISSION_UNAVAILABLE", "busy")})
+        self.slots.take_all()
+        self.reorg([tx])
+        self.deferred(1)
+        self.assertEqual(self.status(tx), {"tx_hash": tx_hash, "status": "restoring"})
+        self.slots.free()
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual(self.status(tx)["status"], "queued")
+
+    def test_a_dropped_transaction_is_restoring_until_its_record(self):
+        orphan, rival = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_ALICE, CAROL, 9, 0)
+        seen = []
+        record = db.record_dropped_txs
+
+        def recording(tx_hashes, reason, **kw):
+            seen.append(self.status(orphan)["status"])
+            return record(tx_hashes, reason, **kw)
+
+        self.enterContext(patch.object(db, "record_dropped_txs", side_effect=recording))
+        self.reorg([orphan], [rival])
+        self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual(seen, ["restoring"])
+        status = self.status(orphan)
+        self.assertEqual((status["status"], status["reason"]), ("rejected", "INVALID_SEQUENCE"))
+        self.assertFalse(self.worker.holds(compute_tx_hash(orphan)))
 
 
 class TestRestoreAfterTheChainLock(ReorgRestoreTestCase):
@@ -1071,7 +2109,7 @@ class TestRestoreAfterTheChainLock(ReorgRestoreTestCase):
         self.adopt_orphan_to_be([genuine])
         seen = []
 
-        def readmit(txs):
+        def readmit(txs, **kw):
             other = []
             probe = threading.Thread(target=lambda: other.append(
                 chain_state._chain_lock.acquire(timeout=0) and
@@ -1174,15 +2212,20 @@ class TestReorgDuringARuleCheck(ReorgRestoreTestCase):
         self.assertTrue(self.in_mempool(rule))
 
 
-class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
+@pytest.mark.restore_thread
+class TestRebuildDuringTheRestore(RestoreThreadChecks, ReorgRestoreTestCase):
     """A second reorg replays the chain while the restore of the first one runs."""
 
     def setUp(self):
+        import tau_admission
         super().setUp()
-        with quiet():
-            self.assertTrue(chain_state.maybe_update_canonical_head())
-        self.holds = []
+        self.make_prefix_the_tip()
+        self.holds, self.clock = [], FakeClock()
         self.addCleanup(self.end_all)
+        self.enterContext(patch.object(sendtx, "_restore_clock", self.clock))
+        self.enterContext(patch.object(tau_admission, "default_budget", return_value=BUDGET))
+        self.limit = sendtx.RESTORE_WAIT_BUDGETS * BUDGET
+        self.worker = chain_state._restore_worker
         self.rule = with_rule(transfer(SK_ALICE, CAROL, 1, 0), RULE)
 
     def replay(self):
@@ -1201,28 +2244,46 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
 
     @contextlib.contextmanager
     def restoring(self, txs, steps, checks=journal_checks):
-        """The restore of `txs` on its own thread. Yields (compile mock, results)."""
-        results = []
-        with checks(steps) as compile_:
-            thread = threading.Thread(
-                target=lambda: results.append(sendtx.readmit_orphaned_transactions(txs)),
-                daemon=True)
-            thread.start()
+        """The restore of `txs` on the restore thread. Yields (compile mock,
+        results). The end of the context ends each rebuild, and `results` gets
+        one result for all passes."""
+        results, passes, readmit = [], [], sendtx.readmit_orphaned_transactions
+
+        def recorded(pending, **kw):
+            passes.append(readmit(pending, **kw))
+            return passes[-1]
+
+        with checks(steps) as compile_, \
+                patch.object(tau_manager.tau_ready, "wait", return_value=True), \
+                patch.object(sendtx, "readmit_orphaned_transactions", side_effect=recorded):
+            submit_orphans(self.worker, txs)
             try:
                 yield compile_, results
             finally:
                 self.end_all()
-                thread.join(EVENT_LIMIT)
-            self.assertFalse(thread.is_alive())
+                self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+            results.append({
+                "restored": [h for done in passes for h in done["restored"]],
+                "dropped": {h: code for done in passes for h, code in done["dropped"].items()}})
 
-    def assert_waits(self, results):
-        """The restore waits, and it holds no lock."""
-        time.sleep(0.2)
-        self.assertEqual(results, [])
+    def assert_waits(self, count=1):
+        """`count` transactions wait for the end of the rebuild. They used no
+        try, and the thread runs no pass and holds no lock and no slot."""
+        entries = self.deferred(count)
+        self.assertEqual({(e.waits_for, e.tries) for e in entries.values()}, {("rebuild", 0)})
+        passes = sendtx.readmit_orphaned_transactions.call_count
+        for tx_hash in entries:
+            answer = json.loads(gettxstatus.execute(f"gettxstatus {tx_hash}", self.container))
+            self.assertEqual(answer["data"], {"tx_hash": tx_hash, "status": "restoring"})
+        slots = HeldSlots()
+        slots.take_all()
+        slots.free()
         for lock in (chain_state._chain_lock, chain_state._admission_lock,
                      chain_state._sequence_lock):
             self.assertTrue(lock.acquire(timeout=EVENT_LIMIT))
             lock.release()
+        time.sleep(0.05)
+        self.assertEqual(sendtx.readmit_orphaned_transactions.call_count, passes)
 
     def step(self, error, started):
         def run(_prior_spec, _revisions, timeout):
@@ -1233,17 +2294,17 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
 
     def test_a_replay_before_its_swap_does_not_delay_the_check(self):
         """The stored journal stays at the held head until the swap."""
-        with patch.object(sendtx, "_REBUILD_WAIT_SECONDS", 0.05), \
-                journal_checks(None) as compile_:
+        with journal_checks(None) as compile_:
             self.replay()
             result = sendtx.readmit_orphaned_transactions([self.rule])
-        self.assertEqual(result, {"restored": [compute_tx_hash(self.rule)], "dropped": {}})
+        self.assertEqual(result, {"restored": [compute_tx_hash(self.rule)], "dropped": {},
+                                  "deferred": []})
         compile_.assert_called_once()
 
     def test_a_rebuild_before_the_check_delays_the_check(self):
         self.start()
         with self.restoring([self.rule], None) as (compile_, results):
-            self.assert_waits(results)
+            self.assert_waits()
             compile_.assert_not_called()
         self.assertEqual(results, [{"restored": [compute_tx_hash(self.rule)], "dropped": {}}])
         compile_.assert_called_once()
@@ -1256,7 +2317,7 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
         with self.restoring([self.rule], lambda *_a, **_kw: compiled.set(),
                             checks=rule_checks) as (compile_, results):
             self.assertTrue(compiled.wait(EVENT_LIMIT))
-            self.assert_waits(results)
+            self.assert_waits()
             compile_.assert_called_once()
         self.assertEqual(results, [{"restored": [compute_tx_hash(self.rule)], "dropped": {}}])
         self.assertEqual(compile_.call_count, 2)
@@ -1278,7 +2339,7 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
                 with self.restoring([self.rule], lambda *a, **kw: next(calls)(*a, **kw)) \
                         as (compile_, results):
                     self.assertTrue(started.wait(EVENT_LIMIT))
-                    self.assert_waits(results)
+                    self.assert_waits()
                 self.assertEqual(compile_.call_count, 2)
                 tx_hash = compute_tx_hash(self.rule)
                 self.assertEqual(results, [
@@ -1310,6 +2371,12 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
 
                 with checks(compile_during_a_reorg) as compile_:
                     result = sendtx.readmit_orphaned_transactions([self.rule])
+                    # On the in-process engine, the rebuild ended before the
+                    # first read of that engine. So the check used no try.
+                    self.assertEqual([(e.waits_for, e.tries) for e in result["deferred"]],
+                                     [("rebuild", 0)] * (count - 1))
+                    result = sendtx.readmit_orphaned_transactions(result["deferred"])
+                self.assertEqual(result["deferred"], [])
                 self.assertEqual(advanced, [False], "the reorg aborts")
                 self.assertEqual(chain_state.get_committed_head_hash(), head)
                 self.assertEqual(compile_.call_count, count)
@@ -1320,10 +2387,158 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
             self.start()
             self.end_all()
 
+        pending = [self.rule]
         with journal_checks(across) as compile_:
-            result = sendtx.readmit_orphaned_transactions([self.rule])
+            for tries in range(1, sendtx.RESTORE_TRIES + 1):
+                result = sendtx.readmit_orphaned_transactions(pending)
+                self.assertEqual(compile_.call_count, tries * sendtx._HEAD_ATTEMPTS)
+                pending = result["deferred"]
+                if pending:
+                    self.assertEqual([(e.tries, e.waits_for, e.due) for e in pending],
+                                     [(tries, None, self.clock.now + BUDGET)])
+                    self.clock.advance(BUDGET)
+        self.assertEqual(result, {"restored": [], "deferred": [], "dropped": {
+            compute_tx_hash(self.rule): "ADMISSION_UNAVAILABLE"}})
+
+    def test_a_wait_for_a_rebuild_keeps_the_count_of_the_checks(self):
+        """Each check starts a rebuild that outlives it."""
+        pending = [self.rule]
+        with journal_checks(self.step(None, threading.Event())) as compile_:
+            for checks in range(1, sendtx._HEAD_ATTEMPTS):
+                pending = sendtx.readmit_orphaned_transactions(pending)["deferred"]
+                self.assertEqual([(e.waits_for, e.tries, e.overtaken) for e in pending],
+                                 [("rebuild", 0, checks)])
+                self.end_all()
+            pending = sendtx.readmit_orphaned_transactions(pending)["deferred"]
+        self.assertEqual([(e.waits_for, e.tries, e.overtaken) for e in pending], [(None, 1, 0)])
         self.assertEqual(compile_.call_count, sendtx._HEAD_ATTEMPTS)
-        self.assertEqual(result["dropped"], {compute_tx_hash(self.rule): "ADMISSION_UNAVAILABLE"})
+
+    def test_a_rebuild_that_stops_a_later_step_counts_its_check(self):
+        """The rule check read the journal, and the rebuild ends before the fee query."""
+        real, ended = sendtx._TauFacts.start_journal_read, []
+
+        def start(facts):
+            if facts.journal_reads == 1 and len(ended) < 2:
+                self.start()
+                self.end_all()
+                ended.append(True)
+            real(facts)
+
+        with journal_checks(None) as compile_, \
+                patch.object(sendtx._TauFacts, "start_journal_read", start):
+            result = sendtx.readmit_orphaned_transactions([self.rule])
+        self.assertEqual(result, {"restored": [compute_tx_hash(self.rule)], "dropped": {},
+                                  "deferred": []})
+        self.assertEqual((len(ended), compile_.call_count), (2, 3))
+
+    def test_a_check_with_a_verdict_starts_a_new_count(self):
+        """A busy node after an overtaken check: the next pass has 3 checks again."""
+        import tau_admission
+        busy = tau_admission.AdmissionBusy("every admission context is busy")
+        steps = iter([self.step(None, threading.Event()), busy])
+
+        def step(*args, **kw):
+            following = next(steps)
+            if isinstance(following, Exception):
+                raise following
+            return following(*args, **kw)
+
+        with journal_checks(step):
+            (entry,) = sendtx.readmit_orphaned_transactions([self.rule])["deferred"]
+            self.end_all()
+            self.assertEqual((entry.waits_for, entry.overtaken), ("rebuild", 1))
+            (entry,) = sendtx.readmit_orphaned_transactions([entry])["deferred"]
+        self.assertEqual((entry.waits_for, entry.overtaken), ("wait", 0))
+
+    def test_a_transaction_with_no_tau_step_is_restored_while_a_rebuild_runs(self):
+        plain, behind = retract(SK_BOB, 0), retract(SK_ALICE, 1)
+        self.start()
+        with self.restoring([self.rule, behind, plain], None) as (compile_, results):
+            self.assert_waits(2)
+            self.assertTrue(self.in_mempool(plain))
+            self.assertFalse(self.in_mempool(self.rule) or self.in_mempool(behind))
+            compile_.assert_not_called()
+        self.assertEqual(results, [{"dropped": {}, "restored": [
+            compute_tx_hash(tx) for tx in (plain, self.rule, behind)]}])
+
+    def test_the_end_of_a_rebuild_wakes_the_thread_at_once(self):
+        self.enterContext(patch.object(chain_state, "RESTORE_WAIT_STEP_SECONDS", 3600.0))
+        self.start()
+        with self.restoring([self.rule], None):
+            self.assert_waits()
+            self.end_all()
+            self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT / 2))
+            self.assertTrue(self.in_mempool(self.rule))
+
+    def test_a_second_reorg_joins_the_wait_for_a_rebuild(self):
+        late, plain = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE), retract(SK_FUNDER, 2)
+        self.start()
+        with self.restoring([self.rule], None) as (_compile, results):
+            self.assert_waits()
+            self.clock.advance(5)
+            submit_orphans(self.worker, [late, plain])
+            entries = self.deferred(2)
+            self.assertEqual([entries[compute_tx_hash(tx)].limit for tx in (self.rule, late)],
+                             [self.clock.now - 5 + self.limit, self.clock.now + self.limit])
+            self.assertTrue(self.in_mempool(plain))
+            self.assert_waits(2)
+        self.assertEqual(results, [{"dropped": {}, "restored": [
+            compute_tx_hash(tx) for tx in (plain, self.rule, late)]}])
+
+    def test_the_pass_gives_its_slot_back_at_a_rebuild(self):
+        import tau_admission
+        slots, real, free = HeldSlots(), sendtx._restore_verdict, []
+        plain = retract(SK_BOB, 0)
+
+        def judge(tx_hash, *args):
+            if tx_hash == compute_tx_hash(plain):
+                slots.take_all()
+                free.append(slots.count)
+                slots.free()
+            return real(tx_hash, *args)
+
+        self.start()
+        self.addCleanup(tau_admission.release_reserved_slot)
+        with journal_checks(None), patch.object(sendtx, "_restore_verdict", side_effect=judge):
+            self.assertTrue(tau_admission.reserve_slot(0))
+            result = sendtx.readmit_orphaned_transactions([self.rule, plain])
+        self.assertEqual(free, [tau_admission.MAX_CONCURRENT])
+        self.assertEqual(result["restored"], [compute_tx_hash(plain)])
+
+    def test_the_wait_for_a_rebuild_and_the_other_waits(self):
+        import tau_admission
+
+        def waiting(*kinds):
+            return [sendtx.RestoreEntry(tx_hash=kind, tx={}, blob="", limit=self.clock.now + 50,
+                                        due=self.clock.now, waits_for=kind) for kind in kinds]
+
+        slots, ready = HeldSlots(), threading.Event()
+        self.addCleanup(slots.free)
+        self.enterContext(patch.object(tau_manager, "tau_ready", ready))
+        for tau, kinds, wait in ((False, ("rebuild",), "rebuild"),
+                                 (True, ("rebuild",), "rebuild"),
+                                 (False, ("ready", "rebuild"), "rebuild"),
+                                 (True, ("ready", "rebuild"), "ready"),
+                                 (True, ("ready", "rebuild", "wait"), "wait")):
+            with self.subTest(tau=tau, kinds=kinds):
+                (ready.set if tau else ready.clear)()
+                self.assertEqual(sendtx.restore_next_pass(waiting(*kinds)), (50, wait))
+
+        ready.clear()
+        with patch.object(tau_admission, "enabled", return_value=True):
+            self.start()
+            self.assertFalse(sendtx.restore_wait_for_node(0.01, "rebuild"))
+            slots.take_all()
+            self.end_all()
+            self.assertFalse(sendtx.restore_wait_for_node(0.01, "rebuild"), "no slot is free")
+            slots.free()
+            # The isolated checks need no ready Tau.
+            self.assertTrue(sendtx.restore_wait_for_node(0.01, "rebuild"))
+            sendtx.restore_release_node()
+        with patch.object(tau_admission, "enabled", return_value=False):
+            self.assertFalse(sendtx.restore_wait_for_node(0.01, "rebuild"))
+            ready.set()
+            self.assertTrue(sendtx.restore_wait_for_node(0.01, "rebuild"))
 
     def test_a_transaction_with_no_journal_check_does_not_wait(self):
         """The replay starts the live sequence numbers again at 0."""
@@ -1336,7 +2551,8 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
             result = sendtx.readmit_orphaned_transactions([first, second])
         wait.assert_not_called()
         self.assertEqual(result, {
-            "restored": [compute_tx_hash(first), compute_tx_hash(second)], "dropped": {}})
+            "restored": [compute_tx_hash(first), compute_tx_hash(second)], "dropped": {},
+            "deferred": []})
 
     def tau_step_txs(self):
         """One transaction for each evaluation step that reads the journal."""
@@ -1367,12 +2583,10 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
                 self.start()
                 with self.restoring([tx], None) as (_compile, results), \
                         self.tau_steps(lambda _n: {9: "3"}) as steps:
-                    self.assert_waits(results)
+                    self.assert_waits()
                     steps.assert_not_called()
                     self.end_all()
-                    deadline = time.monotonic() + EVENT_LIMIT
-                    while not results and time.monotonic() < deadline:
-                        time.sleep(0.01)
+                    self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
                 self.assertEqual(results, [{"restored": [compute_tx_hash(tx)], "dropped": {}}])
                 self.assertEqual(tuple(self.row(tx)[:2]), (7, 3))
 
@@ -1398,7 +2612,7 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
                     tx_hash, code = compute_tx_hash(tx), refusals[last]
                     self.assertEqual(result, {
                         "restored": [] if code else [tx_hash],
-                        "dropped": {tx_hash: code} if code else {}})
+                        "dropped": {tx_hash: code} if code else {}, "deferred": []})
                     if code is None:
                         self.assertEqual(tuple(self.row(tx)[:2]), (7, 3))
 
@@ -1407,81 +2621,126 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
         self.replay()
         with patch.object(tau_manager, "communicate_with_tau", return_value="ok") as step, \
                 self.restoring([tx], None, checks=rule_checks) as (_compile, results):
-            self.assert_waits(results)
+            self.assert_waits()
             step.assert_not_called()
         self.assertEqual(results, [{"restored": [compute_tx_hash(tx)], "dropped": {}}])
         step.assert_called_once()
 
     def test_a_row_queued_during_the_wait_gets_no_drop(self):
         tx = transfer(SK_ALICE, CAROL, 1, 0)
+        for at_limit in (False, True):
+            with self.subTest(at_limit=at_limit):
+                db.clear_mempool()
+                self.start()
+                with journal_checks(None):
+                    pending = sendtx.readmit_orphaned_transactions([tx])["deferred"]
+                    self.queue(tx)
+                    self.clock.advance(self.limit if at_limit else 0)
+                    result = sendtx.readmit_orphaned_transactions(pending)
+                    self.end_all()
+                    if not at_limit:
+                        # The rebuild still blocked the check.
+                        self.assertEqual(result["deferred"], pending)
+                        result = sendtx.readmit_orphaned_transactions(pending)
+                self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {},
+                                          "deferred": []})
+                self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
 
-        def queue_and_time_out(_timeout):
-            db.add_mempool_tx(json.dumps(tx), compute_tx_hash(tx), 1, fee_limit=0,
-                              estimated_fee=0, lane=LANE_FAST)
-            return False
+    def queue(self, tx):
+        db.add_mempool_tx(json.dumps(tx), compute_tx_hash(tx), 1, fee_limit=0,
+                          estimated_fee=0, lane=LANE_FAST)
 
-        self.start()
-        with journal_checks(None), \
-                patch.object(chain_state, "wait_for_rebuild", side_effect=queue_and_time_out):
-            result = sendtx.readmit_orphaned_transactions([tx])
-        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
-        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
+    def test_a_row_queued_after_the_last_check_gets_no_drop(self):
+        """The last look of the check at the row came before the client sent it."""
+        import tau_admission
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+
+        def judge(entry, *_args):
+            self.queue(tx)
+            return {"ok": False, "code": "ADMISSION_UNAVAILABLE", "message": "lost",
+                    "retry": retry}
+
+        for retry, tries, limit in ((tau_admission.RETRY_AGAIN, sendtx.RESTORE_TRIES - 1, 50),
+                                    (tau_admission.RETRY_REBUILD, 0, 0)):
+            with self.subTest(retry):
+                db.clear_mempool()
+                entry = sendtx.RestoreEntry(
+                    tx_hash=compute_tx_hash(tx), tx=tx, blob=json.dumps(tx), tries=tries,
+                    limit=self.clock.now + limit)
+                with patch.object(sendtx, "_restore_one", side_effect=judge):
+                    result = sendtx.readmit_orphaned_transactions([entry])
+                self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {},
+                                          "deferred": []})
+                self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
 
     def test_the_wait_for_a_rebuild_has_a_bound(self):
         plain = retract(SK_BOB, 0)
         self.start()
-        with journal_checks(None) as compile_, \
-                patch.object(sendtx, "_REBUILD_WAIT_SECONDS", 0.05, create=True):
-            result = sendtx.readmit_orphaned_transactions([self.rule, plain])
+        with self.restoring([self.rule, plain], None) as (compile_, results):
+            self.assert_waits()
+            self.clock.advance(self.limit)
+            self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
+            self.assertTrue(chain_state.rule_checks_blocked())
         compile_.assert_not_called()
-        self.assertEqual(result, {
+        self.assertEqual(results, [{
             "restored": [compute_tx_hash(plain)],
-            "dropped": {compute_tx_hash(self.rule): "ADMISSION_UNAVAILABLE"}})
+            "dropped": {compute_tx_hash(self.rule): "ADMISSION_UNAVAILABLE"}}])
         self.assertEqual(self.status(self.rule)["reason"], "ADMISSION_UNAVAILABLE")
 
-    def test_a_slow_check_does_not_use_up_the_wait(self):
-        """A rebuild late in a long restore delays the check, as an early one does."""
+    def test_the_drop_at_the_limit_has_the_code_of_the_last_check(self):
+        import tau_admission
+        with journal_checks(tau_admission.AdmissionTimeout("the budget is used")) as compile_:
+            compile_.side_effect = tau_admission.AdmissionTimeout("the budget is used")
+            pending = sendtx.readmit_orphaned_transactions([self.rule])["deferred"]
+            self.clock.advance(BUDGET)
+            self.start()
+            pending = sendtx.readmit_orphaned_transactions(pending)["deferred"]
+            self.assertEqual([(e.waits_for, e.tries) for e in pending], [("rebuild", 1)])
+            self.clock.advance(self.limit)
+            result = sendtx.readmit_orphaned_transactions(pending)
+        self.assertEqual(result["dropped"], {compute_tx_hash(self.rule): "ADMISSION_TIMEOUT"})
+        compile_.assert_called_once()
+
+    def test_a_slow_check_leaves_one_check_to_the_next_transaction(self):
+        """The time of the checks counts in the limit."""
         late = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
-        clock, started = [time.monotonic()], threading.Event()
+        for rebuild in (False, True):
+            with self.subTest(rebuild=rebuild):
+                db.clear_mempool()
 
-        def slow(*_a, **_kw):
-            clock[0] += sendtx._REBUILD_WAIT_SECONDS + 100
+                def slow(*_a, **_kw):
+                    self.clock.advance(self.limit)
+                    if rebuild:
+                        self.start()
 
-        steps = iter([slow, self.step(None, started), lambda *_a, **_kw: None])
-        with patch.object(time, "monotonic", lambda: clock[0]), \
-                self.restoring([self.rule, late], lambda *a, **kw: next(steps)(*a, **kw)) \
-                as (compile_, results):
-            self.assertTrue(started.wait(EVENT_LIMIT))
-            self.assert_waits(results)
-        self.assertEqual(results, [
-            {"restored": [compute_tx_hash(self.rule), compute_tx_hash(late)], "dropped": {}}])
-        self.assertEqual(compile_.call_count, 3)
+                steps = iter([slow, lambda *_a, **_kw: None, lambda *_a, **_kw: None])
+                with journal_checks(lambda *a, **kw: next(steps)(*a, **kw)) as compile_:
+                    result = sendtx.readmit_orphaned_transactions([self.rule, late])
+                self.end_all()
+                both = [compute_tx_hash(self.rule), compute_tx_hash(late)]
+                self.assertEqual(result, {
+                    "restored": [] if rebuild else both, "deferred": [],
+                    "dropped": dict.fromkeys(both, "ADMISSION_UNAVAILABLE") if rebuild else {}})
+                self.assertEqual(compile_.call_count, 1 if rebuild else 2)
 
-    def test_all_waits_of_one_restore_share_one_bound(self):
+    def test_the_waits_for_two_rebuilds_share_one_limit(self):
         second = with_rule(transfer(SK_ALICE, CAROL, 1, 1), RULE)
         third = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
-        clock, waits = [time.monotonic()], []
-
-        def wait(timeout):
-            """Each rebuild takes 400 seconds."""
-            waits.append(timeout)
-            clock[0] += min(400.0, timeout)
-            if timeout < 400:
-                return False
-            self.end_all()
-            return True
-
         steps = iter([lambda *_a, **_kw: None, self.step(None, threading.Event())])
         self.start()
-        with journal_checks(lambda *a, **kw: next(steps)(*a, **kw)), \
-                patch.object(chain_state, "wait_for_rebuild", wait), \
-                patch.object(time, "monotonic", lambda: clock[0]):
-            result = sendtx.readmit_orphaned_transactions([self.rule, second, third])
-        self.assertEqual([round(w, 3) for w in waits], [600, 200, 0])
-        self.assertEqual(result, {
-            "restored": [compute_tx_hash(self.rule)],
-            "dropped": {compute_tx_hash(second): "ADMISSION_UNAVAILABLE",
-                        compute_tx_hash(third): "ADMISSION_UNAVAILABLE"}})
+        with journal_checks(lambda *a, **kw: next(steps)(*a, **kw)):
+            pending = sendtx.readmit_orphaned_transactions([self.rule, second, third])["deferred"]
+            self.assertEqual(len(pending), 3)
+            self.clock.advance(self.limit - 5)
+            self.end_all()
+            result = sendtx.readmit_orphaned_transactions(pending)
+            self.assertEqual(result["restored"], [compute_tx_hash(self.rule)])
+            self.assertEqual(sendtx.restore_next_pass(result["deferred"]), (5, "rebuild"))
+            self.clock.advance(5)
+            result = sendtx.readmit_orphaned_transactions(result["deferred"])
+        self.assertEqual(result, {"restored": [], "deferred": [], "dropped": {
+            compute_tx_hash(second): "ADMISSION_UNAVAILABLE",
+            compute_tx_hash(third): "ADMISSION_UNAVAILABLE"}})
 
     def test_a_wait_of_no_time_tells_if_a_rebuild_runs(self):
         self.assertTrue(chain_state.wait_for_rebuild(0))
@@ -1490,21 +2749,20 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
         self.end_all()
         self.assertTrue(chain_state.wait_for_rebuild(0))
 
-    @pytest.mark.restore_thread
     def test_the_stop_of_the_node_ends_the_wait(self):
+        """A stop loses the waiting transactions, as in each other wait."""
         other = with_rule(transfer(SK_BOB, CAROL, 1, 0), RULE)
+        self.enterContext(patch.object(chain_state, "RESTORE_WAIT_STEP_SECONDS", 3600.0))
         self.start()
-        with journal_checks(None) as compile_:
-            chain_state._restore_worker.submit([self.rule, other])
-            thread = chain_state._restore_worker._thread
-            self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.2))
-            self.assertLess(EVENT_LIMIT, sendtx._REBUILD_WAIT_SECONDS)
+        with self.restoring([self.rule, other], None) as (compile_, _results):
+            self.assert_waits(2)
+            thread = self.worker._thread
             self.assertTrue(chain_state.stop_mempool_restore(timeout=EVENT_LIMIT, final=True))
         self.assertFalse(thread.is_alive())
         compile_.assert_not_called()
         for tx in (self.rule, other):
             self.assertFalse(self.in_mempool(tx))
-            self.assertEqual(self.status(tx)["reason"], "ADMISSION_UNAVAILABLE")
+            self.assertEqual(self.status(tx)["status"], "unknown")
 
 
 @pytest.mark.restore_thread
@@ -1517,11 +2775,11 @@ class TestRestoreThread(ReorgRestoreTestCase):
         started, go, names = threading.Event(), threading.Event(), []
         readmit = sendtx.readmit_orphaned_transactions
 
-        def slow(txs):
+        def slow(txs, **kw):
             names.append(threading.current_thread().name)
             started.set()
             go.wait(EVENT_LIMIT)
-            return readmit(txs)
+            return readmit(txs, **kw)
 
         with patch.object(sendtx, "readmit_orphaned_transactions", side_effect=slow):
             self.win_with()
@@ -1542,6 +2800,7 @@ class TestRestoreThread(ReorgRestoreTestCase):
         self.assertEqual(len(restore_logs), 1, logs.output)
         self.assertIsNone(chain_state._restore_worker._thread)
         self.assertFalse(self.in_mempool(genuine))
+        self.assertEqual(self.status(genuine)["status"], "unknown")
 
 
 @pytest.mark.restore_thread
@@ -1552,7 +2811,7 @@ class TestRestoreWorker(unittest.TestCase):
         self.go, self.started = threading.Event(), threading.Event()
         self.enterContext(patch.object(chain_state, "_restore_orphaned", side_effect=self.job))
 
-    def job(self, orphaned):
+    def job(self, orphaned, arrival=None):
         if orphaned == ["blocks"]:
             self.started.set()
             self.go.wait(EVENT_LIMIT)
@@ -1561,7 +2820,7 @@ class TestRestoreWorker(unittest.TestCase):
     def test_jobs_run_one_at_a_time_in_order(self):
         active, peak = [], []
 
-        def job(orphaned):
+        def job(orphaned, arrival=None):
             active.append(orphaned)
             peak.append(len(active))
             time.sleep(0.01)
@@ -1570,14 +2829,14 @@ class TestRestoreWorker(unittest.TestCase):
 
         with patch.object(chain_state, "_restore_orphaned", side_effect=job):
             for i in range(5):
-                self.worker.submit([i])
+                submit_orphans(self.worker, [i])
             self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
         self.assertEqual(self.ran, [0, 1, 2, 3, 4])
         self.assertEqual(max(peak), 1)
 
     def test_stop_drops_the_waiting_jobs_and_ends_the_thread(self):
-        self.worker.submit(["blocks"])
-        self.worker.submit(["waits"])
+        submit_orphans(self.worker, ["blocks"])
+        submit_orphans(self.worker, ["waits"])
         self.assertTrue(self.started.wait(EVENT_LIMIT))
         thread = self.worker._thread
         stopped = []
@@ -1589,7 +2848,7 @@ class TestRestoreWorker(unittest.TestCase):
         while not self.worker._stopping and time.monotonic() < deadline:
             time.sleep(0.01)
         with self.assertLogs("chain_state", level="WARNING"):
-            self.worker.submit(["late"])
+            submit_orphans(self.worker, ["late"])
         with self.assertLogs("chain_state", level="WARNING") as logs:
             self.go.set()
             stopper.join(EVENT_LIMIT)
@@ -1599,18 +2858,18 @@ class TestRestoreWorker(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         hook.assert_not_called()
         self.assertEqual(self.ran, ["blocks"])
-        self.worker.submit(["after"])
+        submit_orphans(self.worker, ["after"])
         self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
         self.assertEqual(self.ran, ["blocks", "after"])
 
     def test_stop_reports_a_job_that_does_not_end(self):
-        self.worker.submit(["blocks"])
+        submit_orphans(self.worker, ["blocks"])
         self.assertTrue(self.started.wait(EVENT_LIMIT))
         self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.05))
         self.assertFalse(chain_state.stop_mempool_restore(timeout=0.05))
         self.go.set()
         self.assertTrue(chain_state.stop_mempool_restore(timeout=EVENT_LIMIT))
-        self.worker.submit(["after"])
+        submit_orphans(self.worker, ["after"])
         self.assertTrue(chain_state.wait_for_mempool_restore(timeout=EVENT_LIMIT))
         self.assertEqual(self.ran, ["blocks", "after"])
 
@@ -1618,7 +2877,7 @@ class TestRestoreWorker(unittest.TestCase):
         class Fatal(BaseException):
             pass
 
-        def job(orphaned):
+        def job(orphaned, arrival=None):
             if orphaned == ["dies"]:
                 self.started.set()
                 self.go.wait(EVENT_LIMIT)
@@ -1627,10 +2886,10 @@ class TestRestoreWorker(unittest.TestCase):
 
         hook = self.enterContext(patch.object(threading, "excepthook"))
         with patch.object(chain_state, "_restore_orphaned", side_effect=job):
-            self.worker.submit(["dies"])
+            submit_orphans(self.worker, ["dies"])
             self.assertTrue(self.started.wait(EVENT_LIMIT))
             first = self.worker._thread
-            self.worker.submit(["next"])
+            submit_orphans(self.worker, ["next"])
             with self.assertLogs("chain_state", level="WARNING") as logs:
                 self.go.set()
                 first.join(EVENT_LIMIT)
@@ -1640,17 +2899,75 @@ class TestRestoreWorker(unittest.TestCase):
         self.assertIn("a new thread runs the open jobs", logs.output[0])
         self.assertIs(hook.call_args.args[0].exc_type, Fatal)
 
+    def test_a_thread_that_dies_in_a_wait_leaves_the_deferred_to_a_new_thread(self):
+        class Fatal(BaseException):
+            pass
+
+        passes = []
+
+        def job(orphaned, arrival=None):
+            passes.append(list(orphaned))
+            return ["kept"] if len(passes) == 1 else []
+
+        waits = iter([Fatal(), True])
+
+        def wait(timeout, wait_for):
+            answer = next(waits)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        hook = self.enterContext(patch.object(threading, "excepthook"))
+        with patch.object(chain_state, "_restore_orphaned", side_effect=job), \
+                patch.object(sendtx, "restore_next_pass", return_value=(1.0, "wait")), \
+                patch.object(sendtx, "restore_wait_for_node", side_effect=wait), \
+                self.assertLogs("chain_state", level="WARNING") as logs:
+            submit_orphans(self.worker, ["new"])
+            self.assertTrue(chain_state.wait_for_mempool_restore(timeout=10))
+        self.assertEqual(passes, [["new"], ["kept"]])
+        self.assertIn("a new thread runs the open jobs", "\n".join(logs.output))
+        self.assertIs(hook.call_args.args[0].exc_type, Fatal)
+
+    def test_a_stop_after_the_slot_wait_gives_the_slot_back(self):
+        passes, released = [], []
+
+        def job(orphaned, arrival=None):
+            passes.append(list(orphaned))
+            return ["kept"]
+
+        def wait(timeout, wait_for):
+            with self.worker._cond:
+                self.worker._stopping = True
+            return True
+
+        with patch.object(chain_state, "_restore_orphaned", side_effect=job), \
+                patch.object(sendtx, "restore_next_pass", return_value=(1.0, "wait")), \
+                patch.object(sendtx, "restore_wait_for_node", side_effect=wait), \
+                patch.object(sendtx, "restore_release_node",
+                             side_effect=lambda: released.append(len(passes))), \
+                self.assertLogs("chain_state", level="WARNING") as logs:
+            submit_orphans(self.worker, ["new"])
+            thread = self.worker._thread
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(passes, [["new"]])
+        # Once after the pass, and once for the slot of the wait.
+        self.assertEqual(released, [1, 1])
+        self.assertIn("1 orphaned transactions are not restored", "\n".join(logs.output))
+        self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
+
     def test_stop_without_a_thread(self):
         self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
         self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
 
     def test_stop_drops_jobs_that_no_thread_runs(self):
         self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
-        self.worker._jobs.append(["a", "b"])
+        self.worker._jobs.append((0.0, self.worker.hold(["a", "b"], ["ab" * 32])))
         self.assertFalse(chain_state.wait_for_mempool_restore(timeout=0.05))
         with self.assertLogs("chain_state", level="WARNING") as logs:
             self.assertTrue(chain_state.stop_mempool_restore(timeout=1))
         self.assertIn("2 orphaned transactions are not restored", logs.output[0])
+        self.assertFalse(self.worker.holds("ab" * 32))
         self.assertTrue(chain_state.wait_for_mempool_restore(timeout=1))
         self.assertEqual(self.ran, [])
 

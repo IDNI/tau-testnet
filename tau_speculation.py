@@ -103,6 +103,15 @@ class _Deadline:
                                 limit=self.limit, setting=self.setting)
 
 
+def fork_unavailable() -> str | None:
+    """The feature that a fork of a worker needs and this platform lacks, or None."""
+    if not hasattr(os, "pidfd_open"):
+        return "os.pidfd_open"
+    if not os.path.isdir("/proc/self/task"):
+        return "/proc/self/task"
+    return None
+
+
 def _why_unusable(resp: dict) -> str:
     detail = resp.get("error") or str(resp.get("diagnostics") or "")[:200]
     return detail or str(resp.get("phase") or "no detail given")

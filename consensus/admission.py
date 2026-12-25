@@ -206,7 +206,8 @@ def revision_fragment_error(revisions) -> Optional[str]:
 
 class AdmissionResult:
     def __init__(self, is_valid: bool, error: Optional[str] = None, data: Optional[Dict] = None,
-                 code: Optional[str] = None, details: Optional[Dict] = None):
+                 code: Optional[str] = None, details: Optional[Dict] = None,
+                 retry: Optional[str] = None):
         self.is_valid = is_valid
         self.error = error
         self.data = data or {}
@@ -216,6 +217,9 @@ class AdmissionResult:
         # exactly as before.
         self.code = code
         self.details = details or {}
+        # When a later try can judge the transaction: the `retry` of a sendtx
+        # verdict. Internal: no answer to a client carries it.
+        self.retry = retry
 
 
 # Keys the envelope already owns; a details kwarg using one would silently
@@ -256,19 +260,21 @@ def _admission_from_domain_error(domain_error: str, prefix: str = "") -> Admissi
     return format_error(msg)
 
 
-def format_error(msg: str, *, code: str = "TX_REJECTED", **details) -> AdmissionResult:
+def format_error(msg: str, *, code: str = "TX_REJECTED", retry: Optional[str] = None,
+                 **details) -> AdmissionResult:
     """Rejection with an optional machine-readable code and detail payload.
 
     Both are additive: the ~30 call sites that pass only a message keep emitting
     TX_REJECTED, which is what sendtx applied to all of them before. Opt in per
     site where a client can actually act on the distinction.
+    `retry` marks a node-side refusal that a later try can judge.
     """
     clashing = sorted(_RESERVED_DETAIL_KEYS.intersection(details))
     if clashing:
         raise ValueError(
             f"format_error details may not shadow envelope keys: {clashing}"
         )
-    return AdmissionResult(False, error=msg, code=code, details=details)
+    return AdmissionResult(False, error=msg, code=code, details=details, retry=retry)
 
 def success(data: Optional[Dict] = None) -> AdmissionResult:
     return AdmissionResult(True, data=data)
@@ -892,11 +898,12 @@ def stage_and_validate_consensus_revisions(tx: Dict, tip_view: TipAdmissionView)
     # for user op-"0" rules, which had been left live on this path.
     #
     # Only the test switch admits a revision that no compile checked.
+    import tau_admission
     import tau_manager
     if not tau_manager.tau_ready.is_set() and not tau_manager.is_force_test_enabled():
         return format_error(
             "Consensus update staging compile could not be run: Tau is not ready.",
-            code="ADMISSION_UNAVAILABLE",
+            code="ADMISSION_UNAVAILABLE", retry=tau_admission.RETRY_READY,
         )
     if tau_manager.tau_ready.is_set():
         timeout = tau_native.admission_compile_timeout()
@@ -915,7 +922,7 @@ def stage_and_validate_consensus_revisions(tx: Dict, tip_view: TipAdmissionView)
             return format_error(
                 f"Consensus update staging compile timed out after {timeout}s "
                 f"and was rejected.",
-                code="ADMISSION_TIMEOUT",
+                code="ADMISSION_TIMEOUT", retry=tau_admission.RETRY_AGAIN,
                 timeout_seconds=timeout,
             )
         except tau_native.NativeTauUnavailable as exc:
@@ -925,7 +932,7 @@ def stage_and_validate_consensus_revisions(tx: Dict, tip_view: TipAdmissionView)
             logger.warning("Consensus staging compile unavailable: %s", exc)
             return format_error(
                 f"Consensus update staging compile could not be run: {exc}",
-                code="ADMISSION_UNAVAILABLE",
+                code="ADMISSION_UNAVAILABLE", retry=tau_admission.RETRY_AGAIN,
             )
         except Exception as e:
             return format_error(f"Consensus update staging compile failed: {e}")
