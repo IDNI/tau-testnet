@@ -751,7 +751,7 @@ def test_apply_block_raises_fee_rule_error_on_engine_crash():
     assert "Tau process closed unexpectedly" in str(excinfo.value)
 
 
-def test_rebuild_state_aborts_on_fee_rule_error():
+def test_rebuild_state_aborts_on_fee_rule_error(monkeypatch):
     """
     Test that chain state rebuild aborts cleanly (returns) when FeeRuleError is raised.
     """
@@ -759,7 +759,11 @@ def test_rebuild_state_aborts_on_fee_rule_error():
     from chain_state import rebuild_state_from_blockchain
     from consensus.fees import FeeRuleError
     from block import BlockHeader, compute_merkle_root, sha256_hex
+    from bls_keys import SK_MALLORY, pubkey_hex, sign_header
 
+    # A valid header, so the replay reaches the fee rule.
+    proposer = pubkey_hex(SK_MALLORY)
+    monkeypatch.setattr(chain_state._lifecycle_manager, "active_validators", [proposer])
     empty_root = compute_merkle_root([])
     hdr = BlockHeader(
         block_number=1,
@@ -767,7 +771,7 @@ def test_rebuild_state_aborts_on_fee_rule_error():
         timestamp=100,
         merkle_root=empty_root,
         state_hash="0" * 64,
-        proposer_pubkey="a" * 96
+        proposer_pubkey=proposer
     )
     correct_hash = sha256_hex(hdr.canonical_bytes())
 
@@ -778,10 +782,10 @@ def test_rebuild_state_aborts_on_fee_rule_error():
             "timestamp": 100,
             "merkle_root": empty_root,
             "state_hash": "0" * 64,
-            "proposer_pubkey": "a" * 96
+            "proposer_pubkey": proposer
         },
         "transactions": [],
-        "consensus_proof": {},
+        "consensus_proof": sign_header(hdr, SK_MALLORY),
         "block_hash": correct_hash
     }
 

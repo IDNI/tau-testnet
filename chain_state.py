@@ -20,7 +20,11 @@ from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 from consensus.tx_form import known_tx_type
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
-from consensus.engine import count_steps_without_evaluator, note_step_without_evaluator
+from consensus.engine import (
+    HEADER_CHECKS_OF_THE_BLOCK,
+    count_steps_without_evaluator,
+    note_step_without_evaluator,
+)
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError, MempoolSweepFailed
@@ -163,6 +167,9 @@ class RebuildResult:
     # Set only when the block itself fails (header, fee rule, state hash),
     # never for a node-local stop.
     refused_block: str = ""
+    # The refusal read only the block, so a step without an evaluator
+    # cannot explain it.
+    refusal_is_sure: bool = False
 
 # Lock for thread-safe access to sequence numbers
 _sequence_lock = threading.Lock()
@@ -1357,7 +1364,7 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, pub
                 finally:
                     if publish:
                         publication.enter_context(admission_window())
-            if result is not None and unsure[0]:
+            if result is not None and unsure[0] and not result.refusal_is_sure:
                 # A step without a parent state evaluator can explain
                 # the refusal.
                 result.refused_block = ""
@@ -1579,7 +1586,19 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                                              reason="header verification failed",
                                              refused_block=refused)
                 else:
-                    print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+                    if block_number == 0:
+                        if block.block_hash != db.get_genesis_hash():
+                            print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
+                            return RebuildResult(ok=False, stopped_at_block=0,
+                                                 reason="block 0 does not match the genesis hash")
+                    elif (failed := engine.header_refusal_without_tau(active_view, block)) is not None:
+                        print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
+                        sure = failed in HEADER_CHECKS_OF_THE_BLOCK
+                        return RebuildResult(ok=False, stopped_at_block=block_number,
+                                             reason="header verification failed",
+                                             refused_block=block.block_hash if sure else "",
+                                             refusal_is_sure=sure)
+                    print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping the Tau header checks for block #{block_number}.")
                     note_step_without_evaluator()
             except Exception as exc:
                 if not is_local_apply_error(exc):

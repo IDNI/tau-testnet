@@ -478,6 +478,23 @@ def chain_state_maps_restored() -> Iterator[None]:
             m.update(contents)
 
 
+def every_header_passes():
+    """A patch, with start and stop, under which each block header passes.
+
+    It covers `header_refusal_without_tau` too, because a replay with Tau
+    not ready calls it without `verify_block_header`.
+    """
+    from unittest.mock import MagicMock, patch
+
+    from consensus.engine import TauConsensusEngine
+
+    return patch.multiple(
+        TauConsensusEngine,
+        verify_block_header=MagicMock(return_value=True),
+        header_refusal_without_tau=MagicMock(return_value=None),
+    )
+
+
 @pytest.fixture(autouse=True)
 def restore_chain_state_maps() -> Iterator[None]:
     """A test that credits an address directly must not change what a later test reads."""

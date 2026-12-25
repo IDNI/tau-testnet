@@ -361,7 +361,7 @@ def _migrate_verifying(capsys):
          patch.object(tau_advisory.AdvisoryEvaluator, "evaluate_consensus", eval_spy):
         owner, _ = _start(auth.REBUILD_MISSING)
     owner.dispose()
-    return verified, answers, capsys.readouterr().out.count("skipping header verification")
+    return verified, answers, capsys.readouterr().out.count("skipping the Tau header checks")
 
 
 def test_migration_verifies_every_block_while_the_interpreter_is_down(

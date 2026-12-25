@@ -27,6 +27,7 @@ import chain_state
 from chain_state import GENESIS_BALANCE
 from block import Block
 from bls_keys import SK_ALICE, pubkey_hex, sign_payload
+from conftest import every_header_passes
 
 ADDR2 = "893c8134a31379c394b4ed31e67daf9565b1d2022aa96d83ca88d013bc208672bcf73dae5cc105da1e277109584239b2"
 ADDR3 = "aabbccddee1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345678"
@@ -70,8 +71,7 @@ class TestReorgAbortHardening(unittest.TestCase):
 
         # Mock header verification: the abort under test must come from the
         # state-hash invariant check, not from header verification.
-        self.verify_patch = patch(
-            'consensus.engine.TauConsensusEngine.verify_block_header', return_value=True)
+        self.verify_patch = every_header_passes()
         self.verify_patch.start()
 
         # Build the fork:

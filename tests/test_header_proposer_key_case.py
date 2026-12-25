@@ -13,8 +13,9 @@ import pytest
 import block as block_mod
 import chain_state
 import config
+import tau_manager
 from block import Block
-from bls_keys import SK_MALLORY, pubkey_hex, sign_header
+from bls_keys import SK_BOB, SK_MALLORY, pubkey_hex, sign_header
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from errors import ConfigurationError
 
@@ -133,6 +134,99 @@ def test_replay_refuses_a_stored_header_proposer_key_that_is_not_lowercase(
     assert not result.ok
     assert result.stopped_at_block == 2
     assert result.refused_block == stored.block_hash
+
+
+# --- replay while Tau is not ready ------------------------------------------
+# The header checks that need no Tau still run in this branch.
+
+def _rebuild_without_tau():
+    tau_manager.tau_ready.clear()
+    try:
+        with patch.object(tau_manager.tau_ready, "wait", return_value=False), \
+             patch.object(TauConsensusEngine, "verify_block_header", REAL_VERIFY):
+            return chain_state.rebuild_state_from_blockchain(0)
+    finally:
+        tau_manager.tau_ready.set()
+
+
+def _store_block_2(txs=(), proposer=PROPOSER, proof=None):
+    ts = int(time.time()) - 1000
+    _commit_as(PROPOSER, ts)
+    head = trv.db.get_canonical_head()
+    with patch.object(trv, "PROPOSER", proposer):
+        blk, _ = trv._build(list(txs), head["block_hash"], 2, ts + 10)
+    if proof is not None:
+        blk.consensus_proof = proof
+    assert chain_state.process_new_block(blk)
+    return blk
+
+
+def _rule_tx(sequence):
+    return trv._tx({"0": "always (o13[t]:bv[16] = { #x%04x }:bv[16])." % sequence},
+                   sequence_number=sequence, expire_at_height=5000)
+
+
+RULE_BUDGET = TauConsensusEngine._view_rule_tx_budget(None)
+
+# Each case gives the stored block 2 and whether the refusal reads only the
+# block. A refusal that reads the active view records no block.
+NO_TAU_REFUSALS = {
+    **{f"proposer-key-{form}": (lambda spell=spell: _store_block_2(
+        proposer=spell(PROPOSER)), True) for form, spell in BAD_FORMS.items()},
+    "empty-proof": (lambda: _store_block_2(proof=""), True),
+    "not-a-validator": (lambda: _store_block_2(proposer=pubkey_hex(SK_BOB)), False),
+    "over-the-rule-budget": (lambda: _store_block_2(
+        txs=[_rule_tx(n) for n in range(RULE_BUDGET + 1)]), False),
+}
+
+
+@pytest.mark.parametrize("node", ["mock"], indirect=True)
+@pytest.mark.parametrize("case", list(NO_TAU_REFUSALS))
+def test_replay_without_tau_refuses_a_header_that_fails_a_check_with_no_tau(
+        node, proposer_is_validator, case):
+    store, reads_only_the_block = NO_TAU_REFUSALS[case]
+    stored = store()
+    result = _rebuild_without_tau()
+    assert not result.ok
+    assert (result.stopped_at_block, result.reason) == (2, "header verification failed")
+    assert result.refused_block == (stored.block_hash if reads_only_the_block else "")
+
+
+@pytest.mark.parametrize("node", ["mock"], indirect=True)
+def test_replay_without_tau_replays_a_valid_chain(node, proposer_is_validator, capsys):
+    stored = _store_block_2()
+    capsys.readouterr()
+    result = _rebuild_without_tau()
+    assert result.ok, result.reason
+    assert chain_state._canonical_head_hash == stored.block_hash
+    out = capsys.readouterr().out
+    for number in (1, 2):
+        assert ("Tau unavailable during rebuild; skipping the Tau header checks "
+                f"for block #{number}.") in out
+
+
+def _genesis_is_another_block():
+    stored = trv.db.get_canonical_blocks_at_or_after_height
+
+    def rows(height):
+        blocks = stored(height)
+        return [dict(blocks[0], block_hash="ef" * 32), *blocks[1:]]
+
+    return patch.object(trv.db, "get_canonical_blocks_at_or_after_height", rows)
+
+
+@pytest.mark.parametrize("tau", ["ready", "not-ready"])
+def test_replay_refuses_a_block_0_that_is_not_the_genesis(node, proposer_is_validator, tau):
+    _store_block_2()
+    with _genesis_is_another_block(), \
+         patch.object(TauConsensusEngine, "verify_block_header", REAL_VERIFY):
+        if tau == "ready":
+            result = chain_state.rebuild_state_from_blockchain(0)
+        else:
+            result = _rebuild_without_tau()
+    assert not result.ok
+    assert (result.stopped_at_block, result.reason, result.refused_block) == \
+        (0, "block 0 does not match the genesis hash", "")
 
 
 # --- the own miner key ------------------------------------------------------
