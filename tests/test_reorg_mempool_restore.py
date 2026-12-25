@@ -370,6 +370,31 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertFalse(self.in_mempool(bad))
         self.assertTrue(self.in_mempool(good))
 
+    def test_restore_drops_transfers_that_are_no_list(self):
+        refused = (0, False, True, "", {}, "x", 1, 0.0, 1.5, {"a": 1})
+        kept = (None, [], [[ALICE, CAROL, "1"]])
+        cases = [(v, True) for v in refused] + [(v, False) for v in kept]
+        for value, is_refused in cases:
+            with self.subTest(value=value):
+                db.clear_mempool()
+                tx = transfer(SK_ALICE, CAROL, 1, 0)
+                tx["operations"] = {"1": value}
+                sign(tx, SK_ALICE)
+                tx_hash = compute_tx_hash(tx)
+                result = sendtx.readmit_orphaned_transactions([tx])
+                if not is_refused:
+                    self.assertEqual(result["dropped"], {})
+                    self.assertEqual(result["restored"], [tx_hash])
+                    self.assertTrue(self.in_mempool(tx))
+                    continue
+                self.assertEqual(
+                    result, {"restored": [], "dropped": {tx_hash: "TX_INVALID"}})
+                self.assertFalse(self.in_mempool(tx))
+                self.assertEqual(
+                    self.status(tx).get("detail"),
+                    "Transaction invalid. transfers (key '1') must be a list",
+                )
+
     def test_restored_rows_keep_their_fee_limit_and_lane(self):
         plain = transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7")
         rule = transfer(SK_ALICE, CAROL, 1, 1, fee_limit="3")

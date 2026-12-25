@@ -18,7 +18,6 @@ from consensus.approvals import (
     validate_request_shape,
     ApprovalRequest,
 )
-from consensus.serialization import compute_request_id
 
 _CMD = "getrequestid"
 
@@ -57,22 +56,18 @@ def execute(raw_command: str, container):
     except (ApprovalShapeError, TypeError, ValueError) as exc:
         return api_response.error_response(_CMD, str(exc), "INVALID_PARAMS")
 
-    request_id = compute_request_id(
+    request = ApprovalRequest(
         sender_pubkey=sender, recipient_pubkey=recipient, amount=amount,
         sequence_number=sequence_number, expire_at_height=expire_at_height,
         approvers=approvers, custom_inputs=customs,
     )
-
-    # Shape problems are REPORTED, not fatal: the id is still well defined, and
-    # a client computing it up front may not have picked an expiry height yet.
-    shape_error = validate_request_shape(
-        ApprovalRequest(
-            sender_pubkey=sender, recipient_pubkey=recipient, amount=amount,
-            sequence_number=sequence_number, expire_at_height=expire_at_height,
-            approvers=approvers, custom_inputs=customs,
-        ),
-        next_height=0,
-    )
+    # Shape problems are REPORTED, not fatal: a client can compute the id
+    # before it picks an expiry height.
+    shape_error = validate_request_shape(request, next_height=0)
+    try:
+        request_id = request.request_id
+    except ValueError as exc:
+        return api_response.error_response(_CMD, shape_error or str(exc), "INVALID_PARAMS")
 
     data = {
         "request_id": request_id.hex(),

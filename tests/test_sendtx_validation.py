@@ -165,6 +165,43 @@ class TestSendTxValidation(unittest.TestCase):
         self.assertEqual(len(mempool), 1)
         self.assertEqual(json.loads(mempool[0]), json.loads(tx_json))
 
+    def test_transfers_key_type_verdict_matches_apply(self):
+        from consensus.tx_checks import apply_tx_error
+
+        missing = object()
+        refused = "transfers (key '1') must be a list"
+        cases = (
+            (missing, "Transaction queued."),
+            (None, "Transaction queued (empty transfer list)."),
+            ([], "Transaction queued (empty transfer list)."),
+            ([[SENDER, ADDR_A, "10"]], "Transaction queued."),
+            (0, None), (False, None), ("", None), ({}, None),
+            ("x", None), (1, None), ({"a": 1}, None),
+            (True, None), (0.0, None), (1.5, None),
+        )
+        for value, queued in cases:
+            with self.subTest(value=value):
+                db.clear_mempool()
+                tx = json.loads(self._create_tx([]))
+                if value is missing:
+                    tx["operations"] = {}
+                else:
+                    tx["operations"] = {"1": value}
+                tx_json = _sign_tx(tx)
+                result = sendtx.queue_transaction(tx_json)
+                if queued is None:
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(result["code"], "TX_INVALID")
+                    self.assertEqual(result["message"],
+                                     f"Transaction invalid. {refused}")
+                    self.assertEqual(len(db.get_mempool_txs()), 0)
+                else:
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["message"], queued)
+                    self.assertEqual(len(db.get_mempool_txs()), 1)
+                apply_err = apply_tx_error(json.loads(tx_json))
+                self.assertEqual(apply_err is None, queued is not None)
+
     def test_fail_non_string_rule_operation_returns_clean_failure(self):
         """Regression: a non-string at operations['0'] used to raise
         AttributeError ('list' object has no attribute 'strip') because the

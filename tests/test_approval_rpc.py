@@ -460,13 +460,19 @@ def _draft_with_customs(customs):
 _BELOW = "is below i26; lower streams are reserved or are approval slots"
 
 
+def _not_an_index(key):
+    return f"custom_inputs key {key!r} is not a stream index"
+
+
 @pytest.mark.parametrize("customs,reason", [
     *[({key: "7"}, f"custom input i{int(key)} {_BELOW}") for key in (
-        "0", "1", "2", "3", "5", "6", "11", "12", "012", "13", "14", "16", "17",
-        "18", "25", "-3")],
+        "0", "1", "2", "3", "5", "6", "11", "12", "13", "14", "16", "17",
+        "18", "25")],
+    *[({key: "7"}, _not_an_index(key)) for key in ("012", "-3")],
     ({str(26 + i): "7" for i in range(9)}, "more than 8 custom inputs"),
     ({"26": "x" * 257}, "custom input i26 exceeds 256 bytes"),
     ({"26": "x" * 257, "13": "7"}, f"custom input i13 {_BELOW}"),
+    ({"4294967295": "7"}, "custom input i4294967295 is above i4294967294"),
 ])
 def test_the_preview_refuses_what_a_request_refuses(temp_database, customs, reason):
     _activate()
@@ -482,23 +488,25 @@ _BAD_VALUE = "custom_inputs value of stream 26 must be an integer or a string"
 _VALUES = [True, False, None, 1.5, [1], {"x": 1}, 7, -7, "7", "", "x" * 256, "x" * 257]
 
 
-@pytest.mark.parametrize("customs", [
-    {"26": True}, {"26": None}, {"26": 1.5}, {"26": [1]}, {"26": {"x": 1}},
-    {"026": False}, {"27": "7", "26": None},
+@pytest.mark.parametrize("customs,reason", [
+    *[(customs, _BAD_VALUE) for customs in (
+        {"26": True}, {"26": None}, {"26": 1.5}, {"26": [1]}, {"26": {"x": 1}},
+        {"27": "7", "26": None})],
+    ({"026": False}, _not_an_index("026")),
 ])
 def test_the_preview_refuses_a_custom_input_value_a_request_refuses(
-        temp_database, customs):
+        temp_database, customs, reason):
     _activate()
     _persist()
     resp, ctx = _preview_under_authority(_draft_with_customs(customs))
     error = _err(resp)
     assert error["code"] == "INVALID_PARAMS"
-    assert error["message"] == _BAD_VALUE
+    assert error["message"] == reason
     assert ctx.steps == []
 
 
 @pytest.mark.parametrize("customs,answer", [
-    ({"26": "a", "026": "b"}, "custom_inputs names stream 26 twice"),
+    ({"26": "a", "026": "b"}, _not_an_index("026")),
     ([], "custom_inputs must be an object"),
     ([["26", "1"]], "custom_inputs must be an object"),
     (None, None), ({}, None),
