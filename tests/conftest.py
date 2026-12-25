@@ -385,6 +385,39 @@ def fake_engine(monkeypatch):
         tau_manager.tau_ready.clear()
 
 
+@contextlib.contextmanager
+def fake_preflight_engine() -> Iterator:
+    """A FakeEngine whose preflight worker admits each rule; yields the worker.
+
+    The sendtx preflight runs in full and only the native worker process is
+    fake, so a test needs no native build and can check what the worker got.
+    """
+    from unittest.mock import patch
+
+    import tau_manager
+    import tau_speculation
+
+    receipt = tau_speculation.RevisionReceipt(
+        outcome=tau_speculation.ACCEPTED_CHANGED, capture_complete=True
+    )
+    with patch.object(tau_manager, "tau_direct_interface", FakeEngine(dwell=0)), \
+            patch.object(tau_speculation, "validate_once", autospec=True,
+                         return_value=receipt) as worker:
+        yield worker
+
+
+def preflight_candidate(worker) -> str:
+    """The rule text that the last call of the fake preflight worker got."""
+    import inspect
+
+    import tau_speculation
+
+    bound = inspect.signature(tau_speculation.validate_once).bind(
+        *worker.call_args.args, **worker.call_args.kwargs
+    )
+    return bound.arguments["candidate"]
+
+
 @pytest.fixture
 def node_state(tmp_path, monkeypatch, fake_engine):
     """Minimal in-process node: temp DB, genesis, dummy miner key, fake engine."""

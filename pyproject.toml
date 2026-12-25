@@ -72,6 +72,7 @@ py-modules = [
     "chain_state",
     "config",
     "db",
+    "env_settings",
     "errors",
     "rate_limit",
     "server",

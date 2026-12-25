@@ -9,6 +9,15 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
+from env_settings import (
+    _FLAG_SPACE,
+    _coerce_env_value,
+    env_value,
+    finite_float_setting,
+    flag_setting,
+    positive_float_setting,
+    positive_int_setting,
+)
 from errors import ConfigurationError
 
 
@@ -30,6 +39,26 @@ DATA_DIR = _data_dir_from_env()
 # key loaders return None (MINER_PRIVKEY unset) and those tests skip cleanly.
 DATA_LOCAL_DIR = os.path.join(os.path.dirname(__file__), "data_local")
 DEFAULT_PROD_DB_PATH = "node.db"
+DEFAULT_BOOTSTRAP_REDIAL_INTERVAL = 60.0
+DEFAULT_HEAD_REANNOUNCE_INTERVAL = 10.0
+DEFAULT_RATE_LIMIT_PER_PEER = 2.0
+DEFAULT_BURST_PER_PEER = 10.0
+DEFAULT_MEMPOOL_RULE_LANE_MAX_FRACTION = 0.1
+
+
+def force_test_requested() -> bool:
+    """True when TAU_FORCE_TEST asks for the mock engine. Only "1" counts."""
+    return os.environ.get("TAU_FORCE_TEST") == "1"
+
+
+def runtime_env() -> str:
+    """The one reader of the env for the rules of the test mode."""
+    return settings.env
+
+
+def mock_engine_enabled() -> bool:
+    """True when the manager runs the mock Tau engine: "1" and TAU_ENV=test."""
+    return force_test_requested() and runtime_env() == "test"
 
 
 @dataclass
@@ -45,14 +74,18 @@ class ServerSettings:
 
     def validate(self) -> None:
         if not self.host:
-            raise ConfigurationError("Server host must be provided.")
+            raise ConfigurationError(f"Server host must be provided ({_env_name('server', 'host')}).")
         if not (0 <= self.port <= 65535):
-            raise ConfigurationError(f"Invalid server port: {self.port}")
+            raise ConfigurationError(f"Invalid server port: {self.port} ({_env_name('server', 'port')})")
         if self.buffer_size <= 0:
-            raise ConfigurationError("Buffer size must be positive.")
+            raise ConfigurationError(
+                f"Buffer size must be positive ({_env_name('server', 'buffer_size')})."
+            )
         if self.max_rpc_command_bytes < self.buffer_size:
             raise ConfigurationError(
-                "max_rpc_command_bytes must be >= buffer_size."
+                f"max_rpc_command_bytes must be >= buffer_size "
+                f"({_env_name('server', 'max_rpc_command_bytes')}, "
+                f"{_env_name('server', 'buffer_size')})."
             )
 
 
@@ -64,9 +97,13 @@ class TauSettings:
 
     def validate(self) -> None:
         if not self.program_file:
-            raise ConfigurationError("Tau program file path must be provided.")
+            raise ConfigurationError(
+                f"Tau program file path must be provided ({_env_name('tau', 'program_file')})."
+            )
         if not self.ready_signal:
-            raise ConfigurationError("Tau ready signal must be provided.")
+            raise ConfigurationError(
+                f"Tau ready signal must be provided ({_env_name('tau', 'ready_signal')})."
+            )
 
 
 @dataclass
@@ -101,17 +138,19 @@ class TimeoutSettings:
 
     def validate(self) -> None:
         for name, value in asdict(self).items():
-            label = f"'{name}'"
-            if name == "worker_request_ceiling":
-                if value is None:
-                    continue
-                label += f" ({_env_name('timeouts', name)})"
+            if name == "worker_request_ceiling" and value is None:
+                continue
             if value <= 0:
-                raise ConfigurationError(f"Timeout {label} must be greater than zero (got {value}).")
+                raise ConfigurationError(
+                    f"Timeout '{name}' ({_env_name('timeouts', name)}) "
+                    f"must be greater than zero (got {value})."
+                )
         if self.validation_ceiling < self.mining_budget:
             raise ConfigurationError(
                 f"Timeout 'validation_ceiling' ({self.validation_ceiling}) must not be "
-                f"below 'mining_budget' ({self.mining_budget})."
+                f"below 'mining_budget' ({self.mining_budget}) "
+                f"({_env_name('timeouts', 'validation_ceiling')}, "
+                f"{_env_name('timeouts', 'mining_budget')})."
             )
         if self.effective_worker_request_ceiling < self.validation_ceiling:
             raise ConfigurationError(
@@ -127,7 +166,9 @@ class DatabaseSettings:
 
     def validate(self) -> None:
         if not self.path:
-            raise ConfigurationError("Database path must be configured.")
+            raise ConfigurationError(
+                f"Database path must be configured ({_env_name('database', 'path')})."
+            )
 
 
 @dataclass
@@ -149,21 +190,27 @@ class NetworkSettings:
     # Connection Limits
     conn_low_water: int = 50
     conn_high_water: int = 100
-    conn_grace_period: float = 20.0
     max_connections: int = 200
-    rate_limit_per_peer: float = 2.0
-    burst_per_peer: float = 10.0
+    rate_limit_per_peer: float = DEFAULT_RATE_LIMIT_PER_PEER
+    burst_per_peer: float = DEFAULT_BURST_PER_PEER
+
+    # Seconds between two runs of a background loop; <= 0 disables the loop.
+    bootstrap_redial_interval: float = DEFAULT_BOOTSTRAP_REDIAL_INTERVAL
+    head_reannounce_interval: float = DEFAULT_HEAD_REANNOUNCE_INTERVAL
 
     def validate(self) -> None:
         if not self.network_id:
-            raise ConfigurationError("Network ID must be configured.")
+            raise ConfigurationError(
+                f"Network ID must be configured ({_env_name('network', 'network_id')})."
+            )
+        env_key = _env_name('network', 'bootstrap_peers')
         for peer in self.bootstrap_peers:
             if not isinstance(peer, dict):
-                raise ConfigurationError("Bootstrap peer entries must be dictionaries.")
+                raise ConfigurationError(f"Bootstrap peer entries must be dictionaries ({env_key}).")
             if "peer_id" not in peer or "addrs" not in peer:
-                raise ConfigurationError(f"Invalid bootstrap peer entry: {peer}")
+                raise ConfigurationError(f"Invalid bootstrap peer entry: {peer} ({env_key})")
             if not isinstance(peer["addrs"], list):
-                raise ConfigurationError(f"Bootstrap peer addrs must be a list: {peer}")
+                raise ConfigurationError(f"Bootstrap peer addrs must be a list: {peer} ({env_key})")
 
 
 @dataclass
@@ -174,9 +221,13 @@ class LoggingSettings:
 
     def validate(self) -> None:
         if not self.level:
-            raise ConfigurationError("Logging level must be provided.")
+            raise ConfigurationError(
+                f"Logging level must be provided ({_env_name('logging', 'level')})."
+            )
         if not self.format:
-            raise ConfigurationError("Logging format must be provided.")
+            raise ConfigurationError(
+                f"Logging format must be provided ({_env_name('logging', 'format')})."
+            )
 
 
 @dataclass
@@ -187,17 +238,23 @@ class DHTSettings:
 
     def validate(self) -> None:
         if self.record_ttl <= 0:
-            raise ConfigurationError("DHT record TTL must be positive.")
+            raise ConfigurationError(
+                f"DHT record TTL must be positive ({_env_name('dht', 'record_ttl')})."
+            )
         for namespace in self.validator_namespaces:
             if not isinstance(namespace, str) or not namespace.strip():
-                raise ConfigurationError(f"Invalid DHT validator namespace: {namespace!r}")
+                raise ConfigurationError(
+                    f"Invalid DHT validator namespace: {namespace!r} "
+                    f"({_env_name('dht', 'validator_namespaces')})"
+                )
+        env_key = _env_name('dht', 'bootstrap_peers')
         for peer in self.bootstrap_peers:
             if not isinstance(peer, dict):
-                raise ConfigurationError("DHT bootstrap peer entries must be dictionaries.")
+                raise ConfigurationError(f"DHT bootstrap peer entries must be dictionaries ({env_key}).")
             if "peer_id" not in peer or "addrs" not in peer:
-                raise ConfigurationError(f"Invalid DHT bootstrap peer entry: {peer}")
+                raise ConfigurationError(f"Invalid DHT bootstrap peer entry: {peer} ({env_key})")
             if not isinstance(peer["addrs"], list):
-                raise ConfigurationError(f"DHT bootstrap peer addrs must be a list: {peer}")
+                raise ConfigurationError(f"DHT bootstrap peer addrs must be a list: {peer} ({env_key})")
 
 
 @dataclass
@@ -230,7 +287,7 @@ class AuthoritySettings:
     # much of the queue rule work can hold, so a burst of it cannot crowd out
     # fee-paying transfers. Node-local policy: it affects which transactions
     # this node keeps, never whether a block is valid.
-    mempool_rule_lane_max_fraction: float = 0.1
+    mempool_rule_lane_max_fraction: float = DEFAULT_MEMPOOL_RULE_LANE_MAX_FRACTION
     # Rule-bearing transactions the block builder will pack. Only a proposer
     # hint -- the consensus-enforced ceiling is the governance-patchable
     # max_rule_txs_per_block bound into the state hash. Kept separate so an
@@ -242,50 +299,83 @@ class AuthoritySettings:
     clause_build_cooldown: float = 60.0
 
     def validate(self) -> None:
+        def env(key: str) -> str:
+            return _env_name("authority", key)
+
         if self.mining_enabled:
             # Local miner identity is required when mining
             if not (isinstance(self.miner_pubkey, str) and len(self.miner_pubkey) == 96):
-                raise ConfigurationError("Authority miner_pubkey must be a 96-character hex string.")
+                raise ConfigurationError(
+                    f"Authority miner_pubkey must be a 96-character hex string ({env('miner_pubkey')})."
+                )
             try:
                 bytes.fromhex(self.miner_pubkey)
             except ValueError as exc:
-                raise ConfigurationError("Authority miner_pubkey must be valid hexadecimal.") from exc
+                raise ConfigurationError(
+                    f"Authority miner_pubkey must be valid hexadecimal ({env('miner_pubkey')})."
+                ) from exc
         for index, pubkey in enumerate(self.miner_pubkeys):
             if not (isinstance(pubkey, str) and len(pubkey) == 96 and pubkey == pubkey.lower()):
                 raise ConfigurationError(
-                    f"Authority miner_pubkeys[{index}] must be a 96-character lowercase hex string."
+                    f"Authority miner_pubkeys[{index}] must be a 96-character lowercase hex string "
+                    f"({env('miner_pubkeys')})."
                 )
             try:
                 bytes.fromhex(pubkey)
             except ValueError as exc:
-                raise ConfigurationError(f"Authority miner_pubkeys[{index}] must be valid hexadecimal.") from exc
+                raise ConfigurationError(
+                    f"Authority miner_pubkeys[{index}] must be valid hexadecimal ({env('miner_pubkeys')})."
+                ) from exc
         if self.miner_privkey:
             if not (isinstance(self.miner_privkey, str) and len(self.miner_privkey) == 64):
-                raise ConfigurationError("Authority miner_privkey must be a 64-character hex string.")
+                raise ConfigurationError(
+                    f"Authority miner_privkey must be a 64-character hex string ({env('miner_privkey')})."
+                )
             try:
                 bytes.fromhex(self.miner_privkey)
             except ValueError as exc:
-                raise ConfigurationError("Authority miner_privkey must be valid hexadecimal.") from exc
+                raise ConfigurationError(
+                    f"Authority miner_privkey must be valid hexadecimal ({env('miner_privkey')})."
+                ) from exc
         if self.miner_privkey_path is not None:
             if not isinstance(self.miner_privkey_path, str) or not self.miner_privkey_path.strip():
-                raise ConfigurationError("Authority miner_privkey_path must be a non-empty string or None.")
+                raise ConfigurationError(
+                    "Authority miner_privkey_path must be a non-empty string or None "
+                    f"({env('miner_privkey_path')})."
+                )
         if self.miner_pubkey_path is not None:
             if not isinstance(self.miner_pubkey_path, str) or not self.miner_pubkey_path.strip():
-                raise ConfigurationError("Authority miner_pubkey_path must be a non-empty string or None.")
+                raise ConfigurationError(
+                    "Authority miner_pubkey_path must be a non-empty string or None "
+                    f"({env('miner_pubkey_path')})."
+                )
         if not isinstance(self.block_signature_scheme, str) or not self.block_signature_scheme:
-            raise ConfigurationError("Authority block_signature_scheme must be a non-empty string.")
+            raise ConfigurationError(
+                "Authority block_signature_scheme must be a non-empty string "
+                f"({env('block_signature_scheme')})."
+            )
         if not isinstance(self.state_locator_namespace, str) or not self.state_locator_namespace.strip():
-            raise ConfigurationError("Authority state_locator_namespace must be a non-empty string.")
+            raise ConfigurationError(
+                "Authority state_locator_namespace must be a non-empty string "
+                f"({env('state_locator_namespace')})."
+            )
         if self.validator_vote_quorum not in ("supermajority", "majority"):
             raise ConfigurationError(
-                "Authority validator_vote_quorum must be 'supermajority' or 'majority'."
+                "Authority validator_vote_quorum must be 'supermajority' or 'majority' "
+                f"({env('validator_vote_quorum')})."
             )
         if isinstance(self.clause_build_failures, bool) or not isinstance(
                 self.clause_build_failures, int) or self.clause_build_failures < 1:
-            raise ConfigurationError("Authority clause_build_failures must be an integer of 1 or more.")
+            raise ConfigurationError(
+                "Authority clause_build_failures must be an integer of 1 or more "
+                f"({env('clause_build_failures')})."
+            )
         if isinstance(self.clause_build_cooldown, bool) or not isinstance(
                 self.clause_build_cooldown, (int, float)) or not 0 < self.clause_build_cooldown < float("inf"):
-            raise ConfigurationError("Authority clause_build_cooldown must be a finite number above 0.")
+            raise ConfigurationError(
+                "Authority clause_build_cooldown must be a finite number above 0 "
+                f"({env('clause_build_cooldown')})."
+            )
 
 
 @dataclass
@@ -338,10 +428,11 @@ BASE_DEFAULTS: Dict[str, Any] = {
         "isolated": False,
         "conn_low_water": 50,
         "conn_high_water": 100,
-        "conn_grace_period": 20.0,
         "max_connections": 200,
-        "rate_limit_per_peer": 2.0,
-        "burst_per_peer": 10.0,
+        "rate_limit_per_peer": DEFAULT_RATE_LIMIT_PER_PEER,
+        "burst_per_peer": DEFAULT_BURST_PER_PEER,
+        "bootstrap_redial_interval": DEFAULT_BOOTSTRAP_REDIAL_INTERVAL,
+        "head_reannounce_interval": DEFAULT_HEAD_REANNOUNCE_INTERVAL,
     },
     "dht": asdict(DHTSettings()),
     "logging": asdict(LoggingSettings()),
@@ -377,6 +468,48 @@ ENVIRONMENT_OVERRIDES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+
+def burst_setting(raw: str) -> float:
+    """A connection burst from an environment value; it must be finite and at least 1."""
+    value = finite_float_setting(raw)
+    # A connection takes 1 token, and the burst is the bucket capacity.
+    if value < 1:
+        raise ValueError(f"less than 1: {raw!r}")
+    return value
+
+
+def seconds_setting(raw: str) -> float:
+    """Seconds from an environment value; it must be a finite number."""
+    # trio.sleep refuses nan and never wakes from inf.
+    return finite_float_setting(raw)
+
+
+def lock_timeout_setting(raw: str) -> float:
+    """Lock wait seconds: finite, at least 0 (0 = try-lock)."""
+    value = finite_float_setting(raw)
+    if value < 0:
+        raise ValueError(f"less than 0: {raw!r}")
+    return value
+
+
+def private_addrs_setting(raw: str) -> Optional[bool]:
+    """None for an empty value or auto, else a flag."""
+    if raw.strip(_FLAG_SPACE).lower() in ("", "auto"):
+        return None
+    return flag_setting(raw)
+
+
+def peer_list_setting(raw: str) -> List[Dict[str, Any]]:
+    """A JSON list of peer objects from an environment value."""
+    value = json.loads(raw)
+    if not isinstance(value, list):
+        raise ValueError(f"not a JSON list: {raw!r}")
+    for index, peer in enumerate(value):
+        if not isinstance(peer, dict):
+            raise ValueError(f"item {index} is not a JSON object: {peer!r}")
+    return value
+
+
 _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_HOST": ("server", "host", str),
     "TAU_PORT": ("server", "port", int),
@@ -397,34 +530,40 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_NETWORK_ID": ("network", "network_id", str),
     "TAU_NETWORK_LISTEN": ("network", "listen", lambda value: [addr.strip() for addr in value.split(',') if addr.strip()]),
     "TAU_ANNOUNCE_ADDRS": ("network", "announce_addrs", lambda value: [addr.strip() for addr in value.split(',') if addr.strip()]),
-    "TAU_BOOTSTRAP_PEERS": ("network", "bootstrap_peers", lambda value: json.loads(value)),
-    "TAU_ALLOW_PRIVATE_PEER_ADDRS": (
-        "network",
-        "allow_private_peer_addrs",
-        lambda v: None if v.strip().lower() in ("", "auto") else v.strip().lower() in ("true", "1", "yes"),
-    ),
+    "TAU_BOOTSTRAP_PEERS": ("network", "bootstrap_peers", peer_list_setting),
+    "TAU_ALLOW_PRIVATE_PEER_ADDRS": ("network", "allow_private_peer_addrs", private_addrs_setting),
     "TAU_PEERSTORE_PATH": ("network", "peerstore_path", str),
-    "TAU_NETWORK_ISOLATED": ("network", "isolated", lambda v: v.lower() in ("true", "1", "yes")),
+    "TAU_NETWORK_ISOLATED": ("network", "isolated", flag_setting),
     "TAU_IDENTITY_KEY_PATH": ("network", "identity_key_path", str),
     "TAU_CONN_LOW_WATER": ("network", "conn_low_water", int),
     "TAU_CONN_HIGH_WATER": ("network", "conn_high_water", int),
-    "TAU_CONN_GRACE_PERIOD": ("network", "conn_grace_period", float),
     "TAU_MAX_CONNECTIONS": ("network", "max_connections", int),
+    "TAU_BOOTSTRAP_REDIAL_INTERVAL": ("network", "bootstrap_redial_interval", seconds_setting),
+    "TAU_HEAD_REANNOUNCE_INTERVAL": ("network", "head_reannounce_interval", seconds_setting),
     "TAU_MAX_MEMPOOL_TXS": ("authority", "max_mempool_txs", int),
     "TAU_REORG_RESTORE_MAX_VERIFY": ("authority", "reorg_restore_max_verify", int),
-    "TAU_MEMPOOL_RULE_LANE_MAX_FRACTION": ("authority", "mempool_rule_lane_max_fraction", float),
+    "TAU_MEMPOOL_RULE_LANE_MAX_FRACTION": (
+        "authority",
+        "mempool_rule_lane_max_fraction",
+        finite_float_setting,
+    ),
     "TAU_BLOCK_MAX_RULE_TXS": ("authority", "block_max_rule_txs", int),
     "TAU_CLAUSE_BUILD_FAILURES": ("authority", "clause_build_failures", int),
-    "TAU_CLAUSE_BUILD_COOLDOWN": ("authority", "clause_build_cooldown", float),
-    "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", float),
-    "TAU_BURST_PER_PEER": ("network", "burst_per_peer", float),
+    "TAU_CLAUSE_BUILD_COOLDOWN": (
+        "authority",
+        "clause_build_cooldown",
+        positive_float_setting,
+    ),
+    # libp2p needs a finite rate above 0 and a burst of at least 1.
+    "TAU_RATE_LIMIT_PER_PEER": ("network", "rate_limit_per_peer", positive_float_setting),
+    "TAU_BURST_PER_PEER": ("network", "burst_per_peer", burst_setting),
     "TAU_DHT_TTL": ("dht", "record_ttl", int),
     "TAU_DHT_VALIDATORS": (
         "dht",
         "validator_namespaces",
         lambda value: [ns.strip() for ns in value.split(',') if ns.strip()],
     ),
-    "TAU_DHT_BOOTSTRAP": ("dht", "bootstrap_peers", lambda value: json.loads(value)),
+    "TAU_DHT_BOOTSTRAP": ("dht", "bootstrap_peers", peer_list_setting),
     "TAU_LOG_LEVEL": ("logging", "level", str),
     "TAU_LOG_FORMAT": ("logging", "format", str),
     "TAU_LOG_DATEFMT": ("logging", "datefmt", str),
@@ -439,18 +578,10 @@ _ENV_VALUE_CASTERS: Dict[str, Any] = {
     "TAU_MINER_PRIVKEY_PATH": ("authority", "miner_privkey_path", str),
     "TAU_BLOCK_SIGNATURE_SCHEME": ("authority", "block_signature_scheme", str),
     "TAU_STATE_LOCATOR_NAMESPACE": ("authority", "state_locator_namespace", str),
-    "TAU_MINING_ENABLED": ("authority", "mining_enabled", lambda v: v.lower() in ("true", "1", "yes")),
-    "TAU_GOVERNANCE_OPEN_ADMISSION": (
-        "authority",
-        "open_governance_admission",
-        lambda v: v.lower() in ("true", "1", "yes"),
-    ),
+    "TAU_MINING_ENABLED": ("authority", "mining_enabled", flag_setting),
+    "TAU_GOVERNANCE_OPEN_ADMISSION": ("authority", "open_governance_admission", flag_setting),
     "TAU_VALIDATOR_VOTE_QUORUM": ("authority", "validator_vote_quorum", str),
-    "TAU_ALLOW_REMOTE_CREATEBLOCK": (
-        "authority",
-        "allow_remote_createblock",
-        lambda v: v.lower() in ("true", "1", "yes"),
-    ),
+    "TAU_ALLOW_REMOTE_CREATEBLOCK": ("authority", "allow_remote_createblock", flag_setting),
 }
 
 
@@ -555,24 +686,6 @@ def _env_name(section: str, key: str) -> str:
     """The environment variable that sets `key` of `section`."""
     return next(env_key for env_key, (its_section, its_key, _) in _ENV_VALUE_CASTERS.items()
                 if (its_section, its_key) == (section, key))
-
-
-def _coerce_env_value(env_key: str, raw: str, caster: Any) -> Any:
-    try:
-        return caster(raw)
-    except Exception as exc:
-        raise ConfigurationError(f"Failed to coerce environment variable {env_key}: {exc}") from exc
-
-
-def env_value(env_key: str, caster: Any, default: Any) -> Any:
-    """Return `default` when `env_key` is unset, else the value that `caster` gives.
-
-    Raises ConfigurationError that names `env_key` when `caster` refuses the value.
-    """
-    raw = os.environ.get(env_key)
-    if raw is None:
-        return default
-    return _coerce_env_value(env_key, raw, caster)
 
 
 def _overrides_from_env() -> Dict[str, Any]:
@@ -709,6 +822,18 @@ __all__ = [
     "settings",
     "reload_settings",
     "env_value",
+    "force_test_requested",
+    "mock_engine_enabled",
+    "runtime_env",
+    "seconds_setting",
+    "finite_float_setting",
+    "positive_float_setting",
+    "positive_int_setting",
+    "burst_setting",
+    "lock_timeout_setting",
+    "flag_setting",
+    "private_addrs_setting",
+    "peer_list_setting",
     "set_database_path",
     "Settings",
     "ServerSettings",
@@ -769,9 +894,9 @@ MAX_BLOCK_FUTURE_DRIFT_SECONDS = env_value('TAU_MAX_BLOCK_FUTURE_DRIFT', int, 12
 # producers would pin one thread each for a multi-second round, and a producer
 # that lost the race has nothing useful to contribute: it returns MINING_BUSY and
 # the caller (or the miner's next tick) retries against the new head.
-BLOCK_PRODUCTION_LOCK_TIMEOUT = env_value('TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT', float, 0.0)
+BLOCK_PRODUCTION_LOCK_TIMEOUT = env_value('TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT', lock_timeout_setting, 0.0)
 
 # Seconds the network sync ingest waits for the same lock. Bounded so a long
 # reorg cannot park trio's worker-thread pool; on timeout the batch is skipped
 # and the next gossip announce re-drives the sync.
-CHAIN_INGEST_LOCK_TIMEOUT = env_value('TAU_CHAIN_INGEST_LOCK_TIMEOUT', float, 30.0)
+CHAIN_INGEST_LOCK_TIMEOUT = env_value('TAU_CHAIN_INGEST_LOCK_TIMEOUT', lock_timeout_setting, 30.0)

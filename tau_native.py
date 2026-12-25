@@ -15,6 +15,7 @@ from errors import (
     TauSpecIntegrationError,
     TauSpecRejected,
 )
+import env_settings
 import tau_engine_profile
 import tau_io_logger
 
@@ -22,18 +23,16 @@ import tau_io_logger
 logger = logging.getLogger(__name__)
 
 
-def _step_io_debug_enabled() -> bool:
+def step_io_debug_enabled() -> bool:
     """
     Per-step IO logging in communicate()/communicate_multi() (Input Key, Step
     Inputs, [MEM] tau.step, Step Outputs) is extremely verbose: each Tau step
     emits ~20 DEBUG lines, and the miner ticks roughly once per second. Gate
     those lines behind an opt-in env var so plain DEBUG level stays usable.
 
-    Set TAU_DEBUG_STEP_IO=1 (or true/yes/on) to re-enable.
+    Set TAU_DEBUG_STEP_IO=1 (or true/yes) to re-enable.
     """
-    return os.environ.get("TAU_DEBUG_STEP_IO", "").strip().lower() in {
-        "1", "true", "yes", "on",
-    }
+    return env_settings.env_value("TAU_DEBUG_STEP_IO", env_settings.flag_setting, False)
 
 
 # Global reference to the loaded tau module
@@ -314,7 +313,7 @@ def _report_message(report) -> str:
 def log_report(report, context):
     lines = [("ERROR", t) for t in report.errors]
     lines += [("WARNING", t) for t in report.warnings]
-    if _step_io_debug_enabled():
+    if step_io_debug_enabled():
         lines += [("INFO", t) for t in report.infos]
     for severity, text in lines:
         tau_io_logger.log_native_stdout(f"[{context}] {severity}: {text}")
@@ -702,7 +701,7 @@ class TauInterface:
 
                     assignments[input_obj] = value_to_assign
                     tau_io_logger.log_native_input(name, value_to_assign)
-                    if _step_io_debug_enabled():
+                    if step_io_debug_enabled():
                         logger.debug(
                             "Input Key: %r (name=%s) -> Value: %s (%s)",
                             input_obj,
@@ -712,7 +711,7 @@ class TauInterface:
                         )
                 delivered = offered_rule
 
-                if assignments and _step_io_debug_enabled():
+                if assignments and step_io_debug_enabled():
                     logger.debug(f"{COLOR_MAGENTA}[TAU_DIRECT] Step Inputs:{COLOR_RESET}")
                     for k, v in assignments.items():
                         val_str = str(v)
@@ -728,7 +727,7 @@ class TauInterface:
                 with StdOutCapture() as capture:
                     step_result = _call_native(self.tau.step, self.interpreter, assignments)
                 mem_after = get_memory_rss_mb()
-                if _step_io_debug_enabled():
+                if step_io_debug_enabled():
                     logger.debug(f"[MEM] tau.step: {mem_before:.2f} MB -> {mem_after:.2f} MB (Diff: {mem_after - mem_before:.2f} MB)")
                 captured_output += capture.output
                 outputs, report = _unwrap(step_result)
@@ -793,7 +792,7 @@ class TauInterface:
         if outputs:
             for k, v in outputs.items():
                 tau_io_logger.log_native_output(k.name, str(v))
-            if _step_io_debug_enabled():
+            if step_io_debug_enabled():
                 logger.debug(f"{COLOR_MAGENTA}[TAU_DIRECT] Step Outputs:{COLOR_RESET}")
                 for k, v in outputs.items():
                     val_str = str(v)
@@ -803,7 +802,7 @@ class TauInterface:
                             logger.debug(f"{COLOR_BLUE}    <<< {line}{COLOR_RESET}")
                     else:
                         logger.debug(f"  {k.name}: {COLOR_BLUE}{val_str}{COLOR_RESET}")
-        elif _step_io_debug_enabled():
+        elif step_io_debug_enabled():
             logger.debug(f"{COLOR_MAGENTA}[TAU_DIRECT] Step Outputs: (None){COLOR_RESET}")
 
         return outputs

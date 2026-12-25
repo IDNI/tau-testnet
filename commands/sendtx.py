@@ -345,21 +345,10 @@ def _test_mode_was_requested() -> bool:
 
     `tau_manager` flips `tau_test_mode` on when the native interface fails to
     build, so reading that flag alone would turn a broken production node into a
-    node that silently stops validating.
+    node that silently stops validating. Neither TAU_FORCE_TEST nor TAU_ENV
+    alone counts: the preflight runs whenever the manager runs the real engine.
     """
-    import os as _os
-    if str(_os.environ.get("TAU_FORCE_TEST", "")).strip() in ("1", "true", "True"):
-        return True
-    if str(_os.environ.get("TAU_ENV", "")).strip() == "test":
-        return True
-    try:
-        import config as _config
-        env = getattr(getattr(_config, "settings", None), "env", None)
-        if env == "test":
-            return True
-    except Exception:
-        pass
-    return False
+    return config.mock_engine_enabled()
 
 
 def _genesis_baseline():

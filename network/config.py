@@ -5,6 +5,13 @@ from typing import List, Optional
 
 import multiaddr
 
+from config import (
+    DEFAULT_BOOTSTRAP_REDIAL_INTERVAL,
+    DEFAULT_BURST_PER_PEER,
+    DEFAULT_HEAD_REANNOUNCE_INTERVAL,
+    DEFAULT_RATE_LIMIT_PER_PEER,
+)
+
 
 @dataclass
 class BootstrapPeer:
@@ -32,10 +39,9 @@ class NetworkConfig:
     # Connection Limits
     conn_low_water: int = 50
     conn_high_water: int = 100
-    conn_grace_period: float = 20.0
     max_connections: int = 200
-    rate_limit_per_peer: float = 2.0
-    burst_per_peer: float = 10.0
+    rate_limit_per_peer: float = DEFAULT_RATE_LIMIT_PER_PEER
+    burst_per_peer: float = DEFAULT_BURST_PER_PEER
 
     dht_record_ttl: int = 24 * 60 * 60
     dht_validator_namespaces: List[str] = field(default_factory=lambda: ["block", "tx", "state"])
@@ -51,6 +57,9 @@ class NetworkConfig:
     peer_advertisement_interval: float = 180.0
     peer_advertisement_max_peers: int = 16
     peer_advertisement_recent_window: float = 600.0
+    # Seconds between two runs of a background loop; <= 0 disables the loop.
+    bootstrap_redial_interval: float = DEFAULT_BOOTSTRAP_REDIAL_INTERVAL
+    head_reannounce_interval: float = DEFAULT_HEAD_REANNOUNCE_INTERVAL
 
     def __post_init__(self) -> None:
         if self.genesis_hash:

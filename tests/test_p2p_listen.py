@@ -98,6 +98,7 @@ cfg = NetworkConfig(
     ],
     identity_key=os.urandom(32),
     genesis_hash="p2p-listen-test",
+    head_reannounce_interval=config.settings.network.head_reannounce_interval,
 )
 
 class Container:

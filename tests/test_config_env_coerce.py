@@ -92,6 +92,28 @@ def test_bad_import_time_value_raises_configuration_error(case, bad):
     assert f"environment variable {env_key}:" in last
 
 
+LOCK_TIMEOUT_KEYS = ["TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT", "TAU_CHAIN_INGEST_LOCK_TIMEOUT"]
+
+
+@pytest.mark.parametrize("bad", ["nan", "NaN", "inf", "-inf", "1e999", "-1", "-0.5"])
+@pytest.mark.parametrize("env_key", LOCK_TIMEOUT_KEYS)
+def test_a_bad_lock_timeout_stops_the_import(env_key, bad):
+    result = _run_child(["-c", "import config"], {env_key: bad})
+    assert result.returncode == 1
+    last = result.stderr.strip().splitlines()[-1]
+    assert last.startswith("errors.ConfigurationError: ")
+    assert f"environment variable {env_key}:" in last
+
+
+@pytest.mark.parametrize("env_key", LOCK_TIMEOUT_KEYS)
+def test_a_lock_timeout_of_zero_is_kept(env_key):
+    attr = env_key.removeprefix("TAU_")
+    code = f"import config; print(repr(config.{attr}))"
+    result = _run_child(["-c", code], {env_key: " 0 "})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "0.0"
+
+
 def test_import_time_defaults_stay():
     result = _import_values({})
     assert result.returncode == 0, result.stderr
@@ -107,14 +129,25 @@ def test_import_time_valid_values_stay():
 
 
 @pytest.mark.parametrize(
-    "env_key", ["TAU_MAX_BLOCK_FUTURE_DRIFT", "TAU_CHAIN_INGEST_LOCK_TIMEOUT", "TAU_PORT"]
+    "env_key, raw",
+    [
+        ("TAU_MAX_BLOCK_FUTURE_DRIFT", "abc"),
+        ("TAU_CHAIN_INGEST_LOCK_TIMEOUT", "abc"),
+        ("TAU_PORT", "abc"),
+        ("TAU_HEAD_REANNOUNCE_INTERVAL", "abc"),
+        ("TAU_BURST_PER_PEER", "abc"),
+        ("TAU_BURST_PER_PEER", "0.5"),
+        ("TAU_MINING_ENABLED", "ture"),
+        ("TAU_BOOTSTRAP_PEERS", "5"),
+        ("TAU_BLOCK_PRODUCTION_LOCK_TIMEOUT", "nan"),
+    ],
 )
-def test_node_start_gives_one_line_on_a_bad_value(env_key, tmp_path):
+def test_node_start_gives_one_line_on_a_bad_value(env_key, raw, tmp_path):
     # The bad value stops the start at the import of config, before a node runs.
     result = _run_child(
         ["server.py"],
         {
-            env_key: "abc",
+            env_key: raw,
             # The default of a node start. "test" logs one more line.
             "TAU_ENV": "development",
             "TAU_FORCE_TEST": "1",

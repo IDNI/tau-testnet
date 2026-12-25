@@ -221,8 +221,9 @@ in an isolated admission context on its own single slot.
   payload does not change the estimate. A wallet can sign a draft with any
   `fee_limit`, ask, and sign again with the estimate.
 - `admissible` is true only when the `fee_limit` of the payload covers the
-  estimate. When no fee step ran for a fee-bearing type (`TAU_FORCE_TEST`),
-  `admissible` is null, as in the plain form.
+  estimate. When no fee step ran for a fee-bearing type (the test mode,
+  `TAU_ENV=test` with `TAU_FORCE_TEST=1`), `admissible` is null, as in the
+  plain form.
 - The node checks the sequence and the balance before it takes the estimate
   slot. A sender whose balance does not exceed the sum of its transfers gets
   `INSUFFICIENT_FUNDS` with no Tau step. This floor assumes a fee of at least 1.
