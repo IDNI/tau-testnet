@@ -513,7 +513,7 @@ state_hash = BLAKE3(
 
 ## Cryptography & signatures
 
-- **Scheme:** BLS12-381 **`G2Basic`** (IETF basic scheme, DST `…G2_XMD:SHA-256_SSWU_RO_NUL_`). Public keys are **G1, 48 bytes / 96 lowercase hex**; signatures are **G2, 96 bytes**; private keys are 32 bytes / 64 hex. `TAU_BLOCK_SIGNATURE_SCHEME=bls_g2` is descriptive metadata — the scheme is fixed in code.
+- **Scheme:** BLS12-381 **`G2Basic`** (IETF basic scheme, DST `…G2_XMD:SHA-256_SSWU_RO_NUL_`). Public keys are **G1, 48 bytes / 96 lowercase hex**; signatures are **G2, 96 bytes**; private keys are 32 bytes / 64 hex. The signers of this repository (`tau-testnet`, `wallet.py`, the web wallet and the Android wallet) strip and lowercase each key that the user types. They refuse a key that is still not 96 hex digits, before they send anything to the node. `TAU_BLOCK_SIGNATURE_SCHEME=bls_g2` is descriptive metadata — the scheme is fixed in code.
 - **Validation:** transaction signatures and block header proofs are verified by `consensus/bls.py` on `py_arkworks_bls12381`, which rejects non-canonical point encodings and the **point at infinity** and runs public-key and signature **subgroup checks**. Transaction ingest additionally requires `sender_pubkey` and both transfer addresses to be valid G1 public keys (`TX_INVALID` otherwise). Malformed keys/signatures fail closed (`INVALID_SIGNATURE`).
 - **Verified twice:** every transaction signature is checked at admission and again at block apply, for every transaction type. At apply a bad signature rejects only that transaction (receipt reason `invalid_signature`) and the block stays valid.
 - **Signed payloads:**
