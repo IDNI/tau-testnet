@@ -75,6 +75,7 @@ from consensus.tx_checks import (
     check_transfer,
     transfer_count_error,
     transfer_item_error,
+    transfers_type_error,
     validate_bls_pubkey,
 )
 from consensus.tx_form import known_tx_type, tx_field, tx_type_of
@@ -485,6 +486,9 @@ def validate_user_tx_reserved_domains(
         return format_error("Missing or invalid 'operations' in user_tx.")
 
     transfers = operations.get("1")
+    type_error = transfers_type_error(transfers)
+    if type_error:
+        return format_error(f"Transaction invalid. {type_error}", code="TX_INVALID")
     if isinstance(transfers, list):
         count_error = transfer_count_error(transfers)
         if count_error:

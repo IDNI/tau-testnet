@@ -85,6 +85,16 @@ def _recipient_keys(tx: dict) -> list:
     return []
 
 
+def transfers_type_error(transfers) -> Optional[str]:
+    """Error text when key "1" of a user_tx holds a value that is no list.
+
+    None and a missing key carry no transfer.
+    """
+    if transfers is not None and not isinstance(transfers, list):
+        return "transfers (key '1') must be a list"
+    return None
+
+
 def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
     """(receipt reason, detail) when block apply must refuse `tx`, else None.
 
@@ -98,9 +108,10 @@ def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
     if tx_type == "user_tx":
         operations = tx_field(tx, "operations")
         transfers = operations.get("1") if isinstance(operations, dict) else None
+        type_error = transfers_type_error(transfers)
+        if type_error:
+            return APPLY_REASON_TRANSFER, type_error
         if transfers is not None:
-            if not isinstance(transfers, list):
-                return APPLY_REASON_TRANSFER, "transfers (key '1') must be a list"
             count_error = transfer_count_error(transfers)
             if count_error:
                 return APPLY_REASON_TRANSFER, count_error

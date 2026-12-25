@@ -319,6 +319,26 @@ def test_apply_tx_error_enforces_max_transfer_value():
         assert str(tau_defs.MAX_TRANSFER_VALUE) in detail
 
 
+_NO_KEY = object()
+
+
+@pytest.mark.parametrize("value, refused", [
+    (_NO_KEY, False), (None, False), ([], False),
+    ([[ALICE, CAROL, "10"]], False),
+    (0, True), (False, True), ("", True), ({}, True),
+    ("x", True), (1, True), ({"a": 1}, True),
+    (True, True), (0.0, True), (1.5, True),
+])
+def test_apply_tx_error_refuses_transfers_that_are_no_list(value, refused):
+    tx = _transfer(ALICE, SK_ALICE, [])
+    tx["operations"] = {} if value is _NO_KEY else {"1": value}
+    expected = (
+        (APPLY_REASON_TRANSFER, "transfers (key '1') must be a list")
+        if refused else None
+    )
+    assert apply_tx_error(tx) == expected
+
+
 def _tip_view():
     view = MagicMock(spec=TipAdmissionView)
     view.eligibility_mode = ""
