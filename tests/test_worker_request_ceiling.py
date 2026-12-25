@@ -383,7 +383,9 @@ def test_the_ceiling_must_be_positive(value):
 def test_the_refusal_of_another_timeout_names_its_field():
     with pytest.raises(ConfigurationError) as caught:
         config.TimeoutSettings(comm_timeout=0).validate()
-    assert str(caught.value) == "Timeout 'comm_timeout' must be greater than zero (got 0)."
+    assert str(caught.value) == (
+        "Timeout 'comm_timeout' (TAU_COMM_TIMEOUT) must be greater than zero (got 0)."
+    )
 
 
 def test_the_ceiling_may_not_undercut_the_validation_ceiling(monkeypatch):
