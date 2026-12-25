@@ -17,6 +17,7 @@ import sys
 import time
 from collections import OrderedDict
 
+import tau_defs
 from tau_evaluator_state import INPUT, OUTPUT, ProcessTypeCommitments, qualified
 from tau_speculation_worker import (
     RESULT_FD,
@@ -31,6 +32,8 @@ from tau_speculation_worker import (
 DEFAULT_CAPACITY = 256
 DEFAULT_PIN_SECONDS = 0.100
 _ERROR_LIMIT = 2000
+# The reply keeps the key "o5": tau_policy.py reads it.
+_POLICY = tau_defs.stream("policy")
 
 _STREAM_WIDTH = re.compile(r"\b([io])(\d+)\[[^\]]*\]\s*:\s*bv\[(\d+)\]")
 
@@ -215,8 +218,8 @@ class _PolicyWorker:
             return {"ok": False, "phase": "step", "o5": None, "asked": names,
                     "error": info["diagnostics"][:_ERROR_LIMIT], **info}
         named = {k.name: str(v) for k, v in outs.items()}
-        return {"ok": True, "phase": "step", "o5": named.get("o5"), "asked": names,
-                **info}
+        return {"ok": True, "phase": "step", "o5": named.get(_POLICY.engine_name),
+                "asked": names, **info}
 
     def unsat_core(self, text: str) -> dict:
         """The subset-minimal unrealizable core of `always ( text ).`; `core` is

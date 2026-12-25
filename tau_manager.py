@@ -24,6 +24,17 @@ COLOR_CYAN = "\033[96m"
 COLOR_GREEN = "\033[92m"
 COLOR_RESET = "\033[0m"
 
+_RULE_INPUT = tau_defs.stream("rule_update")
+_RULE_ACK = tau_defs.stream("rule_ack")
+_AMOUNT = tau_defs.stream("transfer.amount").index
+_BALANCE = tau_defs.stream("transfer.balance").index
+_SENDER = tau_defs.stream("transfer.sender").index
+_RECIPIENT = tau_defs.stream("transfer.recipient").index
+_SETTLED = tau_defs.stream("settled").index
+_FUNDS_OK = tau_defs.stream("funds_ok").index
+_DISTINCT_OK = tau_defs.stream("distinct_ok").index
+_NONZERO_OK = tau_defs.stream("nonzero_ok").index
+
 
 def _print_tau_send(label: str, payload: str) -> None:
     if label and label.startswith("source=unknown"):
@@ -51,12 +62,15 @@ def _print_tau_dispatch(
     input_stream_values: dict[int | str, str | list[str]] | None = None,
     target_output_stream_index: int | None = None,
 ) -> None:
-    target_suffix = "" if target_output_stream_index is None else f" -> o{target_output_stream_index}"
+    target_suffix = "" if target_output_stream_index is None else (
+        f" -> {tau_defs.numbered_name(target_output_stream_index, 'out')}")
     if rule_text is not None:
-        _print_tau_send(f"source={source}{target_suffix} i0", rule_text)
+        _print_tau_send(f"source={source}{target_suffix} {_RULE_INPUT.engine_name}", rule_text)
     if input_stream_values:
         for stream_name, raw_value in input_stream_values.items():
-            label = f"source={source}{target_suffix} i{stream_name}" if str(stream_name).isdigit() else f"source={source}{target_suffix} {stream_name}"
+            name = (tau_defs.numbered_name(stream_name, "in")
+                    if str(stream_name).isdigit() else stream_name)
+            label = f"source={source}{target_suffix} {name}"
             if isinstance(raw_value, (list, tuple)):
                 for idx, value in enumerate(raw_value):
                     _print_tau_send(f"{label}[{idx}]", str(value))
@@ -263,7 +277,7 @@ def _assert_representation_compatible(prepared) -> None:
         raise tau_shrink.ShrinkTypeConflict(
             hint
             + "rule references "
-            + ", ".join(f"i{i}" for i in sorted(conflict))
+            + ", ".join(tau_defs.numbered_name(i, "in") for i in sorted(conflict))
             + " at a width this process has already committed differently; no "
             "representation of it can be typed here. A fresh process rebuilds "
             "from the canonical full-width state."
@@ -327,6 +341,9 @@ def normalize_stream_key(key):
     if not isinstance(key, str):
         return None
     text = key.strip()
+    row = tau_defs.input_stream(text)
+    if row is not None:
+        return row.index
     if text[:1].lower() == "i":
         text = text[1:]
     if not text.isdigit():
@@ -352,7 +369,8 @@ def _resolve_stream_keys(input_stream_values):
             continue
         if idx in seen and seen[idx] != key:
             raise AmbiguousStreamKey(
-                f"input keys {seen[idx]!r} and {key!r} both name stream i{idx}"
+                f"input keys {seen[idx]!r} and {key!r} both name stream "
+                f"{tau_defs.numbered_name(idx, 'in')}"
             )
         seen[idx] = key
     return resolved
@@ -376,7 +394,7 @@ def _collect_i0_prepared(input_stream_values):
         return preps, by_slot
     key_index = _resolve_stream_keys(input_stream_values)
     for k, v in input_stream_values.items():
-        if key_index.get(k) != 0:
+        if key_index.get(k) != _RULE_INPUT.index:
             continue
         items = v if isinstance(v, (list, tuple)) else [v]
         for pos, p in enumerate(items):
@@ -405,7 +423,7 @@ def _normalize_inputs(input_stream_values, effective_shrunk: frozenset, i0_prepa
         # The rule stream is i0, identified by its KEY. Never by sniffing the
         # value for a leading "always": dispatch comes from the typed input
         # contract, not from the first word of a user-supplied string.
-        if idx == 0:
+        if idx == _RULE_INPUT.index:
             prep = cache.get((k, pos))
             if prep is None:                    # no cache supplied (direct callers)
                 prep = _prepare_rule_for_tau(p_str)
@@ -681,7 +699,7 @@ def start_manager_thread() -> threading.Thread:
 
 def communicate_with_tau(
     rule_text: str | None = None,
-    target_output_stream_index: int = 0,
+    target_output_stream_index: int = _RULE_ACK.index,
     input_stream_values: dict[int | str, str | list[str]] | None = None,
     source: str = "unknown",
     apply_rules_update: bool = True,
@@ -716,35 +734,35 @@ def communicate_with_tau(
     _write_status(start=True, source=source)
     try:
         if tau_test_mode:
-            if target_output_stream_index == 0:
+            if target_output_stream_index == _RULE_ACK.index:
                 return tau_defs.ACK_RULE_PROCESSED
-            elif target_output_stream_index == 1:
-                if input_stream_values and 1 in input_stream_values:
-                    v = input_stream_values[1]
+            elif target_output_stream_index == _SETTLED:
+                if input_stream_values and _AMOUNT in input_stream_values:
+                    v = input_stream_values[_AMOUNT]
                     if isinstance(v, (list, tuple)) and v:
                         return v[0]
                     return v
                 return tau_defs.TRANSACTION_VALIDATION_SUCCESS
-            elif target_output_stream_index == 2:
+            elif target_output_stream_index == _FUNDS_OK:
                 # Balance check: i1=amount, i2=balance
                 try:
-                    amt = int((input_stream_values or {}).get(1, 0))
-                    bal = int((input_stream_values or {}).get(2, 0))
+                    amt = int((input_stream_values or {}).get(_AMOUNT, 0))
+                    bal = int((input_stream_values or {}).get(_BALANCE, 0))
                     return "1" if amt <= bal else "0"
                 except Exception:
                     return "0"
-            elif target_output_stream_index == 3:
+            elif target_output_stream_index == _DISTINCT_OK:
                 # Address inequality check: i3=from, i4=to
                 try:
-                    src = str((input_stream_values or {}).get(3, ""))
-                    dst = str((input_stream_values or {}).get(4, ""))
+                    src = str((input_stream_values or {}).get(_SENDER, ""))
+                    dst = str((input_stream_values or {}).get(_RECIPIENT, ""))
                     return "0" if src == dst else "1"
                 except Exception:
                     return "0"
-            elif target_output_stream_index == 4:
+            elif target_output_stream_index == _NONZERO_OK:
                 # Non-zero amount check: i1=amount
                 try:
-                    amt = int((input_stream_values or {}).get(1, 0))
+                    amt = int((input_stream_values or {}).get(_AMOUNT, 0))
                     return "0" if amt == 0 else "1"
                 except Exception:
                     return "0"
@@ -823,7 +841,8 @@ def communicate_with_tau(
 
         # Optional disk logging of the response (best-effort)
         try:
-            prefix = f"RECV source={source} <<< o{target_output_stream_index}"
+            prefix = (f"RECV source={source} <<< "
+                      f"{tau_defs.numbered_name(target_output_stream_index, 'out')}")
             if "source=unknown" not in prefix:
                 tau_io_logger.append_to_debug_file(
                     config.COMM_DEBUG_PATH,
@@ -864,7 +883,7 @@ def communicate_with_tau(
         # Persist the CANONICAL full-width rule text (append to the raw accumulation).
         # Only application-rule updates (target o0, apply_rules_update=True); consensus
         # rules are tracked separately via "\n".join(rule_revisions).
-        if apply_rules_update and target_output_stream_index == 0 and _rules_handler and spec_for_commit is not None:
+        if apply_rules_update and target_output_stream_index == _RULE_ACK.index and _rules_handler and spec_for_commit is not None:
             try:
                 _rules_handler(spec_for_commit.canonical_text)
             except Exception as e:
@@ -1008,7 +1027,7 @@ def communicate_with_tau_multi(
 def reset_tau_state(rule_text: str, *, source: str = "unknown", apply_rules_update: bool = True) -> None:
     communicate_with_tau(
         rule_text=rule_text or "",
-        target_output_stream_index=0,
+        target_output_stream_index=_RULE_ACK.index,
         source=source,
         apply_rules_update=apply_rules_update,
         wait_for_ready=True,
@@ -1152,31 +1171,14 @@ def kill_tau_process():
 
 
 def parse_tau_output(output_val: str) -> int:
+    """The int of a Tau output literal. Bad or empty text gives 0."""
     if not output_val:
         return 0
     val = output_val.strip()
-    converted_val = 0
     try:
-        if val.startswith("result:"):
-             val = val[7:].strip()
-
-        # Handle Tau's bitvector literal wrapper forms like:
-        #   "{ #x01 }:bv[8]" or "{ 1 }:bv[64]"
-        if val.startswith("{") and "}" in val:
-            inner = val[val.find("{") + 1 : val.find("}")].strip()
-            # Strip any trailing commas/spaces in pretty-printer outputs.
-            val = inner.strip().rstrip(",")
-             
-        if val.startswith("#b"):
-            converted_val = int(val[2:], 2)
-        elif val.startswith("#x"):
-            converted_val = int(val[2:], 16)
-        else:
-            converted_val = int(val)
+        return tau_defs.decode_tau_int(val)
     except Exception:
-        converted_val = 0
-    
-    return converted_val
+        return 0
 
 
 __all__ = [
