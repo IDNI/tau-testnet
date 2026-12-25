@@ -5,6 +5,7 @@ import threading
 import json
 import logging
 import os
+import re
 from contextlib import contextmanager, ExitStack
 from typing import Dict, List, Optional
 import db
@@ -1888,6 +1889,25 @@ def _check_genesis_storage_value(value, path, key):
                      path, key, "a value other than NaN")
 
 
+_ACCOUNT_KEY = re.compile(r"[0-9a-f]{96}")
+
+
+def _is_account_key(value):
+    return isinstance(value, str) and _ACCOUNT_KEY.fullmatch(value) is not None
+
+
+def _check_genesis_account_keys(data, path):
+    # The key text is the account name, so one key has one spelling.
+    for address in data.get("accounts_state", {}):
+        _require_genesis(_is_account_key(address), path, f"accounts_state.{address}",
+                         "named by 96 lowercase hex digits")
+    mechanism = (data.get("consensus_meta") or {}).get("mechanism_specific_metadata") or {}
+    beneficiary = mechanism.get("fee_beneficiary")
+    _require_genesis(beneficiary in (None, "") or _is_account_key(beneficiary), path,
+                     "consensus_meta.mechanism_specific_metadata.fee_beneficiary",
+                     "empty or 96 lowercase hex digits")
+
+
 def _checked_genesis_validators(payload, path):
     try:
         return normalize_validator_set(payload)
@@ -1989,6 +2009,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
             _check_genesis_storage_value(
                 _gmeta.get("mechanism_specific_metadata", {}).get(key), genesis_json_path,
                 f"consensus_meta.mechanism_specific_metadata.{key}")
+        _check_genesis_account_keys(genesis_data, genesis_json_path)
         # No later start accepts a database that holds only the block row.
         genesis_validators = _checked_genesis_validators(
             genesis_data["consensus_meta"]["active_validators"], genesis_json_path)
@@ -2050,6 +2071,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         raise ChainStateRefused("FATAL: Database initialized but Genesis Block 0 is missing!")
 
     _check_genesis_existing_chain(genesis_data, genesis_json_path)
+    _check_genesis_account_keys(genesis_data, genesis_json_path)
     expected_genesis_hash = genesis_data["block_0"]["hash"]
     db_genesis = db.get_block_by_hash(db_genesis_hash)
     if db_genesis_hash != expected_genesis_hash:
