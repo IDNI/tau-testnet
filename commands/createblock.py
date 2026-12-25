@@ -16,6 +16,7 @@ from consensus.engine import tx_receipt_key
 from consensus.local_errors import is_local_apply_error, owner_of as local_error_owner
 from consensus.state import compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
+from consensus.rule_budget import split_at_rule_budget, view_rule_tx_budget
 
 
 import tau_commit
@@ -186,6 +187,41 @@ def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_id
         except Exception:
             pass
     return dropped_ids
+
+
+def _defer_over_rule_budget(transactions, execution_transactions, reserved_ids,
+                            budget):
+    """Unreserve the counted rows above `budget`, and the rows that then lose
+    their predecessor. All three lists are mutated in lockstep."""
+    _, deferred = split_at_rule_budget(execution_transactions, budget)
+    if not deferred:
+        return []
+    # Each sender's rows are in ascending sequence order here (see
+    # _restore_per_sender_sequence_order), so every later row of a sender
+    # follows its first deferred row in the next block.
+    first_deferred: Dict[str, int] = {}
+    for i in deferred:
+        sender = transactions[i].get("sender_pubkey")
+        if sender:
+            first_deferred.setdefault(sender, i)
+    deferred = sorted(set(deferred) | {
+        i for i, tx in enumerate(transactions)
+        if isinstance(tx, dict)
+        and i > first_deferred.get(tx.get("sender_pubkey"), len(transactions))
+    })
+    deferred_ids = [reserved_ids[i] for i in deferred]
+    for i in reversed(deferred):
+        del transactions[i]
+        del execution_transactions[i]
+        del reserved_ids[i]
+    print(
+        f"[INFO][createblock] Deferred {len(deferred_ids)} tx(s) "
+        f"for the block rule budget of {budget}"
+    )
+    db.unreserve_mempool_txs(deferred_ids)
+    return deferred_ids + _drop_sequence_gap_orphans(
+        transactions, execution_transactions, reserved_ids
+    )
 
 
 def _restore_per_sender_sequence_order(transactions, execution_transactions, reserved_ids):
@@ -723,6 +759,13 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
 
         # 2. Derive active_view for next height
         active_view = engine.derive_active_consensus(parent_snapshot, block_number)
+
+        # Select only as many rule rows as the block check accepts. Rows above
+        # the view budget wait for the next block.
+        _defer_over_rule_budget(
+            transactions, execution_transactions, filtered_reserved_ids,
+            view_rule_tx_budget(active_view),
+        )
 
         # 3. Simulate Candidate using apply_block() natively
         # We need a candidate block body structure.
