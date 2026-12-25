@@ -14,7 +14,9 @@ export TAU_IDENTITY_KEY_PATH
 export TAU_MINER_PRIVKEY_PATH
 export TAU_MINER_PUBKEY_PATH
 
-if [[ "${TAU_MINING_ENABLED:-false}" =~ ^(1|true|TRUE|yes|YES)$ ]]; then
+# The same true texts as the node: any case, outer white space.
+mining_enabled="${TAU_MINING_ENABLED:-false}"
+if [[ "${mining_enabled,,}" =~ ^[[:space:]]*(1|true|yes)[[:space:]]*$ ]]; then
     if [[ ! -s "${TAU_MINER_PRIVKEY_PATH}" || ! -s "${TAU_MINER_PUBKEY_PATH}" ]]; then
         echo "[entrypoint] Miner keys not found. Generating new test miner keypair in ${TAU_DATA_DIR}."
         if ! python /app/tau-testnet/scripts/generate_miner_keys.py >/tmp/tau-miner-keygen.log 2>&1; then
