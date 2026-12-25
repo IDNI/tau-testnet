@@ -16,9 +16,11 @@ import secrets
 import hashlib
 import sys
 from py_ecc.bls import G2Basic
+from py_ecc.optimized_bls12_381 import curve_order
 from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_checks import _HEX_DIGITS
 from tau_testnet_cli import rpc
-from tau_testnet_cli.pubkey import PubkeyError, normalize_typed_pubkey
+from tau_testnet_cli.pubkey import normalize_typed_pubkey
 
 # Matches the genesis consensus fee rule (o9); keep in sync with the
 # network's active fee rule. See README: Transaction Fees.
@@ -80,6 +82,7 @@ def _parse_privkey(sk_str: str) -> bytes:
     Accepts:
       - Hex string of exactly 64 hex digits, with or without '0x' prefix.
       - Decimal integer string.
+    The key must be from 1 to the BLS12-381 curve order minus 1.
     """
     s = sk_str.strip()
     # Hex if '0x' prefix or contains hex letters
@@ -88,11 +91,12 @@ def _parse_privkey(sk_str: str) -> bytes:
         raw = bytes.fromhex(h)
         if len(raw) != 32:
             raise ValueError(f"Invalid private key length: {len(raw)} bytes, expected 32.")
-        return raw
-    # Otherwise decimal integer
-    n = int(s, 10)
-    if n < 0 or n >= 1 << (8 * 32):
-        raise ValueError("Private key integer out of range for 32 bytes.")
+        n = int.from_bytes(raw, 'big')
+    else:
+        n = int(s, 10)
+    # py_ecc refuses any other key with an exception that is not a ValueError.
+    if not 0 < n < curve_order:
+        raise ValueError("Private key must be between 1 and the BLS12-381 curve order minus 1.")
     return n.to_bytes(32, 'big')
 
 
@@ -111,28 +115,45 @@ def get_address(args):
         # Convert bytes to integer (the actual private key)
         private_key_int = int.from_bytes(raw_bytes, 'big')
         return G2Basic.SkToPk(private_key_int).hex()
-    return args.address
+    if args.address is None:
+        raise ValueError("--privkey or --address must not be empty.")
+    # The node keeps a balance under the key as sent, so the case stays.
+    address = args.address.strip()
+    if len(address) != 96 or not set(address) <= _HEX_DIGITS:
+        raise ValueError(f"--address must be a public key of 96 hex digits, got {args.address!r}")
+    return address
+
+
+def _print_answer(resp, command):
+    """Print the node answer. Exit with code 1 when it is not an ok envelope."""
+    resp = resp.strip()
+    print(resp)
+    status = rpc.answer_status(resp)
+    if status == "ok":
+        return
+    if status == "error":
+        print(f"Error: node answered {command} with an error.", file=sys.stderr)
+    else:
+        print(f"Error: node gave no readable answer to {command}.", file=sys.stderr)
+    sys.exit(1)
 
 
 def cmd_balance(args):
     addr = get_address(args)
-    resp = rpc_command(f"getbalance {addr}\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command(f"getbalance {addr}\r\n", args.host, args.port), "getbalance")
 
 
 def cmd_history(args):
     addr = get_address(args)
-    resp = rpc_command(f"history {addr}\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command(f"history {addr}\r\n", args.host, args.port), "history")
 
 
 def cmd_createblock(args):
-    resp = rpc_command("createblock\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command("createblock\r\n", args.host, args.port), "createblock")
+
 
 def cmd_gettaustate(args):
-    resp = rpc_command("gettaustate\r\n", args.host, args.port)
-    print(resp.strip())
+    _print_answer(rpc_command("gettaustate\r\n", args.host, args.port), "gettaustate")
 
 
 def cmd_send(args):
@@ -175,13 +196,15 @@ def cmd_send(args):
     try:
         parsed = json.loads(seq_resp)
         if isinstance(parsed, dict) and parsed.get("status") == "ok":
-            seq = parsed.get("data", {}).get("sequence_number")
+            data = parsed.get("data")
+            if isinstance(data, dict):
+                seq = data.get("sequence_number")
     except (ValueError, TypeError):
         pass
-    if not isinstance(seq, int):
-        print(f"Warning: Could not get sequence number from server ({seq_resp}), falling back to history count")
-        hist = rpc_command(f"history {sender_pk}\r\n", args.host, args.port).splitlines()
-        seq = len(hist) - 1 if len(hist) > 1 else 0
+    # No other answer gives the sequence. The node refuses a guessed one.
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        print(f"Error: node gave no sequence number: {seq_resp}", file=sys.stderr)
+        sys.exit(1)
     expiration = int(time.time()) + args.expiry
 
     # The height deadline, counted from the tip that came back with the
@@ -196,16 +219,18 @@ def cmd_send(args):
     except (AttributeError, TypeError):
         tip_height = None
     if tip_height is None:
-        print("Error: node did not report tip_height; cannot set expire_at_height.")
-        return
+        print("Error: node did not report tip_height; cannot set expire_at_height.",
+              file=sys.stderr)
+        sys.exit(1)
     # Counted from the next height: admission refuses expire_at_height <=
     # tip + 1, so --expire-in-blocks N is the number of blocks the transaction
     # can land in, and 1 still leaves it the next one.
     expire_in = getattr(args, "expire_in_blocks", None)
     expire_in = tau_defs.DEFAULT_TX_EXPIRY_BLOCKS if expire_in is None else int(expire_in)
     if expire_in < 1:
-        print(f"Error: --expire-in-blocks must be at least 1, got {expire_in}.")
-        return
+        print(f"Error: --expire-in-blocks must be at least 1, got {expire_in}.",
+              file=sys.stderr)
+        sys.exit(1)
     expire_at_height = tip_height + 1 + expire_in
     
     # Build operations dictionary
@@ -273,8 +298,16 @@ def cmd_send(args):
     payload["signature"] = sig.hex()
     blob = json.dumps(payload, separators=(",", ":"))
     cmd = f"sendtx '{blob}'\r\n"
-    resp = rpc_command(cmd, args.host, args.port)
-    print(resp.strip())
+    resp = rpc_command(cmd, args.host, args.port).strip()
+    print(resp)
+    outcome = rpc.tx_outcome(resp)
+    if outcome == rpc.TX_REFUSED:
+        print("Error: node refused the transaction.", file=sys.stderr)
+        sys.exit(1)
+    if outcome == rpc.TX_UNKNOWN:
+        print("Error: node gave no readable answer to sendtx, "
+              "so the outcome of the transaction is unknown.", file=sys.stderr)
+        sys.exit(1)
 
 
 def main():
@@ -328,7 +361,10 @@ def main():
     args = parser.parse_args()
     try:
         args.func(args)
-    except PubkeyError as exc:
+    except (ValueError, rpc.RpcError) as exc:
+        # A ValueError of `new` comes from the key library, not from the input.
+        if args.func is cmd_new:
+            raise
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
