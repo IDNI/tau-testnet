@@ -8,6 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import pytest
+from py_ecc.bls import G2Basic
 
 from consensus.retractable import (
     KIND_HEIGHT,
@@ -19,7 +20,7 @@ from consensus.tx_signing import verify_tx_signature
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
 
 RID = "ab" * 32
-OTHER = "bb" * 48
+OTHER = G2Basic.SkToPk(2).hex()
 TIP = 7
 
 

@@ -10,6 +10,13 @@ import re
 sys.path.append(os.getcwd())
 import tau_defs
 import wallet
+from py_ecc.bls import G2Basic as RealG2Basic
+
+# The keys of private keys 1 (the sender in setUp) and 2.
+SENDER = RealG2Basic.SkToPk(1).hex()
+RECIPIENT = RealG2Basic.SkToPk(2).hex()
+BAD_FORM = "Invalid 'to' address: must be a 96-character hex BLS12-381 public key."
+BAD_KEY = "Invalid 'to' address: not a valid BLS12-381 public key."
 
 class TestWalletConsole(unittest.TestCase):
     def setUp(self):
@@ -130,13 +137,14 @@ class TestWalletConsole(unittest.TestCase):
         sent = self._send_with_expire_in(mock_rpc, 0)
         self.assertFalse(any("sendtx" in c for c in sent))
 
-    def _send_transfer(self, mock_rpc, amount=None, transfer=None):
-        self.mock_args.to = "b" * 96 if amount is not None else None
+    def _send_transfer(self, mock_rpc, amount=None, transfer=None, to=RECIPIENT,
+                       operations_json=None):
+        self.mock_args.to = to if amount is not None else None
         self.mock_args.amount = amount
         self.mock_args.rule = None
         self.mock_args.transfer = transfer
         self.mock_args.operation = None
-        self.mock_args.operations_json = None
+        self.mock_args.operations_json = operations_json
 
         def rpc_side_effect(cmd, host, port):
             if "getsequence" in cmd:
@@ -152,7 +160,7 @@ class TestWalletConsole(unittest.TestCase):
     @patch('wallet.rpc_command')
     @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
     def test_amount_zero_is_refused_before_the_sign(self, mock_sign, mock_rpc):
-        for kwargs in ({"amount": 0}, {"transfer": ["b" * 96 + ":0"]}):
+        for kwargs in ({"amount": 0}, {"transfer": [RECIPIENT + ":0"]}):
             with self.subTest(**kwargs):
                 mock_rpc.reset_mock()
                 with self.assertRaises(ValueError):
@@ -167,13 +175,13 @@ class TestWalletConsole(unittest.TestCase):
         for amount in ("0", str(tau_defs.MAX_TRANSFER_VALUE + 1)):
             with self.subTest(amount=amount):
                 with self.assertRaisesRegex(ValueError, "Amount must be between 1 and"):
-                    self._send_transfer(mock_rpc, transfer=["b" * 96 + ":" + amount])
+                    self._send_transfer(mock_rpc, transfer=[RECIPIENT + ":" + amount])
                 mock_sign.assert_not_called()
 
     @patch('wallet.rpc_command')
     @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
     def test_transfer_with_no_separator_shows_the_format(self, mock_sign, mock_rpc):
-        transfer = "b" * 96
+        transfer = RECIPIENT
         with self.assertRaisesRegex(
                 ValueError,
                 re.escape(f"Invalid transfer format '{transfer}'. Use 'to_address:amount'")):
@@ -184,7 +192,7 @@ class TestWalletConsole(unittest.TestCase):
     @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
     def test_transfer_amount_that_is_no_whole_number_shows_the_amount(self, mock_sign, mock_rpc):
         for amount in ("abc", "", "1.5", "1e3"):
-            transfer = "b" * 96 + ":" + amount
+            transfer = RECIPIENT + ":" + amount
             with self.subTest(amount=amount):
                 with self.assertRaisesRegex(
                         ValueError,
@@ -195,12 +203,65 @@ class TestWalletConsole(unittest.TestCase):
     @patch('wallet.rpc_command')
     @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
     def test_amount_one_is_sent(self, mock_sign, mock_rpc):
-        for kwargs in ({"amount": 1}, {"transfer": ["b" * 96 + ":1"]}):
+        for kwargs in ({"amount": 1}, {"transfer": [RECIPIENT + ":1"]}):
             with self.subTest(**kwargs):
                 mock_rpc.reset_mock()
                 sendtx = self._send_transfer(mock_rpc, **kwargs)[1]
                 data = json.loads(sendtx[sendtx.find("'{") + 1:sendtx.rfind("}'") + 1])
                 self.assertEqual(data["operations"]["1"][0][2], "1")
+
+    def _send_to(self, mock_rpc, form, to):
+        if form == "to":
+            return self._send_transfer(mock_rpc, amount=5, to=to)
+        if form == "transfer":
+            return self._send_transfer(mock_rpc, transfer=[to + ":5"])
+        ops = json.dumps({"1": [[SENDER, to, "5"]]})
+        return self._send_transfer(mock_rpc, operations_json=ops)
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_bad_recipient_is_refused_with_the_node_text(self, mock_sign, mock_rpc):
+        cases = (
+            (RECIPIENT[:40], BAD_FORM),
+            ("z" * 96, BAD_FORM),
+            ("b" * 96, BAD_KEY),
+            ("c0" + "00" * 47, BAD_KEY),
+            (SENDER, "'to' address is the sender"),
+            (SENDER.upper(), "'to' address is the sender"),
+        )
+        for form in ("to", "transfer", "operations_json"):
+            for to, error in cases:
+                with self.subTest(form=form, to=to):
+                    mock_rpc.reset_mock()
+                    with self.assertRaisesRegex(ValueError, "^" + re.escape(error) + "$"):
+                        self._send_to(mock_rpc, form, to)
+                    mock_sign.assert_not_called()
+                    self.assertFalse(
+                        any("sendtx" in c[0][0] for c in mock_rpc.call_args_list))
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_transfer_value_that_is_no_list_is_refused(self, mock_sign, mock_rpc):
+        for transfers in ({"a": 1}, "x", 0, False):
+            with self.subTest(transfers=transfers):
+                mock_rpc.reset_mock()
+                with self.assertRaisesRegex(
+                        ValueError, "^" + re.escape("transfers (key '1') must be a list") + "$"):
+                    self._send_transfer(mock_rpc, operations_json=json.dumps({"1": transfers}))
+                mock_sign.assert_not_called()
+                self.assertFalse(
+                    any("sendtx" in c[0][0] for c in mock_rpc.call_args_list))
+
+    @patch('wallet.rpc_command')
+    @patch('wallet.G2Basic.Sign', return_value=b"\x00" * 96)
+    def test_valid_recipient_is_sent(self, mock_sign, mock_rpc):
+        for form in ("to", "transfer", "operations_json"):
+            for to in (RECIPIENT, RECIPIENT.upper()):
+                with self.subTest(form=form, to=to):
+                    mock_rpc.reset_mock()
+                    sendtx = self._send_to(mock_rpc, form, to)[1]
+                    data = json.loads(sendtx[sendtx.find("'{") + 1:sendtx.rfind("}'") + 1])
+                    self.assertEqual(data["operations"]["1"][0][1], to)
 
 
 if __name__ == '__main__':

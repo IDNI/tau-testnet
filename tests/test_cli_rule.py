@@ -11,6 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import pytest
+from py_ecc.bls import G2Basic
 
 import tau_defs
 from consensus.tx_signing import verify_tx_signature
@@ -18,7 +19,7 @@ from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
 
 RULE = "always ( o5[t]:bv[24] = { #x000000 }:bv[24] )."
 OFFER_ID = "ab" * 32
-OTHER = "bb" * 48
+OTHER = G2Basic.SkToPk(2).hex()
 # The tip a node reports alongside the sequence. A getsequence answer without
 # one reads as a node too old to report it, and the CLI asks getblocks instead.
 TIP = 7

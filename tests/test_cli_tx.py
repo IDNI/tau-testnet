@@ -17,6 +17,8 @@ from commands.sendtx import _get_signing_message_bytes
 from consensus.tx_checks import check_transfer
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
 
+TO_A = G2Basic.SkToPk(2).hex()
+TO_B = G2Basic.SkToPk(3).hex()
 
 # --------------------------------------------------------------------------- #
 # Library-level (tx.py)
@@ -35,7 +37,7 @@ def test_build_user_tx_includes_required_fields():
         sequence_number=5,
         expiration_time=1234567890,
         expire_at_height=5000,
-        operations={"1": [[pk, "ab" * 48, "10"]]},
+        operations={"1": [[pk, TO_A, "10"]]},
     )
     assert payload["tx_type"] == "user_tx"
     assert payload["sender_pubkey"] == pk
@@ -87,9 +89,9 @@ def test_cli_amount_check_matches_the_node(amount):
 def test_assemble_operations_refuses_an_amount_out_of_range(amount):
     sk_hex, pk = _make_keypair()
     with pytest.raises(ValueError, match="transfer amount"):
-        tx_mod.assemble_operations(sender_pubkey=pk, to="ab" * 48, amount=amount)
+        tx_mod.assemble_operations(sender_pubkey=pk, to=TO_A, amount=amount)
     with pytest.raises(ValueError, match="transfer amount"):
-        tx_mod.assemble_operations(sender_pubkey=pk, transfers=[f"{'cd' * 48}:{amount}"])
+        tx_mod.assemble_operations(sender_pubkey=pk, transfers=[f"{TO_B}:{amount}"])
 
 
 def test_parse_transfer_flag_ok_and_invalid():
@@ -127,8 +129,8 @@ def test_sign_tx_matches_canonical_chain():
 
 def test_assemble_operations_supports_to_amount_and_transfer():
     sk_hex, pk = _make_keypair()
-    other = "ab" * 48
-    third = "cd" * 48
+    other = TO_A
+    third = TO_B
     ops = tx_mod.assemble_operations(
         sender_pubkey=pk,
         to=other,
@@ -145,14 +147,14 @@ def test_assemble_operations_supports_to_amount_and_transfer():
 def test_assemble_operations_to_without_amount_raises():
     sk_hex, pk = _make_keypair()
     with pytest.raises(ValueError):
-        tx_mod.assemble_operations(sender_pubkey=pk, to="ab" * 48, amount=None)
+        tx_mod.assemble_operations(sender_pubkey=pk, to=TO_A, amount=None)
 
 
 def test_assemble_operations_rejects_negative_amount():
     sk_hex, pk = _make_keypair()
     with pytest.raises(ValueError):
         tx_mod.assemble_operations(
-            sender_pubkey=pk, to="ab" * 48, amount=-1
+            sender_pubkey=pk, to=TO_A, amount=-1
         )
 
 
@@ -172,6 +174,141 @@ def test_assemble_operations_json_overrides(tmp_path):
         sender_pubkey=pk, operations_json=ops_file
     )
     assert ops == {"7": "raw"}
+
+
+SENDER_SK = "00" * 31 + "01"
+SENDER = G2Basic.SkToPk(1).hex()
+NO_BLS_KEY = "b" * 96
+ZERO_KEY = "c0" + "00" * 47
+BAD_FORM = "must be a 96-character hex BLS12-381 public key."
+BAD_KEY = "not a valid BLS12-381 public key."
+# Each bad recipient, and the end of the node's text for it.
+BAD_RECIPIENTS = [
+    pytest.param(TO_A[:40], BAD_FORM, id="short"),
+    pytest.param("z" * 96, BAD_FORM, id="not-hex"),
+    pytest.param(TO_A + "00", BAD_FORM, id="long"),
+    pytest.param(NO_BLS_KEY, BAD_KEY, id="no-bls-key"),
+    pytest.param(ZERO_KEY, BAD_KEY, id="zero-point"),
+]
+
+
+def test_the_test_keys_match_the_node_verdict():
+    from consensus import bls
+    assert bls.pubkey_valid(bytes.fromhex(TO_A))
+    assert not bls.pubkey_valid(bytes.fromhex(NO_BLS_KEY))
+    assert not bls.pubkey_valid(bytes.fromhex(ZERO_KEY))
+
+
+def _assemble(form, to, tmp_path):
+    if form == "to":
+        return tx_mod.assemble_operations(sender_pubkey=SENDER, to=to, amount=5)
+    if form == "transfer":
+        return tx_mod.assemble_operations(sender_pubkey=SENDER, transfers=[f"{to}:5"])
+    ops_file = tmp_path / "ops.json"
+    ops_file.write_text(json.dumps({"1": [[SENDER, to, "5"]]}), encoding="utf-8")
+    return tx_mod.assemble_operations(sender_pubkey=SENDER, operations_json=ops_file)
+
+
+@pytest.mark.parametrize("form", ["to", "transfer", "operations_json"])
+@pytest.mark.parametrize("to,error", BAD_RECIPIENTS + [
+    pytest.param(SENDER, "'to' address is the sender", id="own-key"),
+    pytest.param(SENDER.upper(), "'to' address is the sender", id="own-key-upper"),
+])
+def test_assemble_operations_refuses_a_bad_recipient_with_the_node_text(form, to, error, tmp_path):
+    with pytest.raises(ValueError) as exc:
+        _assemble(form, to, tmp_path)
+    assert str(exc.value) == check_transfer([SENDER, to, "5"], SENDER)
+    assert str(exc.value).endswith(error)
+
+
+@pytest.mark.parametrize("form", ["to", "transfer", "operations_json"])
+@pytest.mark.parametrize("to", [TO_A, TO_A.upper()])
+def test_assemble_operations_keeps_a_valid_recipient(form, to, tmp_path):
+    assert _assemble(form, to, tmp_path)["1"] == [[SENDER, to, "5"]]
+
+
+def test_assemble_operations_with_no_transfer_list_needs_no_recipient(tmp_path):
+    ops_file = tmp_path / "ops.json"
+    ops_file.write_text(json.dumps({"13": "x"}), encoding="utf-8")
+    assert tx_mod.assemble_operations(sender_pubkey=SENDER, operations_json=ops_file) == {"13": "x"}
+
+
+@pytest.mark.parametrize("transfers", [{"a": 1}, "x", 0, False])
+def test_assemble_operations_refuses_a_transfer_value_that_is_no_list(tmp_path, transfers):
+    ops_file = tmp_path / "ops.json"
+    ops_file.write_text(json.dumps({"1": transfers}), encoding="utf-8")
+    with pytest.raises(ValueError) as exc:
+        tx_mod.assemble_operations(sender_pubkey=SENDER, operations_json=ops_file)
+    assert str(exc.value) == "transfers (key '1') must be a list"
+
+
+def _build_with_recipient(builder, recipient):
+    common = dict(sender_pubkey=SENDER, sequence_number=0, expiration_time=10**10,
+                  expire_at_height=100)
+    if builder == "rule_offer":
+        return tx_mod.build_rule_offer_tx(recipient_pubkey=recipient,
+                                          rule_text="always.", **common)
+    if builder == "approval_request":
+        return tx_mod.build_approval_request_tx(recipient_pubkey=recipient, amount=1,
+                                                approvers={18: TO_B}, **common)
+    return tx_mod.build_retractable_transfer_tx(recipient_pubkey=recipient, amount=1,
+                                                release_at_height=50, **common)
+
+
+BUILDERS = ["rule_offer", "approval_request", "retractable_transfer"]
+
+
+@pytest.mark.parametrize("builder", BUILDERS)
+@pytest.mark.parametrize("to,error", BAD_RECIPIENTS + [
+    pytest.param(None, BAD_FORM, id="none"),
+])
+def test_builders_refuse_a_bad_recipient_with_the_node_text(builder, to, error):
+    with pytest.raises(ValueError) as exc:
+        _build_with_recipient(builder, to)
+    assert str(exc.value) == "Invalid recipient_pubkey: " + error
+
+
+@pytest.mark.parametrize("builder", BUILDERS)
+@pytest.mark.parametrize("to", [TO_A, TO_A.upper()])
+def test_builders_keep_a_valid_recipient(builder, to):
+    assert _build_with_recipient(builder, to)["recipient_pubkey"] == TO_A
+
+
+def test_rule_offer_builder_refuses_the_own_key():
+    with pytest.raises(ValueError) as exc:
+        _build_with_recipient("rule_offer", SENDER)
+    assert str(exc.value) == "rule_offer recipient must differ from the offerer."
+
+
+@pytest.mark.parametrize("builder", ["approval_request", "retractable_transfer"])
+def test_builders_keep_the_own_key_that_the_node_accepts(builder):
+    assert _build_with_recipient(builder, SENDER)["recipient_pubkey"] == SENDER
+
+
+def _sender_argv(command, to):
+    key = ["--privkey", SENDER_SK, "--to", to]
+    return {
+        "tx-send": ["tx", "send", *key, "--amount", "1"],
+        "rule-offer": ["rule", "offer", *key, "--rule", "always.",
+                       "--expire-at-height", "500"],
+        "approval-request": ["approval", "request", *key, "--amount", "1",
+                             "--approver", f"18={TO_B}"],
+        "retractable-send": ["retractable", "send", *key, "--amount", "5",
+                             "--release-in", "3", "--expire-at-height", "9000"],
+    }[command]
+
+
+@pytest.mark.parametrize("command", ["tx-send", "rule-offer", "approval-request",
+                                     "retractable-send"])
+@pytest.mark.parametrize("to,error", BAD_RECIPIENTS)
+def test_cli_senders_refuse_a_bad_recipient_before_the_sign(command, to, error):
+    recorded = []
+    with patch.object(tx_mod, "sign_tx", side_effect=AssertionError("signed")):
+        rc, _, err = _run_cli(_sender_argv(command, to), send_responses=[SEQ],
+                              recorded=recorded)
+    assert rc == cli.EXIT_LOCAL
+    assert err.strip().endswith(error)
+    assert all(c.startswith("getsequence ") for c in recorded)
 
 
 # --------------------------------------------------------------------------- #
@@ -219,7 +356,7 @@ def test_tx_send_builds_signed_payload(tmp_path, monkeypatch):
     record = json.loads((tmp_path / "alice.json").read_text())
     sk_hex = record["private_key_hex"]
     pk_hex = record["public_key_hex"]
-    recipient = "ab" * 48
+    recipient = TO_A
 
     recorded = []
     rc, out, err = _run_cli(
@@ -279,7 +416,7 @@ def test_tx_send_falls_back_to_getblocks_for_the_tip(tmp_path, monkeypatch):
 
     recorded = []
     rc, _, err = _run_cli(
-        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"],
+        ["tx", "send", "--key", "alice", "--to", TO_A, "--amount", "1"],
         send_responses=[
             '{"status":"ok","command":"getsequence","data":{"address":"x","sequence_number":0}}',
             chain,
@@ -302,7 +439,7 @@ def test_tx_send_negative_amount_exits_4():
             "--privkey",
             "1" * 64,
             "--to",
-            "ab" * 48,
+            TO_A,
             "--amount",
             "-1",
         ],
@@ -332,7 +469,7 @@ def test_tx_send_error_response_exits_1(tmp_path, monkeypatch):
             "--key",
             "alice",
             "--to",
-            "ab" * 48,
+            TO_A,
             "--amount",
             "1",
         ],
@@ -387,8 +524,8 @@ def test_tx_send_multiple_transfers_combine(tmp_path, monkeypatch):
     keys_mod.save_key("alice", tmp_path)
     record = json.loads((tmp_path / "alice.json").read_text())
     pk_hex = record["public_key_hex"]
-    a = "ab" * 48
-    b = "cd" * 48
+    a = TO_A
+    b = TO_B
 
     recorded = []
     rc, _, _ = _run_cli(
@@ -419,7 +556,7 @@ def test_tx_send_with_fee_asks_for_no_estimate(tmp_path, monkeypatch):
     keys_mod.save_key("alice", tmp_path)
     recorded = []
     rc, _, err = _run_cli(
-        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1",
+        ["tx", "send", "--key", "alice", "--to", TO_A, "--amount", "1",
          "--fee", "30"],
         send_responses=[SEQ, QUEUED],
         recorded=recorded,
@@ -447,7 +584,7 @@ def test_tx_send_stops_before_the_final_signature_without_an_estimate(
     answer = answers[-1]
     recorded = []
     rc, out, err = _run_cli(
-        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"],
+        ["tx", "send", "--key", "alice", "--to", TO_A, "--amount", "1"],
         send_responses=[SEQ, *answers],
         recorded=recorded,
     )
@@ -467,7 +604,7 @@ def test_tx_send_retries_a_busy_estimate_with_a_backoff(tmp_path, monkeypatch):
     keys_mod.save_key("alice", tmp_path)
     recorded = []
     rc, out, err = _run_cli(
-        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"],
+        ["tx", "send", "--key", "alice", "--to", TO_A, "--amount", "1"],
         send_responses=[SEQ, BUSY, BUSY, ESTIMATE, QUEUED],
         recorded=recorded,
     )
@@ -484,7 +621,7 @@ def test_an_admission_refusal_is_not_framed_as_a_fee_problem(tmp_path, monkeypat
     keys_mod.save_key("alice", tmp_path)
     recorded = []
     rc, out, err = _run_cli(
-        ["tx", "send", "--key", "alice", "--to", "ab" * 48, "--amount", "1"],
+        ["tx", "send", "--key", "alice", "--to", TO_A, "--amount", "1"],
         send_responses=[SEQ, REFUSED],
         recorded=recorded,
     )

@@ -735,6 +735,55 @@ function transferAmountToSend(recipient, amountVal, hasRule) {
     return amountVal.toString();
 }
 
+const BLS_FIELD_PRIME = BigInt(
+    "0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab"
+);
+
+// The checks of _g1_encoding_canonical in consensus/bls.py, in its order.
+// The decoders of the @noble/curves versions differ on these encodings.
+function g1EncodingCanonical(hex) {
+    const z = BigInt("0x" + hex);
+    const bit = (n) => ((z >> BigInt(n)) & 1n) === 1n;
+    if (!bit(383)) {
+        return false;
+    }
+    const body = z & ((1n << 381n) - 1n);
+    const isInfinity = body === 0n;
+    if (bit(382) !== isInfinity) {
+        return false;
+    }
+    if (isInfinity) {
+        return !bit(381);
+    }
+    return body < BLS_FIELD_PRIME;
+}
+
+// The node's reason for a bad recipient, or null. The checks and texts are
+// those of validate_bls_pubkey and check_transfer in consensus/tx_checks.py.
+function recipientError(recipient, senderPub) {
+    const name = "'to' address";
+    if (!/^[0-9a-fA-F]{96}$/.test(recipient)) {
+        return `Invalid ${name}: must be a 96-character hex BLS12-381 public key.`;
+    }
+    if (!g1EncodingCanonical(recipient)) {
+        return `Invalid ${name}: not a valid BLS12-381 public key.`;
+    }
+    let point = null;
+    try {
+        point = bls.G1.ProjectivePoint.fromHex(recipient.toLowerCase());
+        point.assertValidity();
+    } catch (e) {
+        point = null;
+    }
+    if (!point || point.equals(bls.G1.ProjectivePoint.ZERO)) {
+        return `Invalid ${name}: not a valid BLS12-381 public key.`;
+    }
+    if (recipient.toLowerCase() === senderPub.toLowerCase()) {
+        return "'to' address is the sender";
+    }
+    return null;
+}
+
 async function onSendTransaction() {
     if (!currentKeyPair) {
         log("No wallet loaded.", "error");
@@ -799,6 +848,11 @@ async function onSendTransaction() {
         return;
     }
     if (transferAmount !== null) {
+        const err = recipientError(recipient, senderPub);
+        if (err) {
+            log(err, "error");
+            return;
+        }
         // "1" is transfer: [[from, to, amount]]
         ops["1"] = [[senderPub, recipient, transferAmount]];
     }

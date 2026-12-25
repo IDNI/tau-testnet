@@ -1,6 +1,7 @@
 // Loads web-wallet/app.js in node with a fake page and a fake node, and
 // drives a send through the form only. Stdin: {app, privkey, recipient,
-// amount, rule}. Stdout: the confirm texts, the RPC commands and the log.
+// amount, rule, validKeys}. Stdout: the confirm texts, the RPC commands and
+// the log.
 import { readFileSync } from 'node:fs';
 import * as nodeModule from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -16,14 +17,37 @@ const fromHex = (h) => {
     if (h.length % 2 || /[^0-9a-f]/i.test(h)) throw new Error('bad hex');
     return Uint8Array.from(h.match(/../g) || [], (x) => parseInt(x, 16));
 };
+// Node has no copy of @noble/curves here, so the test names the valid keys.
+// The fake is the most lenient decoder: it ignores the three flag bits,
+// takes the body mod p and checks no subgroup, so (0, 2) is a point.
+const FIELD_PRIME = BigInt('0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf'
+    + '6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab');
+const bodyModP = (hex) => (BigInt('0x' + hex) & ((1n << 381n) - 1n)) % FIELD_PRIME;
+function fakeG1Points(validKeys) {
+    const point = () => ({ assertValidity() {}, equals(other) { return other === this; } });
+    const ZERO = point();
+    const validBodies = validKeys.map(bodyModP);
+    return {
+        ZERO,
+        fromHex(hex) {
+            if (hex === 'c0' + '00'.repeat(47)) return ZERO;
+            const body = bodyModP(hex);
+            if (body !== 0n && !validBodies.includes(body)) throw new Error('bad point');
+            return point();
+        },
+    };
+}
 globalThis.__walletCrypto = {
     bytesToHex: toHex,
     hexToBytes: fromHex,
     // The send stops at the confirm dialog, so no real key math runs.
     bls12_381: {
-        getPublicKey: (priv) => Uint8Array.from({ length: 48 }, (_, i) => priv[i % priv.length]),
+        // The first byte gets the compression flag, as in a real key.
+        getPublicKey: (priv) => Uint8Array.from(
+            { length: 48 }, (_, i) => priv[i % priv.length] | (i === 0 ? 0x80 : 0)),
         sign: () => { throw new Error('no sign in this test'); },
         utils: { randomPrivateKey: () => new Uint8Array(32).fill(7) },
+        G1: { ProjectivePoint: fakeG1Points(input.validKeys || []) },
     },
     sha256: () => { throw new Error('no hash in this test'); },
 };
