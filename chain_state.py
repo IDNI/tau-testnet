@@ -1855,6 +1855,11 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 "refusing to re-provision genesis. Restore the database or resync the node."
             )
         print("[INFO][chain_state] No persistent state found, provisioning Genesis Block 0.")
+        try:
+            genesis_validators = normalize_validator_set(
+                genesis_data["consensus_meta"]["active_validators"])
+        except ValueError as exc:
+            raise ValueError(f"FATAL: genesis active_validators: {exc}") from exc
         block_0_payload = genesis_data["block_0"]
         genesis_block = block_module.Block.from_dict(block_0_payload)
         db.add_block(genesis_block)
@@ -1883,7 +1888,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 archival_updates=[],
                 votes={}
             )
-            _lifecycle_manager.active_validators = normalize_validator_set(meta["active_validators"])
+            _lifecycle_manager.active_validators = genesis_validators
             # Genesis may pin the quorum policy network-wide; overrides the local config knob.
             _lifecycle_manager.quorum_policy = meta.get("mechanism_specific_metadata", {}).get("vote_quorum", "")
             _lifecycle_manager.eligibility_mode = meta.get("mechanism_specific_metadata", {}).get("eligibility_mode", "")

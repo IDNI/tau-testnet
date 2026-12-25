@@ -329,6 +329,51 @@ def test_derive_pubkey_rejects_wrong_length():
         gen_genesis.derive_pubkey_from_privkey("00" + "11" * 30)  # 62 chars
 
 
+# 96 characters each, but not 96 lowercase hex digits.
+WHITESPACE_KEYS = [
+    "ab " * 32,
+    "ab\t" * 32,
+    "  " + "ab" * 47,
+    "ab" * 47 + "\n\n",
+    " " * 96,
+]
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS)
+def test_validate_validator_key_refuses_whitespace(text):
+    with pytest.raises(ValueError, match="non-hex characters"):
+        gen_genesis.validate_validator_key(text)
+
+
+def test_validate_validator_key_keeps_its_errors():
+    key = "ab" * 48
+    assert gen_genesis.validate_validator_key(key) == bytes.fromhex(key)
+    with pytest.raises(ValueError, match="got 97"):
+        gen_genesis.validate_validator_key(key + "\n")
+    with pytest.raises(ValueError, match="strictly lowercase"):
+        gen_genesis.validate_validator_key(key.upper())
+    with pytest.raises(ValueError, match="non-hex characters"):
+        gen_genesis.validate_validator_key("ZZ" * 48)
+    with pytest.raises(ValueError, match="0x prefix"):
+        gen_genesis.validate_validator_key("0x" + key[:94])
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS + ["ab" * 48 + "\n"])
+@pytest.mark.parametrize("argv_of", [
+    lambda text: ["--validator-key", text],
+    lambda text: ["--validator-key", "a" * 96, "--genesis-address", text],
+    lambda text: ["--validator-key", "a" * 96, "--account", f"{text}:5"],
+    lambda text: ["--validator-key", "a" * 96, "--fee-beneficiary", text],
+], ids=["validator-key", "genesis-address", "account", "fee-beneficiary"])
+def test_gen_genesis_refuses_a_whitespace_key(text, argv_of):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        result, out_path = _run_gen_genesis_argv(argv_of(text), tmpdir)
+        assert result.returncode != 0
+        assert not os.path.exists(out_path)
+        output = result.stderr + result.stdout
+        assert "hex" in output and "48 bytes" not in output, output
+
+
 
 def test_fee_beneficiary_default_is_byte_identical_to_omitting_it():
     """Issue #25 hash-compat: passing the default explicitly must produce the

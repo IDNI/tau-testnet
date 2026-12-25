@@ -56,6 +56,37 @@ def test_an_empty_database_still_provisions_genesis(node_state):
     assert db.get_canonical_head_block()["header"]["block_number"] == 0
 
 
+@pytest.mark.parametrize("text", [
+    "ab " * 32,
+    "ab\t" * 32,
+    "  " + "ab" * 47,
+    "ab" * 47 + "\n\n",
+    " " * 96,
+    "ab" * 48 + "\n",
+])
+def test_a_genesis_validator_key_with_whitespace_is_refused_before_block_zero(
+        node_state, monkeypatch, tmp_path, text):
+    with open(GENESIS, encoding="utf-8") as f:
+        genesis = json.load(f)
+    genesis["consensus_meta"]["active_validators"] = [text]
+    path = tmp_path / "genesis.json"
+    path.write_text(json.dumps(genesis), encoding="utf-8")
+    for name in ("_genesis_accounts_state", "_genesis_active_validators",
+                 "_genesis_vote_quorum", "_genesis_eligibility_mode",
+                 "_genesis_fee_beneficiary", "_genesis_faucet_amount",
+                 "_genesis_approval_slots_active", "_genesis_application_rules",
+                 "_genesis_consensus_rules"):
+        monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
+    with db._db_lock:
+        for table in ("blocks", "chain_state", "accounts"):
+            db._db_conn.execute(f"DELETE FROM {table}")
+        db._db_conn.commit()
+    before = _rows()
+    with pytest.raises(ValueError, match="FATAL: genesis active_validators"):
+        chain_state.load_genesis(str(path))
+    assert _rows() == before
+
+
 def _stale_head(monkeypatch):
     monkeypatch.setattr(chain_state, "load_genesis", lambda *a, **k: None)
     monkeypatch.setattr(chain_state, "_canonical_head_hash", "ab" * 32)
