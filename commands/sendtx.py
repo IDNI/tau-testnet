@@ -1,7 +1,10 @@
+import copy
 import hashlib
 import json
 import logging
+import math
 import os
+import threading
 import time
 
 
@@ -58,7 +61,7 @@ from db import add_mempool_tx
 from network import bus as network_bus
 from network.protocols import TAU_MAX_TX_BYTES_BY_TYPE
 import api_response
-from rate_limit import KeyedBuckets
+from rate_limit import KeyedBuckets, RecentAnswers, WaitersFull
 
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,52 @@ _estimate_buckets = KeyedBuckets(_ESTIMATE_SLOT_SECONDS_BURST,
 
 def reset_estimate_limits() -> None:
     _estimate_buckets.clear()
+
+
+# A clause that does not build drops the admission policy worker and its cache,
+# so each sender gets a few such builds at once, then one each cooldown.
+_CLAUSE_BUILD_MAX_KEYS = 4096
+_CLAUSE_BUILD_MAX_ANSWER_BYTES = 16 * 1024 * 1024
+
+
+class _ClauseBuildLimits:
+    """The tokens of each sender and the answers about its failed clauses.
+
+    A sender can fail at most `failures + 1` builds in one cooldown, so the
+    answers of all of them stay until they expire, unless the table is full.
+    At most `failures` requests of one sender wait for the build of a clause.
+    """
+
+    def __init__(self, failures: int, cooldown: float, clock=time.monotonic):
+        self.settings = (failures, cooldown)
+        self.tokens = KeyedBuckets(float(failures), 1.0 / float(cooldown),
+                                   _CLAUSE_BUILD_MAX_KEYS, clock=clock)
+        self.failed = RecentAnswers(failures + 1, float(cooldown), _CLAUSE_BUILD_MAX_KEYS,
+                                    _CLAUSE_BUILD_MAX_ANSWER_BYTES, clock=clock,
+                                    max_waiting=failures)
+
+
+_clause_build_clock = time.monotonic
+_clause_build_limits_lock = threading.Lock()
+_clause_build_limits_now: "_ClauseBuildLimits | None" = None
+
+
+def _clause_build_limits() -> _ClauseBuildLimits:
+    """The limits of the settings now, built at first use and after a change."""
+    global _clause_build_limits_now
+    authority = config.settings.authority
+    wanted = (authority.clause_build_failures, authority.clause_build_cooldown)
+    with _clause_build_limits_lock:
+        if _clause_build_limits_now is None or _clause_build_limits_now.settings != wanted:
+            _clause_build_limits_now = _ClauseBuildLimits(*wanted, clock=_clause_build_clock)
+        return _clause_build_limits_now
+
+
+def reset_clause_build_limits() -> None:
+    """Forget every sender's failed builds and read the limits from config again."""
+    global _clause_build_limits_now
+    with _clause_build_limits_lock:
+        _clause_build_limits_now = None
 
 
 def _qt_ok(tx_hash: str, message: str = "Transaction queued.", **extra) -> dict:
@@ -526,18 +575,78 @@ def _sender_clause_blocks(tip_view, sender_pubkey, values, budget):
     ))
 
 
-def _clause_build_refusal(body, budget):
-    """The rejection envelope when `body` does not build as a clause, or None."""
-    ok, error = _policy_call(lambda: sender_policy.clause_builds(
-        body, pool="admission", timeout=budget
-    ))
-    if ok:
-        return None
-    from tau_native import strip_ansi
+def _clause_build_rate_limited(wait: float) -> dict:
+    seconds = max(1, math.ceil(wait))
     return _qt_err(
-        "TX_REJECTED",
-        f"Transaction rejected by Tau (rule validation). {strip_ansi(str(error)).strip()}",
+        "RATE_LIMITED",
+        f"Clauses of this sender are refused here for {seconds} s. Retry after that time.",
+        retry_after=seconds,
     )
+
+
+def _clause_digest(body) -> str:
+    return hashlib.sha256(repr(body).encode("utf-8")).hexdigest()
+
+
+def _clause_build_early_refusal(body, sender_pubkey):
+    """The answer of `_clause_build_refusal` that needs no build, or None.
+
+    It takes no token, claims nothing and waits for nothing, so it can come
+    before the Tau steps. While another request of the sender builds the same
+    clause, it gives None: that request waits for the build later.
+    """
+    limits = _clause_build_limits()
+    key = sender_pubkey.lower()
+    known, claimed = limits.failed.peek(key, _clause_digest(body))
+    if known is not None:
+        return copy.deepcopy(known)
+    if claimed:
+        return None
+    wait = limits.tokens.seconds_until_token_if_known(key)
+    if wait:
+        return _clause_build_rate_limited(wait)
+    return None
+
+
+def _clause_build_refusal(body, budget, sender_pubkey):
+    """The rejection envelope when `body` does not build as a clause, or None.
+
+    The build holds one token of the sender and gives it back only when the
+    clause builds, so requests at the same time cannot pass the limit. The
+    sender's repeat of a clause that did not build gets the same answer for one
+    cooldown, with no token and no build. A request over the limit of waiting
+    requests of the sender gets `RATE_LIMITED` at once, with no token.
+    """
+    limits = _clause_build_limits()
+    key = sender_pubkey.lower()
+    body_digest = _clause_digest(body)
+    try:
+        known, claimed = limits.failed.claim(key, body_digest, budget)
+    except WaitersFull:
+        return _clause_build_rate_limited(limits.tokens.seconds_until_token(key))
+    if known is not None:
+        return copy.deepcopy(known)
+    try:
+        wait = limits.tokens.take_or_wait(key)
+        if wait:
+            return _clause_build_rate_limited(wait)
+        ok, error = _policy_call(lambda: sender_policy.clause_builds(
+            body, pool="admission", timeout=budget
+        ))
+        if ok:
+            limits.tokens.give(key)
+            return None
+        from tau_native import strip_ansi
+        refusal = _qt_err(
+            "TX_REJECTED",
+            f"Transaction rejected by Tau (rule validation). {strip_ansi(str(error)).strip()}",
+        )
+        limits.failed.remember(key, body_digest, copy.deepcopy(refusal),
+                               len(body_digest) + len(json.dumps(refusal)))
+        return refusal
+    finally:
+        if claimed:
+            limits.failed.release(key, body_digest)
 
 
 def _revision_refusal(receipt: dict):
@@ -1040,18 +1149,24 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     # Read once: every step of one request is judged at the same moment.
     admission_ts = _admission_timestamp()
 
+    # Built after the funds check: a sender that cannot pay uses no build.
+    # The answers of the limit that need no build come before the Tau steps.
+    clause_builds = []
+
+    def plan_clause_build(body):
+        clause_builds.append(body)
+        return _clause_build_early_refusal(body, sender_pubkey)
+
     try:
         if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RULE_OFFER_ACCEPT):
-            refusal = _clause_build_refusal(
-                (admission_eval.data or {}).get("clause_body"), admission_tau.budget
-            )
+            refusal = plan_clause_build((admission_eval.data or {}).get("clause_body"))
             if refusal is not None:
                 return refusal
 
         elif tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
             clause_body = (admission_eval.data or {}).get("clause_body")
             if clause_body:
-                refusal = _clause_build_refusal(clause_body, admission_tau.budget)
+                refusal = plan_clause_build(clause_body)
                 if refusal is not None:
                     return refusal
 
@@ -1073,10 +1188,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 routed_action = (admission_eval.data or {}).get("o5_clause_action")
                 if rule_text and routed_action:
                     if routed_action == "declare":
-                        refusal = _clause_build_refusal(
-                            (admission_eval.data or {}).get("o5_clause_body"),
-                            admission_tau.budget,
-                        )
+                        refusal = plan_clause_build(
+                            (admission_eval.data or {}).get("o5_clause_body"))
                         if refusal is not None:
                             return refusal
                 elif rule_text:
@@ -1462,17 +1575,17 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 )
             sum_amounts = sum(amt for _, _, amt in all_validated_transfers)
             required_funds = sum_amounts + estimated_fee_total
-            sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
-            if sender_balance < required_funds:
-                return _qt_err(
-                    "INSUFFICIENT_FUNDS",
-                    (
-                        f"Sender balance {sender_balance} cannot cover transfers "
-                        f"{sum_amounts} plus estimated fee {estimated_fee_total}."
-                    ),
-                    balance=sender_balance,
-                    required=required_funds,
-                )
+            refusal = _funds_refusal(
+                sender_pubkey, required_funds,
+                f"transfers {sum_amounts} plus estimated fee {estimated_fee_total}",
+            )
+            if refusal is not None:
+                return refusal
+
+        for body in clause_builds:
+            refusal = _clause_build_refusal(body, admission_tau.budget, sender_pubkey)
+            if refusal is not None:
+                return refusal
 
         tx_message_id, tx_canonical_blob = _compute_transaction_message_id(payload)
 
