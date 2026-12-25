@@ -20,13 +20,13 @@ from commands import sendtx
 import chain_state, db
 
 _tmpdir = None
+_prev_db_conn = None
 
 def setup_module(module):
-    global _tmpdir
+    global _tmpdir, _prev_db_conn
     _tmpdir = tempfile.mkdtemp()
     config.set_database_path(os.path.join(_tmpdir, "test_gov_db.sqlite"))
-    if db._db_conn:
-        db._db_conn.close(); db._db_conn = None
+    _prev_db_conn, db._db_conn = db._db_conn, None
 
     chain_state._balances.clear(); chain_state._sequence_numbers.clear()
     db.init_db()
@@ -43,7 +43,8 @@ def setup_module(module):
 
 def teardown_module(module):
     if db._db_conn:
-        db._db_conn.close(); db._db_conn = None
+        db._db_conn.close()
+    db._db_conn = _prev_db_conn
     shutil.rmtree(_tmpdir, ignore_errors=True)
 
 def _require_miner_privkey():

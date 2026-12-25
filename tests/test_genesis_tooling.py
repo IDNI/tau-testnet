@@ -180,8 +180,7 @@ class TestGenesisReplay(unittest.TestCase):
         config.set_database_path(self.db_path)
 
         # Clear any previous in-memory state
-        if getattr(db, "_db_conn", None):
-            db._db_conn.close()
+        self.addCleanup(setattr, db, "_db_conn", db._db_conn)
         db._db_conn = None
         chain_state._balances.clear()
         chain_state._sequence_numbers.clear()
@@ -298,8 +297,7 @@ class TestGenesisMismatchFatal(unittest.TestCase):
         self.original_db_path = config.STRING_DB_PATH
         config.set_database_path(self.db_path)
 
-        if getattr(db, "_db_conn", None):
-            db._db_conn.close()
+        self.addCleanup(setattr, db, "_db_conn", db._db_conn)
         db._db_conn = None
         chain_state._balances.clear()
         chain_state._sequence_numbers.clear()

@@ -24,8 +24,8 @@ class TestSendTxCrypto(unittest.TestCase):
         importlib.reload(sendtx)
         self._tmpdir = tempfile.mkdtemp()
         self.db_path = os.path.join(self._tmpdir, "test_tau_crypto_db.sqlite")
-        if db._db_conn:
-            db._db_conn.close(); db._db_conn = None
+        self.addCleanup(setattr, db, "_db_conn", db._db_conn)
+        db._db_conn = None
         
         # Explicitly set DB path in config to avoid pollution
         import config

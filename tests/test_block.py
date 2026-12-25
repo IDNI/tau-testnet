@@ -90,6 +90,9 @@ class TestBlockCreation(unittest.TestCase):
         self.test_db_path = os.path.join(self._tmpdir, "test_blockchain_db.sqlite")
         self.original_db_path = config.STRING_DB_PATH
         config.set_database_path(self.test_db_path)
+        self.addCleanup(setattr, createblock.db, "_db_conn",
+                        createblock.db._db_conn)
+        createblock.db._db_conn = None
         init_db()
         self.original_miner_privkey = config.MINER_PRIVKEY
         config.MINER_PRIVKEY = TEST_MINER_PRIVKEY
