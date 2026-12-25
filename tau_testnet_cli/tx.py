@@ -17,7 +17,8 @@ from py_ecc.bls import G2Basic
 
 import tau_defs
 from commands.sendtx import _get_signing_message_bytes
-from wallet import _parse_privkey
+from consensus.tx_checks import validate_bls_pubkey
+from wallet import _check_transfers, _parse_privkey
 
 from tau_testnet_cli import rpc as rpc_mod
 
@@ -47,6 +48,12 @@ def validate_transfer_amount(amount: int) -> None:
         raise ValueError(
             f"transfer amount must be in [1, {MAX_TAU_TRANSFER_AMOUNT}], got {amount}"
         )
+
+
+def _check_recipient_key(recipient_pubkey: Any) -> None:
+    err = validate_bls_pubkey(recipient_pubkey, "recipient_pubkey")
+    if err:
+        raise ValueError(err)
 
 
 def parse_transfer_flag(flag_value: str) -> tuple[str, int]:
@@ -402,10 +409,9 @@ def build_rule_offer_tx(
     fee_limit: str | int = "0",
 ) -> dict:
     """Construct a ``tx_type='rule_offer'`` payload (without signature)."""
-    if not isinstance(recipient_pubkey, str) or len(recipient_pubkey) != 96:
-        raise ValueError("recipient_pubkey must be a 96-character hex public key")
+    _check_recipient_key(recipient_pubkey)
     if recipient_pubkey.lower() == (sender_pubkey or "").lower():
-        raise ValueError("recipient_pubkey must differ from the sender")
+        raise ValueError("rule_offer recipient must differ from the offerer.")
     if not isinstance(rule_text, str) or not rule_text.strip():
         raise ValueError("rule_text must be a non-empty string")
     if not isinstance(expire_at_height, int) or expire_at_height < 1:
@@ -509,6 +515,7 @@ def assemble_operations(
             ) from exc
         if not isinstance(obj, dict):
             raise ValueError("--operations-json must contain a JSON object")
+        _check_transfers(obj, sender_pubkey)
         return obj
 
     operations: dict[str, Any] = {}
@@ -535,6 +542,7 @@ def assemble_operations(
     if transfer_list:
         operations["1"] = transfer_list
 
+    _check_transfers(operations, sender_pubkey)
     return operations
 
 
@@ -585,8 +593,7 @@ def build_approval_request_tx(
     `custom_inputs` (streams >= 26) is sender data the approvers can read -- a
     comment to a partner, or a 2FA code. Anything here is PUBLIC and permanent.
     """
-    if not isinstance(recipient_pubkey, str) or len(recipient_pubkey) != 96:
-        raise ValueError("recipient_pubkey must be a 96-character hex public key")
+    _check_recipient_key(recipient_pubkey)
     if not isinstance(amount, int) or amount < 1:
         raise ValueError("amount must be a positive integer")
     if not isinstance(expire_at_height, int) or expire_at_height < 1:
@@ -783,8 +790,7 @@ def build_retractable_transfer_tx(
     after its own release, so the deadline is clamped to it: ``expire_at_height``
     to ``release_at_height``, or ``expiration_time`` below ``release_at_time``.
     """
-    if not isinstance(recipient_pubkey, str) or len(recipient_pubkey) != 96:
-        raise ValueError("recipient_pubkey must be a 96-character hex public key")
+    _check_recipient_key(recipient_pubkey)
     if not isinstance(amount, int) or isinstance(amount, bool) or amount < 1:
         raise ValueError("amount must be a positive integer")
     if (release_at_height is None) == (release_at_time is None):

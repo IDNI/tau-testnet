@@ -16,6 +16,7 @@ import secrets
 import hashlib
 from py_ecc.bls import G2Basic
 from commands.sendtx import _get_signing_message_bytes
+from consensus.tx_checks import check_transfer
 from tau_testnet_cli import rpc
 
 # Matches the genesis consensus fee rule (o9); keep in sync with the
@@ -49,6 +50,19 @@ def _validate_transfer_amount(amount: int) -> None:
             f"Amount must be between 1 and {MAX_TAU_TRANSFER_AMOUNT} "
             f"(bv[{tau_defs.TRANSFER_VALUE_BV_WIDTH}])."
         )
+
+
+def _check_transfers(operations, sender_pk) -> None:
+    """Raise ValueError with the node's reason for the first bad transfer."""
+    transfers = operations.get("1") if isinstance(operations, dict) else None
+    if transfers is None:
+        return
+    if not isinstance(transfers, list):
+        raise ValueError("transfers (key '1') must be a list")
+    for transfer in transfers:
+        err = check_transfer(transfer, sender_pk)
+        if err:
+            raise ValueError(err)
 
 
 def _normalize_sk_material(sk) -> tuple[int, bytes]:
@@ -252,7 +266,8 @@ def cmd_send(args):
     # Ensure we have at least one operation
     if not operations:
         raise ValueError("No operations specified. Use --to/--amount, --rule, --transfer, --operation, or --operations-json")
-    
+    _check_transfers(operations, sender_pk)
+
     payload = {
         "sender_pubkey": sender_pk,
         "sequence_number": seq,

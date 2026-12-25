@@ -9,12 +9,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import pytest
+from py_ecc.bls import G2Basic
 
 import tau_defs
 from tau_testnet_cli import cli
 from tau_testnet_cli import tx as tx_mod
 
 PRIVKEY = "1" * 64
+TO = G2Basic.SkToPk(2).hex()
 NO_TIP = '{"status":"ok","command":"getsequence","data":{"address":"x","sequence_number":0}}'
 GETBLOCKS_ERROR = json.dumps(
     {"status": "error", "command": "getblocks", "error": {"code": "INTERNAL_ERROR", "message": "disk gone"}}
@@ -26,10 +28,10 @@ BAD_ANSWERS = {
 
 COMMANDS = {
     "blocks": ["blocks", "--limit", str(cli.BLOCK_PAGE_HEIGHTS + 50)],
-    "tx-send": ["tx", "send", "--privkey", PRIVKEY, "--to", "ab" * 48, "--amount", "1"],
+    "tx-send": ["tx", "send", "--privkey", PRIVKEY, "--to", TO, "--amount", "1"],
     "gov-vote": ["gov", "vote", "--privkey", PRIVKEY, "--update-id", "ab" * 32],
     "retractable-retract": ["retractable", "retract", "--privkey", PRIVKEY, "ab" * 32],
-    "release-point": ["retractable", "send", "--privkey", PRIVKEY, "--to", "ab" * 48,
+    "release-point": ["retractable", "send", "--privkey", PRIVKEY, "--to", TO,
                       "--amount", "5", "--release-in", "3", "--expire-at-height", "9000"],
 }
 
