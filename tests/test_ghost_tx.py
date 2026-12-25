@@ -9,23 +9,15 @@ import sys
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
+
 import config
 import db
 from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_tx
 
-# Mock blake3 if missing (for test environment)
-# try:
-import blake3
-# except ImportError:
-#     from unittest.mock import MagicMock
-#     mock_blake3 = MagicMock()
-#     mock_hasher = MagicMock()
-#     mock_hasher.digest.return_value = b'\x00' * 32
-#     mock_hasher.hexdigest.return_value = "0" * 64
-#     # mock blake3.blake3(data).digest()
-#     mock_blake3.blake3.return_value = mock_hasher
-#     sys.modules["blake3"] = mock_blake3
-#     print("[TEST] Mocked blake3 module")
+
+pytestmark = pytest.mark.usefixtures("node_globals_restored")
+
 
 class TestGhostTx(unittest.TestCase):
     def setUp(self):
@@ -90,14 +82,13 @@ class TestGhostTx(unittest.TestCase):
 
 
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from commands import createblock
 
 class TestGhostTxIntegration(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.mkdtemp()
         self.test_db = os.path.join(self._tmpdir, "test_ghost_integration.db")
-        config.DB_PATH = self.test_db
         config.STRING_DB_PATH = self.test_db # Ensure db.py uses this
         
         # Reset DB connection

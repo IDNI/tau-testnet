@@ -462,6 +462,22 @@ def temp_database(tmp_path) -> Iterator[str]:
 
 
 @pytest.fixture
+def node_globals_restored(isolated_chain_state, monkeypatch) -> Iterator[None]:
+    """For tests that rebind the account maps, mine blocks or open a new DB."""
+    import chain_state
+
+    for name in ("_balances", "_sequence_numbers", "_committed_head_hashes"):
+        monkeypatch.setattr(chain_state, name, getattr(chain_state, name))
+    monkeypatch.setattr(config, "STRING_DB_PATH", config.STRING_DB_PATH)
+    monkeypatch.setattr(config.settings.database, "path",
+                        config.settings.database.path)
+    monkeypatch.setattr(db, "_db_conn", db._db_conn)
+    monkeypatch.setattr(config, "MINER_PUBKEY",
+                        getattr(config, "MINER_PUBKEY", None), raising=False)
+    yield
+
+
+@pytest.fixture
 def mock_policy_evaluators() -> Iterator[None]:
     """Serve o5 clause verdicts from the mock in both pools, whatever TAU_FORCE_TEST says."""
     from consensus import sender_policy
