@@ -217,7 +217,8 @@ def preview(temp_database, monkeypatch):
     db.set_chain_state_value("approval_slots_active", "1")
     chain_state._lifecycle_manager.activate_approval_slots()
 
-    def run(custom_inputs):
+    def run(custom_inputs, approvers=None,
+            clock=lambda: 1_700_000_000.5):
         seen = []
 
         def step(**kwargs):
@@ -226,13 +227,13 @@ def preview(temp_database, monkeypatch):
 
         draft = json.dumps({
             "sender_pubkey": SENDER, "recipient_pubkey": RECIPIENT, "amount": 5000,
-            "approvers": {"18": APPROVER}, "custom_inputs": custom_inputs,
+            "approvers": approvers or {"18": APPROVER}, "custom_inputs": custom_inputs,
         })
         with patch("tau_manager.communicate_with_tau_multi", side_effect=step), \
              patch("tau_manager.tau_ready") as ready, \
              patch("chain_state.get_committed_spendable_balance",
                    return_value=SENDER_BALANCE), \
-             patch("time.time", return_value=1_700_000_000.5):
+             patch("time.time", side_effect=clock):
             ready.is_set.return_value = True
             getapprovalpreview.execute("getapprovalpreview " + draft, None)
         return seen
@@ -240,18 +241,59 @@ def preview(temp_database, monkeypatch):
     return run
 
 
-def _preview_steps(base):
+def _preview_steps(base, time_value="1700000000"):
     return [
-        base + [(s, "0") for s in SLOTS],
-        base + [(18, lit(APPROVER))] + [(s, "0") for s in SLOTS[1:]],
+        base + [(s, "0") for s in SLOTS] + [(5, time_value)],
+        base + [(18, lit(APPROVER))] + [(s, "0") for s in SLOTS[1:]]
+        + [(5, time_value)],
     ]
 
 
 def test_preview_map(preview):
-    # The preview limits i2 as admission does, and the slots come after i5.
+    # The preview limits i2 as admission does, and the slots come before i5.
     base = [(1, "5000"), (2, CLAMPED), (3, lit(SENDER)),
-            (4, lit(RECIPIENT)), (12, lit(SENDER)), (27, "9"), (5, "1700000000")]
+            (4, lit(RECIPIENT)), (12, lit(SENDER)), (27, "9")]
     assert preview({"27": "9"}) == _preview_steps(base)
+
+
+def test_preview_reads_the_clock_once_for_all_subsets(preview):
+    ticks = iter(range(1_700_000_000, 1_700_000_100))
+    steps = preview({}, approvers={"18": APPROVER, "19": RECIPIENT},
+                    clock=lambda: next(ticks))
+    assert len(steps) == 4
+    assert {dict(step)[5] for step in steps} == {"1700000000"}
+
+
+def _set_sender_balance(script, monkeypatch, balance):
+    script["balances"][SENDER] = balance
+    monkeypatch.setitem(chain_state._balances, SENDER, balance)
+
+
+def _admission_steps(monkeypatch, operations):
+    script, patches = _admission(True)
+    with contextlib.ExitStack() as stack:
+        mocks = [stack.enter_context(p) for p in patches]
+        mocks[3].is_set.return_value = True
+        _set_sender_balance(script, monkeypatch, 1_000_000)
+        monkeypatch.setitem(chain_state._balances, RECIPIENT, 1_000)
+        _estimate("user_tx", operations=operations)
+    return _value_steps(script)
+
+
+def keys(step):
+    return [key for key, _value in step]
+
+
+@pytest.mark.parametrize("customs", [{}, {"26": "4", "27": "9"}],
+                         ids=["no-customs", "customs"])
+def test_preview_key_order_equals_the_admission_key_order(
+        preview, mock_policy_evaluators, monkeypatch, customs):
+    [admitted] = _admission_steps(
+        monkeypatch, {"1": [[SENDER, RECIPIENT, "5000"]], **customs})
+    steps = preview(customs, approvers={"18": APPROVER, "19": RECIPIENT})
+    assert len(steps) == 4
+    for step in steps:
+        assert keys(step) == keys(admitted)
 
 
 # --- the rule-change guard: consensus/sender_policy.py ----------------------

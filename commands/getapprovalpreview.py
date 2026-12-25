@@ -64,22 +64,23 @@ def _step(inputs, parts=None):
     )) and _own_clause_allows(parts or [], inputs)
 
 
-def _enumerate(slots, base, candidates, step):
-    """Probe subsets by increasing size until one allows; `step` -> allows."""
+def _enumerate(slots, inputs_for, candidates, step):
+    """Probe subsets by increasing size until one allows; `step` -> allows.
+
+    `inputs_for` builds the whole step map from the slot values of one subset.
+    """
     results = []
     for size in range(0, len(slots) + 1):
         for subset in itertools.combinations(slots, size):
-            inputs = dict(base)
-            for idx in tau_defs.approval_slot_indices():
-                inputs[idx] = "0"
+            slot_values = {idx: "0" for idx in tau_defs.approval_slot_indices()}
             for idx in subset:
-                # WRAPPED, exactly as i3/i4/i12 above. tau_shrink interns the
+                # WRAPPED, exactly as i3/i4/i12. tau_shrink interns the
                 # bv[384] pubkey literals in a clause down to bv[8] ids and
                 # recognises a value to intern by this shape; bare hex skips
                 # interning and overflows the interned slot stream
                 # ("bit-vector size 8 too small to hold value ...").
-                inputs[idx] = step_inputs.slot_literal(candidates[idx])
-            results.append((list(subset), step(inputs)))
+                slot_values[idx] = step_inputs.slot_literal(candidates[idx])
+            results.append((list(subset), step(inputs_for(slot_values))))
         if any(allows for _s, allows in results):
             # Smallest cardinality that works; ties break on lowest slot
             # index because `combinations` yields them in that order.
@@ -324,12 +325,15 @@ def execute(raw_command: str, container):
     from commands.sendtx import _admission_i2
 
     # i5 is advisory here exactly as it is at admission: this is a preview, and
-    # apply is authoritative.
-    base = step_inputs.transfer_inputs(
-        amount, _admission_i2(sender),
-        sender, recipient, signer=sender, customs=customs,
-        timestamp=int(_time.time()),
-    )
+    # apply is authoritative. One clock read, so each subset gets the same i5.
+    balance = _admission_i2(sender)
+    timestamp = int(_time.time())
+
+    def inputs_for(slot_values):
+        return step_inputs.transfer_inputs(
+            amount, balance, sender, recipient, signer=sender, customs=customs,
+            slots=slot_values, timestamp=timestamp,
+        )
 
     slots = sorted(candidates)
     parts = sender_policy.policy_parts(tip.clause_for, sender)
@@ -339,7 +343,7 @@ def execute(raw_command: str, container):
         try:
             with tau_admission.open_context(label="approval_preview") as ctx:
                 results = _enumerate(
-                    slots, base, candidates,
+                    slots, inputs_for, candidates,
                     lambda inputs: (_o5_allows(ctx.step(inputs))
                                     and _own_clause_allows(parts, inputs)),
                 )
@@ -359,7 +363,7 @@ def execute(raw_command: str, container):
         try:
             with tau_manager.tau_comm_lock:
                 results = _enumerate(
-                    slots, base, candidates, lambda inputs: _step(inputs, parts)
+                    slots, inputs_for, candidates, lambda inputs: _step(inputs, parts)
                 )
         except Exception as exc:
             return api_response.error_response(
