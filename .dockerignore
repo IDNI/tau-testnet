@@ -13,6 +13,7 @@ _*
 *.log
 *.tgz
 !requirements.txt
+!requirements-engine.txt
 venv
 tmp
 data*

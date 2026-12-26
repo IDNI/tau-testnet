@@ -6,9 +6,8 @@ the real sendtx admission (Tau transfer validation + fee estimation),
 real createblock (engine charging), and real process_new_block (state
 hash invariant verified, NOT patched).
 
-Requires the native tau module (tau-lang python bindings). Skipped when
-unavailable — run with e.g.:
-  PYTHONPATH=../tau-lang/build-Release/bindings/python/nanobind pytest tests/test_fee_model_native.py
+Requires the Tau engine, which scripts/engine_venv.sh installs. Skipped when
+unavailable.
 """
 import json
 import os

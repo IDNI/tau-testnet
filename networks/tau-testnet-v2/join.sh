@@ -4,9 +4,9 @@
 #   ./networks/tau-testnet-v2/join.sh
 #
 # Copies the canonical genesis artifact into data/, loads the network env
-# (network id + bootnode), and starts the node. Requires the CLI to be
-# installed already (`pip install -e .`) and, for the real engine, the
-# tau-lang native bindings built (see README "Run from source").
+# (network id + bootnode), and starts the node. Requires the CLI and the pinned
+# Tau engine: run scripts/engine_venv.sh, then `source venv/bin/activate`
+# (see README "Run from source").
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

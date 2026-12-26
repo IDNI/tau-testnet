@@ -289,7 +289,7 @@ def main(argv=None) -> int:
     try:
         import tau_native
         tau_module = tau_native.load_tau_module()
-        binding_id = getattr(tau_module, "__file__", "unknown")
+        binding_id = tau_native.engine_file(tau_module) or "unknown"
     except Exception as exc:
         _write_frame(fd, {"ok": False, "phase": "startup", "unavailable": True,
                           "error": f"native tau unavailable: {exc}"})
