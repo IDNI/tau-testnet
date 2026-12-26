@@ -474,7 +474,9 @@ def test_a_reorg_over_a_shared_block_keeps_its_state(node, name):
 
 
 @pytest.mark.parametrize("node", ["mock"], indirect=True)
-def test_a_rebuild_without_an_evaluator_keeps_the_state(node):
+def test_a_rebuild_without_an_evaluator_keeps_the_state(node, monkeypatch):
+    # This replay still checks the proposer against the active validator set.
+    monkeypatch.setattr(chain_state.config, "MINER_PUBKEYS", [PROPOSER])
     ts = int(time.time()) - 1000
     _commit([_node_pay(5)], ts)
     _commit([], ts + 10)

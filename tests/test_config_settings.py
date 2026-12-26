@@ -57,7 +57,7 @@ def test_miner_pubkeys_env_exports_validator_set(monkeypatch):
 
 
 def test_miner_pubkeys_env_rejects_invalid_pubkey(monkeypatch):
-    monkeypatch.setenv("TAU_MINER_PUBKEYS", "A" * 96)
+    monkeypatch.setenv("TAU_MINER_PUBKEYS", "g" * 96)
 
     try:
         with pytest.raises(ConfigurationError, match="miner_pubkeys\\[0\\]"):

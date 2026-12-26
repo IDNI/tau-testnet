@@ -97,7 +97,7 @@ from consensus.tx_checks import apply_tx_error
 from consensus.tx_form import known_tx_type, tx_field
 from consensus import bls
 from consensus.clause_registry import clause_corpus_label
-from consensus.tx_signing import verify_tx_signature
+from consensus.tx_signing import PUBKEY_HEX, verify_tx_signature
 import tau_native
 import tau_advisory
 import tau_guard
@@ -126,6 +126,15 @@ _OPEN_TX: contextvars.ContextVar = contextvars.ContextVar("open_apply_tx", defau
 
 _NO_HEADER_EVALUATOR = ("the advisory evaluator gave no answer and the in-process "
                         "interpreter is not ready")
+
+# The names of the header checks that need no Tau.
+HEADER_CHECK_VALIDATOR_SET = "proposer in the active validator set"
+HEADER_CHECK_PROPOSER_KEY = "proposer_pubkey in lowercase hex"
+HEADER_CHECK_CONSENSUS_PROOF = "consensus proof present"
+HEADER_CHECK_RULE_BUDGET = "rule transactions within the budget"
+# A replay state can differ from the parent state when a step ran without
+# an evaluator. Only a check of the block alone gives a sure verdict then.
+HEADER_CHECKS_OF_THE_BLOCK = frozenset({HEADER_CHECK_PROPOSER_KEY, HEADER_CHECK_CONSENSUS_PROOF})
 
 
 def _stops_apply(exc: Exception, step: str, tx_id=None) -> bool:
@@ -645,56 +654,52 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             return True
         return user_tx_carries_rule(tx)
 
-    def verify_block_header(self, *args, **kwargs) -> bool:
+    def header_refusal_without_tau(self, active_view, block) -> Optional[str]:
+        """The header checks of `verify_block_header` that need no Tau.
+
+        None when the header passes them. Else the `HEADER_CHECK_*` name of
+        the refused check. With no view, only the checks of the block run.
         """
-        Verify that the block header meets the consensus proof requirements.
-        Supports both Phase 1 legacy signature and new ConsensusEngine signature.
-        """
-        active_view = None
-        stake_mode = False
-        tau_bound = False
-        if len(args) > 0 and isinstance(args[0], ActiveConsensusView) or "active_view" in kwargs:
-            # Phase 2+ new signature: (active_view, block, proof_result)
-            proof_result = kwargs.get("proof_result") if "proof_result" in kwargs else (args[2] if len(args) > 2 else {})
-            if proof_result.get("proof_ok", False) is False:
-                return False
-            block = kwargs.get("block") if "block" in kwargs else (args[1] if len(args) > 1 else None)
-            # PoA (validator_set): the proposer must be in the active validator set
-            # (skip for genesis, whose proposer is the all-zero sentinel). In
-            # tau-authoritative modes (stake, tau_validator_set) the host membership
-            # gate is bypassed -- Tau's o7 is the eligibility authority instead
-            # (stake: evaluated on parent-state balance; tau_validator_set:
-            # evaluated on the proposer pubkey i13 tested inside the rule).
-            active_view = args[0] if (args and isinstance(args[0], ActiveConsensusView)) else kwargs.get("active_view")
-            stake_mode = active_view is not None and self._stake_mode(active_view)
-            tau_bound = active_view is not None and is_tau_authoritative_eligibility_mode(
-                self._view_eligibility_mode(active_view))
-            if (
-                block is not None
-                and getattr(block.header, "block_number", None) != 0
-                and active_view is not None
-                and not tau_bound
-                and not getattr(config.settings.authority, "open_governance_admission", False)
-            ):
-                try:
-                    allowed = normalize_validator_set(active_view.active_validators)
-                    proposer_hex = (block.header.proposer_pubkey or "").lower()
-                except (ValueError, AttributeError):
-                    return False
-                if allowed and proposer_hex not in allowed:
-                    logger.warning(
-                        "Consensus: proposer %s not in active validator set for block #%s",
-                        proposer_hex[:10], block.header.block_number,
-                    )
-                    return False
-        else:
-            # Phase 1 Legacy Signature: (block)
-            block = args[0] if len(args) > 0 else kwargs.get("block")
-            proof_result = args[1] if len(args) > 1 and isinstance(args[1], dict) else kwargs.get("proof_result", {"proof_ok": True})
+        tau_bound = active_view is not None and is_tau_authoritative_eligibility_mode(
+            self._view_eligibility_mode(active_view))
+        # PoA (validator_set): the proposer must be in the active validator set
+        # (skip for genesis, whose proposer is the all-zero sentinel). In
+        # tau-authoritative modes (stake, tau_validator_set) the host membership
+        # gate is bypassed -- Tau's o7 is the eligibility authority instead
+        # (stake: evaluated on parent-state balance; tau_validator_set:
+        # evaluated on the proposer pubkey i13 tested inside the rule).
+        if (
+            block is not None
+            and getattr(block.header, "block_number", None) != 0
+            and active_view is not None
+            and not tau_bound
+            and not getattr(config.settings.authority, "open_governance_admission", False)
+        ):
+            try:
+                allowed = normalize_validator_set(active_view.active_validators)
+                proposer_hex = (block.header.proposer_pubkey or "").lower()
+            except (ValueError, AttributeError):
+                return HEADER_CHECK_VALIDATOR_SET
+            if allowed and proposer_hex not in allowed:
+                logger.warning(
+                    "Consensus: proposer %s not in active validator set for block #%s",
+                    proposer_hex[:10], block.header.block_number,
+                )
+                return HEADER_CHECK_VALIDATOR_SET
+
+        # The proposer key can be the fee account, so one key has one spelling.
+        if block is not None and getattr(block.header, "block_number", None) != 0:
+            proposer = getattr(block.header, "proposer_pubkey", None)
+            if not isinstance(proposer, str) or not PUBKEY_HEX.fullmatch(proposer):
+                logger.warning(
+                    "Consensus: block #%s proposer_pubkey is not 96 lowercase hex digits",
+                    block.header.block_number,
+                )
+                return HEADER_CHECK_PROPOSER_KEY
 
         if block and not block.consensus_proof:
             logger.warning("Consensus: Block #%s has no consensus proof", block.header.block_number)
-            return False
+            return HEADER_CHECK_CONSENSUS_PROOF
 
         # Per-block rule-transaction budget. Applying a rule builds an
         # engine unit, whose cost climbs steeply with its complexity; without a
@@ -717,7 +722,34 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         "per-block budget of %d",
                         getattr(block.header, "block_number", "?"), rule_txs, budget,
                     )
-                    return False
+                    return HEADER_CHECK_RULE_BUDGET
+        return None
+
+    def verify_block_header(self, *args, **kwargs) -> bool:
+        """
+        Verify that the block header meets the consensus proof requirements.
+        Supports both Phase 1 legacy signature and new ConsensusEngine signature.
+        """
+        active_view = None
+        stake_mode = False
+        tau_bound = False
+        if len(args) > 0 and isinstance(args[0], ActiveConsensusView) or "active_view" in kwargs:
+            # Phase 2+ new signature: (active_view, block, proof_result)
+            proof_result = kwargs.get("proof_result") if "proof_result" in kwargs else (args[2] if len(args) > 2 else {})
+            if proof_result.get("proof_ok", False) is False:
+                return False
+            block = kwargs.get("block") if "block" in kwargs else (args[1] if len(args) > 1 else None)
+            active_view = args[0] if (args and isinstance(args[0], ActiveConsensusView)) else kwargs.get("active_view")
+            stake_mode = active_view is not None and self._stake_mode(active_view)
+            tau_bound = active_view is not None and is_tau_authoritative_eligibility_mode(
+                self._view_eligibility_mode(active_view))
+        else:
+            # Phase 1 Legacy Signature: (block)
+            block = args[0] if len(args) > 0 else kwargs.get("block")
+            proof_result = args[1] if len(args) > 1 and isinstance(args[1], dict) else kwargs.get("proof_result", {"proof_ok": True})
+
+        if self.header_refusal_without_tau(active_view, block) is not None:
+            return False
 
         if not _advisory_is_available() and not tau_manager.inprocess_ready():
             raise TauUnavailable("Tau not ready for block verification")

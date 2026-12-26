@@ -32,6 +32,7 @@ from py_ecc.bls import G2Basic
 from block import Block, compute_tx_hash
 from commands import gettxstatus, sendtx
 from bls_keys import signed_block
+from conftest import every_header_passes
 from consensus.lanes import LANE_FAST, LANE_SLOW
 from consensus.tx_signing import signing_message_bytes
 from bls_keys import ZERO_PUBKEY
@@ -133,7 +134,7 @@ class ReorgRestoreTestCase(unittest.TestCase):
         config.MINER_PRIVKEY = MINER_PRIVKEY
 
         self.patches = [
-            patch('consensus.engine.TauConsensusEngine.verify_block_header', return_value=True),
+            every_header_passes(),
             patch('consensus.engine.TauConsensusEngine.query_eligibility', return_value=True),
             patch.object(tau_manager.tau_ready, 'wait', return_value=False),
             patch.object(chain_state, '_refused_blocks', {}),
