@@ -1,18 +1,24 @@
 """The cutover audit's mock-safe pieces: copy, historical scan, inventory, exit
-code and the refusal to replay on the mock engine. Classification and the real
+code, the refusal to replay on the mock engine, and the one line of `main` on a
+refused genesis, database or stored chain state. Classification and the real
 replay run in tests/test_authority_chain_native.py and the two-node E2E."""
+import copy
 import hashlib
 import importlib.util
+import json
 import pathlib
 import sqlite3
+import types
 from contextlib import closing
 
 import pytest
 
+import chain_state
 import config
 import db
 import tau_defs
 from block import Block
+from errors import GenesisDatabaseRefused
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location(
@@ -194,3 +200,110 @@ def test_main_refuses_a_mock_replay_without_touching_the_source(
     assert code == 1
     assert "refusing to replay" in capsys.readouterr().err
     assert _digest(node_db) == before
+
+
+# --- a refused genesis or stored chain state --------------------------
+
+GENESIS = REPO / "networks" / "tau-testnet-v2" / "genesis.json"
+
+
+@pytest.fixture
+def mock_replay(temp_database, monkeypatch):
+    """Lets the replay reach load_genesis on the mock engine. The refusals come
+    before the engine runs, and the chain_state globals return after the test."""
+    for name, value in list(vars(chain_state).items()):
+        if name.startswith("_") and not name.startswith("__") and not callable(value) \
+                and not isinstance(value, types.ModuleType):
+            fresh = copy.copy(value) if isinstance(value, (dict, list, set)) else value
+            monkeypatch.setattr(chain_state, name, fresh)
+    monkeypatch.setattr(audit, "require_native", lambda: None)
+    db._db_conn.close()
+    db._db_conn = None
+
+
+def _refused_genesis(tmp_path, change):
+    data = json.loads(GENESIS.read_text())
+    data = change(data) or data
+    path = tmp_path / "refused-genesis.json"
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+    return path
+
+
+def _set_quorum(data, value):
+    data["consensus_meta"]["mechanism_specific_metadata"]["vote_quorum"] = value
+
+
+def _run_main(source, tmp_path, genesis, capsys):
+    capsys.readouterr()
+    code = audit.main([str(source), "--work-dir", str(tmp_path / "work"),
+                       "--genesis", str(genesis)])
+    return code, capsys.readouterr()
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda d: _set_quorum(d, "count:0"), "genesis vote_quorum must be"),
+    (lambda d: d.update(consensus_rules=None), "key 'consensus_rules' must be"),
+    (lambda d: d.update(consensus_rules=["a"]), "key 'consensus_rules' must be"),
+    (lambda d: [d], "key '$' must be an object"),
+    (lambda d: "{not json", "Cannot read genesis artifact"),
+], ids=["quorum-count-0", "rules-null", "rules-list", "genesis-list", "not-json"])
+def test_main_gives_one_line_on_a_refused_genesis(
+        mock_replay, tmp_path, capsys, change, reason):
+    source = tmp_path / "empty.db"
+    sqlite3.connect(source).close()
+    code, captured = _run_main(source, tmp_path, _refused_genesis(tmp_path, change), capsys)
+    assert code == 1
+    assert captured.out == ""
+    lines = captured.err.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("audit cannot run: FATAL: ")
+    assert reason in lines[0]
+
+
+def test_main_gives_one_line_on_a_refused_stored_chain_state(mock_replay, tmp_path, capsys):
+    source = tmp_path / "source.db"
+    config.set_database_path(str(source))
+    chain_state.load_genesis(str(GENESIS))
+    db.set_chain_state_value("quorum_policy", "count:0")
+    db._db_conn.close()
+    db._db_conn = None
+    code, captured = _run_main(source, tmp_path, GENESIS, capsys)
+    assert code == 1
+    assert captured.out == ""
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("audit cannot run: FATAL: stored quorum_policy must be")
+
+
+@pytest.mark.parametrize("schema, reason", [
+    ("CREATE TABLE blocks (block_number INTEGER)", "predates schema_version"),
+    ("CREATE TABLE schema_version (version INTEGER NOT NULL);"
+     "INSERT INTO schema_version VALUES (999)", "schema_version 999 != expected"),
+], ids=["legacy-blocks", "other-schema-version"])
+def test_main_gives_one_line_on_a_refused_database(mock_replay, tmp_path, capsys, schema, reason):
+    source = tmp_path / "refused.db"
+    with closing(sqlite3.connect(source)) as conn:
+        conn.executescript(schema)
+    code, captured = _run_main(source, tmp_path, GENESIS, capsys)
+    assert code == 1
+    lines = captured.err.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("audit cannot run: ")
+    assert reason in lines[0]
+
+
+def test_main_gives_one_line_on_a_refused_genesis_database(tmp_path, monkeypatch, capsys):
+    def refuse(*args, **kwargs):
+        raise GenesisDatabaseRefused("FATAL: Failed to initialize database")
+
+    monkeypatch.setattr(audit, "run_audit", refuse)
+    code, captured = _run_main(tmp_path / "any.db", tmp_path, GENESIS, capsys)
+    assert code == 1
+    assert captured.err == "audit cannot run: FATAL: Failed to initialize database\n"
+
+
+def test_main_keeps_the_traceback_of_another_error(tmp_path, monkeypatch, capsys):
+    def fail(*args, **kwargs):
+        raise RuntimeError("a defect of the audit")
+
+    monkeypatch.setattr(audit, "run_audit", fail)
+    with pytest.raises(RuntimeError, match="a defect of the audit"):
+        _run_main(tmp_path / "any.db", tmp_path, GENESIS, capsys)
