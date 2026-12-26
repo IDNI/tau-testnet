@@ -907,6 +907,16 @@ def _start_network_and_websocket(container: ServiceContainer) -> frozenset:
     return p2p_ports
 
 
+def _stop_mempool_restore(container: ServiceContainer) -> None:
+    """End the reorg restore thread after the network stops, so no new reorg queues a job."""
+    try:
+        if not container.chain_state.stop_mempool_restore(
+                timeout=config.SHUTDOWN_TIMEOUT, final=True):
+            logger.warning("Reorg mempool restore thread did not exit cleanly.")
+    except Exception:
+        logger.warning("Error stopping the reorg mempool restore", exc_info=True)
+
+
 def _run_server(container: ServiceContainer):
     """Runs the main server loop. The caller is responsible for exception handling."""
     logger.info("Bootstrapping server in '%s' environment", container.settings.env)
@@ -1156,6 +1166,8 @@ def _run_server(container: ServiceContainer):
                 logger.info("NetworkService was not started or already stopped.")
         except Exception:
             logger.warning("Error during NetworkService shutdown", exc_info=True)
+
+        _stop_mempool_restore(container)
 
         logger.info("Waiting for Tau manager thread to exit...")
         if isinstance(manager_thread, threading.Thread) and manager_thread.is_alive():

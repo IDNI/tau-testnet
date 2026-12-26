@@ -32,7 +32,7 @@ def execute(raw_command: str, container):
     try:
         result = sendtx.queue_transaction(
             payload, propagate=False, dry_run=True,
-            skip_tau_eval=not estimate, estimate=estimate,
+            skip_tau_eval=not estimate, estimate=estimate, draft=not estimate,
         )
     except Exception as exc:  # mirrors sendtx.execute's outer guard
         logger.exception("checktx dry run failed")
@@ -42,17 +42,20 @@ def execute(raw_command: str, container):
     tau_evaluated = bool(result.get("tau_evaluated", False))
     fee_checked = bool(result.get("fee_checked", False))
     checks_skipped = ([] if tau_evaluated else ["tau_eval"]) + (
-        [] if fee_checked else ["fee_limit"])
+        [] if fee_checked else ["fee_limit"]) + (
+        ["signature"] if result.get("unsigned") else [])
     if result.get("ok"):
         fee_bearing = result.get("tx_type") in sendtx.FEE_BEARING_TX_TYPES
         data = {
             "admissible": True if estimate and not fee_bearing else None,
             "fee_checked": fee_checked,
-            "tx_hash": result["tx_hash"],
             "tx_type": result.get("tx_type"),
             "tau_evaluated": tau_evaluated,
             "checks_skipped": checks_skipped,
         }
+        # The hash covers the signature, so a draft has none.
+        if not result.get("unsigned"):
+            data["tx_hash"] = result["tx_hash"]
         if estimate and "estimated_fee" in result:
             data["estimated_fee"] = result["estimated_fee"]
             data["fee_limit"] = result["fee_limit"]

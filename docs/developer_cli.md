@@ -66,6 +66,8 @@ Error codes emitted by the node, by origin:
 | `sendtx` / `checktx` structural | `TX_INVALID`, `TX_EXPIRED`, `INVALID_SIGNATURE`, `INVALID_SEQUENCE`, `TX_REJECTED`, `TX_TOO_LARGE`: the canonical JSON of the transaction is over the gossip cap of its type (`TAU_MAX_TX_BYTES_BY_TYPE` in `network/protocols.py`), so peers drop it. This check does not apply to a `user_tx`. |
 | `sendtx` fees & capacity | `FEE_LIMIT_TOO_LOW`, `FEE_RULE_ERROR`, `INSUFFICIENT_FUNDS`, `MEMPOOL_FULL`, `ESTIMATE_BUSY` (`checktx estimate` only) |
 | `sendtx` head change | `ADMISSION_UNAVAILABLE`: the chain head changed during admission, and the sequence number or the balance of the sender does not fit the new head. This admission adds no row. The same bytes can get `INVALID_SEQUENCE` or `INSUFFICIENT_FUNDS` until they fit the head. |
+| `sendtx` rule change | `ADMISSION_UNAVAILABLE`: a block changed the rules, or a reorg switched the node to another branch, while the node checked the rule text of the transaction. A reorg whose replay fails switches nothing, so it starts no new check. The node checks at most 3 times. The repeated checks get only the time that the first check leaves of `TAU_ADMISSION_BUDGET`. This admission adds no row. A new block with the same rules starts no new check. |
+| `sendtx` / `checktx estimate` during a reorg | `ADMISSION_UNAVAILABLE`: a reorg switches the node to another branch at this moment, and the check of a user rule (operation `"0"`) that registers no policy clause needs the state that changes. This time is short. The long replay before the switch refuses nothing. Send the rule again. The plain `checktx` and each other rule text keep their check. |
 | `sendtx` approval request | `APPROVAL_NOT_NEEDED`: the policy of the sender allows the transfer with no votes, so send it as an ordinary transfer. Only admission gives it, because block apply drops such a request. |
 | `sendtx` funds of a transfer | With isolated admission, `INSUFFICIENT_FUNDS` before the evaluation: the balance does not cover the transfers, and `details.required` has no fee. Only a `user_tx` with transfers and a `retractable_transfer` get this check. After the evaluation, the same error code covers the transfers and the estimated fee. |
 | Admission (`consensus/admission.py`) | `ADMISSION_TIMEOUT`, `ADMISSION_UNAVAILABLE`, `DUPLICATE_UPDATE`, `ALREADY_VOTED`, `UNSCOPED_USER_RULE`, `WIDTH_MISMATCH`, `RULE_WITH_TRANSFERS`, `MIXED_OUTPUT_RULE`, `CLAUSE_SHAPE`, `DUPLICATE_REQUEST`, `TOO_MANY_REQUESTS`, `NOT_AN_APPROVER`, `UNKNOWN_REQUEST`, `REQUEST_EXPIRED`, `REQUEST_RESOLVED`, `RULE_CHANGE_NEEDS_APPROVAL`, `INVALID_RULE_CHANGE_REQUEST`, `INVALID_RULE_CHANGE_CANCEL`, `NOT_REQUEST_SENDER` |
@@ -206,6 +208,21 @@ evaluated. `checks_skipped` holds `tau_eval` and `fee_limit`. The answer has no
 `estimated_fee`. A wallet that used "0" as `fee_limit` would get a refusal at
 submit.
 
+The plain form also takes a draft: a transaction with no `signature` key. A
+wallet can ask before the user confirms, and sign one time after that. The node
+runs each other check of the plain form.
+
+- `checks_skipped` also holds `signature`, in a success and in `details` of a
+  refusal.
+- The answer has no `tx_hash`. The hash covers the signature, so the hash of
+  the draft is not the hash of the signed transaction.
+- The size limit counts the signature that the draft does not have yet.
+- A `signature` key with a wrong, an empty or a null value gets a refusal.
+- `sendtx` and `checktx estimate` refuse a draft with `INVALID_PARAMS`.
+- A draft can name any key, so anybody can start the compile of a
+  `consensus_rule_update` for the key of a validator. The time limit and the rate
+  limit of `checktx` bound it.
+
 **Estimate form.** `checktx estimate <json_payload>` also runs the Tau steps,
 in an isolated admission context on its own single slot.
 
@@ -236,7 +253,8 @@ fee-bearing type. A fee-exempt type (an approval vote, a retract, a governance
 vote) runs no fee step. It gives `fee_checked: false`, `fee_limit` in
 `checks_skipped` (and `tau_eval` when no step ran), and a `note` that starts
 with `fee_exempt`. A refusal has `tau_evaluated`, `checks_skipped` and
-`fee_checked` in `details`, with the same meaning.
+`fee_checked` in `details`, with the same meaning. When the node checks the
+transaction again, the flags belong to the last check.
 
 `checktx` never gives `MEMPOOL_FULL`. A full mempool is a fact about the node
 now, not a verdict about the transaction.

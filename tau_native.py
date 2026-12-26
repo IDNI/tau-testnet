@@ -1,3 +1,4 @@
+import contextlib
 import ctypes
 import json
 import logging
@@ -7,6 +8,7 @@ import subprocess
 import tempfile
 import sys
 import threading
+import time
 from collections import deque
 
 from errors import (
@@ -1074,12 +1076,32 @@ def admission_compile_timeout() -> float:
     ADMISSION_TIMEOUT actually reaches the caller instead of the client giving
     up first; `comm_timeout` still caps it, so lowering that lowers this too.
 
+    Inside `admission_deadline` it is at most the time that is left.
+
     Imported lazily: this module is also loaded inside the compile worker child,
     which must not need the parent's config.
     """
     import config
     budget = getattr(config, "ADMISSION_BUDGET", None) or config.COMM_TIMEOUT
-    return float(min(budget, config.COMM_TIMEOUT))
+    budget = float(min(budget, config.COMM_TIMEOUT))
+    deadline = getattr(_admission_local, "deadline", None)
+    if deadline is None:
+        return budget
+    return min(budget, max(0.0, deadline - time.monotonic()))
+
+
+# Per thread: the standby and warm builds run on own threads with own budgets.
+_admission_local = threading.local()
+
+
+@contextlib.contextmanager
+def admission_deadline(deadline: float):
+    """Bound each admission step of this thread by one `time.monotonic()` deadline."""
+    _admission_local.deadline = deadline
+    try:
+        yield
+    finally:
+        _admission_local.deadline = None
 
 
 def compile_revisions_isolated_subprocess(

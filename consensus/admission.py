@@ -821,9 +821,7 @@ def validate_consensus_rule_update_payload(tx: Dict, tip_view: TipAdmissionView)
 
     return success({"update_id": update_id.hex()})
 
-def stage_and_validate_consensus_revisions(
-    tx: Dict, tip_view: TipAdmissionView, *, compile_rules: bool = True
-) -> AdmissionResult:
+def stage_and_validate_consensus_revisions(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
     """
     Structural and isolated-compile checks for a consensus_rule_update payload.
 
@@ -844,8 +842,7 @@ def stage_and_validate_consensus_revisions(
       2. warn-only shadowing check on reserved consensus streams,
       3. HARD reject of revisions reading apply-time-mocked inputs (i2/i3/i4),
       4. per-revision preprocessing (syntax shape, normalization),
-      5. isolated staging compile against current consensus rules, skipped when
-         `compile_rules` is False.
+      5. isolated staging compile against current consensus rules.
     """
     revisions = tx["rule_revisions"]
 
@@ -894,11 +891,14 @@ def stage_and_validate_consensus_revisions(
     # forever and hang the governance submit — the same vector issue #24 fixed
     # for user op-"0" rules, which had been left live on this path.
     #
-    # Skip if the live Tau interpreter isn't ready (early boot, test fixtures
-    # without native bindings): admission stays available and the
-    # activation-height compile in apply_block remains the correctness backstop.
+    # Only the test switch admits a revision that no compile checked.
     import tau_manager
-    if compile_rules and tau_manager.tau_ready.is_set():
+    if not tau_manager.tau_ready.is_set() and not tau_manager.is_force_test_enabled():
+        return format_error(
+            "Consensus update staging compile could not be run: Tau is not ready.",
+            code="ADMISSION_UNAVAILABLE",
+        )
+    if tau_manager.tau_ready.is_set():
         timeout = tau_native.admission_compile_timeout()
         try:
             err = tau_native.compile_revisions_isolated_subprocess(
@@ -1788,16 +1788,15 @@ def validate_expire_at_height(payload: Dict, tip_view: TipAdmissionView) -> Opti
 
 
 def validate_mempool_admission(
-    payload: Dict, tip_view: TipAdmissionView, *, compile_rules: bool = True,
+    payload: Dict, tip_view: TipAdmissionView, *,
     key_modes: Optional[TipKeyModes] = None,
 ) -> AdmissionResult:
     """
     Primary Orchestrator Endpoint for Network Admission logic.
     Delegates dynamic logic independently based cleanly on `tx_type` exclusively.
 
-    `compile_rules=False` skips the one subprocess compile this path can spawn;
-    every other check still runs. `key_modes` is the caller's own read of the
-    tip, so the caller screens its custom inputs with the same reserved keys.
+    `key_modes` is the caller's own read of the tip, so the caller screens
+    its custom inputs with the same reserved keys.
     """
     tx_type = payload.get("tx_type", "user_tx")
     
@@ -1816,9 +1815,7 @@ def validate_mempool_admission(
          if not phase_1_eval.is_valid:
               return phase_1_eval
               
-         phase_2_eval = stage_and_validate_consensus_revisions(
-             payload, tip_view, compile_rules=compile_rules
-         )
+         phase_2_eval = stage_and_validate_consensus_revisions(payload, tip_view)
          if not phase_2_eval.is_valid:
               return phase_2_eval
               

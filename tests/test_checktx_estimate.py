@@ -394,6 +394,78 @@ def test_the_estimate_of_a_user_tx_with_a_rule(node):
     assert script["labels"] == ["estimate"] and script["disposed"] == 1
 
 
+def test_the_estimate_of_a_rule_does_not_wait_for_the_swap_of_a_replay(node):
+    script, _ = node
+    with chain_state._committed_state_held():
+        env = _check(_envelope("user_tx", SENDER, "1000", operations={"0": _fee_rule()}))
+    assert env["status"] == "ok", env
+    assert env["data"]["estimated_fee"] == str(BASE_FEE + CUSTOM_FEE)
+    assert script["built"] == 1
+
+
+@pytest.mark.parametrize("starts, ends, revisions", [
+    ("before", False, 0), ("during", False, 1), ("during", True, 2)])
+def test_the_estimate_of_a_rule_gives_no_verdict_on_a_journal_of_a_rebuild(
+        node, monkeypatch, starts, ends, revisions):
+    script, _ = node
+    hold = chain_state._committed_state_held()
+    apply_rule = _Session.apply_rule
+
+    def rebuild_during(self, rule_text, **kwargs):
+        apply_rule(self, rule_text, **kwargs)
+        if starts == "during" and len(script["revisions"]) == 1:
+            hold.__enter__()
+            chain_state._block_rule_checks()
+            if ends:
+                hold.__exit__(None, None, None)
+
+    monkeypatch.setattr(_Session, "apply_rule", rebuild_during)
+    if starts == "before":
+        hold.__enter__()
+        chain_state._block_rule_checks()
+    try:
+        env = _check(_envelope("user_tx", SENDER, "1000", operations={"0": _fee_rule()}))
+    finally:
+        if not ends:
+            hold.__exit__(None, None, None)
+    if ends:
+        assert env["data"]["estimated_fee"] == str(BASE_FEE + CUSTOM_FEE), env
+    else:
+        assert env["error"]["code"] == "ADMISSION_UNAVAILABLE", env
+        assert "A reorg runs" in env["error"]["message"]
+    assert len(script["revisions"]) == script["built"] == script["disposed"] == revisions
+
+
+@pytest.mark.parametrize("second, code, evaluated, skipped", [
+    ("rule", "TX_REJECTED", True, ["fee_limit"]),
+    ("funds", "INSUFFICIENT_FUNDS", False, ["tau_eval", "fee_limit"])])
+def test_the_flags_of_an_estimate_belong_to_its_last_check(
+        node, monkeypatch, second, code, evaluated, skipped):
+    """The first check runs the fee step across a rebuild, the second one refuses before it."""
+    script, _ = node
+    evaluate = _Session.evaluate
+
+    def rebuild_across(self, inputs, **kwargs):
+        if 1 not in inputs:
+            return evaluate(self, inputs, **kwargs)
+        with chain_state._committed_state_held():
+            chain_state._block_rule_checks()
+        if second == "funds":
+            monkeypatch.setitem(chain_state._balances, SENDER, 0)
+        else:
+            monkeypatch.setattr(_Session, "last_receipt", lambda _self: {
+                "accepted": False, "outcome": "REJECTED", "diagnostics": "conflict"})
+        return evaluate(self, inputs, **kwargs)
+
+    monkeypatch.setattr(_Session, "evaluate", rebuild_across)
+    env = _check(_envelope("user_tx", SENDER, "1000", operations={"0": _fee_rule()}))
+    assert env["error"]["code"] == code, env
+    assert [1 in step for step in script["steps"]] == [False, True]
+    details = env["error"]["details"]
+    assert (details["tau_evaluated"], details["fee_checked"]) == (evaluated, False)
+    assert details["checks_skipped"] == skipped
+
+
 def test_the_estimate_of_a_user_tx_with_custom_inputs(node):
     script, _ = node
     env = _check(_envelope("user_tx", SENDER, "1000", operations={"30": "7"}))
@@ -442,3 +514,81 @@ def test_a_sender_who_cannot_pay_the_fee_gets_no_estimate(node, monkeypatch):
     assert env["error"]["code"] == "INSUFFICIENT_FUNDS", env
     assert env["error"]["details"]["required"] == 100 + BASE_FEE + CUSTOM_FEE
     assert "estimated_fee" not in env["error"]["details"]
+
+
+# --- a draft: no `signature` key ---
+
+def _ask(payload, word="checktx"):
+    return json.loads(checktx.execute(f"{word} {json.dumps(payload)}", None))
+
+
+FEE_EXEMPT = {
+    "consensus_rule_update": {"rule_revisions": ["always ( o9[t]:bv[24] = { #x000001 }:bv[24] )."],
+                              "activate_at_height": NEXT_HEIGHT + 100},
+    "consensus_rule_vote": {"update_id": "ab" * 32, "approve": True},
+    "transfer_vote": {"request_id": "ab" * 32, "approve": True},
+    "rule_change_cancel": {"request_id": "ab" * 32},
+    "retract_transfer": {"retractable_id": "ab" * 32},
+}
+
+
+def _any_payload(kind):
+    if kind in FEE_EXEMPT:
+        return _envelope(kind, SENDER, "0", **FEE_EXEMPT[kind])
+    return _payload(kind)
+
+
+def test_the_draft_cases_cover_every_type():
+    from commands.sendtx import KNOWN_TX_TYPES
+    assert set(FEE_BEARING) | set(FEE_EXEMPT) == set(KNOWN_TX_TYPES)
+
+
+@pytest.mark.parametrize("kind", FEE_BEARING + sorted(FEE_EXEMPT))
+def test_a_draft_of_each_type_gets_the_answer_of_the_signed_one(node, kind):
+    draft = _ask(_any_payload(kind))
+    signed = _check(_any_payload(kind), estimate=False)
+    assert draft["status"] == signed["status"], (draft, signed)
+    if signed["status"] == "ok":
+        assert signed["data"].pop("tx_hash")
+        flags, expected = draft["data"], signed["data"]
+    else:
+        assert kind in FEE_EXEMPT, signed
+        assert draft["error"]["code"] == signed["error"]["code"]
+        assert draft["error"]["message"] == signed["error"]["message"]
+        flags, expected = draft["error"]["details"], signed["error"]["details"]
+    expected["checks_skipped"].append("signature")
+    assert flags == expected
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_the_size_limit_of_a_draft_counts_the_signature(node, over):
+    from network.protocols import TAU_MAX_TX_BYTES_BY_TYPE
+    cap = TAU_MAX_TX_BYTES_BY_TYPE["rule_offer_reject"]
+    payload = dict(_payload("rule_offer_reject"), pad="")
+    signed = sign_payload(dict(payload), SECRET_KEYS[RECIPIENT])
+    size = len(json.dumps(signed, sort_keys=True, separators=(",", ":")))
+    payload["pad"] = "x" * (cap + over - size)
+
+    draft = _ask(payload)
+    signed = _check(dict(payload), estimate=False)
+    if over:
+        assert draft["error"]["code"] == signed["error"]["code"] == "TX_TOO_LARGE"
+        assert draft["error"]["details"]["size"] == cap + 1
+        assert draft["error"]["message"] == signed["error"]["message"]
+    else:
+        assert (draft["status"], signed["status"]) == ("ok", "ok"), (draft, signed)
+
+
+def test_the_estimate_form_refuses_a_draft_and_keeps_the_budget(node):
+    from commands import sendtx
+    script, _ = node
+    with patch.object(sendtx._estimate_buckets, "admit",
+                      side_effect=AssertionError("the budget was read")), \
+            patch.object(sendtx._estimate_buckets, "charge",
+                         side_effect=AssertionError("the budget was used")):
+        env = _ask(_payload("user_tx"), "checktx estimate")
+    assert env["error"]["code"] == "INVALID_PARAMS", env
+    assert "Missing 'signature'" in env["error"]["message"]
+    assert "signature" not in env["error"]["details"]["checks_skipped"]
+    assert script["built"] == 0
+    assert _check(_payload("user_tx"))["status"] == "ok"

@@ -308,6 +308,17 @@ cd web-wallet && python3 -m http.server 8000
 # then browse http://localhost:8000 and point the wallet at ws://<node-host>:65433
 ```
 
+The wallet asks the node to check each rule. The label under the rule shows the answer:
+
+- "Checked by the node": the node accepts the rule. It checks the rule again at the send.
+- The error text of the node: the node refuses the rule. The wallet does not send it.
+- "Not checked: <reason>": the node did not check the rule. The send is still possible.
+
+For this check, the wallet sends a draft with no signature. It signs the transaction
+one time, after you confirm the send. When the wallet key changes before that, the
+send stops, and the wallet signs nothing. A node that does not take a draft gives
+"Not checked".
+
 ### Console wallet (legacy)
 
 `python wallet.py` provides the original command-line wallet (`new`, `balance`, `history`, `send`); see [WALLET_USAGE.md](WALLET_USAGE.md). The `tau-testnet` CLI above is the preferred path.
@@ -729,12 +740,30 @@ Node commands reply with a single-line JSON envelope (TCP appends `\r\n`; WebSoc
   wallet retrying a `consensus_rule_update` can tell "already landed" from a real
   rejection. `ADMISSION_TIMEOUT` / `ADMISSION_UNAVAILABLE` mean the isolated rule
   compile exceeded its bound or could not be run — the transaction was not admitted,
-  and a retry is reasonable. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
+  and a retry is reasonable. The compile also cannot run while the Tau engine of the
+  node is not ready. `sendtx` also gives `ADMISSION_UNAVAILABLE` when the chain
   head changes during admission, and the sequence number or the balance of the sender
-  does not fit the new head. This admission adds no row in that case.
+  does not fit the new head. This admission adds no row in that case. A new block with
+  the same rules keeps the check of a rule text. When a block changes the rules, or a
+  reorg switches the node to another branch during the check, the node checks the
+  transaction again, at most 3 times. After that, it gives `ADMISSION_UNAVAILABLE`.
+  The repeated checks get only the time that the first check leaves of
+  `TAU_ADMISSION_BUDGET`. In the first check, each step has the full budget. A reorg
+  first replays the new branch. This can take long, and rules get their normal check in
+  that time. Then it switches the node to the new branch, which is short. In that short
+  time, a user rule (operation `"0"`) that registers no policy clause gets
+  `ADMISSION_UNAVAILABLE`. Send it again.
   `ADMISSION_UNAVAILABLE` also comes when the engine refuses a step on the shrunk
   evaluator of this node and a full-width evaluator does not refuse it.
   `TX_REJECTED` for a refused step means that both refuse it.
+- After a reorg, the node checks the transactions of the lost branch again on the new
+  tip, with the rule checks of `sendtx`. It drops a transaction whose rule fails there,
+  or whose rule it cannot check at that time. `gettxstatus` gives the code of the drop.
+  When another reorg switches the node at that time, the check of a user rule waits for
+  the end of the switch. All these waits of one restore take at most 10 minutes together.
+  The time of the checks does not count.
+  The check runs on its own thread after the reorg, so the sync and the block
+  production do not wait for it.
 - When a transaction needs a wider shrink width, the client gets `ADMISSION_UNAVAILABLE`.
   Then the node restarts its process to grow the width, and is away for one boot.
   Send the transaction again after the node is back.
@@ -800,7 +829,9 @@ while `sendtx` admits it, the success `data` also has `status: "confirmed"`,
   `admissible: null` and `fee_checked: false`, `checks_skipped` names
   `tau_eval` and `fee_limit`, and `note` says that the fee check was skipped.
   Use it as the pre-flight before asking a user to sign; `gettxstatus` is the
-  post-flight.
+  post-flight. This form also takes a draft, a transaction with no `signature`
+  key. Then `checks_skipped` also names `signature`, and the answer has no
+  `tx_hash`, because the hash covers the signature.
 - **`checktx estimate <json_payload>`** — the same dry-run with the Tau steps,
   in an isolated admission context. It returns `estimated_fee` for every
   fee-bearing type, whatever `fee_limit` the payload carries, and `admissible`
