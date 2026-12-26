@@ -285,6 +285,94 @@ def test_a_genesis_value_fault_gives_one_critical_line(
         assert db.get_genesis_hash() == ""
 
 
+KEY = "ab" * 48
+ACCOUNT_KEY_FAULTS = {
+    "upper": KEY.upper(),
+    "one_letter_upper": "A" + KEY[1:],
+    "95_digits": KEY[:95],
+    "spaces_inside": "ab " * 32,
+    "tabs_inside": "ab\t" * 32,
+    "two_spaces_at_start": "  " + KEY[:94],
+    "newline_at_end": KEY + "\n",
+    "two_newlines_at_end": KEY[:94] + "\n\n",
+    "96_spaces": " " * 96,
+}
+FEE_KEY_FAULTS = {**ACCOUNT_KEY_FAULTS, "proposer_word": "proposer", "number": 7}
+
+
+def _genesis_on(chain, tmp_path, edit):
+    path = Path(_genesis(tmp_path))
+    if chain == "existing":
+        chain_state.load_genesis(str(path))
+    data = json.loads(path.read_text())
+    edit(data)
+    path.write_text(json.dumps(data))
+    return path
+
+
+def _set_fee_beneficiary(data, value):
+    mechanism = data["consensus_meta"]["mechanism_specific_metadata"]
+    if value is MISSING:
+        mechanism.pop("fee_beneficiary", None)
+    else:
+        mechanism["fee_beneficiary"] = value
+
+
+@pytest.mark.parametrize("chain", ["new", "existing"])
+@pytest.mark.parametrize("fault", list(ACCOUNT_KEY_FAULTS))
+def test_a_genesis_account_key_that_is_not_lowercase_hex_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, chain, fault):
+    address = ACCOUNT_KEY_FAULTS[fault]
+    path = _genesis_on(chain, tmp_path, lambda data: data["accounts_state"].update({address: 10}))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: genesis artifact {str(path)!r} key "
+                                       f"{'accounts_state.' + address!r} must be ")
+    if chain == "new":
+        assert db.get_genesis_hash() == ""
+
+
+@pytest.mark.parametrize("chain", ["new", "existing"])
+@pytest.mark.parametrize("fault", list(FEE_KEY_FAULTS))
+def test_a_genesis_fee_beneficiary_that_is_not_lowercase_hex_gives_one_critical_line(
+        fresh_state, tmp_path, tau_module, monkeypatch, caplog, chain, fault):
+    path = _genesis_on(chain, tmp_path,
+                       lambda data: _set_fee_beneficiary(data, FEE_KEY_FAULTS[fault]))
+
+    records = _start_with_genesis(path, tau_module, monkeypatch, caplog)
+
+    _assert_one_critical_line(records, f"FATAL: genesis artifact {str(path)!r} key "
+                                       f"{MECHANISM + '.fee_beneficiary'!r} must be ")
+    if chain == "new":
+        assert db.get_genesis_hash() == ""
+
+
+@pytest.mark.parametrize("chain", ["new", "existing"])
+@pytest.mark.parametrize("beneficiary", [KEY, "", None, MISSING],
+                         ids=["key", "empty", "null", "missing"])
+def test_a_genesis_with_lowercase_keys_loads(fresh_state, tmp_path, chain, beneficiary):
+    def edit(data):
+        data["accounts_state"][KEY] = 10
+        _set_fee_beneficiary(data, beneficiary)
+
+    path = _genesis_on(chain, tmp_path, edit)
+
+    chain_state.load_genesis(str(path))
+
+    assert chain_state._genesis_accounts_state[KEY] == 10
+    assert chain_state._genesis_fee_beneficiary == (
+        "" if beneficiary is MISSING else beneficiary)
+
+
+@pytest.mark.parametrize("source", [SOURCE, SOURCE.parent.parent.parent / "data" / "genesis.json"],
+                         ids=["network", "data"])
+def test_the_shipped_genesis_files_load(fresh_state, source):
+    chain_state.load_genesis(str(source))
+
+    assert db.get_genesis_hash() == json.loads(source.read_text())["block_0"]["hash"]
+
+
 @pytest.mark.parametrize("number", [1, 2 ** 63 - 1, 2 ** 63])
 def test_a_genesis_block_number_other_than_0_gives_one_critical_line(
         fresh_state, tmp_path, tau_module, monkeypatch, caplog, number):
