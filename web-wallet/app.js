@@ -2364,6 +2364,10 @@ function formatRuleChangeSummary(body, expireIn, expireAtHeight, answer) {
             : `Approvers: none (only the judge's approvals can release this request)\n`;
     if (answer) text += `Approval: ${ruleChangeJudgeText(answer.judge_status, answer.judges)}\n`;
     else text += `The node could not be asked; the delay shown is the default and no warnings were checked.\n`;
+    if (answer && answer.screen && !answer.screen.ok) {
+        const reason = answer.screen.error ? `: ${answer.screen.error}` : '';
+        text += `WARNING: the node will refuse this request${reason}\n`;
+    }
     text += `Requested delay: ${ruleChangeRequestedDelay(body.kind, body.escape_blocks)}\n`;
     text += `Expires at height ${expireAtHeight} (${expireIn} blocks from the next block)\n`;
     if (eligible) {

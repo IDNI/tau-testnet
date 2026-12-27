@@ -627,6 +627,22 @@ def test_the_wallet_summary_with_the_nodes_answer():
 
 
 @needs_node
+def test_the_wallet_summary_names_a_refusal_of_the_screen():
+    refused, bare, passed, unscreened = _wallet("""[
+        {ok: false, error: 'raise part 2 R1 first'}, {ok: false, error: null},
+        {ok: true, error: null}, undefined,
+    ].map((screen) => formatRuleChangeSummary(
+        {kind: 4, chain: 2, approvers: {}}, 3000, 4000,
+        {judge_status: 'judge', judges: [{name: 'part 2 R1'}],
+         escape_delay_blocks: 1000, screen}))""")
+    approval = "Approval: judged by part 2 R1\n"
+    warning = "WARNING: the node will refuse this request"
+    assert f"{approval}{warning}: raise part 2 R1 first\n" in refused
+    assert f"{approval}{warning}\n" in bare
+    assert passed == unscreened and "will refuse" not in passed
+
+
+@needs_node
 def test_the_wallet_summary_without_an_answer():
     text = _wallet("formatRuleChangeSummary({kind: 4, chain: 0, approvers: {}}, 2000, 3000, null)")
     assert "Chain: account-wide" in text and "could not be asked" in text
