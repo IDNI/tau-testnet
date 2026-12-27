@@ -5,6 +5,7 @@ import threading
 import json
 import logging
 import os
+from collections import deque
 from contextlib import contextmanager, ExitStack
 from typing import Dict, List, Optional
 import db
@@ -14,6 +15,7 @@ import tau_authority
 import tau_commit
 import tau_proposal
 import config
+import tau_defs
 import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
@@ -73,7 +75,7 @@ logger = logging.getLogger(__name__)
 # producers read the same head and build competing blocks at one height; the
 # loser then fails to persist and (pre-fix) destroyed its own transactions.
 #
-# MUST STAY AN RLock: one producer nests it three deep on a single thread --
+# MUST STAY REENTRANT: one producer nests it three deep on a single thread --
 # create_block_from_mempool -> process_new_block -> maybe_update_canonical_head
 # -> reorg_to.
 #
@@ -83,7 +85,177 @@ logger = logging.getLogger(__name__)
 # Never acquire it below tau_comm_lock, and never add it to the Tau
 # restore/replay path: a producer holding it can block on `tau_ready`, so a
 # restart thread that needed the lock would close a real cycle.
-_chain_lock = threading.RLock()
+class _ChainLock:
+    """A reentrant lock that runs the work given to `after_release` when
+    its thread releases the outermost hold."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self) -> None:
+        self._local.depth -= 1
+        jobs = []
+        if self._local.depth == 0:
+            jobs, self._local.after = getattr(self._local, "after", []), []
+        self._lock.release()
+        for job in jobs:
+            # A failed job must not drop the later jobs, nor replace the
+            # exception that the `with` body raises.
+            try:
+                job()
+            except Exception:
+                logger.exception("[chain_state] A job after the chain lock release failed.")
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.release()
+        return False
+
+    def held(self) -> bool:
+        return getattr(self._local, "depth", 0) > 0
+
+    def after_release(self, job) -> None:
+        """Run `job` now when this thread holds no lock, else at its outermost release."""
+        if not self.held():
+            job()
+            return
+        if not hasattr(self._local, "after"):
+            self._local.after = []
+        self._local.after.append(job)
+
+
+_chain_lock = _ChainLock()
+
+
+class _RestoreWorker:
+    """Runs the mempool restore of each reorg on one own thread, one job at a
+    time, in the order of the reorgs. A compile of the restore then never
+    stops the sync thread or the miner thread."""
+
+    def __init__(self) -> None:
+        self._jobs: deque = deque()
+        self._cond = threading.Condition()
+        self._busy = False
+        self._stopping = False
+        self._thread: Optional[threading.Thread] = None
+
+    def submit(self, orphaned: list) -> None:
+        with self._cond:
+            if self._stopping:
+                logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
+                               len(orphaned))
+                return
+            self._jobs.append(orphaned)
+            if self._thread is None or not self._thread.is_alive():
+                self._start_locked()
+            self._cond.notify_all()
+
+    def _start_locked(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="reorg-mempool-restore", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self._run_jobs()
+        finally:
+            with self._cond:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    # A job that raised a BaseException ends this thread.
+                    if self._jobs and not self._stopping:
+                        logger.warning("[chain_state] The reorg mempool restore thread ended "
+                                       "with an error; a new thread runs the open jobs.")
+                        self._start_locked()
+
+    def _run_jobs(self) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._jobs or self._stopping)
+                if self._stopping:
+                    self._drop_jobs_locked()
+                    return
+                orphaned = self._jobs.popleft()
+                self._busy = True
+            try:
+                _restore_orphaned(orphaned)
+            finally:
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """Block until each submitted restore job is done. False after `timeout`."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._jobs and not self._busy, timeout)
+
+    def wait_for_rebuild(self, timeout: float) -> bool:
+        """Block until no rebuild blocks the rule checks. False after `timeout`
+        seconds and at the stop of the node."""
+        with self._cond:
+            ended = self._cond.wait_for(
+                lambda: self._stopping or not rule_checks_blocked(), timeout)
+            return ended and not self._stopping
+
+    def rule_checks_unblocked(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def stop(self, timeout: Optional[float] = None, *, final: bool = False) -> bool:
+        """Drop the jobs that did not start and end the thread. Returns False
+        when the running job does not end in `timeout`. A job that waits for a
+        rebuild stops the wait. After a `final` stop, each later submit is
+        dropped with a warning."""
+        with self._cond:
+            self._stopping = True
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                return False
+        with self._cond:
+            self._drop_jobs_locked()
+            self._thread = None
+            self._stopping = final
+        return True
+
+    def _drop_jobs_locked(self) -> None:
+        dropped = sum(len(job) for job in self._jobs)
+        self._jobs.clear()
+        self._cond.notify_all()
+        if dropped:
+            logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
+                           dropped)
+
+
+_restore_worker = _RestoreWorker()
+
+
+def wait_for_mempool_restore(timeout: Optional[float] = None) -> bool:
+    """Block until the mempool restore of each earlier reorg is done. False after `timeout`."""
+    return _restore_worker.wait_idle(timeout)
+
+
+def wait_for_rebuild(timeout: float) -> bool:
+    """Block the mempool restore until no rebuild blocks the rule checks. False
+    after `timeout` seconds and at the stop of the node."""
+    return _restore_worker.wait_for_rebuild(timeout)
+
+
+def stop_mempool_restore(timeout: Optional[float] = None, *, final: bool = False) -> bool:
+    """End the restore thread. Jobs that did not start are dropped. After a
+    `final` stop, a later reorg starts no restore."""
+    return _restore_worker.stop(timeout, final=final)
 
 # Order: _chain_lock -> _admission_lock -> _balance_lock -> _sequence_lock.
 # A holder never takes _chain_lock, calls Tau or waits for the network, so
@@ -174,6 +346,11 @@ _sequence_numbers = {}
 # Guarded by _sequence_lock.
 _committed_state: Optional["_CommittedState"] = None
 _rebuild_depth = 0
+# True while a rebuild makes the journal, the owner or the in-process engine
+# differ from the held state. Guarded by _sequence_lock.
+_rule_checks_blocked = False
+# Counts the ends of such a time. Guarded by _sequence_lock.
+_rebuilds_ended = 0
 
 # Block timestamp of each account's previous transfer, 0/absent = never sent
 # (issue #21). Guarded by _sequence_lock rather than a fourth lock: it is written
@@ -2108,6 +2285,70 @@ def get_committed_rules_state() -> str:
         return _restoreable_spec(_application_rules_state, _consensus_rules_state)
 
 
+def get_committed_rules_in_force(address_hex: str, *, all_clauses: bool = False) -> tuple:
+    """Equal values mean that a rule text of this account gets the same verdict,
+    when `rebuild_overlaps` is false for the check. One exception: a rule-change
+    guard can read the time and the height of the next block.
+
+    A block that changes no rule keeps the value. `all_clauses` covers the
+    clauses of each account, not only those of this one.
+    """
+    with _balance_lock, _sequence_lock, _rules_lock:
+        view = committed_view()
+        lm = view.lifecycle
+        book = lm.rule_offers
+        if all_clauses:
+            clauses = book.accepted_clauses.root()
+        else:
+            clauses = tuple(book.clause_for(address_hex, index)
+                            for index in _account_clause_indices())
+        return (
+            view.application_rules, view.consensus_rules, view.active_consensus_id,
+            # The count tells an accepted repeat of a rule, which adds no text.
+            lm.shared_rule_limits, lm.shared_rule_count, lm.shared_rule_nodes,
+            lm.effective_eligibility_mode(), lm.approval_slots_active,
+            frozenset(lm.active_validators), clauses,
+        )
+
+
+def _block_rule_checks() -> None:
+    """Call inside `_committed_state_held`, before the stored journal moves."""
+    global _rule_checks_blocked
+    with _sequence_lock:
+        _rule_checks_blocked = True
+
+
+def rule_checks_blocked() -> bool:
+    """True while a rebuild makes the journal, the owner or the in-process engine
+    differ from the held state. A staged replay does so only from its swap on."""
+    with _sequence_lock:
+        return _rule_checks_blocked
+
+
+def rebuilds_ended() -> int:
+    """The mark that a check takes at its start for `rebuild_overlaps`."""
+    with _sequence_lock:
+        return _rebuilds_ended
+
+
+def rebuild_overlaps(mark: int, *, reads_journal: bool) -> bool:
+    """True when a rebuild makes the verdict of a check worthless.
+
+    `mark` is `rebuilds_ended()` at the start of the check. A rebuild that ended
+    since then can change each read. One that still runs changes only the journal
+    and the in-process engine: the committed state stays held.
+    """
+    with _sequence_lock:
+        return _rebuilds_ended != mark or (reads_journal and _rule_checks_blocked)
+
+
+def _account_clause_indices() -> list:
+    parts = range(tau_defs.DEFAULT_POLICY_PART, tau_defs.MAX_POLICY_PARTS + 1)
+    levels = range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1)
+    return ([tau_defs.policy_part_index(part) for part in parts]
+            + [tau_defs.authority_index(level) for level in levels])
+
+
 def get_committed_balance_view(address_hex: str) -> tuple:
     """(spendable balance, faucet_pending) of the last committed head, also while a rebuild runs."""
     with _balance_lock, _sequence_lock, _rules_lock:
@@ -2127,10 +2368,14 @@ def get_committed_spendable_balance(address_hex: str) -> int:
 @contextmanager
 def _committed_state_held():
     """Keep the committed state for admission and RPC reads while a rebuild rewrites it."""
-    global _committed_state, _rebuild_depth
+    global _committed_state, _rebuild_depth, _rebuilds_ended, _rule_checks_blocked
+    # With no isolated admission, a rule check reads the in-process engine, and
+    # the replay runs on that engine from its start.
+    blocks_from_the_start = not tau_admission.enabled()
     # The window keeps the start of a rebuild out of a sweep that runs.
     with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
         if _rebuild_depth == 0:
+            _rule_checks_blocked = blocks_from_the_start
             # A copy: a legacy governance tick changes the live manager.
             _committed_state = _CommittedState(
                 dict(_balances), dict(_sequence_numbers), copy.deepcopy(_lifecycle_manager),
@@ -2143,8 +2388,14 @@ def _committed_state_held():
     finally:
         with _sequence_lock:
             _rebuild_depth -= 1
+            unblocked = _rebuild_depth == 0 and _rule_checks_blocked
             if _rebuild_depth == 0:
                 _committed_state = None
+            if unblocked:
+                _rule_checks_blocked = False
+                _rebuilds_ended += 1
+        if unblocked:
+            _restore_worker.rule_checks_unblocked()
 
 
 def fetch_formula_from_dht(formula_hash: str) -> Optional[str]:
@@ -3469,18 +3720,23 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
             # no other restore.
             sweep_error = exc
 
-    # Phase 5: Mempool Restore
+    # Phase 5: Mempool Restore. It checks each rule with a Tau compile, so it
+    # runs on the restore thread, after the outermost release of the chain lock.
     orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
     if orphaned:
-        try:
-            from commands import sendtx
-            sendtx.readmit_orphaned_transactions(orphaned)
-        except Exception as e:
-            logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
+        _chain_lock.after_release(lambda: _restore_worker.submit(orphaned))
 
     if sweep_error is not None:
         raise sweep_error
     return True
+
+
+def _restore_orphaned(orphaned: list) -> None:
+    try:
+        from commands import sendtx
+        sendtx.readmit_orphaned_transactions(orphaned)
+    except Exception as e:
+        logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
 
 
 def _replay_canonical_kwargs(st, *, head_hash, head_num) -> dict:
@@ -3597,6 +3853,7 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> b
     try:
         head_num = db.get_block_by_hash(new_head_hash)['header']['block_number']
         canonical = _replay_canonical_kwargs(st, head_hash=new_head_hash, head_num=head_num)
+        _block_rule_checks()
         staged.swap(canonical, has_owner=replay_owner is not None)
     except Exception as exc:
         logger.error(

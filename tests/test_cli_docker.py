@@ -62,6 +62,26 @@ def test_docker_build_passes_jobs_and_lang_ref():
     assert "TAU_LANG_REF=my-branch" in argv
 
 
+def test_docker_build_without_lang_ref_takes_the_pinned_wheel():
+    p_which, p_run, fake_run = _patch_docker_runtime()
+    with p_which, p_run:
+        assert cli.main(["node", "docker-build"]) == 0
+        assert not [arg for arg in _last_argv(fake_run) if "TAU_LANG" in arg]
+        assert cli.main(["node", "docker-build", "--tau-lang-ref", "my-branch"]) == 0
+    argv = _last_argv(fake_run)
+    assert argv[argv.index("TAU_LANG_REF=my-branch") - 1] == "--build-arg"
+
+
+def test_docker_build_help_says_what_lang_ref_chooses():
+    out = io.StringIO()
+    with redirect_stdout(out), pytest.raises(SystemExit):
+        cli.main(["node", "docker-build", "--help"])
+    # argparse breaks a line at a space or after a hyphen.
+    text = "".join(out.getvalue().split())
+    assert "Buildtheenginefromsourceatthisgitrefoftau-lang" in text
+    assert "requirements-engine.txt" in text
+
+
 def test_docker_build_pull_flag():
     p_which, p_run, fake_run = _patch_docker_runtime()
     with p_which, p_run:

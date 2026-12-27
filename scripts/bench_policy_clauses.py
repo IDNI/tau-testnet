@@ -11,7 +11,8 @@ through transactions.
 
     python scripts/bench_policy_clauses.py --sizes 0,100,1000,10000 --dir <scratch>
 
-Needs the native module on TAU_NATIVE_PATH or PYTHONPATH. Prints one table.
+Uses the installed Tau engine, or the one in the folder that TAU_NATIVE_PATH or
+PYTHONPATH names. Prints one table.
 """
 from __future__ import annotations
 

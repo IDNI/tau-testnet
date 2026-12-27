@@ -37,9 +37,11 @@ def main() -> int:
     try:
         import tau_native
 
-        # Surface native-unavailability distinctly so the parent falls back to
-        # the live validation path instead of rejecting the transaction.
-        tau_native.load_tau_module()
+        # An engine that this process cannot use says nothing about the rule.
+        try:
+            tau_native.load_tau_module()
+        except Exception as exc:
+            raise ImportError(str(exc)) from exc
 
         err = tau_native.TauInterface.compile_revisions_isolated(
             consensus_rules_text, revisions

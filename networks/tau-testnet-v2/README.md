@@ -16,9 +16,13 @@ node** or the P2P handshake rejects the peer (fork protection).
 ## Join (one command)
 
 ```bash
-pip install -e .                     # once; build tau-lang too for the real engine
+./scripts/engine_venv.sh             # makes venv/ with the CLI and the pinned Tau engine
+source venv/bin/activate
 ./networks/tau-testnet-v2/join.sh
 ```
+
+Every node must run the engine that `requirements-engine.txt` pins. The
+prerequisites are under "Run from source" in the [README](../../README.md#run-from-source).
 
 ## Join (manual)
 

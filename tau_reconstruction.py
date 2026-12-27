@@ -62,8 +62,7 @@ def native_build_id() -> str:
     build is not the same computation."""
     try:
         import tau_native
-        module = tau_native.load_tau_module()
-        path = getattr(module, "__file__", None)
+        path = tau_native.engine_file(tau_native.load_tau_module())
         if not path:
             return "unknown"
         stat = os.stat(path)

@@ -97,7 +97,7 @@ def test_chain_state_persistence(mock_chain_state):
     with chain_state._rules_lock:
         chain_state._application_rules_state = "rules v1"
         
-    # Commit directly through the DB persistence flow since commit_state_to_db was migrated!
+    # Store a known row directly, so the load reads only the values of the test.
     db.save_canonical_state_atomically("block_hash_1", 1, {"alice": 500}, {"alice": 5}, "rules v1", "", "", [], [], [], [])
     
     # Clear memory
