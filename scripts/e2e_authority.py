@@ -14,7 +14,8 @@ as the sender's own per-account clause (four authors, revocation, restart and
 journal rebuild with the registry populated); `unpatched` reproduces the
 original incident on a tree without the fix, for the before/after record. Both
 write `report.json` in --dir. Node A runs through scripts/e2e_authority_node.py
--- the production server with failures injectable from outside.
+-- the production server with failures injectable from outside. The nodes run the
+installed Tau engine, or the one in the folder that TAU_NATIVE_PATH names.
 """
 from __future__ import annotations
 
@@ -30,12 +31,11 @@ import subprocess
 import sys
 import time
 
+from engine_env import engine_env
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-NATIVE = os.environ.get(
-    "TAU_NATIVE_PATH",
-    "/Users/ak/idni/tau-lang/build-Release/bindings/python/nanobind")
 PYTHON = os.environ.get("TAU_E2E_PYTHON", sys.executable)
 NETWORK_ID = "tau-e2e-authority"
 BASE_FEE = 10
@@ -192,7 +192,7 @@ class Node:
     # process -----------------------------------------------------------------
 
     def env(self):
-        env = dict(os.environ)
+        env = engine_env(os.environ)
         env.update({
             "TAU_ENV": "production", "TAU_FORCE_TEST": "0",
             "TAU_MINER_PRIVKEY": format(self.keys[self.miner]["sk"], "064x"),
@@ -206,7 +206,6 @@ class Node:
             "TAU_DB_PATH": os.path.join(self.tree, "data", "node.db"),
             "TAU_LOG_LEVEL": "INFO",
             "TAU_E2E_CONTROL": self.control,
-            "PYTHONPATH": NATIVE,
             "PYTHONUNBUFFERED": "1",
         })
         env.pop("TAU_REBUILD_JOURNAL", None)

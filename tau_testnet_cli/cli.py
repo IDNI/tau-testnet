@@ -17,6 +17,7 @@ logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 logging.getLogger().setLevel(logging.WARNING)
 
 from errors import ConfigurationError
+import tau_defs
 from tau_testnet_cli import __version__
 from tau_testnet_cli import docker as docker_mod
 from tau_testnet_cli import keys as keys_mod
@@ -1494,7 +1495,8 @@ def _add_node_subparsers(sub) -> None:
     p_build.add_argument(
         "--tau-lang-ref",
         default=None,
-        help="Override the TAU_LANG_REF build arg (git ref of tau-lang)",
+        help="Build the engine from source at this git ref of tau-lang. This takes much longer. "
+        "Without it, the image installs the wheel that requirements-engine.txt pins",
     )
     p_build.add_argument(
         "--jobs",
@@ -1681,7 +1683,7 @@ def _add_tx_subparsers(sub) -> None:
     p_send.add_argument(
         "--expire-in",
         type=_block_count,
-        default=tx_mod.DEFAULT_EXPIRY_BLOCKS,
+        default=tau_defs.DEFAULT_TX_EXPIRY_BLOCKS,
         help="Blocks the transaction may land in, from the next one (default: %(default)s)",
     )
     p_send.add_argument(
@@ -1763,7 +1765,7 @@ def _resolve_expire_at_height(args, *, tip: int | None = None) -> int:
     if explicit is not None:
         return int(explicit)
     expire_in = getattr(args, "expire_in", None)
-    expire_in = tx_mod.DEFAULT_EXPIRY_BLOCKS if expire_in is None else int(expire_in)
+    expire_in = tau_defs.DEFAULT_TX_EXPIRY_BLOCKS if expire_in is None else int(expire_in)
     if expire_in < 1:
         raise ValueError(f"--expire-in must be at least 1, got {expire_in}")
     if not tip:

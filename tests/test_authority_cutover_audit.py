@@ -59,10 +59,7 @@ def node_db(tmp_path):
     head = Block.create(4, third, [_request(BOB, 9, 2)], "0" * 96,
                         timestamp=1_700_000_004)
     db.add_block(head)
-    db._db_conn.execute(
-        "INSERT OR REPLACE INTO chain_state VALUES ('canonical_head_hash', ?)",
-        (head.block_hash,))
-    db._db_conn.commit()
+    db.set_chain_state_value("canonical_head_hash", head.block_hash)
     db._db_conn.close()
     db._db_conn = None
     config.set_database_path(original)

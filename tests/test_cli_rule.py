@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+import tau_defs
 from consensus.tx_signing import verify_tx_signature
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
 
@@ -235,7 +236,7 @@ def test_rule_reject_builds_the_payload(alice):
     # A rejection compiles nothing, so it carries no rule text.
     assert "rule_text" not in payload
     # Measured from the tip that came back with the sequence, not from 0.
-    assert payload["expire_at_height"] == TIP + 1 + tx_mod.DEFAULT_EXPIRY_BLOCKS
+    assert payload["expire_at_height"] == TIP + 1 + tau_defs.DEFAULT_TX_EXPIRY_BLOCKS
 
 
 # --- accept -----------------------------------------------------------------

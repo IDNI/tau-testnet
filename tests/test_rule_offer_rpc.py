@@ -727,6 +727,87 @@ def test_a_report_with_a_fixed_engine_no_verdict_is_cached(container, conflict_e
     assert conflict_evaluator.core_calls == [clause_body_v1(RULE)]
 
 
+CLASH_CORE = ["always o5[t]:bv[24] = { 1 }:bv[24]", "always o5[t]:bv[24] = { 0 }:bv[24]"]
+
+
+@pytest.mark.parametrize("core,unrealizable,verdict", [
+    ([], "clean", "warn"),
+    (CLASH_CORE, "conflict", "conflict"),
+    (None, "unknown", "warn"),
+])
+@pytest.mark.parametrize("error", ["Runtime error.", "Solver error."])
+def test_a_compile_failure_from_an_engine_limit_is_not_cached(
+        container, conflict_evaluator, error, core, unrealizable, verdict):
+    from tau_policy import PolicyBuild
+
+    body = clause_body_v1(RULE)
+
+    def _limit(text, *, timeout=None):
+        conflict_evaluator.validate_calls.append(text)
+        return PolicyBuild(ok=False, error=f"\x1b[31m{error}\x1b[0m", retry=True)
+
+    conflict_evaluator.validate = _limit
+    conflict_evaluator.set_core(body, core)
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)["compile"] == {
+        "layer": "compile", "status": "unknown", "detail": error, "retry": True}
+    assert _layers(first)["unrealizable"]["status"] == unrealizable
+    assert first["verdict"] == verdict
+    assert getruleconflict._CACHE == {}
+    delattr(conflict_evaluator, "validate")
+    conflict_evaluator.set_core(body, [])
+    _assert_real_result(_report(container))
+    assert conflict_evaluator.validate_calls == [body, body]
+
+
+def test_a_compile_limit_with_no_error_text_names_no_verdict(container, conflict_evaluator):
+    from tau_policy import PolicyBuild
+
+    conflict_evaluator.validate = lambda text, *, timeout=None: PolicyBuild(
+        ok=False, retry=True)
+    conflict_evaluator.set_core(clause_body_v1(RULE), [])
+    _seed(offers=[_offer_row()])
+    layer = _layers(_report(container))["compile"]
+    assert layer == {"layer": "compile", "status": "unknown",
+                     "detail": "The engine gave no verdict.", "retry": True}
+
+
+def test_a_compile_limit_with_a_core_timeout_is_not_cached(container, conflict_evaluator):
+    from tau_policy import PolicyBuild
+    from tau_speculation import WorkerTimeout
+
+    def _slow(body, *, timeout=None):
+        raise WorkerTimeout("worker gave no answer within 30s")
+
+    conflict_evaluator.validate = lambda text, *, timeout=None: PolicyBuild(
+        ok=False, error="Runtime error.", retry=True)
+    conflict_evaluator.unsat_core = _slow
+    _seed(offers=[_offer_row()])
+    layers = _layers(_report(container))
+    assert layers["compile"]["retry"] is True
+    assert layers["unrealizable"]["retry"] is True
+    assert getruleconflict._CACHE == {}
+
+
+@pytest.mark.parametrize("error", [
+    "Syntax Error: Unexpected ')' at 1:22 (22): always ( o5[t] = ((( )",
+    "Incompatible type information in i1, expected :bv[8], found :sbf",
+])
+def test_a_compile_failure_from_the_clause_text_is_cached(
+        container, conflict_evaluator, error):
+    body = clause_body_v1(RULE)
+    conflict_evaluator.fail_build(body, error)
+    conflict_evaluator.set_core(body, [])
+    _seed(offers=[_offer_row()])
+    first = _report(container)
+    assert _layers(first)["compile"] == {
+        "layer": "compile", "status": "conflict", "detail": error}
+    assert first["verdict"] == "conflict"
+    assert _report(container) == first
+    assert conflict_evaluator.validate_calls == [body]
+
+
 def test_a_report_of_the_mock_with_no_verdict_is_cached(container, conflict_evaluator):
     _seed(offers=[_offer_row()])
     first = _report(container)

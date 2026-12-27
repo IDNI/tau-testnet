@@ -107,8 +107,8 @@ def test_a_spec_that_does_not_parse_gets_no_verdict(evaluator):
     assert result.retry is False
 
 
-def _check_the_clash(evaluators):
-    rule = f"always ( {CLASH} )."
+def _seed_offer(body):
+    rule = f"always ( {body} )."
     offer_id = compute_offer_id(
         offerer_pubkey=A, recipient_pubkey=B, rule_text=rule, expire_at_height=500,
     ).hex()
@@ -119,17 +119,47 @@ def _check_the_clash(evaluators):
                       "expire_at_height": 500, "status": "offered"}],
         rule_clauses=[],
     )
+    return offer_id
+
+
+def _ask(offer_id):
+    resp = json.loads(getruleconflict.execute(
+        f"getruleconflict {offer_id}", types.SimpleNamespace(db=db)))
+    return resp["data"]
+
+
+def _check_the_clash(evaluators):
+    offer_id = _seed_offer(CLASH)
     for pool, ev in evaluators.items():
         sender_policy.set_evaluator(pool, ev)
     getruleconflict._CACHE.clear()
     try:
-        resp = json.loads(getruleconflict.execute(
-            f"getruleconflict {offer_id}", types.SimpleNamespace(db=db)))
+        return _ask(offer_id)
     finally:
         for pool in evaluators:
             sender_policy.set_evaluator(pool, None)
         getruleconflict._CACHE.clear()
-    return resp["data"]
+
+
+@pytest.mark.parametrize("body", [CLASH, "o5[t]:bv[16] = i1[t]:sbf"])
+def test_a_clause_that_does_not_build_by_its_text_gives_a_cached_conflict(
+        temp_database, evaluator, body):
+    offer_id = _seed_offer(body)
+    sender_policy.set_evaluator("conflict", evaluator)
+    getruleconflict._CACHE.clear()
+    try:
+        first = _ask(offer_id)
+        spawns = evaluator.stats()["spawns"]
+        second = _ask(offer_id)
+        assert evaluator.stats()["spawns"] == spawns
+    finally:
+        sender_policy.set_evaluator("conflict", None)
+        getruleconflict._CACHE.clear()
+    compile_layer = next(x for x in first["layers"] if x["layer"] == "compile")
+    assert compile_layer["status"] == "conflict"
+    assert not any("retry" in layer for layer in first["layers"])
+    assert first["verdict"] == "conflict"
+    assert second == first
 
 
 def _assert_the_clash(data):

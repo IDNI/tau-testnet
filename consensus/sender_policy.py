@@ -12,6 +12,7 @@ from typing import NamedTuple
 import tau_defs
 import tau_manager
 import tau_policy
+from consensus import step_inputs
 from consensus.policy_mock import MockPolicyEvaluator
 from tau_policy import PolicyBuildError, PolicyStepError
 from tau_session import WorkerSession
@@ -76,7 +77,7 @@ def change_inputs(kind: int, timestamp: int, slot_values: dict = None, *,
 def slot_literals(voted: dict) -> dict:
     """slot -> approver pubkey, as the `{ #x.. }:bv[384]` literal the transfer path feeds."""
     return {
-        int(slot): "{ #x" + str(pubkey) + " }:bv[%d]" % tau_defs.APPROVAL_SLOT_BV_WIDTH
+        int(slot): step_inputs.slot_literal(pubkey)
         for slot, pubkey in (voted or {}).items()
     }
 
@@ -213,8 +214,14 @@ def clause_builds(body, *, pool: str, timeout=_SESSION_DEFAULT) -> tuple[bool, s
 
     Loss or timeout of the evaluator propagates: it says nothing about the clause.
     """
-    result = evaluator(pool).validate(body, timeout=timeout)
+    result = clause_build(body, pool=pool, timeout=timeout)
     return result.ok, result.error
+
+
+def clause_build(body, *, pool: str, timeout=_SESSION_DEFAULT):
+    """The build of `always ( body ).` in the pool's evaluator, as a
+    `tau_policy.PolicyBuild`. Loss or timeout of the evaluator propagates."""
+    return evaluator(pool).validate(body, timeout=timeout)
 
 
 def clause_unsat_core(body, *, pool: str, timeout=_SESSION_DEFAULT):

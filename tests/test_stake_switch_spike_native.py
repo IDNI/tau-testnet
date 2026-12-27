@@ -19,8 +19,8 @@ that on the real engine before any host code is written.
 
 Each spike runs in a FRESH SUBPROCESS with its own temp DB: the native engine
 has process-global per-stream bv-width typing, so two cases sharing a process
-poison each other. Auto-skips unless the native tau module is importable (set
-PYTHONPATH to the tau-lang nanobind build).
+poison each other. Auto-skips unless the native tau module is importable
+(scripts/engine_venv.sh installs it).
 
 Notes recorded during Phase 0 verification:
 - S4 uses the decimal literal `{ 100000 }:bv[64]`. If a future engine build
@@ -139,8 +139,7 @@ def _run_child(tmp_path, name, body):
     env = dict(os.environ)
     env["SPIKE_DB"] = str(tmp_path / (name + ".db"))
     # The child does not inherit sys.path; put the repo root on PYTHONPATH so it
-    # can import config/db/tau_native (native tau auto-discovers the sibling
-    # tau-lang build, or honors an already-set PYTHONPATH).
+    # can import config/db/tau_native. An engine in PYTHONPATH stays there.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(

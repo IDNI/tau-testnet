@@ -4,7 +4,8 @@
 #
 # Usage:
 #   bash scripts/package_smoke_test.sh                # fast path (~30s)
-#   SMOKE_DOCKER=1 bash scripts/package_smoke_test.sh # also runs docker build (5-15 min)
+#   # also runs docker build (about 5 min)
+#   SMOKE_DOCKER=1 bash scripts/package_smoke_test.sh
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -53,7 +54,7 @@ if [[ "${SMOKE_DOCKER:-0}" == "1" ]]; then
     echo "[smoke] step 6 (SMOKE_DOCKER=1): tau-testnet node docker-build --jobs 2"
     "${TAU_TESTNET}" node docker-build --jobs 2
 else
-    echo "[smoke] step 6 skipped (set SMOKE_DOCKER=1 to run 'node docker-build --jobs 2', adds 5-15 minutes)"
+    echo "[smoke] step 6 skipped (set SMOKE_DOCKER=1 to run 'node docker-build --jobs 2', adds about 5 minutes)"
 fi
 
 echo "[smoke] OK"

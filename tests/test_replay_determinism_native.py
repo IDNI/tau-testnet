@@ -349,11 +349,9 @@ def _run_child(tmp_path):
     script.write_text(_child_src())
     env = dict(os.environ)
     env["REPLAY_DB"] = str(tmp_path / "replay_determinism.db")
-    # Prepend the repo root (for config/db/chain_state/... imports) -- the
-    # child does not inherit sys.path. Native tau bindings are picked up via
-    # an inherited PYTHONPATH pointing at the tau-lang nanobind build (see
-    # this repo's other native tests / CLAUDE.md for the exact path); if the
-    # caller already exported PYTHONPATH we keep it and just prepend repo root.
+    # The child does not inherit sys.path, so it gets the repo root here.
+    # Its engine is the installed one, or the one in a folder of an inherited
+    # PYTHONPATH, which stays in the list.
     env["PYTHONPATH"] = os.pathsep.join(
         [str(_REPO), str(_REPO / "tests"), env.get("PYTHONPATH", "")])
     proc = subprocess.run(

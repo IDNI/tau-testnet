@@ -203,6 +203,54 @@ class TestSendTxValidation(unittest.TestCase):
             self.assertEqual(apply_err[0], APPLY_REASON_TRANSFER)
             self.assertIn(str(tau_defs.MAX_TRANSFER_VALUE), apply_err[1])
 
+    def test_balance_decides_only_whether_the_transfer_is_covered(self):
+        cases = (
+            (0, "INSUFFICIENT_FUNDS"),
+            (10, None),
+            (tau_defs.MAX_TRANSFER_VALUE, None),
+            (tau_defs.MAX_TRANSFER_VALUE + 1, None),
+            (10**30, None),
+        )
+        for balance, code in cases:
+            with self.subTest(balance=balance):
+                db.clear_mempool()
+                chain_state._balances[SENDER] = balance
+                result = sendtx.queue_transaction(
+                    self._create_tx([[SENDER, ADDR_A, "10"]]))
+                self.assertEqual(result["ok"], code is None, result)
+                self.assertEqual(result.get("code"), code)
+                self.assertEqual(len(db.get_mempool_txs()), 1 if code is None else 0)
+
+    def test_two_transfers_at_the_ceiling_need_both_amounts_and_the_fee(self):
+        fee = 10
+        ceiling = tau_defs.MAX_TRANSFER_VALUE
+        needed = 2 * ceiling + 2 * fee
+        steps = []
+
+        def tau_multi(input_stream_values=None, **kwargs):
+            steps.append(dict(input_stream_values))
+            return {1: input_stream_values[1], 9: str(fee)}
+
+        tx = json.loads(self._create_tx(
+            [[SENDER, ADDR_A, str(ceiling)], [SENDER, ADDR_B, str(ceiling)]]))
+        tx["fee_limit"] = str(2 * fee)
+        tx_json = _sign_tx(tx)
+        with patch.dict(os.environ, {"TAU_FORCE_TEST": "0"}), \
+                patch('commands.sendtx.tau_manager.communicate_with_tau_multi', tau_multi):
+            chain_state._balances[SENDER] = needed - 1
+            result = sendtx.queue_transaction(tx_json)
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["code"], "INSUFFICIENT_FUNDS")
+            self.assertEqual(result["details"], {"balance": needed - 1, "required": needed})
+            self.assertEqual(len(db.get_mempool_txs()), 0)
+
+            steps.clear()
+            chain_state._balances[SENDER] = needed
+            result = sendtx.queue_transaction(tx_json)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(db.get_mempool_txs()), 1)
+        self.assertEqual([step[2] for step in steps], [str(ceiling)] * 2)
+
 
 class TestTransferValueCeiling(unittest.TestCase):
     """The host must not accept a transfer value the shipped rules cannot hold.
@@ -218,14 +266,13 @@ class TestTransferValueCeiling(unittest.TestCase):
         self.assertEqual(tau_defs.MAX_TRANSFER_VALUE, 16777215)
 
     def test_amount_at_the_ceiling_is_accepted(self):
-        from commands.sendtx import _validate_tau_bv_range
-        _validate_tau_bv_range(16777215, "Amount")  # must not raise
+        from consensus.tx_checks import check_transfer
+        self.assertIsNone(check_transfer([SENDER, ADDR_A, 16777215], SENDER))
 
     def test_amount_above_the_ceiling_is_rejected(self):
-        from commands.sendtx import _validate_tau_bv_range
-        with self.assertRaises(ValueError) as ctx:
-            _validate_tau_bv_range(16777216, "Amount")
-        self.assertIn("24", str(ctx.exception))
+        from consensus.tx_checks import check_transfer
+        error = check_transfer([SENDER, ADDR_A, 16777216], SENDER)
+        self.assertIn("at most 16777215", str(error))
 
     def test_wallet_client_uses_the_same_ceiling(self):
         import wallet
@@ -233,3 +280,17 @@ class TestTransferValueCeiling(unittest.TestCase):
         self.assertEqual(wallet.MAX_TAU_TRANSFER_AMOUNT, tau_defs.MAX_TRANSFER_VALUE)
         with self.assertRaises(ValueError):
             wallet._validate_transfer_amount(tau_defs.MAX_TRANSFER_VALUE + 1)
+
+    def test_wallet_client_refuses_an_amount_the_node_refuses(self):
+        import wallet
+        from consensus.tx_checks import check_transfer
+        for amount in (-1, 0, wallet.MAX_TAU_TRANSFER_AMOUNT + 1):
+            with self.subTest(amount=amount):
+                self.assertIn("amount must be positive",
+                              check_transfer([SENDER, ADDR_A, amount], SENDER))
+                with self.assertRaisesRegex(ValueError, "between 1 and 16777215"):
+                    wallet._validate_transfer_amount(amount)
+        for amount in (1, wallet.MAX_TAU_TRANSFER_AMOUNT):
+            with self.subTest(amount=amount):
+                self.assertIsNone(check_transfer([SENDER, ADDR_A, amount], SENDER))
+                wallet._validate_transfer_amount(amount)

@@ -167,6 +167,21 @@ def test_admission_refuses_a_user_tx_one_byte_over_an_empty_block(unit):
     assert verdict["details"] == {"size": limit + 1, "limit": limit}
 
 
+@pytest.mark.parametrize("over", [0, 1], ids=["at_the_room", "one_byte_over"])
+def test_the_block_room_of_a_draft_counts_the_signature(over):
+    # A draft gets the answer of the same transaction after its sign.
+    limit = block_mod.max_transaction_json_bytes()
+    signed = _user_tx_of_block_size(limit + over)
+    assert len(signed["signature"]) == sendtx._SIGNATURE_HEX_LENGTH
+    draft = {k: v for k, v in signed.items() if k != "signature"}
+    verdict = sendtx._check_tx_envelope(draft, unsigned=True)
+    if over:
+        assert verdict["code"] == "TX_TOO_LARGE"
+        assert verdict["details"] == {"size": limit + 1, "limit": limit}
+    else:
+        assert verdict is None
+
+
 def test_an_admitted_user_tx_at_the_limit_is_kept_by_the_producer():
     from commands.createblock import _fit_transactions_to_byte_cap
 

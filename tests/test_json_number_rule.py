@@ -373,6 +373,14 @@ def test_admission_number_check_passes_edge_integers(value):
     assert "number at" not in verdict["message"]
 
 
+def test_admission_number_check_runs_for_a_draft():
+    from commands import sendtx
+
+    verdict = sendtx._check_tx_envelope(_tx(extra=1.5), unsigned=True)
+    assert verdict is not None and verdict["code"] == "INVALID_PARAMS"
+    assert "number at" in verdict["message"]
+
+
 # --- Producer ----------------------------------------------------------------
 
 

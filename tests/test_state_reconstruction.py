@@ -137,12 +137,9 @@ class TestStateReconstruction(unittest.TestCase):
     
     def add_block_and_set_head(self, block):
         """Adds a block and sets it as the canonical head in the DB, allowing rebuild state to find it."""
-        from db import _db_conn, _db_lock
         add_block(block)
-        with _db_lock:
-            _db_conn.execute('INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)', ('canonical_head_hash', block.block_hash))
-            _db_conn.execute('INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)', ('canonical_head_number', str(block.header.block_number)))
-            _db_conn.commit()
+        db.set_chain_state_value('canonical_head_hash', block.block_hash)
+        db.set_chain_state_value('canonical_head_number', str(block.header.block_number))
         chain_state._canonical_head_hash = block.block_hash
     
     def create_test_transaction(self, sender_pubkey, sequence_number, transfers=None, rules=None,

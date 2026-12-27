@@ -1,14 +1,35 @@
 #!/bin/sh
 # coincurve 21.0.0 has no cp315 wheel, and its sdist build hook cannot find the
 # LICENSE that cffi 2.x ships under dist-info/licenses/; patch the hook and build locally.
+#
+# usage: scripts/install_coincurve.sh [--build-only]
+# --build-only builds a missing wheel into the cache, and installs nothing.
 set -eu
+build_only=
+case "$#:${1:-}" in
+    0:|1:) ;;
+    1:--build-only) build_only=1 ;;
+    *) echo "usage: scripts/install_coincurve.sh [--build-only]" >&2; exit 2 ;;
+esac
 VERSION="${COINCURVE_VERSION:-21.0.0}"
 CACHE="${COINCURVE_WHEEL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/coincurve-wheels}"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/coincurve.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+# With these traps, the shell waits for its child before it removes the folder.
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
 
 # pip itself decides wheel/interpreter compatibility; the second pass only pulls dependencies.
-if python -m pip install --no-index --no-deps --find-links "$CACHE" "coincurve==$VERSION" 2>/dev/null; then
+if [ -n "$build_only" ]; then
+    if python -m pip download --no-index --no-deps --find-links "$CACHE" --dest "$WORK/found" \
+        "coincurve==$VERSION" >/dev/null 2>&1; then
+        exit 0
+    fi
+    # Some systems have a Python with no ensurepip.
+    python -m venv --without-pip "$WORK/venv"
+    python -m pip --python "$WORK/venv/bin/python" install pip
+    PATH="$WORK/venv/bin:$PATH"
+elif python -m pip install --no-index --no-deps --find-links "$CACHE" "coincurve==$VERSION" 2>/dev/null; then
     python -m pip install --find-links "$CACHE" "coincurve==$VERSION"
     exit 0
 fi
@@ -31,4 +52,5 @@ grep -q '".dist-info" in str(f.parent)' "$SRC/hatch_build.py"
 python -m pip wheel --no-build-isolation --no-deps "$SRC" -w "$WORK/wheels"
 mkdir -p "$CACHE"
 cp "$WORK"/wheels/coincurve-*.whl "$CACHE"/
+[ -z "$build_only" ] || exit 0
 python -m pip install "$WORK"/wheels/coincurve-*.whl

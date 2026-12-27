@@ -156,12 +156,8 @@ class TestFailedSweep(SealedEvictionTestCase):
 
     def test_a_broken_chain_settles_no_row_below_the_break(self):
         self.seal_with_failed_sweep()
-        with db._db_lock:
-            db._db_conn.execute("UPDATE chain_state SET value = 'lost' "
-                                "WHERE key = 'canonical_head_hash'")
-            db._db_conn.execute("UPDATE chain_state SET value = '9' "
-                                "WHERE key = 'canonical_head_number'")
-            db._db_conn.commit()
+        db.set_chain_state_value("canonical_head_hash", "lost")
+        db.set_chain_state_value("canonical_head_number", "9")
         self.assertEqual(db.get_settled_mempool_hashes(), [])
 
     def lose_to_a_rival_with_a_failed_sweep(self):
@@ -299,6 +295,7 @@ def store_chain(parents, head, number, locations):
         state = (("canonical_head_hash", head), ("canonical_head_number", number))
         conn.executemany("INSERT INTO chain_state VALUES (?, ?)",
                          [row for row in state if row[1] is not None])
+        db._rewrite_canonical_heights(conn, *db._canonical_head_locked(conn))
         conn.executemany("INSERT INTO tx_index VALUES (?, ?, ?)", locations)
         conn.executemany(
             "INSERT INTO mempool (tx_hash, payload, received_at) VALUES (?, '{}', 0)",

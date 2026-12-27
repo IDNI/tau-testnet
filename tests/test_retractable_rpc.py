@@ -91,13 +91,8 @@ def canonical_chain(*txs_per_block):
         db.add_block(blk)
         blocks.append(blk)
         parent = blk
-    with db._db_lock, db._db_conn:
-        db._db_conn.execute(
-            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_hash', ?)",
-            (parent.block_hash,))
-        db._db_conn.execute(
-            "INSERT OR REPLACE INTO chain_state (key, value) VALUES ('canonical_head_number', ?)",
-            (str(len(txs_per_block)),))
+    db.set_chain_state_value("canonical_head_hash", parent.block_hash)
+    db.set_chain_state_value("canonical_head_number", str(len(txs_per_block)))
     return blocks
 
 

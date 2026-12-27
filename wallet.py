@@ -43,9 +43,10 @@ MAX_TAU_TRANSFER_AMOUNT = tau_defs.MAX_TRANSFER_VALUE
 
 
 def _validate_transfer_amount(amount: int) -> None:
-    if amount < 0 or amount > MAX_TAU_TRANSFER_AMOUNT:
+    # The range of consensus.tx_checks.check_transfer, so the node accepts it.
+    if not 1 <= amount <= MAX_TAU_TRANSFER_AMOUNT:
         raise ValueError(
-            f"Amount must be between 0 and {MAX_TAU_TRANSFER_AMOUNT} "
+            f"Amount must be between 1 and {MAX_TAU_TRANSFER_AMOUNT} "
             f"(bv[{tau_defs.TRANSFER_VALUE_BV_WIDTH}])."
         )
 
@@ -197,15 +198,19 @@ def cmd_send(args):
     # Add transfers from --transfer arguments
     if hasattr(args, 'transfer') and args.transfer:
         for transfer_str in args.transfer:
+            # Parse transfer string in format "to_address:amount"
+            to_addr, separator, amount_str = transfer_str.partition(':')
+            if not separator:
+                raise ValueError(f"Invalid transfer format '{transfer_str}'. Use 'to_address:amount'")
             try:
-                # Parse transfer string in format "to_address:amount"
-                to_addr, amount_str = transfer_str.split(':', 1)
                 amount = int(amount_str)
-                _validate_transfer_amount(amount)
-                transfers.append([sender_pk, to_addr.strip(), str(amount)])
-                print(f"Adding transfer: {amount} to {to_addr.strip()}")
             except ValueError as e:
-                raise ValueError(f"Invalid transfer format '{transfer_str}'. Use 'to_address:amount'") from e
+                raise ValueError(
+                    f"Amount '{amount_str}' in transfer '{transfer_str}' is not a whole number."
+                ) from e
+            _validate_transfer_amount(amount)
+            transfers.append([sender_pk, to_addr.strip(), str(amount)])
+            print(f"Adding transfer: {amount} to {to_addr.strip()}")
     
     if transfers:
         operations["1"] = transfers

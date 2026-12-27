@@ -314,11 +314,8 @@ class TestMempoolPrunesByHeight:
                 "VALUES (?, ?, ?, ?, ?)",
                 ("h" * 64, height, "0" * 64, 1_700_000_000, json.dumps(block)),
             )
-            cur.execute(
-                "INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)",
-                ("canonical_head_hash", "h" * 64),
-            )
             db._db_conn.commit()
+        db.set_chain_state_value("canonical_head_hash", "h" * 64)
 
     def test_a_passed_height_is_pruned_and_a_live_one_is_kept(self, temp_database):
         import db

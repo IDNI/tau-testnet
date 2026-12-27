@@ -24,7 +24,7 @@ bv[384] while the interpreter runs the narrowed (shrunk) spec.
 The native engine has process-global per-stream bv-width typing, so the engine
 work runs in a FRESH SUBPROCESS (a sibling real-engine test in the same process
 can poison the shared type table). Auto-skips unless the native tau module is
-importable (set PYTHONPATH to the tau-lang nanobind build).
+importable (scripts/engine_venv.sh installs it).
 """
 import json
 import os
@@ -120,8 +120,8 @@ def _run_child(tmp_path):
     env = dict(os.environ)
     env["SHRINK_DB"] = str(tmp_path / "transfer_all_rules.db")
     # The spawned subprocess does not inherit sys.path; put the repo root on
-    # PYTHONPATH so it can import tau_manager/chain_state (native tau auto-
-    # discovers the sibling tau-lang build, or honors an already-set PYTHONPATH).
+    # PYTHONPATH so it can import tau_manager/chain_state. An engine in
+    # PYTHONPATH stays there.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(

@@ -24,6 +24,7 @@ class MockPolicyEvaluator:
         self.pool = pool
         self._decide = decide or (lambda body, inputs: None)
         self._failing: dict = {}
+        self._build_retry: dict = {}
         self._refused: dict = {}
         self._by_body: dict = {}
         self._cores: dict = {}
@@ -33,8 +34,11 @@ class MockPolicyEvaluator:
         self.retire_calls = 0
         self.closed = False
 
-    def fail_build(self, body: str, error: str = "mock build failure") -> None:
+    def fail_build(self, body: str, error: str = "mock build failure", *,
+                   retry: bool = False) -> None:
+        """`retry` stands for a failure that an engine limit gives."""
         self._failing[body] = error
+        self._build_retry[body] = retry
 
     def fail_step(self, body: str, error: str = "mock step failure") -> None:
         """The clause builds but the engine refuses to step it."""
@@ -67,7 +71,8 @@ class MockPolicyEvaluator:
         self.validate_calls.append(body)
         error = self._build_error(body)
         if error:
-            return PolicyBuild(ok=False, error=error)
+            return PolicyBuild(ok=False, error=error,
+                               retry=self._build_retry.get(body, False))
         return PolicyBuild(ok=True, built=True)
 
     def verdict(self, body: str, inputs: dict, *, timeout=None) -> PolicyVerdict:
