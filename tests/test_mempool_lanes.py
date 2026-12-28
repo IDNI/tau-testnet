@@ -11,6 +11,7 @@ front of the queue. Quotas are the only sound mechanism, which is what these
 tests pin.
 """
 import json
+import sqlite3
 
 import pytest
 
@@ -22,6 +23,7 @@ from consensus.lanes import (
     classify_lane,
     classify_lane_payload,
     is_rule_bearing,
+    user_tx_carries_rule,
 )
 
 A = "aa" * 48
@@ -98,6 +100,23 @@ def test_classify_lane_payload_tolerates_junk():
     assert classify_lane_payload(None) == LANE_FAST
 
 
+# None and an empty value mean `user_tx`. Each other non-string is fast.
+JUNK_TX_TYPES = [(["x"], LANE_FAST), ({"a": 1}, LANE_FAST), (5, LANE_FAST),
+                 ([], LANE_SLOW), ({}, LANE_SLOW), (None, LANE_SLOW)]
+
+
+@pytest.mark.parametrize("tx_type,rule_lane", JUNK_TX_TYPES, ids=repr)
+def test_a_tx_type_that_is_no_string_gets_a_lane(tx_type, rule_lane):
+    rule = {"tx_type": tx_type, "operations": {"0": RULE}}
+    coin = {"tx_type": tx_type, "operations": {"1": [[A, B, 1]]}}
+
+    assert classify_lane(rule) == rule_lane
+    assert classify_lane(coin) == LANE_FAST
+    for tx in (rule, coin):
+        assert (classify_lane(tx) == LANE_SLOW) == user_tx_carries_rule(tx)
+        assert classify_lane_payload(json.dumps(tx)) == classify_lane(tx)
+
+
 # --- persistence ------------------------------------------------------------
 
 def test_lane_is_persisted_and_derived_when_not_passed(temp_database):
@@ -128,6 +147,45 @@ def test_backfill_fills_lane_for_preexisting_rows(temp_database):
             "SELECT lane, sender_pubkey FROM mempool WHERE tx_hash = 'rule-1'").fetchone()
     assert row[0] == LANE_SLOW
     assert row[1] == A
+
+
+def test_init_db_on_an_old_table_files_each_row(tmp_path):
+    """A row with a tx_type that is no string does not stop the start."""
+    path = tmp_path / "old.sqlite"
+    rows = {f"junk-{i}": _payload(tx_type=tx_type, operations={"0": RULE})
+            for i, (tx_type, _) in enumerate(JUNK_TX_TYPES)}
+    rows.update({"rule-1": _rule(), "coin-1": _coin(sender=B)})
+    old = sqlite3.connect(path)
+    old.execute(
+        "CREATE TABLE mempool (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " tx_hash TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, received_at INTEGER NOT NULL,"
+        " status TEXT NOT NULL DEFAULT 'pending', reserved_at INTEGER NOT NULL DEFAULT 0,"
+        " batch_id TEXT)")
+    old.executemany("INSERT INTO mempool (tx_hash, payload, received_at) VALUES (?, ?, 1)",
+                    list(rows.items()))
+    old.commit()
+    old.close()
+
+    original_path = config.STRING_DB_PATH
+    if db._db_conn is not None:
+        db._db_conn.close()
+        db._db_conn = None
+    config.set_database_path(str(path))
+    try:
+        db.init_db()
+        with db.get_db_connection() as conn:
+            lanes = {h: (lane, sender) for h, lane, sender in conn.execute(
+                "SELECT tx_hash, lane, sender_pubkey FROM mempool").fetchall()}
+    finally:
+        if db._db_conn is not None:
+            db._db_conn.close()
+            db._db_conn = None
+        config.set_database_path(original_path)
+
+    assert lanes["rule-1"] == (LANE_SLOW, A)
+    assert lanes["coin-1"] == (LANE_FAST, B)
+    for i, (_, rule_lane) in enumerate(JUNK_TX_TYPES):
+        assert lanes[f"junk-{i}"] == (rule_lane, A)
 
 
 def test_init_db_is_idempotent_with_lane_columns(temp_database):

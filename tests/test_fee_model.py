@@ -427,7 +427,7 @@ class TestAdmissionFees(unittest.TestCase):
         self.seq_patcher.start()
         self.addCleanup(self.seq_patcher.stop)
         self.pending_seq_patcher = patch(
-            "commands.sendtx.db.get_pending_sequence", return_value=None
+            "commands.sendtx.db.get_pending_sequences", return_value=set()
         )
         self.pending_seq_patcher.start()
         self.addCleanup(self.pending_seq_patcher.stop)

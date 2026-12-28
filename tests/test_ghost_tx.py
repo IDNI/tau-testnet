@@ -188,15 +188,15 @@ class TestGhostTxIntegration(unittest.TestCase):
         
         print("[TEST] Rule correctly applied and state hash updated.")
         
-        # 2. Test Rejection (Bad Sequence)
-        # Insert TX with bad sequence (100 vs expected 0 for new user)
+        # 2. Test Rejection (No Balance)
+        # Insert TX with the expected sequence from a sender that has no coins
         bad_sender = pubkey_hex(SK_BOB)
         payload_bad = json.dumps(sign_tx({
             "sender_pubkey": bad_sender,
-            "sequence_number": 100,
+            "sequence_number": 0,
             "expiration_time": int(time.time() + 3600),
             "expire_at_height": 5000,
-            "operations": {"1": [[bad_sender, "UserX", "10"]]}
+            "operations": {"1": [[bad_sender, pubkey_hex(SK_ALICE), "10"]]}
         }, SK_BOB))
         db.add_mempool_tx(payload_bad, "hash_bad", 2000)
 
@@ -227,6 +227,10 @@ class TestGhostTxIntegration(unittest.TestCase):
         self.assertEqual(
             (db.get_dropped_tx("hash_bad") or {}).get("reason"), "rejected",
             "a tx disposed with a persisted block must be recorded as rejected",
+        )
+        self.assertIn(
+            "Transfer balance state failed (insufficient)",
+            db.get_dropped_tx("hash_bad")["reject_detail"] or "",
         )
 
         print("[TEST] Rejected TX was correctly removed.")
