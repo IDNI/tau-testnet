@@ -16,7 +16,7 @@ if project_root not in sys.path:
 import block as block_mod
 from block import Block, compute_tx_hash
 from consensus.json_numbers import loads_strict, text_depth_error, value_depth_error
-from tau_defs import MAX_BLOCK_JSON_DEPTH, MAX_TX_JSON_DEPTH
+from tau_defs import MAX_BLOCK_JSON_DEPTH, MAX_TX_JSON_DEPTH, TAU_MAX_FRAME_JSON_DEPTH
 
 PROPOSER = "a" * 96
 PREV = "b" * 64
@@ -293,6 +293,123 @@ def test_peer_frame_deeper_than_the_limit_is_refused(text):
     assert TAU_MAX_FRAME_JSON_DEPTH == 36
     with pytest.raises(ValueError, match=DEPTH_REASON):
         _frame_text(text.encode())
+
+
+# --- DHT state records -------------------------------------------------------
+
+
+# The text of an extra key in a record, and whether the node reads the record.
+RECORD_EXTRAS = pytest.mark.parametrize("extra,accepted", [
+    (None, True),
+    (json.dumps(_nested(35)), True),
+    (json.dumps(_nested(36)), False),
+    ("NaN", False),
+], ids=["honest", "at_limit", "one_over", "nan"])
+
+
+def _record(fields: dict, extra) -> bytes:
+    text = json.dumps(fields)
+    if extra is not None:
+        text = f'{text[:-1]}, "extra": {extra}}}'
+    return text.encode("utf-8")
+
+
+def _state_record(extra) -> tuple[str, bytes]:
+    block_hash = "d" * 64
+    accounts = {PROPOSER: {"balance": 7, "sequence": 2}}
+    return block_hash, _record({"block_hash": block_hash, "accounts": accounts}, extra)
+
+
+def _tau_state_record(extra) -> tuple[str, bytes]:
+    from consensus.state import compute_consensus_state_hash
+
+    meta, accounts = b"\x01" * 32, b"\x02" * 32
+    state_hash = compute_consensus_state_hash(b"cons", b"app", accounts, meta)
+    return state_hash, _record({
+        "consensus_rules": "cons",
+        "application_rules": "app",
+        "meta_hash": meta.hex(),
+        "accounts_hash": accounts.hex(),
+    }, extra)
+
+
+def _stored_block_manager(monkeypatch, balances, sequences):
+    """A manager with one stored canonical block whose state has these accounts."""
+    import db
+    from chain_state import compute_accounts_hash
+
+    state_hash = "e" * 64
+    blk = Block.create(1, PREV, [], PROPOSER, state_hash=state_hash,
+                       timestamp=1_700_000_000, consensus_proof=PROOF)
+    monkeypatch.setattr(db, "get_block_by_hash",
+                        lambda h: blk.to_dict() if h == blk.block_hash else None)
+    monkeypatch.setattr(db, "is_canonical_block", lambda h: h == blk.block_hash, raising=False)
+    manager = _dht_manager()
+    acc_hash = compute_accounts_hash(balances, sequences)
+    manager.set_committed_accounts_hash_source(lambda s: acc_hash if s == state_hash else None)
+    return manager, blk.block_hash
+
+
+# A balance is 3 levels deep. No field of a valid record holds a nested value,
+# so a record at the limit passes the depth rule and fails the account check.
+@pytest.mark.parametrize("balance,accepted,read,too_deep", [
+    (7, True, True, False),
+    (_nested(TAU_MAX_FRAME_JSON_DEPTH - 3), False, True, False),
+    (_nested(TAU_MAX_FRAME_JSON_DEPTH - 2), False, False, True),
+    (float("nan"), False, False, False),
+], ids=["honest", "at_limit", "one_over", "nan"])
+def test_dht_state_record_has_the_frame_limit(monkeypatch, balance, accepted, read, too_deep):
+    from network.dht_manager import DHTManager
+
+    manager, block_hash = _stored_block_manager(monkeypatch, {PROPOSER: 7}, {PROPOSER: 2})
+    text = json.dumps({"block_hash": block_hash,
+                       "accounts": {PROPOSER: {"balance": balance, "sequence": 2}}},
+                      sort_keys=True, separators=(",", ":"))
+    checked = []
+    check = DHTManager._accounts_fit_block
+    monkeypatch.setattr(DHTManager, "_accounts_fit_block",
+                        lambda self, *a: checked.append(a[0]) or check(self, *a))
+
+    assert manager._validate_state_record(f"state:{block_hash}".encode(), text.encode()) is accepted
+    assert checked == ([block_hash] if read else [])
+    assert (text_depth_error(text, TAU_MAX_FRAME_JSON_DEPTH) is not None) is too_deep
+
+
+@RECORD_EXTRAS
+def test_dht_tau_state_record_has_the_frame_limit(extra, accepted):
+    state_hash, value = _tau_state_record(extra)
+    assert _dht_manager()._validate_tau_state_record(f"tau_state:{state_hash}".encode(), value) is accepted
+
+
+def test_dht_state_record_refuses_the_raw_bytes_form():
+    from consensus.state import compute_state_hash
+
+    value = _very_deep_text().encode("utf-8")
+    key = f"state:{compute_state_hash(value)}".encode()
+    assert _dht_manager()._validate_state_record(key, value) is False
+
+
+def _serve_record(monkeypatch, value: bytes):
+    import chain_state
+
+    client = MagicMock()
+    client.get_record_sync.return_value = value
+    monkeypatch.setattr(chain_state, "_dht_client", client)
+    return chain_state
+
+
+@RECORD_EXTRAS
+def test_fetched_accounts_snapshot_has_the_frame_limit(monkeypatch, extra, accepted):
+    block_hash, value = _state_record(extra)
+    snapshot = _serve_record(monkeypatch, value).fetch_accounts_snapshot(block_hash)
+    assert snapshot == (({PROPOSER: 7}, {PROPOSER: 2}) if accepted else None)
+
+
+@RECORD_EXTRAS
+def test_fetched_tau_state_snapshot_has_the_frame_limit(monkeypatch, extra, accepted):
+    state_hash, value = _tau_state_record(extra)
+    snapshot = _serve_record(monkeypatch, value).fetch_tau_state_snapshot(state_hash)
+    assert snapshot == (("cons", "app", "01" * 32, "02" * 32) if accepted else None)
 
 
 def test_gossip_request_holds_a_transaction_at_the_limit():

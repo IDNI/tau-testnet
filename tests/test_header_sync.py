@@ -702,6 +702,115 @@ async def test_passing_handshake_clears_denylist_both_directions(service):
     assert "peerB" not in service._genesis_rejected_peers
 
 
+# --------------------------------------------------------------------------
+# Depth limit of the messages that carry no block and no transaction
+# --------------------------------------------------------------------------
+
+
+# The text of an extra key in a message, and whether the node reads the message.
+MESSAGE_EXTRAS = pytest.mark.parametrize("extra,accepted", [
+    (None, True),
+    ("[" * 35 + "]" * 35, True),
+    ("[" * 36 + "]" * 36, False),
+    ("NaN", False),
+], ids=["honest", "at_limit", "one_over", "nan"])
+HANDSHAKE = {"network_id": "test-net", "genesis_hash": "genesis_local"}
+
+
+def _message(fields: Dict[str, Any], extra: Optional[str]) -> bytes:
+    text = json.dumps(fields)
+    if extra is not None:
+        text = f'{text[:-1]}, "extra": {extra}}}'
+    return text.encode()
+
+
+def _request_stream(body: bytes):
+    stream = ChunkedStream(body)
+    stream.write = AsyncMock()
+    stream.close = AsyncMock()
+    return stream
+
+
+def _reply(stream) -> Dict[str, Any]:
+    stream.write.assert_awaited_once()
+    return json.loads(stream.write.await_args.args[0])
+
+
+@MESSAGE_EXTRAS
+async def test_handshake_reply_has_the_frame_limit(service, extra, accepted):
+    service._mark_genesis_rejected("peerA")
+    _wire_outbound(service, HANDSHAKE)
+    service.host.new_stream.return_value = _reply_stream(_message(HANDSHAKE, extra))
+    if accepted:
+        await service._handshake_once("peerA")
+    else:
+        with pytest.raises(ValueError, match="nests deeper than|NaN is not a JSON number"):
+            await service._handshake_once("peerA")
+    assert ("peerA" not in service._genesis_rejected_peers) is accepted
+
+
+@pytest.mark.parametrize("extra,accepted", [
+    *MESSAGE_EXTRAS.args[1],
+    ("[" * 30_000 + "]" * 30_000, False),
+], ids=[*MESSAGE_EXTRAS.kwargs["ids"], "very_deep"])
+async def test_handshake_request_has_the_frame_limit(service, caplog, extra, accepted):
+    service._mark_genesis_rejected("peerB")
+    stream = _inbound_stream(HANDSHAKE, "peerB")
+    stream.read.return_value = _message(HANDSHAKE, extra)
+    with patch.dict(sys.modules, _HS_MODULES):
+        await service._handle_handshake(stream)
+    assert ("peerB" not in service._genesis_rejected_peers) is accepted
+    assert ("Handshake received invalid JSON" in caplog.messages) is not accepted
+    assert "Error processing handshake payload" not in caplog.messages
+    assert _reply(stream)["network_id"] == "test-net"
+
+
+async def test_handshake_request_with_invalid_utf8_is_invalid_json(service, caplog):
+    stream = _inbound_stream(HANDSHAKE, "peerB")
+    stream.read.return_value = b'{"agent": "\xff"}'
+    with patch.dict(sys.modules, _HS_MODULES):
+        await service._handle_handshake(stream)
+    assert "Handshake received invalid JSON" in caplog.messages
+    assert _reply(stream)["network_id"] == "test-net"
+
+
+@MESSAGE_EXTRAS
+async def test_ping_has_the_frame_limit(service, extra, accepted):
+    stream = _request_stream(_message({"nonce": 5}, extra))
+    await service._handle_ping(stream)
+    if accepted:
+        assert _reply(stream)["nonce"] == 5
+    else:
+        stream.write.assert_not_called()
+    stream.close.assert_awaited_once()
+
+
+@MESSAGE_EXTRAS
+async def test_get_headers_request_has_the_frame_limit(service, monkeypatch, extra, accepted):
+    import db
+
+    blocks = [{"block_hash": f"h{n}", "header": {"block_number": n}} for n in range(4)]
+    monkeypatch.setattr(db, "get_canonical_head", lambda: blocks[-1])
+    monkeypatch.setattr(db, "get_block_by_hash", {b["block_hash"]: b for b in blocks}.get)
+    monkeypatch.setattr(db, "get_canonical_blocks_at_or_after_height", lambda start: blocks[start:])
+    stream = _request_stream(_message({"type": "get_headers", "locator": ["h1"]}, extra))
+    await service._handle_sync(stream)
+    # An unreadable request counts as empty, so the reply starts at block 0.
+    numbers = [h["block_number"] for h in _reply(stream)["headers"]]
+    assert numbers == ([2, 3] if accepted else [0, 1, 2, 3])
+
+
+@MESSAGE_EXTRAS
+async def test_get_blocks_request_has_the_frame_limit(service, monkeypatch, extra, accepted):
+    import db
+
+    block = {"block_hash": "h1", "header": {"block_number": 1}}
+    monkeypatch.setattr(db, "get_block_by_hash", {"h1": block}.get)
+    stream = _request_stream(_message({"type": "get_blocks", "hashes": ["h1"]}, extra))
+    await service._handle_blocks(stream)
+    assert _reply(stream) == {"blocks": [block] if accepted else []}
+
+
 async def test_denylisted_peer_gossip_opens_no_sync_stream(service, monkeypatch):
     import db
 
