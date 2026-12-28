@@ -7,6 +7,8 @@ from libp2p.kad_dht import common as dht_common
 from libp2p.kad_dht.kad_dht import KadDHT, DHTMode
 from libp2p.peer.peerinfo import PeerInfo
 
+from utils import shown_text
+
 from .config import NetworkConfig
 from .peer_addrs import PeerAddrPolicy, self_advertised_addrs
 
@@ -480,13 +482,13 @@ class DHTManager:
         # 1. Check Key Format / Namespace
         decoded = self._decode_dht_key(key)
         if not decoded:
-            logger.debug("Invalid DHT key format: %s", key)
+            logger.debug("Invalid DHT key format: %s", shown_text(key, 80))
             return False
         namespace, suffix = decoded
         
         # 2. Check Allowed Namespace
         if self._dht_allowed_namespaces and namespace not in self._dht_allowed_namespaces:
-            logger.debug("Namespace %s not allowed", namespace)
+            logger.debug("Namespace %s not allowed", shown_text(namespace, 64))
             return False
             
         # 3. Run Validator
@@ -500,5 +502,5 @@ class DHTManager:
                 logger.exception("DHT validator for %s raised exception", namespace)
                 return False
         
-        logger.debug("No validator for namespace %s, allowing", namespace)
+        logger.debug("No validator for namespace %s, allowing", shown_text(namespace, 64))
         return True

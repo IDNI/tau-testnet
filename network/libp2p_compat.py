@@ -49,6 +49,8 @@ from libp2p.rcmgr.connection_limits import ConnectionLimits
 from libp2p.rcmgr.manager import ResourceLimits, ResourceManager
 from libp2p.stream_muxer.exceptions import MuxedStreamReset
 
+from utils import shown_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -729,9 +731,9 @@ def install_validating_dht(
         orig_put = value_store.put
 
         def validating_put(key: bytes, value: bytes, validity: float = 0.0):
-            logger.debug("Validating put for key: %s", key)
+            logger.debug("Validating put for key: %s", shown_text(key, 80))
             if not record_validator(key, value):
-                logger.debug("Validation failed for key: %s", key)
+                logger.debug("Validation failed for key: %s", shown_text(key, 80))
                 raise ValueError("DHT record failed validation")
             return orig_put(key, value, validity)
 

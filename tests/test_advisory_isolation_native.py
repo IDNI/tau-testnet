@@ -220,7 +220,6 @@ def test_every_in_process_stepping_site_in_the_node_is_classified():
         # authority
         ("chain_state.py", "tick_governance"),
         ("consensus/engine.py", "_apply_block"),
-        ("commands/createblock.py", "execute_batch"),
         ("commands/sendtx.py", "_queue_transaction"),
         ("commands/sendtx.py", "step_multi"),
         ("commands/getapprovalpreview.py", "_step"),

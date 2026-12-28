@@ -14,7 +14,7 @@ import chain_state
 import db
 import tau_defs
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
-from commands import checktx, createblock, getapprovalpreview
+from commands import checktx, createblock, getapprovalpreview, sendtx
 from consensus import sender_policy
 from consensus.admission import TipAdmissionView
 from consensus.governance import ConsensusLifecycleManager
@@ -178,35 +178,53 @@ def test_admission_parked_transfer_map(admission):
     ] + _slot_zeros(active) + [(5, str(NEXT_TS))]]
 
 
-# --- the miner warm loop: commands/createblock.py ---------------------------
+# --- a mined block: commands/createblock.py, consensus/engine.py ------------
 
-class _ApplyResult:
-    def __init__(self, snapshot):
-        self.accepted_transactions = []
-        self.snapshot = snapshot
-
-
-def test_miner_warm_map(temp_database, monkeypatch):
-    monkeypatch.setitem(chain_state._balances, SENDER, SENDER_BALANCE)
-    tx = {"sender_pubkey": SENDER, "sequence_number": 0,
-          "operations": {"1": [[SENDER, RECIPIENT, "3"]], "26": "5", "27": ["a", 2]}}
+def _mined_steps(signed):
     seen = []
 
     def step(**kwargs):
-        seen.append(items(kwargs["input_stream_values"]))
-        return {}
+        values = kwargs["input_stream_values"]
+        seen.append(items(values))
+        return {1: str(values.get(1, "0"))}
 
-    def apply(self, snapshot, *args, **kwargs):
-        return _ApplyResult(snapshot)
+    with patch("commands.createblock._BLS_AVAILABLE", True), \
+         patch("block.bls_signing_available", return_value=True), \
+         patch("consensus.engine.TauConsensusEngine.verify_block_header", return_value=True), \
+         patch("consensus.engine.TauConsensusEngine.query_eligibility", return_value=True), \
+         patch("config.MINER_PRIVKEY", "1" * 64), \
+         patch("tau_manager.communicate_with_tau_multi", side_effect=step), \
+         patch("tau_manager.communicate_with_tau", return_value="1"), \
+         patch("tau_manager.tau_ready") as ready:
+        ready.is_set.return_value = True
+        ready.wait.return_value = True
+        result = createblock.create_block_from_mempool()
+    assert result.get("transactions") == [signed], result
+    return [s for s in seen if 1 in dict(s)], str(result["header"]["timestamp"])
 
-    with patch("tau_manager.communicate_with_tau_multi", side_effect=step), \
-         patch("consensus.engine.TauConsensusEngine.apply", apply):
-        createblock.execute_batch([tx], [1], 1234)
-    # The miner map has no i12, and the custom streams come after i5.
-    assert seen == [[
-        (1, "3"), (2, str(SENDER_BALANCE)), (3, lit(SENDER)), (4, lit(RECIPIENT)),
-        (5, "1234"), (26, ["5"]), (27, ["a", "2"]),
-    ]]
+
+def test_miner_block_map(temp_database, mock_policy_evaluators, monkeypatch):
+    monkeypatch.setitem(chain_state._balances, SENDER, SENDER_BALANCE)
+    monkeypatch.setitem(chain_state._sequence_numbers, SENDER, 1)
+    signed = sign_payload({
+        "sender_pubkey": SENDER, "sequence_number": 1, "expiration_time": FAR,
+        "expire_at_height": NEXT_HEIGHT + 20, "fee_limit": "0",
+        "operations": {"1": [[SENDER, RECIPIENT, "3"]], "26": "5", "27": ["a", 2]},
+    }, SK_ALICE)
+    script, patches = _admission(False)
+    with contextlib.ExitStack() as stack:
+        mocks = [stack.enter_context(p) for p in patches]
+        mocks[3].is_set.return_value = True
+        queued = sendtx.queue_transaction(json.dumps(signed), propagate=False)
+    assert queued["ok"], queued
+    mined, header_ts = _mined_steps(signed)
+    # A block feeds i2 at the parent balance, the signer on i12, the custom
+    # streams, then the header time on i5. Admission builds the same keys in
+    # the same order, so a rule judges a transfer alike on both paths.
+    fed = [(1, "3"), (2, CLAMPED), (3, lit(SENDER)), (4, lit(RECIPIENT)),
+           (12, lit(SENDER)), (26, ["5"]), (27, ["a", "2"])]
+    assert mined and mined == [fed + [(5, header_ts)]] * len(mined)
+    assert _value_steps(script) == [fed + [(5, str(NEXT_TS))]]
 
 
 # --- the approval preview: commands/getapprovalpreview.py -------------------

@@ -40,6 +40,7 @@ from typing import Optional
 import api_response
 import tau_defs
 from consensus.approvals import ApprovalShapeError, _normalize_pubkey
+from utils import shown_text
 
 _CMD = "getapprovalslots"
 
@@ -146,7 +147,7 @@ def execute(raw_command: str, container):
         row = tip.get_rule_change_request(value)
         if not row:
             return api_response.error_response(
-                _CMD, f"Unknown rule-change request {value}.", "INVALID_PARAMS")
+                _CMD, f"Unknown rule-change request {shown_text(value, 80)}.", "INVALID_PARAMS")
         if str(row["sender_pubkey"]).lower() != address:
             return api_response.error_response(
                 _CMD, "The request belongs to a different sender.", "INVALID_PARAMS")

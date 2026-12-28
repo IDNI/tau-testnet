@@ -157,50 +157,48 @@ class TestConsensusTime(unittest.TestCase):
         self.assertIn(20, unified_inputs[0])
         self.assertEqual(unified_inputs[0][5], str(clock))
 
+    @patch('consensus.engine.TauConsensusEngine.query_eligibility', return_value=True)
+    @patch('config.MINER_PRIVKEY', "1" * 64)
     @patch('tau_manager.communicate_with_tau_multi')
     @patch('tau_manager.communicate_with_tau')
     @patch('tau_manager.tau_ready')
-    @patch('chain_state.get_rules_state', return_value="rules")
-    def test_createblock_injects_timestamp(self, mock_get_rules, mock_ready, mock_tau, mock_tau_multi):
-        """Test that createblock.execute_batch dynamically injects the block_timestamp into the Tau evaluation maps."""
+    def test_createblock_injects_timestamp(self, mock_ready, mock_tau, mock_tau_multi, mock_eligible):
+        """A mined block feeds its header timestamp on i5 of each transfer step."""
         mock_ready.is_set.return_value = True
-        mock_tau.return_value = "1" # Success output for transfers
-        mock_tau_multi.return_value = {1: "1"} # Success output for transfers multi
-        
-        sender = pubkey_hex(SK_ALICE)
-        tx = sign_payload({
-            "sender_pubkey": sender,
-            "sequence_number": chain_state.get_sequence_number(sender),
+        mock_ready.wait.return_value = True
+        mock_tau.return_value = "1"
+        mock_tau_multi.return_value = {1: "1"}
+
+        chain_state._balances[SENDER] = 100000
+        tx = {
+            "sender_pubkey": SENDER,
+            "sequence_number": chain_state.get_sequence_number(SENDER),
             "expiration_time": int(time.time()) + 1000,
             "expire_at_height": 5000,
             "operations": {
-                "1": [[sender, pubkey_hex(SK_BOB), "1"]],
-                "20": "custom_data"
+                "1": [[SENDER, pubkey_hex(SK_BOB), "1"]],
+                "20": "custom_data",
             },
-            "fee_limit": "0",
-        }, SK_ALICE)
-        
-        # Give the sender some funds
-        chain_state._balances[sender] = 100
-        
-        block_timestamp = int(time.time())
-        final_txs, final_reserved_ids, final_rules, final_balances, final_sequences = createblock.execute_batch([tx], [1], block_timestamp)
-        
-        self.assertEqual(len(final_txs), 1)
-        # Verify the call to tau_manager.communicate_with_tau_multi
-        # It should have been called with input_stream_values containing i5
-        mock_tau_multi.assert_called()
-        call_kwargs = mock_tau_multi.call_args.kwargs
-        input_args = call_kwargs.get("input_stream_values", {})
-        
-        # Verify custom payload (stream 7) was injected
-        self.assertIn(20, input_args)
-        self.assertEqual(input_args[20], ["custom_data"])
-        
-        # Verify unified injection of block timestamp (stream 5)
-        self.assertIn(5, input_args)
-        self.assertEqual(input_args[5], str(block_timestamp))
-        
+            "fee_limit": "1000",
+        }
+        res = sendtx.queue_transaction(json.dumps(sign_payload(tx, SK_ALICE)))
+        self.assertTrue(res["ok"], f"queue failed: {res}")
+        mock_tau_multi.reset_mock()
+
+        result = createblock.create_block_from_mempool()
+        self.assertNotIn("error", result, f"block failed: {result}")
+        self.assertEqual(len(result["transactions"]), 1)
+
+        transfer_inputs = [
+            c.kwargs.get("input_stream_values", {})
+            for c in mock_tau_multi.call_args_list
+            if 1 in c.kwargs.get("input_stream_values", {})
+        ]
+        self.assertTrue(transfer_inputs, "no transfer step captured")
+        for inputs in transfer_inputs:
+            self.assertEqual(inputs[20], ["custom_data"])
+            self.assertEqual(inputs[5], str(result["header"]["timestamp"]))
+
     @patch('tau_manager.communicate_with_tau')
     @patch('tau_manager.tau_ready')
     def test_poa_engine_injects_timestamp(self, mock_ready, mock_tau):

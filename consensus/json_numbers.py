@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 from typing import Any, Iterator, Optional
 
+from utils import shown_text
+
 INT_MIN = -(1 << 63)
 INT_MAX = (1 << 64) - 1
 
@@ -47,9 +49,7 @@ def _children(item: dict | list | tuple) -> Iterator[tuple[str, Any]]:
     """The path part and the value of each child, the last child first."""
     if isinstance(item, dict):
         for key, child in reversed(item.items()):
-            name = str(key)
-            short = name if len(name) <= MAX_KEY_CHARS else name[:MAX_KEY_CHARS] + "..."
-            yield f".{short}", child
+            yield f".{shown_text(key, MAX_KEY_CHARS)}", child
     else:
         for index in range(len(item) - 1, -1, -1):
             yield f"[{index}]", item[index]
