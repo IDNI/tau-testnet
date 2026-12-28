@@ -92,7 +92,7 @@ _LIFECYCLE_TX_TYPES = frozenset(
     | set(APPROVAL_TX_TYPES)
     | set(RULE_CHANGE_TX_TYPES)
 )
-from consensus.tx_checks import PUBKEY_HEX_CHARS, apply_tx_error
+from consensus.tx_checks import PUBKEY_HEX_CHARS, apply_tx_error, block_key_error
 from consensus import bls
 from consensus.clause_registry import clause_corpus_label
 from consensus.tx_signing import verify_tx_signature
@@ -908,6 +908,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         over = byte_cap_reason(block_bytes)
         if over:
             raise BlockByteCapExceeded(over)
+        key_error = block_key_error(block.transactions)
+        if key_error:
+            raise ValueError(key_error)
 
         # 1. State Extraction
         metadata = parent_snapshot.metadata
