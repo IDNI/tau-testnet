@@ -170,6 +170,10 @@ def validate_consensus_rules(rules: str, validator_keys=None):
 
     from consensus.rule_fragment import RuleFragmentError, parse_rule_unit
 
+    # The try below turns each non-ValueError into a warning, so a bad flag
+    # text must stop the script here.
+    tau_native.step_io_debug_enabled()
+
     try:
         parse_rule_unit(tau_native.TauInterface.preprocess_spec_text(rules))
     except RuleFragmentError as e:

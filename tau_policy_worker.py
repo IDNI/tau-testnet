@@ -17,6 +17,8 @@ import sys
 import time
 from collections import OrderedDict
 
+import env_settings
+from errors import ConfigurationError
 from tau_evaluator_state import INPUT, OUTPUT, ProcessTypeCommitments, qualified
 from tau_speculation_worker import (
     RESULT_FD,
@@ -248,8 +250,25 @@ class _PolicyWorker:
         }
 
 
+def _settings_from_env() -> tuple[int, float]:
+    """The cache size and the pin seconds.
+
+    Raises ConfigurationError on a bad text.
+    """
+    capacity = env_settings.env_value(
+        "TAU_POLICY_CACHE_SIZE", env_settings.positive_int_setting, DEFAULT_CAPACITY)
+    pin_seconds = env_settings.env_value(
+        "TAU_POLICY_PIN_SECONDS", env_settings.positive_float_setting, DEFAULT_PIN_SECONDS)
+    return capacity, pin_seconds
+
+
 def main(argv=None) -> int:
     fd = int(os.environ.get("TAU_WORKER_RESULT_FD", RESULT_FD))
+    try:
+        capacity, pin_seconds = _settings_from_env()
+    except ConfigurationError as exc:
+        print(f"tau_policy_worker: {exc}", file=sys.stderr)
+        return 2
     try:
         import tau_native
         tau_module = tau_native.load_tau_module()
@@ -258,11 +277,7 @@ def main(argv=None) -> int:
                           "error": f"native tau unavailable: {exc}"})
         return 0
 
-    worker = _PolicyWorker(
-        tau_module,
-        int(os.environ.get("TAU_POLICY_CACHE_SIZE", DEFAULT_CAPACITY)),
-        float(os.environ.get("TAU_POLICY_PIN_SECONDS", DEFAULT_PIN_SECONDS)),
-    )
+    worker = _PolicyWorker(tau_module, capacity, pin_seconds)
     stdin = sys.stdin.buffer
     while True:
         req = _read_frame(stdin)

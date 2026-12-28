@@ -139,13 +139,24 @@ def test_configured_bootstrap_addr_with_p2p_suffix_stays_usable():
 
 @pytest.mark.parametrize(
     "raw,expected",
-    [("true", True), ("1", True), ("false", False), ("auto", None), ("", None), ("ture", False)],
+    [("true", True), ("1", True), ("false", False), ("auto", None), ("", None)],
 )
 def test_allow_private_peer_addrs_env_parse(monkeypatch, raw, expected):
     import config
 
     monkeypatch.setenv("TAU_ALLOW_PRIVATE_PEER_ADDRS", raw)
     assert config._overrides_from_env()["network"]["allow_private_peer_addrs"] is expected
+
+
+def test_allow_private_peer_addrs_env_refuses_an_unknown_text(monkeypatch):
+    import config
+    from errors import ConfigurationError
+
+    monkeypatch.setenv("TAU_ALLOW_PRIVATE_PEER_ADDRS", "ture")
+    with pytest.raises(
+        ConfigurationError, match="environment variable TAU_ALLOW_PRIVATE_PEER_ADDRS:"
+    ):
+        config._overrides_from_env()
 
 
 def test_peerstore_stores_only_usable_addrs():

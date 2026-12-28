@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 TIME_LIMIT = 60
 INSTALLED_ENGINE = importlib.util.find_spec("tau")
 # The loader and the compile worker need no installed package.
-LOADER_FILES = ("tau_native.py", "tau_engine_profile.py", "tau_io_logger.py", "errors.py", "tau_compile_worker.py")
+LOADER_FILES = ("tau_native.py", "tau_engine_profile.py", "tau_io_logger.py", "errors.py", "env_settings.py",
+                "tau_compile_worker.py")
 
 ENGINE = textwrap.dedent('''
     from types import SimpleNamespace
