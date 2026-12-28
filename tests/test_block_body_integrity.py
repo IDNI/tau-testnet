@@ -23,6 +23,7 @@ from chain_state import GENESIS_ADDRESS, GENESIS_BALANCE
 from block import Block, BlockHeader, compute_merkle_root, compute_tx_hash, sha256_hex
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_header, sign_payload, sign_tx
 from consensus.engine import TauConsensusEngine
+from state_hash_helpers import ChainStates, head_snapshot, seal
 
 SENDER = pubkey_hex(SK_ALICE)
 RECIPIENT = "b" * 96
@@ -375,6 +376,7 @@ class ChainTestCase(unittest.TestCase):
         self.wait_patch = patch.object(tau_manager.tau_ready, 'wait', return_value=False)
         self.wait_patch.start()
         self.genesis_hash = db.get_genesis_hash()
+        self.states = ChainStates(self.genesis_hash)
 
     def tearDown(self):
         self.wait_patch.stop()
@@ -389,11 +391,12 @@ class ChainTestCase(unittest.TestCase):
     def head(self):
         return db.get_canonical_head()['block_hash']
 
-    def make(self, number, txs, previous_hash=None, proposer=SENDER):
+    def make(self, number, txs, previous_hash=None, proposer=SENDER, allow_unknown_parent=False):
         blk = Block.create(
             block_number=number, previous_hash=previous_hash or self.genesis_hash,
             transactions=txs, proposer_pubkey=proposer, timestamp=BASE_TS + number,
         )
+        self.states.seal(blk, allow_unknown_parent=allow_unknown_parent)
         if proposer == SENDER:
             blk.consensus_proof = sign_header(blk.header, SK_ALICE)
         return blk
@@ -441,7 +444,7 @@ class TestIngestBlock(ChainTestCase):
         self.assertIn("not ingested", logs.output[0])
 
     def test_tampered_body_is_not_stored_as_an_orphan_either(self):
-        honest = self.make(5, _txs(3), previous_hash="e" * 64)
+        honest = self.make(5, _txs(3), previous_hash="e" * 64, allow_unknown_parent=True)
         result = chain_state.ingest_block(self.tampered_copy(honest))
         self.assertEqual(result.status, 'invalid')
         self.assertIsNone(db.get_block_by_hash(honest.block_hash))
@@ -471,10 +474,9 @@ class TestIngestBlock(ChainTestCase):
 class TestProcessNewBlock(ChainTestCase):
     def setUp(self):
         super().setUp()
-        # The mock engine's state hash never equals the header's default; an empty
-        # state_hash skips that invariant, as test_block_timestamp_validation.py does.
+        # The live balances are not the genesis seed that make() seals on.
         self.honest = self.make(1, [], proposer=config.MINER_PUBKEY)
-        self.honest.header.state_hash = ""
+        seal(self.honest, head_snapshot())
 
     def test_tampered_body_is_rejected_before_any_evaluation(self):
         tampered = self.tampered_copy(self.honest)
@@ -499,7 +501,7 @@ class TestProcessNewBlock(ChainTestCase):
         self.assertEqual(self.head(), self.honest.block_hash)
 
     def test_a_tampered_block_that_does_not_extend_the_head_is_rejected_too(self):
-        side = self.make(1, [], previous_hash="e" * 64)
+        side = self.make(1, [], previous_hash="e" * 64, allow_unknown_parent=True)
         self.assertFalse(chain_state.process_new_block(self.tampered_copy(side)))
         self.assertIsNone(db.get_block_by_hash(side.block_hash))
 
