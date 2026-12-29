@@ -11,20 +11,18 @@ ORIGINAL_QUERY_ELIGIBILITY = TauConsensusEngine.query_eligibility
 ORIGINAL_VERIFY_BLOCK_HEADER = TauConsensusEngine.verify_block_header
 
 
-def _reset_db(path: str) -> None:
+def _reset_db(path: str, monkeypatch) -> None:
     config.set_database_path(path)
-    if db._db_conn:
-        db._db_conn.close()
-        db._db_conn = None
+    monkeypatch.setattr(db, "_db_conn", None)
     db.init_db()
 
 
-def test_query_eligibility_uses_consensus_abi_streams():
+def test_query_eligibility_uses_consensus_abi_streams(monkeypatch):
     fd, path = tempfile.mkstemp(suffix=".sqlite")
     os.close(fd)
     original_path = config.STRING_DB_PATH
     try:
-        _reset_db(path)
+        _reset_db(path, monkeypatch)
         engine = TauConsensusEngine()
         pubkey = "a" * 96
         prev_hash = "b" * 64
@@ -55,12 +53,12 @@ def test_query_eligibility_uses_consensus_abi_streams():
             os.remove(path)
 
 
-def test_verify_block_header_uses_o6_and_validates_bv_widths():
+def test_verify_block_header_uses_o6_and_validates_bv_widths(monkeypatch):
     fd, path = tempfile.mkstemp(suffix=".sqlite")
     os.close(fd)
     original_path = config.STRING_DB_PATH
     try:
-        _reset_db(path)
+        _reset_db(path, monkeypatch)
         engine = TauConsensusEngine()
         block = SimpleNamespace(
             header=SimpleNamespace(
@@ -109,7 +107,7 @@ def test_verify_block_header_uses_o6_and_validates_bv_widths():
             os.remove(path)
 
 
-def test_verify_block_header_accepts_valid_bls_signature():
+def test_verify_block_header_accepts_valid_bls_signature(monkeypatch):
     import hashlib
     from py_ecc.bls import G2Basic
     
@@ -117,7 +115,7 @@ def test_verify_block_header_accepts_valid_bls_signature():
     os.close(fd)
     original_path = config.STRING_DB_PATH
     try:
-        _reset_db(path)
+        _reset_db(path, monkeypatch)
         engine = TauConsensusEngine()
         
         # Generate BLS keypair
@@ -155,7 +153,7 @@ def test_verify_block_header_accepts_valid_bls_signature():
             os.remove(path)
 
 
-def test_verify_block_header_rejects_invalid_bls_signature():
+def test_verify_block_header_rejects_invalid_bls_signature(monkeypatch):
     import hashlib
     from py_ecc.bls import G2Basic
     
@@ -163,7 +161,7 @@ def test_verify_block_header_rejects_invalid_bls_signature():
     os.close(fd)
     original_path = config.STRING_DB_PATH
     try:
-        _reset_db(path)
+        _reset_db(path, monkeypatch)
         engine = TauConsensusEngine()
         
         # Generate two different BLS keypairs
@@ -203,7 +201,7 @@ def test_verify_block_header_rejects_invalid_bls_signature():
             os.remove(path)
 
 
-def test_build_consensus_input_streams_feeds_stake_and_mode():
+def test_build_consensus_input_streams_feeds_stake_and_mode(monkeypatch):
     """Phase 2 ABI v1.1: i14 (proposer stake, bv[64]) and i15 (eligibility mode,
     bv[16]) are always fed. Defaults are 0/0; real values pass through; a stake
     exceeding bv[64] raises (mirrors the block_number width check)."""
@@ -211,7 +209,7 @@ def test_build_consensus_input_streams_feeds_stake_and_mode():
     os.close(fd)
     original_path = config.STRING_DB_PATH
     try:
-        _reset_db(path)
+        _reset_db(path, monkeypatch)
         engine = TauConsensusEngine()
 
         default = engine._build_consensus_input_streams(
@@ -260,7 +258,7 @@ def test_build_consensus_input_streams_feeds_stake_and_mode():
             os.remove(path)
 
 
-def test_build_consensus_input_streams_gates_proposer_pubkey():
+def test_build_consensus_input_streams_gates_proposer_pubkey(monkeypatch):
     """ABI v1.2: i13 (proposer pubkey, bv[384]) is fed ONLY when the active rule
     needs it (tau_validator_set mode). Feeding a bv[384] value on every consensus
     step would make each eval pay wide-bitvector cost in stake / validator_set
@@ -270,7 +268,7 @@ def test_build_consensus_input_streams_gates_proposer_pubkey():
     os.close(fd)
     original_path = config.STRING_DB_PATH
     try:
-        _reset_db(path)
+        _reset_db(path, monkeypatch)
         engine = TauConsensusEngine()
         kwargs = dict(
             proposer_pubkey="c" * 96,

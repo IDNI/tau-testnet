@@ -19,6 +19,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+import pytest
 from py_ecc.bls import G2Basic as bls
 
 import chain_state
@@ -46,6 +47,8 @@ CAROL = bls.SkToPk(SK_CAROL).hex()
 MINER_PRIVKEY_HEX = "11cebd90117355080b392cb7ef2fbdeff1150a124d29058ae48b19bebecd4f09"
 MINER = bls.SkToPk(int(MINER_PRIVKEY_HEX, 16)).hex()
 
+pytestmark = pytest.mark.usefixtures("node_globals_restored")
+
 BLOCK_RULE = "always ( o5[t]:bv[24] = { #x000000 }:bv[24] )."
 ALLOW_RULE = "always ( o5[t]:bv[24] = { #x000001 }:bv[24] )."
 TARGET = 5
@@ -57,9 +60,7 @@ class RuleSharingE2E(unittest.TestCase):
         self._tmpdir = tempfile.mkdtemp()
         self.test_db = os.path.join(self._tmpdir, "test_rule_sharing_e2e.sqlite")
         config.set_database_path(self.test_db)
-        if db._db_conn:
-            db._db_conn.close()
-            db._db_conn = None
+        db._db_conn = None
 
         # Assign fresh dicts rather than clearing in place: an earlier test in
         # the suite can leave these replaced by mocks, and mutating a mock
@@ -101,7 +102,6 @@ class RuleSharingE2E(unittest.TestCase):
         # A miner identity is required to produce blocks, and it must be the
         # sole active validator so the PoA proposer gate lets it through.
         self._saved_privkey = config.MINER_PRIVKEY
-        self._saved_pubkey = getattr(config, "MINER_PUBKEY", None)
         config.MINER_PRIVKEY = MINER_PRIVKEY_HEX
         config.MINER_PUBKEY = MINER
         chain_state._lifecycle_manager.active_validators = {MINER}
@@ -112,8 +112,6 @@ class RuleSharingE2E(unittest.TestCase):
     def tearDown(self):
         patch.stopall()
         config.MINER_PRIVKEY = self._saved_privkey
-        if self._saved_pubkey is not None:
-            config.MINER_PUBKEY = self._saved_pubkey
         if db._db_conn:
             db._db_conn.close()
             db._db_conn = None

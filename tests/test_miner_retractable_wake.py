@@ -25,9 +25,7 @@ AMOUNT = 40
 def node(tmp_path, monkeypatch):
     original_path = config.STRING_DB_PATH
     config.set_database_path(str(tmp_path / "node.sqlite"))
-    if getattr(db, "_db_conn", None) is not None:
-        db._db_conn.close()
-        db._db_conn = None
+    monkeypatch.setattr(db, "_db_conn", None)
     db.init_db()
     chain_state.load_genesis("data/genesis.json")
     chain_state._lifecycle_manager.active_validators = {config.MINER_PUBKEY}

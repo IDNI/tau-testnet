@@ -31,8 +31,8 @@ class TestSendTxTxMeta(unittest.TestCase):
         self.original_db_path = config.STRING_DB_PATH
         config.set_database_path(self.test_db)
         
-        if db._db_conn:
-            db._db_conn.close(); db._db_conn = None
+        self.addCleanup(setattr, db, "_db_conn", db._db_conn)
+        db._db_conn = None
             
         chain_state._balances.clear(); chain_state._sequence_numbers.clear()
         db.init_db(); chain_state.load_genesis("data/genesis.json")

@@ -30,13 +30,7 @@ def isolate_db(tmp_path):
     os.environ["TAU_DB_PATH"] = str(db_file)
     import db as db_module
     
-    # Close any existing connection before reloading to avoid leaks
-    if getattr(db_module, "_db_conn", None):
-        try:
-            db_module._db_conn.close()
-        except Exception:
-            pass
-    
+    prev_conn = getattr(db_module, "_db_conn", None)
     importlib.reload(config_module)
     importlib.reload(db_module)
     importlib.reload(db_module)
@@ -60,6 +54,7 @@ def isolate_db(tmp_path):
         os.environ["TAU_DB_PATH"] = orig_env
     importlib.reload(config_module)
     importlib.reload(db_module)
+    db_module._db_conn = prev_conn
     chain_state._balances.clear()
     chain_state._sequence_numbers.clear()
     chain_state._application_rules_state = ""

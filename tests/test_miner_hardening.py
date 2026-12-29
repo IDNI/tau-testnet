@@ -6,47 +6,9 @@ import tempfile
 import json
 import time
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-# --- MOCKING PRE-SETUP ---
-# Inject mocks BEFORE any project imports can trigger dependencies
-mock_blake3 = MagicMock()
-mock_hasher = MagicMock()
-mock_hasher.digest.return_value = b'\x00' * 32
-mock_hasher.hexdigest.return_value = "0" * 64
-
-# FIX: poa/state.py calls `blake3(data).hexdigest()`
-# This means `mock_blake3(data)` must return `mock_hasher`.
-# `mock_blake3` IS the module. So `mock_blake3.blake3` is the class/function.
-mock_blake3.blake3.return_value = mock_hasher
-mock_blake3.blake3.side_effect = None # Remove lambda, return_value is enough for constructor
-
-# ALSO: In case `from blake3 import blake3` happens:
-# Then the imported `blake3` IS `mock_blake3.blake3`.
-# So calling `blake3(data)` calls `mock_blake3.blake3(data)`.
-# This returns `mock_hasher`.
-# `mock_hasher.hexdigest()` returns string.
-
-# sys.modules["blake3"] = mock_blake3
-# 
-# # Mock py_ecc
-# mock_py_ecc = MagicMock()
-# # If imported as 'from py_ecc.bls import G2Basic', and we set sys.modules['py_ecc.bls']=mock_py_ecc,
-# # then G2Basic is mock_py_ecc.G2Basic.
-# mock_py_ecc.G2Basic.Verify.return_value = True
-# mock_py_ecc.G2Basic.Sign.return_value = b'\x00' * 48
-# 
-# # If accessed as py_ecc.bls.G2Basic (via parent module)
-# mock_py_ecc.bls.G2Basic.Verify.return_value = True
-# mock_py_ecc.bls.G2Basic.Sign.return_value = b'\x00' * 48
-# 
-# # sys.modules["py_ecc"] = mock_py_ecc
-# # sys.modules["py_ecc.bls"] = mock_py_ecc
-
-# Remove debug patch
-if hasattr(json, 'dumps') and getattr(json.dumps, '__name__', '') == 'debug_dumps':
-    json.dumps = original_dumps
-# -------------------------
+import pytest
 
 # Add project root to path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -56,6 +18,9 @@ import db
 import chain_state
 from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_tx
 from commands import createblock
+
+pytestmark = pytest.mark.usefixtures("node_globals_restored")
+
 
 class TestMinerHardening(unittest.TestCase):
     def setUp(self):

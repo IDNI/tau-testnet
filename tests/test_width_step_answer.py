@@ -67,9 +67,7 @@ def chain(monkeypatch):
     tmpdir = tempfile.mkdtemp()
     original = config.STRING_DB_PATH
     config.set_database_path(os.path.join(tmpdir, "width_step.sqlite"))
-    if db._db_conn:
-        db._db_conn.close()
-    db._db_conn = None
+    monkeypatch.setattr(db, "_db_conn", None)
     chain_state._balances.clear()
     chain_state._sequence_numbers.clear()
     db.init_db()

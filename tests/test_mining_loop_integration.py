@@ -19,6 +19,8 @@ class TestMiningLoopIntegration(unittest.TestCase):
         self.db_path = os.path.join(self._tmpdir, "test_mining_loop.sqlite")
         self.original_db_path = config.STRING_DB_PATH
         config.set_database_path(self.db_path)
+        self.addCleanup(setattr, db, "_db_conn", db._db_conn)
+        db._db_conn = None
         db.init_db()
         chain_state.load_genesis("data/genesis.json")
         # The local miner must be in the active validator set to propose.
