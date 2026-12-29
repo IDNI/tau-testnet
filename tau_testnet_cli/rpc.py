@@ -11,8 +11,9 @@ Improvements over ``wallet.rpc_command``:
 - raises typed exceptions for transport-level failures so the CLI can map
   them to exit code 3.
 
-Application-level ``ERROR: ...`` responses are *not* exceptions — they are
-returned verbatim. The CLI command handler decides what to do with them.
+Application-level errors are *not* exceptions. The node sends them as a JSON
+envelope ``{"status":"error",...}``, and the client returns that verbatim.
+The CLI command handler decides what to do with them.
 """
 
 from __future__ import annotations
@@ -64,8 +65,9 @@ def send_command(
     its end of the connection.
 
     The trailing ``\\r\\n`` is stripped from the returned string. The raw
-    bytes are returned verbatim — including responses that start with
-    ``ERROR:``. Interpretation of error strings is the caller's job.
+    bytes are returned verbatim, also a ``{"status":"error",...}`` envelope
+    and an empty string when the node closes with no answer. Interpretation
+    of the answer is the caller's job.
     """
     payload = _ensure_crlf(command)
     try:
@@ -129,10 +131,61 @@ def is_error_response(response: str) -> bool:
     Data API responses are JSON envelopes: ``{"status":"error",...}`` -> error.
     Handshake replies (``ok version=...`` / ``error <code>``) are plain text and
     handled separately by the handshake code path; this helper still flags the
-    ``error `` prefix so direct callers can short-circuit.
+    ``error `` prefix so direct callers can short-circuit. A JSON text that is
+    nested too deep to decode is an error too.
     """
     try:
         parsed = json.loads(response)
+    except RecursionError:
+        return True
     except (ValueError, TypeError):
         return response.startswith("error ")
     return isinstance(parsed, dict) and parsed.get("status") == "error"
+
+
+def nested_too_deep(response: str) -> bool:
+    """Whether the answer is a JSON text that is nested too deep to decode."""
+    try:
+        json.loads(response)
+    except RecursionError:
+        return True
+    except (ValueError, TypeError):
+        return False
+    return False
+
+
+def answer_status(response: str) -> str | None:
+    """The status of a node answer: ``"ok"``, ``"error"`` or None.
+
+    None means that the answer has no readable status: an empty answer, a text
+    that is not a JSON object or is nested too deep, or an envelope with another
+    status.
+    """
+    try:
+        parsed = json.loads(response)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    status = parsed.get("status")
+    return status if status in ("ok", "error") else None
+
+
+TX_ACCEPTED = "accepted"
+TX_REFUSED = "refused"
+TX_UNKNOWN = "unknown"
+
+
+def tx_outcome(response: str) -> str:
+    """The outcome of a ``sendtx`` answer: TX_ACCEPTED, TX_REFUSED or TX_UNKNOWN.
+
+    Only an ``ok`` envelope accepts the transaction. An answer with no readable
+    status leaves the outcome unknown, and a sender must not report success
+    for it.
+    """
+    status = answer_status(response)
+    if status == "ok":
+        return TX_ACCEPTED
+    if status == "error":
+        return TX_REFUSED
+    return TX_UNKNOWN
