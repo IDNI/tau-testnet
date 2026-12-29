@@ -53,7 +53,7 @@ MAX_RELEASE_WINDOW_SECONDS = 7_776_000
 ZERO_ACC = bytes(32)
 
 _PUBKEY_RE = re.compile(r"[0-9a-f]{96}")
-_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_ID_RE = re.compile(r"[0-9a-f]{64}")
 _U64_MAX = 0xFFFFFFFFFFFFFFFF
 
 
@@ -136,7 +136,7 @@ def parse_retract_transfer(tx: Dict[str, Any]) -> RetractRequest:
         raise RetractableShapeError("transaction must be an object")
     sender = _pubkey_field(tx, "sender_pubkey")
     raw_id = tx.get("retractable_id")
-    if not isinstance(raw_id, str) or not _ID_RE.match(raw_id):
+    if not isinstance(raw_id, str) or not _ID_RE.fullmatch(raw_id):
         raise RetractableShapeError("retractable_id must be 64 lowercase hex characters")
     return RetractRequest(sender, bytes.fromhex(raw_id))
 
