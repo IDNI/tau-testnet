@@ -1,4 +1,5 @@
-"""Token buckets for the RPC limiter and for limits on each key."""
+"""Token buckets for the RPC limiter and for limits on each key, and a table of
+recent answers for each key."""
 import threading
 import time
 from collections import OrderedDict
@@ -45,6 +46,21 @@ class TokenBucket:
         self._refill(now)
         self._tokens -= amount
 
+    def give(self, amount: float, now: float) -> None:
+        """Add `amount`, up to the capacity."""
+        self._refill(now)
+        self._tokens = min(self.capacity, self._tokens + amount)
+
+    def seconds_until_token(self, now: float) -> float:
+        """Seconds until one whole token is there; 0.0 when it is there now."""
+        self._refill(now)
+        missing = 1.0 - self._tokens
+        if missing <= 0.0:
+            return 0.0
+        if self.refill_per_second <= 0.0:
+            return float("inf")
+        return missing / self.refill_per_second
+
 
 class KeyedBuckets:
     """One TokenBucket for each key, behind one lock.
@@ -83,6 +99,39 @@ class KeyedBuckets:
             now = self.clock()
             self._bucket(key, now).charge(amount, now)
 
+    def take_or_wait(self, key: str) -> float:
+        """Takes one token of `key` and returns 0.0, or takes nothing and
+        returns the seconds until a token is there."""
+        with self._lock:
+            now = self.clock()
+            bucket = self._bucket(key, now)
+            if bucket.take(now):
+                return 0.0
+            return bucket.seconds_until_token(now)
+
+    def give(self, key: str, amount: float = 1.0) -> None:
+        with self._lock:
+            now = self.clock()
+            self._bucket(key, now).give(amount, now)
+
+    def seconds_until_token(self, key: str) -> float:
+        """Seconds until a token of `key` is there. Takes nothing."""
+        with self._lock:
+            now = self.clock()
+            return self._bucket(key, now).seconds_until_token(now)
+
+    def seconds_until_token_if_known(self, key: str) -> float:
+        """As `seconds_until_token`, but 0.0 for a key with no bucket.
+
+        Adds no bucket, so keys that only ask cannot push other keys out.
+        """
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                return 0.0
+            self._buckets.move_to_end(key)
+            return bucket.seconds_until_token(self.clock())
+
     def clear(self) -> None:
         with self._lock:
             self._buckets.clear()
@@ -94,3 +143,135 @@ class KeyedBuckets:
     def __len__(self) -> int:
         with self._lock:
             return len(self._buckets)
+
+
+class WaitersFull(Exception):
+    """The callers that wait for the claims of one owner are at their limit."""
+
+
+class RecentAnswers:
+    """The answers about the last items of each owner key, each for `ttl` seconds.
+
+    At most `per_owner` items stay for one owner and at most `max_owners`
+    owners stay. The sizes of the answers stay at `max_bytes` or less in total.
+    The owner used least recently loses its oldest item first. One caller at a
+    time holds the claim of an item; the others wait for its answer. At most
+    `max_waiting` callers of one owner wait at a time (None: no limit).
+    """
+
+    def __init__(self, per_owner: int, ttl: float, max_owners: int, max_bytes: int,
+                 clock=time.monotonic, max_waiting: "int | None" = None):
+        self.per_owner = per_owner
+        self.ttl = ttl
+        self.max_owners = max_owners
+        self.max_bytes = max_bytes
+        self.clock = clock
+        self.max_waiting = max_waiting
+        self._owners: "OrderedDict[str, OrderedDict[str, tuple]]" = OrderedDict()
+        self._bytes = 0
+        self._pending: "dict[tuple[str, str], threading.Event]" = {}
+        self._waiting: "dict[str, int]" = {}
+        self._lock = threading.Lock()
+
+    def _drop(self, owner: str, item: str) -> None:
+        items = self._owners[owner]
+        self._bytes -= items.pop(item)[1]
+        if not items:
+            del self._owners[owner]
+
+    def _fresh(self, owner: str, item: str, now: float):
+        entry = self._owners.get(owner, {}).get(item)
+        if entry is None:
+            return None
+        if now >= entry[0]:
+            self._drop(owner, item)
+            return None
+        self._owners.move_to_end(owner)
+        return entry[2]
+
+    def claim(self, owner: str, item: str, wait):
+        """(answer, claimed). A kept answer comes back with claimed False.
+
+        Else the caller gets the claim and must `release` it. While another
+        caller holds the claim, this caller waits up to `wait` seconds (None:
+        no limit) and looks again once. Then it goes on with no claim. Raises
+        `WaitersFull`, with no wait, when `max_waiting` callers of the owner wait.
+        """
+        key = (owner, item)
+        waited = False
+        while True:
+            with self._lock:
+                answer = self._fresh(owner, item, self.clock())
+                if answer is not None:
+                    return answer, False
+                event = self._pending.get(key)
+                if event is None:
+                    self._pending[key] = threading.Event()
+                    return None, True
+                if waited:
+                    return None, False
+                waiting = self._waiting.get(owner, 0)
+                if self.max_waiting is not None and waiting >= self.max_waiting:
+                    raise WaitersFull(owner)
+                self._waiting[owner] = waiting + 1
+            waited = True
+            try:
+                event.wait(wait)
+            finally:
+                with self._lock:
+                    left = self._waiting[owner] - 1
+                    if left:
+                        self._waiting[owner] = left
+                    else:
+                        del self._waiting[owner]
+
+    def peek(self, owner: str, item: str):
+        """(answer, claimed): the kept answer or None, and True while a caller
+        holds the claim of the item. Claims nothing and waits for nothing."""
+        with self._lock:
+            answer = self._fresh(owner, item, self.clock())
+            return answer, (owner, item) in self._pending
+
+    def release(self, owner: str, item: str) -> None:
+        with self._lock:
+            event = self._pending.pop((owner, item), None)
+        if event is not None:
+            event.set()
+
+    def remember(self, owner: str, item: str, answer, size: int) -> None:
+        """Keep `answer` for `ttl` seconds. An answer over `max_bytes` is not kept."""
+        with self._lock:
+            now = self.clock()
+            items = self._owners.get(owner)
+            if items is not None:
+                if item in items:
+                    self._drop(owner, item)
+                for old in [k for k, entry in items.items() if now >= entry[0]]:
+                    self._drop(owner, old)
+            if size > self.max_bytes:
+                return
+            items = self._owners.setdefault(owner, OrderedDict())
+            items[item] = (now + self.ttl, size, answer)
+            self._bytes += size
+            self._owners.move_to_end(owner)
+            while len(items) > self.per_owner:
+                self._drop(owner, next(iter(items)))
+            while len(self._owners) > self.max_owners or self._bytes > self.max_bytes:
+                oldest_owner = next(iter(self._owners))
+                self._drop(oldest_owner, next(iter(self._owners[oldest_owner])))
+
+    def owners(self) -> int:
+        with self._lock:
+            return len(self._owners)
+
+    def items(self, owner: str) -> int:
+        with self._lock:
+            return len(self._owners.get(owner, ()))
+
+    def waiting(self, owner: str) -> int:
+        with self._lock:
+            return self._waiting.get(owner, 0)
+
+    def size(self) -> int:
+        with self._lock:
+            return self._bytes
