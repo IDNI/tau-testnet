@@ -75,7 +75,7 @@ def _assert_refused(results, changed_hash):
 
 
 def test_a_changed_genesis_row_stops_the_rebuild_when_tau_is_not_ready(tau_not_ready):
-    child = Block.create(1, db.get_genesis_hash(), [], "0" * 96)
+    child = Block.create(1, db.get_genesis_hash(), [], "0" * 96, consensus_proof="c" * 192)
     db.add_block(child)
     db.set_chain_state_value("canonical_head_hash", child.block_hash)
     changed_hash = _change_genesis_json_hash()
@@ -109,7 +109,7 @@ def test_the_start_stops_when_the_rebuild_refuses_the_genesis_row(mode):
 
 def test_the_start_commits_the_last_good_head_when_a_later_block_is_refused(node_state, monkeypatch):
     genesis_hash = db.get_genesis_hash()
-    child = Block.create(1, genesis_hash, [], "0" * 96)
+    child = Block.create(1, genesis_hash, [], "0" * 96, consensus_proof="c" * 192)
     db.add_block(child)
     db.set_chain_state_value("canonical_head_hash", child.block_hash)
     monkeypatch.setattr(chain_state, "load_genesis", lambda *a, **k: None)

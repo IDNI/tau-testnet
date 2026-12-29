@@ -200,16 +200,13 @@ def test_a_header_that_is_not_a_dict_raises(header):
 
     with pytest.raises(AttributeError):
         BlockHeader.from_dict(header)
-    with pytest.raises(AttributeError):
+    with pytest.raises(ValueError, match="block header must be a JSON object"):
         Block.from_dict({"header": header})
 
 
-def test_block_from_dict_with_no_header_gives_block_zero():
-    from block import EMPTY_STATE_HASH
-
-    block = Block.from_dict({"block_hash": "ab" * 32})
-
-    assert (block.header.block_number, block.header.state_hash) == (0, EMPTY_STATE_HASH)
+def test_block_from_dict_with_no_header_is_refused():
+    with pytest.raises(ValueError, match="block header must be a JSON object"):
+        Block.from_dict({"block_hash": "ab" * 32})
 
 
 def test_stored_row_with_a_header_that_is_not_a_dict_is_refused(dht, chain, blocks):

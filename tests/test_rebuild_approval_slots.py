@@ -31,6 +31,7 @@ def _block_1(genesis_hash, state_hash):
         block_number=1, previous_hash=genesis_hash,
         transactions=[],
         proposer_pubkey=PROPOSER, timestamp=TIMESTAMP, state_hash=state_hash,
+        consensus_proof="c" * 192,
     )
 
 

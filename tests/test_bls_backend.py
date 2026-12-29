@@ -105,11 +105,9 @@ def test_block_zero_is_valid_without_a_proof():
     assert _block(header, None).verify_consensus_proof() is True
 
 
-def test_a_dict_proof_uses_its_signature_field():
+def test_a_dict_proof_is_refused_also_with_a_valid_signature_field():
     block = _signed_block()
     block.consensus_proof = {"signature": block.consensus_proof}
-    assert block.verify_consensus_proof() is True
-    block.consensus_proof = {"signature": "00" * 96}
     assert block.verify_consensus_proof() is False
 
 

@@ -70,7 +70,8 @@ class CanonicalHeightsTestCase(unittest.TestCase):
         for n in range(parent_number + 1, parent_number + count + 1):
             extra = {"state_hash": state_hash} if state_hash and n == parent_number + count else {}
             blk = Block.create(block_number=n, previous_hash=prev, transactions=[],
-                               proposer_pubkey=proposer * 96, **extra)
+                               proposer_pubkey=proposer * 96,
+                               consensus_proof="c" * 192, **extra)
             blocks.append(blk)
             prev = blk.block_hash
         return blocks

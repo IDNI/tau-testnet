@@ -15,10 +15,12 @@ import tau_manager
 import tau_native
 from tau_manager import parse_tau_output
 import utils
+from block import max_transaction_json_bytes, sorted_transaction
 from errors import TauCommunicationError
 from consensus import fees, sender_policy, step_inputs
 from consensus.fees import FeeRuleError
 from consensus.lanes import classify_lane
+from consensus.json_numbers import loads_strict, number_error
 from consensus.tx_checks import check_transfer, validate_bls_pubkey
 from consensus.tx_signing import signing_message_bytes, verify_tx_signature
 from consensus.rule_offers import (
@@ -777,6 +779,9 @@ def _check_tx_envelope(payload: dict, *, unsigned: bool = False) -> dict | None:
     """Shape, wall-clock expiry and BLS signature checks, in the order sendtx
     reports them. The `_qt_err` verdict, or None when the envelope is sound.
     `unsigned` is for a draft: its size counts the signature it will get."""
+    bad_number = number_error(payload)
+    if bad_number:
+        return _qt_err("INVALID_PARAMS", f"Transaction invalid: {bad_number}.")
     if 'sender_pubkey' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'sender_pubkey' in transaction.")
     sender_pubkey = payload['sender_pubkey']
@@ -837,8 +842,8 @@ def _check_tx_envelope(payload: dict, *, unsigned: bool = False) -> dict | None:
             tx_type=tx_type,
         )
 
+    signed = {**payload, "signature": "0" * _SIGNATURE_HEX_LENGTH} if unsigned else payload
     if tx_type != "user_tx":
-        signed = {**payload, "signature": "0" * _SIGNATURE_HEX_LENGTH} if unsigned else payload
         size = len(_canonicalize_transaction(signed).encode("utf-8"))
         cap = TAU_MAX_TX_BYTES_BY_TYPE[tx_type]
         if size > cap:
@@ -848,6 +853,16 @@ def _check_tx_envelope(payload: dict, *, unsigned: bool = False) -> dict | None:
                 size=size,
                 limit=cap,
             )
+
+    block_size = len(json.dumps(signed).encode("utf-8"))
+    block_limit = max_transaction_json_bytes()
+    if block_size > block_limit:
+        return _qt_err(
+            "TX_TOO_LARGE",
+            f"Transaction is {block_size} bytes; an empty block has room for {block_limit} bytes.",
+            size=block_size,
+            limit=block_limit,
+        )
 
     if tx_type == "user_tx":
         if 'operations' not in payload or not isinstance(payload['operations'], dict):
@@ -1168,7 +1183,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     if len(blob) >= 2 and ((blob[0] == '"' and blob[-1] == '"') or (blob[0] == "'" and blob[-1] == "'")):
         blob = blob[1:-1]
     try:
-        payload = json.loads(blob)
+        payload = loads_strict(blob)
     except Exception as e:
         return _qt_err("PARSE_ERROR", f"Invalid JSON payload: {e}")
     if not isinstance(payload, dict):
@@ -1179,6 +1194,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     envelope_error = _check_tx_envelope(payload, unsigned=facts.unsigned)
     if envelope_error is not None:
         return envelope_error
+    # A block holds the sorted form, so apply evaluates that form.
+    payload = sorted_transaction(payload)
     sender_pubkey = payload['sender_pubkey']
     sequence_number = payload['sequence_number']
     fee_limit_int = fees.parse_fee_limit(payload['fee_limit'])

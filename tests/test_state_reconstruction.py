@@ -269,9 +269,9 @@ class TestStateReconstruction(unittest.TestCase):
         block_1 = Block.create(
             block_number=1,
             previous_hash=db.get_genesis_hash(),
-            transactions=[tx1], proposer_pubkey="a"*96
+            transactions=[tx1], proposer_pubkey="a"*96,
+            consensus_proof="c"*192,
         )
-        block_1.header.state_hash = ""
         self.add_block_and_set_head(block_1)
         
         # Rebuild state
@@ -336,9 +336,9 @@ class TestStateReconstruction(unittest.TestCase):
             block_1 = Block.create(
                 block_number=1,
                 previous_hash=db.get_genesis_hash(),
-                transactions=[tx1, tx2, tx3], proposer_pubkey="a"*96
+                transactions=[tx1, tx2, tx3], proposer_pubkey="a"*96,
+                consensus_proof="c"*192,
             )
-            block_1.header.state_hash = ""
             self.add_block_and_set_head(block_1)
 
             # -------- Block 1  (sender = addr2) --------
@@ -363,9 +363,9 @@ class TestStateReconstruction(unittest.TestCase):
             block_2 = Block.create(
                 block_number=2,
                 previous_hash=block_1.block_hash,
-                transactions=[tx4, tx5, tx6], proposer_pubkey="a"*96
+                transactions=[tx4, tx5, tx6], proposer_pubkey="a"*96,
+                consensus_proof="c"*192,
             )
-            block_2.header.state_hash = ""
             self.add_block_and_set_head(block_2)
 
             # -------- Block 2  (sender = addr3) --------
@@ -390,9 +390,9 @@ class TestStateReconstruction(unittest.TestCase):
             block_3 = Block.create(
                 block_number=3,
                 previous_hash=block_2.block_hash,
-                transactions=[tx7, tx8, tx9], proposer_pubkey="a"*96
+                transactions=[tx7, tx8, tx9], proposer_pubkey="a"*96,
+                consensus_proof="c"*192,
             )
-            block_3.header.state_hash = ""
             self.add_block_and_set_head(block_3)
 
             # --- Send EVERY rule to Tau and expect non‑zero confirmations ---
@@ -447,9 +447,9 @@ class TestStateReconstruction(unittest.TestCase):
         block_1 = Block.create(
             block_number=1,
             previous_hash=db.get_genesis_hash(),
-            transactions=[valid_tx, invalid_tx, invalid_amount_tx], proposer_pubkey="a"*96
+            transactions=[valid_tx, invalid_tx, invalid_amount_tx], proposer_pubkey="a"*96,
+            consensus_proof="c"*192,
         )
-        block_1.header.state_hash = ""
         self.add_block_and_set_head(block_1)
         
         # Rebuild state
@@ -498,9 +498,9 @@ class TestStateReconstruction(unittest.TestCase):
         block_1 = Block.create(
             block_number=1,
             previous_hash=db.get_genesis_hash(),
-            transactions=[tx1, tx2, tx3], proposer_pubkey="a"*96
+            transactions=[tx1, tx2, tx3], proposer_pubkey="a"*96,
+            consensus_proof="c"*192,
         )
-        block_1.header.state_hash = ""
         self.add_block_and_set_head(block_1)
         
         # Rebuild state from blockchain
@@ -535,9 +535,9 @@ class TestStateReconstruction(unittest.TestCase):
             block_1 = Block.create(
                 block_number=1,
                 previous_hash=db.get_genesis_hash(),
-                transactions=[tx1], proposer_pubkey="a"*96
+                transactions=[tx1], proposer_pubkey="a"*96,
+                consensus_proof="c"*192,
             )
-            block_1.header.state_hash = ""
             self.add_block_and_set_head(block_1)
 
             # --- Send rule to Tau and expect a non‑zero confirmation ---
@@ -574,9 +574,9 @@ class TestStateReconstruction(unittest.TestCase):
         block_1 = Block.create(
             block_number=1,
             previous_hash=db.get_genesis_hash(),
-            transactions=[tx1], proposer_pubkey="a"*96
+            transactions=[tx1], proposer_pubkey="a"*96,
+            consensus_proof="c"*192,
         )
-        block_1.header.state_hash = ""
         self.add_block_and_set_head(block_1)
         
         # Rebuild state - this should handle Tau not being available gracefully
@@ -613,9 +613,9 @@ class TestStateReconstruction(unittest.TestCase):
             block_1 = Block.create(
                 block_number=1,
                 previous_hash=db.get_genesis_hash(),
-                transactions=[tx1], proposer_pubkey="a"*96
+                transactions=[tx1], proposer_pubkey="a"*96,
+                consensus_proof="c"*192,
             )
-            block_1.header.state_hash = ""
             self.add_block_and_set_head(block_1)
             
             # Rebuild state (should process known operations and skip unknown ones)
@@ -643,9 +643,9 @@ class TestStateReconstruction(unittest.TestCase):
             block_1 = Block.create(
                 block_number=1,
                 previous_hash=db.get_genesis_hash(),
-                transactions=[paid, over_limit], proposer_pubkey=PROPOSER
+                transactions=[paid, over_limit], proposer_pubkey=PROPOSER,
+                consensus_proof="c"*192,
             )
-            block_1.header.state_hash = ""
             self.add_block_and_set_head(block_1)
 
             fees, rejected = self.rebuild_and_read_receipts()
@@ -689,9 +689,9 @@ class TestStateReconstruction(unittest.TestCase):
         block_1 = Block.create(
             block_number=1,
             previous_hash=db.get_genesis_hash(),
-            transactions=[tx1, tx2], proposer_pubkey="a"*96
+            transactions=[tx1, tx2], proposer_pubkey="a"*96,
+            consensus_proof="c"*192,
         )
-        block_1.header.state_hash = ""
         self.add_block_and_set_head(block_1)
         
         # Rebuild state

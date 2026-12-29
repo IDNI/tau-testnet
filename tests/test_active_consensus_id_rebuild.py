@@ -145,7 +145,7 @@ def parent_snapshot():
 def candidate(height, prev, ts):
     cand = Block.create(block_number=height, previous_hash=prev, transactions=TXS.get(height, []),
                         proposer_pubkey=V1, state_hash="", timestamp=ts)
-    cand.consensus_proof = {"signature": "00" * 48}
+    cand.consensus_proof = "00" * 96
     return cand
 
 def mine(height, prev, ts):

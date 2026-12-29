@@ -219,6 +219,26 @@ async def test_transaction_payload_with_lone_surrogate_is_not_queued(network_ser
 
 @pytest.mark.trio
 @pytest.mark.parametrize("form", ["dict", "json-string", "prefixed-json-string"])
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+async def test_transaction_payload_with_non_finite_number_is_not_queued(
+    network_service, literal, form
+):
+    def payload(number):
+        text = '{"memo":%s,"sender_pubkey":"%s","tx_type":"user_tx"}' % (number, "ab" * 48)
+        return {
+            "dict": json.loads(text),
+            "json-string": text,
+            "prefixed-json-string": "json:" + text,
+        }[form]
+
+    await network_service._on_transaction_gossip({"payload": payload(literal)})
+    network_service._queue_tx.assert_not_called()
+    await network_service._on_transaction_gossip({"payload": payload("1")})
+    network_service._queue_tx.assert_called_once()
+
+
+@pytest.mark.trio
+@pytest.mark.parametrize("form", ["dict", "json-string", "prefixed-json-string"])
 async def test_user_tx_payload_forms_are_queued_once(network_service, form):
     tx = {"tx_type": "user_tx", "sender_pubkey": "ab" * 48}
     payload = {
