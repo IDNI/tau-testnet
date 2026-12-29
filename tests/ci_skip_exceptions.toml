@@ -1,0 +1,38 @@
+# Tests that a CI job may skip: "entry" = "reason".
+# An entry is a file, a class or a test, as in a pytest node id.
+# A parameter id is allowed.
+
+# These tests are always skipped. The job fails when one of them runs.
+[always]
+"tests/test_chain_state.py" = "legacy file: it skips itself, its tests do not fit the persistent state"
+"tests/test_wallet_rule_templates.py::test_shipped_policy_template_is_sender_scoped[Time-Decaying Multi-Signature Vault (NOT DEPLOYABLE)]" = "this template has no live rule, so there is no sender scope to test"
+
+# A parent test starts each child case in its own bounded process.
+"tests/test_staged_reorg_kill.py::test_kill_child" = "a child case: it runs only in the process that its parent test starts"
+"tests/test_staged_reorg_kill.py::test_start_kill_child" = "a child case: it runs only in the process that its parent test starts"
+"tests/test_staged_reorg_kill.py::test_restart_child" = "a child case: it runs only in the process that its parent test starts"
+
+# These cases check one engine mode only, so the case of the other mode skips.
+"tests/test_staged_reorg.py::test_a_refused_swap_changes_nothing[mock]" = "only a swap with an owner checks the shrink mapping"
+"tests/test_staged_reorg.py::test_a_mock_reorg_with_a_rule_and_an_interning_writes_at_the_swap[native]" = "the rules handler is bound only without worker-backed authority"
+"tests/test_staged_reorg.py::test_an_out_of_service_mock_node_refuses_a_reorg[native]" = "with worker-backed authority the replay does not use this interpreter"
+"tests/test_staged_reorg.py::test_an_out_of_service_interpreter_is_not_loaded_by_a_reorg[mock]" = "a mock node with this event refuses the reorg"
+"tests/test_staged_reorg.py::test_a_native_reorg_that_allocates_a_new_shrink_id[mock-staged-id]" = "only worker-backed authority allocates through the staged store"
+"tests/test_staged_reorg.py::test_a_native_reorg_that_allocates_a_new_shrink_id[mock-staged-id-and-moved-mapping]" = "only worker-backed authority allocates through the staged store"
+"tests/test_staged_reorg.py::test_an_exception_out_of_the_replay_drops_the_new_side[mock]" = "only worker-backed authority has a replay owner"
+"tests/test_staged_reorg.py::test_a_start_rebuild_swaps_one_record_for_each_block[mock]" = "only worker-backed authority has a journal"
+"tests/test_staged_reorg.py::test_a_start_rebuild_publishes_inside_the_admission_window[mock]" = "only worker-backed authority takes the staged path"
+"tests/test_staged_reorg.py::test_the_audit_with_a_tip_replays_on_a_replay_owner[mock]" = "the audit replays on native only"
+"tests/test_staged_reorg.py::test_a_failed_start_rebuild_writes_nothing_and_keeps_memory[mock]" = "only worker-backed authority has a journal"
+"tests/test_replay_state_isolation.py::test_a_reader_during_the_replay_sees_the_head_before_it[native]" = "the memory of chain_state is the same in both modes"
+"tests/test_replay_state_isolation.py::test_a_start_rebuild_publishes_the_state_it_reached[native]" = "the publish of a start is the same in both modes"
+"tests/test_replay_state_isolation.py::test_the_rule_accessors_use_the_replay_state_of_their_context[native]" = "the accessors are the same in both modes"
+"tests/test_replay_state_isolation.py::test_a_rule_of_a_failed_replay_stays_out_of_memory[native]" = "the rules handler is bound only without worker-backed authority"
+
+# These tests are skipped only on a machine that lacks a feature, or only in one
+# of the two CI jobs. They may also run.
+[some-machines]
+# No CI job runs these tests: the real-Tau docker image lacks the tool.
+"tests/test_incomplete_rule_native.py::test_the_node_checks_the_draft_that_the_web_wallet_sends" = "the test needs node, and the docker image of the real-Tau job has no node"
+"tests/test_staged_reorg_kill.py::test_a_kill_during_a_reorg_then_a_plain_restart" = "the bound of the child needs systemd-run, and the docker image of the real-Tau job has no systemd"
+"tests/test_staged_reorg_kill.py::test_a_kill_during_a_start_rebuild_then_a_start_again" = "the bound of the child needs systemd-run, and the docker image of the real-Tau job has no systemd"
