@@ -32,7 +32,7 @@ from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
 from consensus.rule_offers import RuleOffer
 from consensus.state import TauStateSnapshot
-from consensus.tx_signing import signing_message_bytes
+from bls_keys import chain_digest
 
 HEIGHT = 20
 EXPIRE = 500
@@ -67,7 +67,7 @@ MODES = ["proposal", "direct"]
 
 def _sign(tx, sk):
     tx["signature"] = G2Basic.Sign(
-        sk, hashlib.sha256(signing_message_bytes(tx)).digest()
+        sk, chain_digest(tx)
     ).hex()
     return tx
 

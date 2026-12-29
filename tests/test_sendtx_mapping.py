@@ -31,6 +31,7 @@ GENESIS = chain_state.GENESIS_ADDRESS
 # Real signing key for the default sender (signatures are verified for real now).
 from py_ecc.bls import G2Basic as _bls
 import hashlib as _hashlib
+from bls_keys import chain_preimage
 SK_SENDER = _bls.KeyGen(b"mapping_sender")
 SENDER = _bls.SkToPk(SK_SENDER).hex()
 
@@ -88,7 +89,7 @@ class TestSendTxMapping(unittest.TestCase):
         explicit_signature = "signature" in overrides
         tx.update(overrides)
         if not explicit_signature:
-            msg = sendtx._get_signing_message_bytes(tx)
+            msg = chain_preimage(tx)
             tx["signature"] = _bls.Sign(SK_SENDER, _hashlib.sha256(msg).digest()).hex()
         return tx
 
@@ -116,7 +117,7 @@ class TestSendTxMapping(unittest.TestCase):
         pk_hex = bls.SkToPk(sk).hex()
         seq = chain_state.get_sequence_number(pk_hex)
         tx = self._base_tx(sender_pubkey=pk_hex, sequence_number=seq + 5)
-        msg = sendtx._get_signing_message_bytes(tx)
+        msg = chain_preimage(tx)
         tx["signature"] = bls.Sign(sk, hashlib.sha256(msg).digest()).hex()
         result = sendtx.queue_transaction(json.dumps(tx))
         self.assertFalse(result["ok"])
@@ -295,7 +296,7 @@ class TestSendTxMapping(unittest.TestCase):
             "activate_at_height": activate_at,
             "fee_limit": "0",
         }
-        msg = sendtx._get_signing_message_bytes(tx)
+        msg = chain_preimage(tx)
         tx["signature"] = _bls.Sign(SK_SENDER, _hashlib.sha256(msg).digest()).hex()
         return tx
 

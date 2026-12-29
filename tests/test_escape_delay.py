@@ -10,7 +10,7 @@ import pytest
 import chain_state
 import db
 import tau_defs
-from bls_keys import sign_tx
+from bls_keys import chain_verify, sign_tx
 from commands import getapprovalrequests, getruleconflict, getruleoffers
 from consensus import admission, sender_policy
 from consensus.approvals import (
@@ -22,7 +22,7 @@ from consensus.approvals import (
 from consensus.governance import ConsensusLifecycleManager
 from consensus.policy_mock import MockPolicyEvaluator
 from consensus.rule_offers import NEUTRAL_O5_CLAUSE_BODY, RuleOffer, clause_body_v1
-from consensus.tx_signing import signing_message_bytes, verify_tx_signature
+from consensus.tx_signing import signed_fields_json
 from scripts.audit_authority_cutover import inventory, part_chains
 from tau_testnet_cli.tx import build_rule_change_request_tx
 
@@ -392,9 +392,9 @@ def test_a_revoke_carries_no_escape(kind):
 def test_the_signature_and_the_id_cover_the_escape():
     base = parse_rule_change_request_checked(_raw())[0]
     tx = _tx(dataclasses.replace(_request(KIND_SET, text=_sized(3)), escape="500"))
-    assert verify_tx_signature(tx)[0]
-    assert not verify_tx_signature(dict(tx, escape_blocks=501))[0]
-    assert not verify_tx_signature(
+    assert chain_verify(tx)[0]
+    assert not chain_verify(dict(tx, escape_blocks=501))[0]
+    assert not chain_verify(
         {k: v for k, v in tx.items() if k != "escape_blocks"})[0]
     ids = {parse_rule_change_request_checked(_raw(**over))[0].request_id
            for over in ({"escape_blocks": 500}, {"escape_blocks": 501},
@@ -410,7 +410,7 @@ def test_the_wallet_preimage_covers_the_escape(value):
     body = json.loads(wire)
     assert body["escape_blocks"] == value
     payload = {**ENVELOPE, **{k: v for k, v in body.items() if k not in ENVELOPE}}
-    assert wire == signing_message_bytes(payload)
+    assert wire == signed_fields_json(payload)
 
 
 def test_the_cli_builder_sends_the_escape_only_when_given():

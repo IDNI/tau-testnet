@@ -96,6 +96,12 @@ def _function_source(src: str, name: str, prefix: str = "") -> str:
     return m.group(0)
 
 
+def _const_source(src: str, name: str) -> str:
+    m = re.search(rf"^const {name} = [^\n]*;\n", src, re.M)
+    assert m, f"const {name} not found in app.js"
+    return m.group(0)
+
+
 def _real_transport(src: str) -> str:
     return (
         REAL_TRANSPORT_STUBS
@@ -731,6 +737,7 @@ let pendingSequence = 4;
 let tipHeight = 70;
 let currentKeyPair = { priv: "k", pub: "p" };
 let isConnected = true;
+let networkGenesisHash = new Uint8Array(32).fill(0x67);
 const DEFAULT_EXPIRY_BLOCKS = 1000;
 const MAX_TAU_TRANSFER_AMOUNT = 2 ** 24 - 1;
 const addressBook = {};
@@ -752,6 +759,8 @@ def _form_script(src: str, body: str) -> str:
         + _function_source(src, "ruleSyntaxHints")
         + _function_source(src, "transferAmountToSend")
         + _function_source(src, "buildUserTxDraft")
+        + _const_source(src, "TX_SIGNATURE_VERSION")
+        + _function_source(src, "txSigningPreimage")
         + _function_source(src, "signUserTx")
         + body
     )
@@ -811,7 +820,10 @@ def test_signed_draft_covers_the_signing_fields():
         process.stdout.write(JSON.stringify(tx));
     """))
     assert out["signature"].startswith("sig[k]h(")
-    signed = json.loads(out["signature"][len("sig[k]h("):-1])
+    preimage = out["signature"][len("sig[k]h("):-1]
+    tag = "TAU_TX_V1\x00" + "g" * 32
+    assert preimage.startswith(tag), "the wallet signs the TAU_TX_V1 preimage"
+    signed = json.loads(preimage[len(tag):])
     assert set(signed) == {"sender_pubkey", "sequence_number", "expiration_time",
                            "expire_at_height", "fee_limit", "tx_type", "operations"}
     assert signed["operations"] == {"0": "always (o5[t] = 1)."}
@@ -999,7 +1011,10 @@ def test_yes_in_the_dialog_signs_the_shown_draft_one_time():
     signature = tx.pop("signature")
     assert "signature" not in draft
     assert (draft.pop("expiration_time"), tx["expiration_time"]) == (1300, 5300)
-    assert json.loads(signature[len("sig[k]h("):-1]) == tx
+    preimage = signature[len("sig[k]h("):-1]
+    tag = "TAU_TX_V1\x00" + "g" * 32
+    assert preimage.startswith(tag), "the wallet signs the TAU_TX_V1 preimage"
+    assert json.loads(preimage[len(tag):]) == tx
     del tx["expiration_time"]
     assert tx == draft
     assert tx["operations"] == {"0": COMPLETE, "1": [["p", "r", "3"]], "13": "7"}

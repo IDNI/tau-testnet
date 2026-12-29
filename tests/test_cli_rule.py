@@ -13,8 +13,8 @@ from unittest.mock import patch
 import pytest
 
 import tau_defs
-from consensus.tx_signing import verify_tx_signature
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
+from bls_keys import chain_verify, getnetwork_response
 
 RULE = "always ( o5[t]:bv[24] = { #x000000 }:bv[24] )."
 OFFER_ID = "ab" * 32
@@ -34,6 +34,8 @@ def _run_cli(argv, *, send_responses=None, recorded=None):
     responses = list(send_responses or [])
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
+        if command == "getnetwork":
+            return getnetwork_response()
         if recorded is not None:
             recorded.append(command)
         if command.startswith("checktx estimate "):
@@ -454,7 +456,7 @@ def test_rule_offer_without_fee_signs_with_the_node_estimate(alice):
     assert payload["fee_limit"] == ESTIMATED_FEE
     assert {k: v for k, v in draft.items() if k not in ("fee_limit", "signature")} \
         == {k: v for k, v in payload.items() if k not in ("fee_limit", "signature")}
-    assert verify_tx_signature(payload)[0]
+    assert chain_verify(payload)[0]
 
 
 def test_rule_reject_with_fee_asks_for_no_estimate(alice):

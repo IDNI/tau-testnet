@@ -20,7 +20,7 @@ import db
 import tau_authority as auth
 import tau_commit as tc
 from commands import checktx, sendtx
-from commands.sendtx import _get_signing_message_bytes
+from bls_keys import chain_digest
 from test_replay_state_isolation import _build, _failing_replay
 from test_web_wallet_rule_check import _wallet
 
@@ -75,8 +75,7 @@ def _tx(sk, pk, rule):
     tx = {"tx_type": "user_tx", "sender_pubkey": pk, "sequence_number": 0,
           "expiration_time": int(time.time()) + 3600, "expire_at_height": 5000,
           "fee_limit": "100000", "operations": {"0": rule}}
-    tx["signature"] = bls.Sign(sk, hashlib.sha256(
-        _get_signing_message_bytes(tx)).digest()).hex()
+    tx["signature"] = bls.Sign(sk, chain_digest(tx)).hex()
     return tx
 
 
@@ -189,8 +188,7 @@ def test_a_block_during_the_rule_check(authority, mining, monkeypatch, block_rul
     in_block = _tx(block_sk, block_pk, block_rule)
     if block_rule is None:
         in_block["operations"] = {"1": [[block_pk, _sender("receiver")[1], "5"]]}
-        in_block["signature"] = bls.Sign(block_sk, hashlib.sha256(
-            _get_signing_message_bytes(in_block)).digest()).hex()
+        in_block["signature"] = bls.Sign(block_sk, chain_digest(in_block)).hex()
     sent = sendtx.queue_transaction(json.dumps(in_block), propagate=False)
     assert sent["ok"], sent
 

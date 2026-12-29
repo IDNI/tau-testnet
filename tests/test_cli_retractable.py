@@ -15,8 +15,8 @@ from consensus.retractable import (
     parse_retract_transfer,
     parse_retractable_transfer,
 )
-from consensus.tx_signing import verify_tx_signature
 from tau_testnet_cli import cli, keys as keys_mod, tx as tx_mod
+from bls_keys import chain_genesis_hash, chain_verify, getnetwork_response
 
 RID = "ab" * 32
 OTHER = "bb" * 48
@@ -33,6 +33,8 @@ def _run_cli(argv, *, send_responses=None, recorded=None):
     responses = list(send_responses or [])
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
+        if command == "getnetwork":
+            return getnetwork_response()
         if recorded is not None:
             recorded.append(command)
         if command.startswith("checktx estimate "):
@@ -119,7 +121,7 @@ def test_bad_invocations_are_usage_errors(argv):
 
 
 def _signed(payload, privkey=0x1234):
-    tx_mod.sign_tx(payload, privkey)
+    tx_mod.sign_tx(payload, privkey, chain_genesis_hash())
     return payload
 
 
@@ -134,7 +136,7 @@ def test_park_builder_signs_and_parses_height_kind():
     )
     _signed(tx)
 
-    ok, reason = verify_tx_signature(tx)
+    ok, reason = chain_verify(tx)
     assert ok, reason
     entry = parse_retractable_transfer(tx)
     assert (entry.kind, entry.release_at, entry.amount) == (KIND_HEIGHT, 80, 9)
@@ -150,7 +152,7 @@ def test_park_builder_signs_and_parses_time_kind():
         expire_at_height=50, recipient_pubkey=OTHER, amount=1,
         release_at_time=2_000_000_000,
     ))
-    assert verify_tx_signature(tx)[0]
+    assert chain_verify(tx)[0]
     assert parse_retractable_transfer(tx).kind == KIND_TIME
     assert "release_at_height" not in tx
 
@@ -164,7 +166,7 @@ def test_signature_covers_the_release_point():
         expire_at_height=50, recipient_pubkey=OTHER, amount=1, release_at_height=80,
     ))
     tx["release_at_height"] = 81
-    assert not verify_tx_signature(tx)[0]
+    assert not chain_verify(tx)[0]
 
 
 def test_retract_builder_signs_and_parses():
@@ -175,7 +177,7 @@ def test_retract_builder_signs_and_parses():
         sender_pubkey=sender, sequence_number=4, expiration_time=2_000_000_000,
         expire_at_height=50, retractable_id=RID.upper(),
     ))
-    assert verify_tx_signature(tx)[0]
+    assert chain_verify(tx)[0]
     request = parse_retract_transfer(tx)
     assert request.retractable_id.hex() == RID
     assert tx["fee_limit"] == "0"
@@ -258,7 +260,7 @@ def test_send_release_in_counts_from_the_next_height(alice):
     assert payload["expire_at_height"] == 13
     assert payload["sequence_number"] == 3
     assert payload["amount"] == 12
-    assert verify_tx_signature(payload)[0]
+    assert chain_verify(payload)[0]
     assert not any(str(c).startswith("getblocks") for c in recorded)
     assert f"retractable id: {parse_retractable_transfer(payload).retractable_id.hex()}" in out
 
@@ -357,7 +359,7 @@ def test_retract_builds_a_signed_feeless_tx(alice):
     assert payload["retractable_id"] == RID
     assert payload["sender_pubkey"] == alice
     assert payload["fee_limit"] == "0"
-    assert verify_tx_signature(payload)[0]
+    assert chain_verify(payload)[0]
 
 
 def test_list_queries_getretractables_for_the_key_owner(alice):
@@ -416,10 +418,10 @@ def test_send_without_fee_signs_with_the_node_estimate(alice):
          "--release-in", "5"])
     assert rc == 0, err
     (draft,) = _estimate_drafts(recorded)
-    assert draft["fee_limit"] == "0" and verify_tx_signature(draft)[0]
+    assert draft["fee_limit"] == "0" and chain_verify(draft)[0]
     payload = _sent_payload(recorded)
     assert payload["fee_limit"] == ESTIMATED_FEE
-    assert verify_tx_signature(payload)[0]
+    assert chain_verify(payload)[0]
     assert recorded.index(next(c for c in recorded if c.startswith("checktx"))) \
         < recorded.index(next(c for c in recorded if c.startswith("sendtx")))
 

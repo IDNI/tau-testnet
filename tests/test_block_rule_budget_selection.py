@@ -22,7 +22,7 @@ import db
 import tau_defs
 from block import Block
 from commands import createblock, sendtx
-from commands.sendtx import _get_signing_message_bytes
+from bls_keys import chain_digest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import DEFAULT_MAX_RULE_TXS_PER_BLOCK
 from consensus.rule_offers import RuleOffer
@@ -109,7 +109,7 @@ class _MockNode(unittest.TestCase):
         payload["expire_at_height"] = EXPIRE_AT
         payload.setdefault("sequence_number", chain_state.get_sequence_number(
             payload["sender_pubkey"]))
-        digest = hashlib.sha256(_get_signing_message_bytes(payload)).digest()
+        digest = chain_digest(payload)
         payload["signature"] = bls.Sign(sk, digest).hex()
         result = sendtx.queue_transaction(json.dumps(payload))
         self.assertTrue(result.get("ok"), result)
