@@ -18,15 +18,17 @@ Children run in their own process: the engine types streams process-wide.
 """
 import pytest
 
+from stream_text import bare, ref
+
 from test_reserved_output_native import (
     _PREAMBLE,
     _run_child,
     requires_native,
 )
 
-U_RULE = "always u[t] = 0."
+U_RULE = f"always {bare('u')} = 0."
 LATER_RULE = "always o21[t]:bv[8] = { 9 }:bv[8]."
-FEE_RULE_BODY = "o8[t]:bv[24] = { #x000005 }:bv[24]"
+FEE_RULE_BODY = f"{ref('custom_fee')} = {{ #x000005 }}:bv[24]"
 AMOUNT = 100
 FEE = 10
 O8_FEE = 5
@@ -69,6 +71,7 @@ from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_tx
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
+from stream_text import ref
 
 A = pubkey_hex(SK_ALICE)
 B = pubkey_hex(SK_BOB)
@@ -79,7 +82,7 @@ tau_manager.set_rules_handler(chain_state.save_effective_tau_spec)
 
 U_RULE = os.environ["U_RULE"]
 FEE_RULE = (
-    "always ( ( i12[t]:bv[384] = { #x" + B + " }:bv[384] ) -> ( "
+    "always ( ( " + ref("transfer.signer") + " = { #x" + B + " }:bv[384] ) -> ( "
     + os.environ["FEE_RULE_BODY"] + " ) )."
 )
 REPLAY = os.environ["REPLAY_MODE"] == "1"

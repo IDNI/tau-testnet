@@ -3,6 +3,7 @@ import chain_state
 from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
+from stream_text import bare, ref
 
 
 def test_tick_governance_does_not_clobber_active_validators(monkeypatch):
@@ -47,11 +48,14 @@ def test_derive_active_consensus_reads_consensus_rules_from_metadata_not_tau_byt
     that multi-statement blob via i0 and the engine rejected it
     ("(Error) Unexpected 'a'"), so o6/o7 were undefined and synced blocks failed.
     """
+    i0, u, o0 = bare("rule_update"), bare("u"), bare("rule_ack")
     APP_BLOB = (
-        "((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1) "
-        "always ( o2[t]:bv[24] = i1[t]:bv[24] )."
+        f"((!({i0} = 0)) ? ( {u} = {i0} && {o0} = 0 ) : {o0} = 1) "
+        f"always ( {ref('funds_ok')} = {ref('transfer.amount')} )."
     )
-    CONS = "always ( o6[t]:bv[64] = i10[t]:bv[64] && o7[t]:bv[64] = { 1 }:bv[64] )."
+    CONS = (f"always ( {ref('block_valid', width=64)} = "
+            f"{ref('block.proof_ok', width=64)} && "
+            f"{ref('eligible', width=64)} = {{ 1 }}:bv[64] ).")
     snapshot = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=APP_BLOB.encode("utf-8"),
@@ -64,14 +68,14 @@ def test_derive_active_consensus_reads_consensus_rules_from_metadata_not_tau_byt
     view = TauConsensusEngine().derive_active_consensus(snapshot, 5)
 
     assert view.consensus_rules == CONS
-    assert "u[t]" not in view.consensus_rules  # application spec must not leak in
+    assert u not in view.consensus_rules  # application spec must not leak in
     # Absent metadata -> empty (never the application tau_bytes).
-    bare = TauStateSnapshot(
+    no_metadata = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=APP_BLOB.encode("utf-8"),
         metadata={"lifecycle_manager": ConsensusLifecycleManager(active_validators=["a" * 96])},
     )
-    assert TauConsensusEngine().derive_active_consensus(bare, 5).consensus_rules == ""
+    assert TauConsensusEngine().derive_active_consensus(no_metadata, 5).consensus_rules == ""
 
 
 def test_active_validators_persist_and_reload(temp_database):
@@ -105,7 +109,8 @@ def test_below_quorum_votes_persist_and_reload(temp_database):
     lm = ConsensusLifecycleManager(active_validators=validators)
     chain_state._lifecycle_manager = lm
 
-    update = ConsensusRuleUpdate(["always ( o6[t]:bv[16] = { 0 }:bv[16] )."], 50)
+    update = ConsensusRuleUpdate(
+        [f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] )."], 50)
     assert lm.submit_update(update)
     assert lm.submit_vote(ConsensusRuleVote(update.update_id, True), validators[0])
     assert update.update_id in lm.pending_updates  # 1 of 2: still pending

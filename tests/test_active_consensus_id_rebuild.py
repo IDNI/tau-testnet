@@ -62,8 +62,10 @@ def emit(obj):
 def persisted_id():
     return db.load_chain_state()[4]
 
-ROUTER = "((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)"
-boot = tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
+from stream_text import bare
+I0, U, O0 = bare("rule_update"), bare("u"), bare("rule_ack")
+ROUTER = f"((!({I0} = 0)) ? ( {U} = {I0} && {O0} = 0 ) : {O0} = 1)"
+boot =tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
 boot.write(ROUTER + "\n")
 boot.close()
 config.TAU_PROGRAM_FILE = boot.name

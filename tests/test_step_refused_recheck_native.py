@@ -3,6 +3,8 @@ import os
 
 import pytest
 
+from stream_text import ref
+
 
 def _native_available():
     try:
@@ -17,8 +19,8 @@ pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau modu
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY = "a1" * 48
-WIDE = ("always ( i13[t]:bv[384] = { #x" + KEY + " }:bv[384]"
-        " -> o5[t]:bv[24] = { #x000001 }:bv[24] ).")
+WIDE = ("always ( " + ref("block.proposer_key") + " = { #x" + KEY + " }:bv[384]"
+        " -> " + ref("policy") + " = { #x000001 }:bv[24] ).")
 
 
 def _env():

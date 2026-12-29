@@ -25,6 +25,7 @@ import pytest
 import config
 import tau_preflight
 import tau_speculation as spec
+from stream_text import name, ref
 
 _HDR = struct.Struct("!I")
 
@@ -225,7 +226,7 @@ def test_a_receipt_naming_another_candidate_is_rejected(tmp_path):
                    "request_id": req["request_id"], "state_revision": 1})
     ''')
     with pytest.raises(spec.SpeculationProtocolError):
-        s.revise("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "mine")
+        s.revise(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", "mine")
     s.kill()
 
 
@@ -311,8 +312,8 @@ def test_a_worker_past_its_deadline_is_killed_and_reported(tmp_path):
 
 
 @pytest.mark.parametrize("call", [
-    lambda s: s.init("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", timeout=0.4),
-    lambda s: s.revise("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "c", timeout=0.4),
+    lambda s: s.init(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", timeout=0.4),
+    lambda s: s.revise(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", "c", timeout=0.4),
     lambda s: s.step({}, timeout=0.4),
     lambda s: s.state(timeout=0.4),
 ], ids=["init", "revise", "step", "state"])
@@ -450,7 +451,7 @@ def test_one_shot_validation_past_its_deadline_is_a_timeout(tmp_path):
     ''')
     started = time.monotonic()
     with pytest.raises(spec.WorkerTimeout):
-        spec.validate_once("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "c",
+        spec.validate_once(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", "c",
                            timeout=0.5, worker=worker)
     assert time.monotonic() - started < 2.5
 
@@ -462,7 +463,8 @@ def test_a_preflight_past_its_deadline_is_unavailable(tmp_path):
         time.sleep(60)
     ''')
     result = tau_preflight.preflight_rule(
-        "always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "always ( o8[t]:bv[24] = { #x3 }:bv[24] ).",
+        f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).",
+        f"always ( {ref('custom_fee')} = {{ #x3 }}:bv[24] ).",
         worker=worker, timeout=0.5)
     assert result.verdict == tau_preflight.UNAVAILABLE
     assert "no answer within" in result.detail
@@ -484,7 +486,7 @@ def test_one_shot_requires_a_clean_exit_after_reporting(tmp_path):
                 os._exit(7)          # reports success, then dies
     ''')
     with pytest.raises(spec.SpeculationError) as exc:
-        spec.validate_once("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "c", worker=worker)
+        spec.validate_once(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", "c", worker=worker)
     assert "exited" in str(exc.value)
 
 
@@ -504,8 +506,8 @@ def test_a_persistent_session_is_not_required_to_exit_per_response(tmp_path):
                    "candidate_id": req.get("candidate_id", ""), "capture_complete": True,
                    "request_id": req["request_id"], "state_revision": n})
     ''')
-    first = s.revise("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "a")
-    second = s.revise("always ( o8[t]:bv[24] = { #x3 }:bv[24] ).", "b")
+    first = s.revise(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", "a")
+    second = s.revise(f"always ( {ref('custom_fee')} = {{ #x3 }}:bv[24] ).", "b")
     assert first.accepted and second.accepted
     assert second["state_revision"] > first["state_revision"]
     assert s.close() == 0
@@ -521,7 +523,7 @@ def test_acceptance_needs_a_complete_diagnostic_capture(tmp_path):
                    "candidate_id": req.get("candidate_id", ""), "capture_complete": False,
                    "request_id": req["request_id"], "state_revision": 1})
     ''')
-    receipt = s.revise("always ( o5[t]:bv[24] = { #x1 }:bv[24] ).", "a")
+    receipt = s.revise(f"always ( {ref('policy')} = {{ #x1 }}:bv[24] ).", "a")
     assert receipt.accepted           # the engine said yes
     assert not receipt.usable         # but we could not read the diagnostics
     s.kill()
@@ -549,15 +551,15 @@ def test_two_consecutive_revisions_in_one_real_session(tmp_path):
     s = spec.SpeculationSession(cwd=repo_root, env=env)
     try:
         s.init(f"always ( {router} ).")
-        first = s.revise("always ( o5[t]:bv[24] = { #x000007 }:bv[24] ).", "c1")
-        second = s.revise("always ( o8[t]:bv[24] = { #x000003 }:bv[24] ).", "c2")
+        first = s.revise(f"always ( {ref('policy')} = {{ #x000007 }}:bv[24] ).", "c1")
+        second = s.revise(f"always ( {ref('custom_fee')} = {{ #x000003 }}:bv[24] ).", "c2")
         assert first["outcome"] == spec.ACCEPTED_CHANGED, first
         assert second["outcome"] == spec.ACCEPTED_CHANGED, second
         assert second["spec_revision"] > first["spec_revision"]
         assert first.usable and second.usable
         # both rules are live in the same session
         out = s.step({})["outputs"]
-        assert out.get("o5") == "7" and out.get("o8") == "3", out
+        assert out.get(name("policy")) == "7" and out.get(name("custom_fee")) == "3", out
         assert s.close() == 0
     except BaseException:
         s.kill()
@@ -566,9 +568,10 @@ def test_two_consecutive_revisions_in_one_real_session(tmp_path):
 
 @pytest.mark.skipif(not _native_available(), reason="native tau module not built")
 @pytest.mark.parametrize("candidate,expected", [
-    ("always ( o5[t]:bv[24] = o5[t]:bv[24] ).", spec.ACCEPTED_NOOP),
+    (f"always ( {ref('policy')} = {ref('policy')} ).", spec.ACCEPTED_NOOP),
     ("always ( garbage nonsense (", "REJECTED_RULE"),
-    ("always ( o5[t]:bv[24] = { #x000001 }:bv[24] && o5[t]:bv[24] = { #x000002 }:bv[24] ).",
+    (f"always ( {ref('policy')} = {{ #x000001 }}:bv[24] && "
+     f"{ref('policy')} = {{ #x000002 }}:bv[24] ).",
      "REJECTED_NOT_ROUTED"),
 ])
 def test_revision_outcomes_are_separated(tmp_path, candidate, expected):
@@ -600,9 +603,10 @@ def test_a_refusal_reaches_the_receipt_through_the_subprocess(tmp_path):
     with open(os.path.join(repo_root, "genesis.tau")) as fh:
         router = fh.read().strip()
     baseline = (f"always ( {router} && "
-                "( i12[t]:bv[8] = { 1 }:bv[8] -> o5[t]:bv[24] = { #x000001 }:bv[24] ) ).")
-    clashing = ("always ( i12[t]:bv[384] = { #x" + "bb" * 48 + " }:bv[384] -> "
-                "( o5[t]:bv[24] = { #x000000 }:bv[24] ) ).")
+                f"( {ref('transfer.signer', width=8)} = {{ 1 }}:bv[8] -> "
+                f"{ref('policy')} = {{ #x000001 }}:bv[24] ) ).")
+    clashing = ("always ( " + ref("transfer.signer") + " = { #x" + "bb" * 48
+                + " }:bv[384] -> ( " + ref("policy") + " = { #x000000 }:bv[24] ) ).")
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
     s = spec.SpeculationSession(cwd=repo_root, env=env)
@@ -630,8 +634,10 @@ def test_an_unconsumed_candidate_is_incomplete_not_accepted(tmp_path):
     try:
         s.init(f"always ( {router} ).")
         # a rule that makes the next prompt ask for i1 alone
-        s.revise("always ( o5[t]:bv[24] = i1[t-1]:bv[24] ).", "hist")
-        resp = s._request({"op": "revise", "candidate": "always ( o8[t]:bv[24] = { #x3 }:bv[24] ).",
+        s.revise(f"always ( {ref('policy')} = {ref('transfer.amount', at='t-1')} ).",
+                 "hist")
+        resp = s._request({"op": "revise",
+                           "candidate": f"always ( {ref('custom_fee')} = {{ #x3 }}:bv[24] ).",
                            "candidate_id": "c", "max_offers": 0})
         assert resp["outcome"] == "INCOMPLETE", resp
         assert resp["ok"] is False
@@ -651,15 +657,19 @@ def test_a_real_revision_past_its_deadline_is_a_timeout(tmp_path):
         return "{ #x" + h + " }:bv[384]"
 
     def o5(v):
-        return "(o5[t]:bv[24] = " + bv24(v) + ")"
+        return "(" + ref("policy") + " = " + bv24(v) + ")"
 
     def key(prefix, i):
         return (prefix + f"{i:04x}") * 16
 
+    def over(n, slot, h):
+        return (ref("transfer.amount") + " > " + bv24(n)
+                + " && !(" + ref(slot) + " = " + bv384(h) + ")")
+
     def clause(a, s, p):
-        return ("( ( (i1[t]:bv[24] > " + bv24(100000) + " && !(i20[t]:bv[384] = " + bv384(p) + "))"
-                " || (i1[t]:bv[24] > " + bv24(10000) + " && !(i19[t]:bv[384] = " + bv384(s) + "))"
-                " || (i1[t]:bv[24] > " + bv24(1000) + " && !(i18[t]:bv[384] = " + bv384(a) + ")) )"
+        return ("( ( (" + over(100000, "approvals.slot3", p) + ")"
+                " || (" + over(10000, "approvals.slot2", s) + ")"
+                " || (" + over(1000, "approvals.slot1", a) + ") )"
                 " ? " + o5(0) + " : " + o5(1) + " )")
 
     clauses = {
@@ -668,7 +678,8 @@ def test_a_real_revision_past_its_deadline_is_a_timeout(tmp_path):
     }
     chain = o5(1)
     for author in sorted(clauses, reverse=True):
-        chain = f"((i12[t]:bv[384] = {bv384(author)}) ? ( {clauses[author]} ) : {chain})"
+        chain = (f"(({ref('transfer.signer')} = {bv384(author)}) ? "
+                 f"( {clauses[author]} ) : {chain})")
     slow_rule = f"always ( {chain} )."
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(repo_root, "genesis.tau")) as fh:
@@ -692,7 +703,7 @@ def test_a_real_revision_past_its_deadline_is_a_timeout(tmp_path):
 _COMMENTED_REVISION = (
     "# header comment\n"
     "# second line\n"
-    "always ( o5[t]:bv[24] = { #x000007 }:bv[24] )"
+    "always ( " + ref("policy") + " = { #x000007 }:bv[24] )"
 )
 
 

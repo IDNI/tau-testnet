@@ -28,6 +28,7 @@ from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
+from stream_text import ref
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RECIPIENT = bls.SkToPk(bls.KeyGen(b"swc_recipient_one_padding_32bytes")).hex()
@@ -166,10 +167,11 @@ def _queue_unchecked(tx):
 
 def _rule(pk):
     # i4 in equality with a literal makes the recipient an interned stream.
-    return (f"always ( ((i12[t]:bv[384] = {{ #x{pk} }}:bv[384]) && "
-            f"(i4[t]:bv[384] = {{ #x{pk} }}:bv[384])) ? "
-            f"(o8[t]:bv[24] = {{ #x000002 }}:bv[24]) : "
-            f"(o8[t]:bv[24] = {{ #x000001 }}:bv[24]) ).")
+    o8 = ref("custom_fee")
+    return (f"always ( (({ref('transfer.signer')} = {{ #x{pk} }}:bv[384]) && "
+            f"({ref('transfer.recipient')} = {{ #x{pk} }}:bv[384])) ? "
+            f"({o8} = {{ #x000002 }}:bv[24]) : "
+            f"({o8} = {{ #x000001 }}:bv[24]) ).")
 
 
 def _transfer(sk, pk, amount):

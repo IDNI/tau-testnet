@@ -21,6 +21,7 @@ import tau_defs
 import tau_policy
 from consensus import sender_policy
 from consensus.rule_offers import clause_body_v1
+from stream_text import bare, ref
 from test_rule_change_guard_doors import DOORS, KIND, MODES
 from wallet_templates import live_rule, shipped_guard_templates
 
@@ -64,11 +65,13 @@ TWO_OF_THREE = "Guard: 2 of 3 co-signers for any policy change"
 REVOKE_ONLY = "Guard: Revoking needs a co-signer (weaker)"
 PER_PART = "Guard: one approver per policy part, plus an account-wide one"
 ACCOUNT_WIDE = "Guard: account-wide co-signer on slot 22"
+I1, O5 = ref("transfer.amount"), ref("policy")
 
 
 def _env():
     env = dict(os.environ)
-    env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [REPO, os.path.join(REPO, "tests"), env.get("PYTHONPATH", "")])
     return env
 
 
@@ -158,12 +161,12 @@ def test_the_weaker_guard_blocks_only_revokes_and_lets_a_thief_set_a_policy(real
 # --- (b) real verdicts against the door tests' mock expectations --------------------
 
 _REAL_MODES = {
-    "none": "((i1[t]:bv[24] > { #x000000 }:bv[24]) ? "
-            "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]))",
-    "all": "((i1[t]:bv[24] > { #x000000 }:bv[24]) ? "
-           "(o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24]))",
-    "kind2": "((i1[t]:bv[24] = { #x000002 }:bv[24]) ? "
-             "(o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24]))",
+    "none": "((" + I1 + " > { #x000000 }:bv[24]) ? "
+            "(" + O5 + " = { #x000001 }:bv[24]) : (" + O5 + " = { #x000000 }:bv[24]))",
+    "all": "((" + I1 + " > { #x000000 }:bv[24]) ? "
+           "(" + O5 + " = { #x000000 }:bv[24]) : (" + O5 + " = { #x000001 }:bv[24]))",
+    "kind2": "((" + I1 + " = { #x000002 }:bv[24]) ? "
+             "(" + O5 + " = { #x000000 }:bv[24]) : (" + O5 + " = { #x000001 }:bv[24]))",
 }
 
 
@@ -177,8 +180,8 @@ def test_real_verdicts_match_the_mock_expectations(real, mode, door):
 
 def test_the_guard_reads_the_block_timestamp(real):
     body = clause_body_v1(
-        "always ( (i5[t]:bv[24] > { #x000064 }:bv[24]) ? "
-        "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
+        "always ( (" + ref("transfer.time", width=24) + " > { #x000064 }:bv[24]) ? "
+        "(" + O5 + " = { #x000001 }:bv[24]) : (" + O5 + " = { #x000000 }:bv[24]) ).")
     assert not sender_policy.rule_change_blocked(
         lambda who, idx: body, SENDER, 1, 101, part=1, pool="apply")[0]
     assert sender_policy.rule_change_blocked(
@@ -201,13 +204,18 @@ def _tier_clause(auth, scan, partner):
         return "{ #x%s }:bv[384]" % h
 
     def o5(v):
-        return "(o5[t]:bv[24] = %s)" % bv24(v)
+        return "(%s = %s)" % (O5, bv24(v))
+
+    def over(n, slot, key):
+        return "%s > %s && !(%s = %s)" % (I1, bv24(n), ref(slot), bv384(key))
 
     blocked = (
-        " (i1[t]:bv[24] > %s && !(i20[t]:bv[384] = %s))"
-        " || (i1[t]:bv[24] > %s && !(i19[t]:bv[384] = %s))"
-        " || (i1[t]:bv[24] > %s && !(i18[t]:bv[384] = %s)) "
-        % (bv24(100000), bv384(partner), bv24(10000), bv384(scan), bv24(1000), bv384(auth)))
+        " (%s)"
+        " || (%s)"
+        " || (%s) "
+        % (over(100000, "approvals.slot3", partner),
+           over(10000, "approvals.slot2", scan),
+           over(1000, "approvals.slot1", auth)))
     return "( (" + blocked + ") ? " + o5(0) + " : " + o5(1) + " )"
 
 
@@ -355,11 +363,14 @@ def _verify_but_genesis(self, *args, **kwargs):
     return _verify(self, *args, **kwargs)
 TauConsensusEngine.verify_block_header = _verify_but_genesis
 
+from stream_text import ref
+I1, O5 = ref("transfer.amount"), ref("policy")
+
 GUARD_TEXT = os.environ["RULE_CHANGE_GUARD_TEXT"]
-POLICY_TEXT = ("always ( (i1[t]:bv[24] > { #x000064 }:bv[24]) ? "
-               "(o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24]) ).")
+POLICY_TEXT = ("always ( (" + I1 + " > { #x000064 }:bv[24]) ? "
+               "(" + O5 + " = { #x000000 }:bv[24]) : (" + O5 + " = { #x000001 }:bv[24]) ).")
 UNBUILDABLE_TEXT = ("always ( (zz[t]:bv[24] = { #x000001 }:bv[24]) ? "
-                    "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
+                    "(" + O5 + " = { #x000001 }:bv[24]) : (" + O5 + " = { #x000000 }:bv[24]) ).")
 GUARD_IDX = int(os.environ["RULE_CHANGE_GUARD_INDEX"])
 out = {"pk": PK}
 
@@ -456,7 +467,7 @@ def test_a_vote_releases_the_request_in_the_same_block_and_registers_the_clause(
     assert run["released"]["voted"] == {"18": run["pk"]["bob"]}
     assert run["released_in_vote_block"]
     assert run["policy_after_release"] is not None
-    assert "o5[t]" in run["policy_after_release"]
+    assert bare("policy") in run["policy_after_release"]
 
 
 def test_a_release_that_fails_ends_failed_and_the_block_is_valid(run):
@@ -475,7 +486,7 @@ def test_a_body_that_does_not_build_never_reaches_a_block_through_sendtx(run):
 def test_a_release_whose_build_fails_is_soft_on_the_real_clause_builder(real):
     body = clause_body_v1(
         "always ( (zz[t]:bv[24] = { #x000001 }:bv[24]) ? "
-        "(o5[t]:bv[24] = { #x000001 }:bv[24]) : (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
+        "(" + O5 + " = { #x000001 }:bv[24]) : (" + O5 + " = { #x000000 }:bv[24]) ).")
     ok, error = sender_policy.clause_builds(body, pool="apply")
     assert ok is False
     assert "undefined I/O stream" in error

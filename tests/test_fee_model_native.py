@@ -41,6 +41,7 @@ import tau_session
 from errors import TauEngineCrash
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
 from commands import sendtx, createblock
+from stream_text import ref
 
 GENESIS_TAU = os.path.join(project_root, "genesis.tau")
 TRANSFER_RULE_PATH = os.path.join(project_root, "rules", "04_handle_valid_transfer.tau")
@@ -135,8 +136,8 @@ class _NativeFeeE2EBase(unittest.TestCase):
     def _custom_fee_rule(self, fee):
         # Sender-scoped, as admission requires for o8 rules.
         return (
-            f"always (i12[t]:bv[384] = {{ #x{self.sender} }}:bv[384] -> "
-            f"o8[t]:bv[24] = {{ #x{fee:06x} }}:bv[24])."
+            f"always ({ref('transfer.signer')} = {{ #x{self.sender} }}:bv[384] -> "
+            f"{ref('custom_fee')} = {{ #x{fee:06x} }}:bv[24])."
         )
 
     def _mine_rule_tx(self, rule):

@@ -14,6 +14,7 @@ import tau_defs
 import tau_policy
 from consensus import sender_policy
 from consensus.rule_offers import clause_body_v1
+from stream_text import ref
 from wallet_templates import shipped_guard_templates
 
 
@@ -76,15 +77,15 @@ def _bv24(n):
 
 
 def _slot18_is(key):
-    return "(i18[t]:bv[384] = { #x%s }:bv[384])" % key
+    return "(%s = { #x%s }:bv[384])" % (ref("approvals.slot1"), key)
 
 
 def _o5(allow):
-    return "(o5[t]:bv[24] = %s)" % _bv24(1 if allow else 0)
+    return "(%s = %s)" % (ref("policy"), _bv24(1 if allow else 0))
 
 
 def _kind_is(kind):
-    return "(i1[t]:bv[24] = %s)" % _bv24(kind)
+    return "(%s = %s)" % (ref("transfer.amount"), _bv24(kind))
 
 
 def _body(text):
@@ -183,7 +184,8 @@ def test_any_change_needs_x_is_safe(real):
 
 def test_an_allow_everything_body_is_open(real):
     result = _classify(_body(
-        "(i1[t]:bv[24] > %s) ? %s : %s" % (_bv24(0), _o5(True), _o5(False))))
+        "(%s > %s) ? %s : %s" % (ref("transfer.amount"), _bv24(0),
+                                 _o5(True), _o5(False))))
     assert result["verdict"] == audit.VERDICT_OPEN
     assert result["blocked"] == []
 

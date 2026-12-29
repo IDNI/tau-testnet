@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from stream_text import bare, ref
 from tau_reconstruction import RepresentationPlan
 
 
@@ -32,13 +33,14 @@ config.set_database_path(os.environ["PROBE_DB"])
 import db; db.init_db()
 import tau_native, tau_manager, tau_shrink, chain_state
 import commands.sendtx as sendtx
+from stream_text import bare, ref
 
 KEY = "a1" * 48
 OTHER = "cd" * 48
 BARE = (
-    "always ((!(i4[t] = {#x" + KEY + "}:bv[384]))"
-    " ? o5[t]:bv[24] = { #x000000 }:bv[24]"
-    " : o5[t]:bv[24] = { #x000001 }:bv[24])."
+    "always ((!(" + bare("transfer.recipient") + " = {#x" + KEY + "}:bv[384]))"
+    " ? " + ref("policy") + " = { #x000000 }:bv[24]"
+    " : " + ref("policy") + " = { #x000001 }:bv[24])."
 )
 CLAUSES = {"bare": BARE,
            "paren": BARE.replace("{#x" + KEY + "}:bv[384]", "({#x" + KEY + "}:bv[384])")}
@@ -92,7 +94,8 @@ def _run(tmp_path, clause):
     script.write_text(_CHILD)
     env = dict(os.environ, PROBE_CLAUSE=clause,
                PROBE_DB=str(tmp_path / "probe.db"), REPO_ROOT=REPO)
-    env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [REPO, os.path.join(REPO, "tests"), env.get("PYTHONPATH", "")])
     out = subprocess.run(
         [sys.executable, str(script)],
         capture_output=True, text=True, env=env, cwd=REPO, timeout=600,
@@ -120,8 +123,12 @@ def test_a_plain_bare_ref_of_a_shrunk_stream_is_node_local(tmp_path):
 
 
 CUSTOM_KEY = "a1" * 48
-SHRINKS_I13 = ("always ( i13[t]:bv[384] = { #x" + CUSTOM_KEY + " }:bv[384]"
-               " -> o5[t]:bv[24] = { #x000001 }:bv[24] ).")
+I13, I14 = "block.proposer_key", "block.stake"
+O6_24 = ref("block_valid", width=24)
+BARE_I13 = ("always ( " + bare(I13) + " = " + bare(I14) + " -> " + O6_24
+            + " = { #x000001 }:bv[24] ).")
+SHRINKS_I13 = ("always ( " + ref(I13) + " = { #x" + CUSTOM_KEY + " }:bv[384]"
+               " -> " + ref("policy") + " = { #x000001 }:bv[24] ).")
 
 
 def _worker_after_shrinking_i13(candidate):
@@ -147,8 +154,8 @@ def _worker_after_shrinking_i13(candidate):
 def test_a_bare_ref_of_a_shrunk_custom_stream_gets_a_clear_error(temp_database):
     import commands.sendtx as sendtx
 
-    candidate = ("always ( i13[t] = ({ #x" + CUSTOM_KEY + " }:bv[384])"
-                 " -> o6[t]:bv[24] = { #x000001 }:bv[24] ).")
+    candidate = ("always ( " + bare(I13) + " = ({ #x" + CUSTOM_KEY + " }:bv[384])"
+                 " -> " + O6_24 + " = { #x000001 }:bv[24] ).")
     session = _worker_after_shrinking_i13(candidate)
     try:
         session.apply_rule(candidate, record=False)
@@ -165,7 +172,7 @@ def test_a_bare_ref_of_a_shrunk_custom_stream_gets_a_clear_error(temp_database):
 
 def test_the_error_never_turns_an_accepted_bare_ref_into_a_refusal(temp_database):
     # The engine types this bare i13 from the shrunk width it already holds.
-    candidate = "always ( i13[t] = i14[t] -> o6[t]:bv[24] = { #x000001 }:bv[24] )."
+    candidate = BARE_I13
     session = _worker_after_shrinking_i13(candidate)
     try:
         session.apply_rule(candidate, record=False)
@@ -180,9 +187,9 @@ def test_a_bare_ref_rule_refused_for_another_reason_keeps_its_cause(temp_databas
     import commands.sendtx as sendtx
 
     # The bare i13 types, but o6 cannot be 1 and 2 at once.
-    candidate = ("always ( i13[t] = i14[t]"
-                 " && o6[t]:bv[24] = { #x000001 }:bv[24]"
-                 " && o6[t]:bv[24] = { #x000002 }:bv[24] ).")
+    candidate = ("always ( " + bare(I13) + " = " + bare(I14)
+                 + " && " + O6_24 + " = { #x000001 }:bv[24]"
+                 " && " + O6_24 + " = { #x000002 }:bv[24] ).")
     session = _worker_after_shrinking_i13(candidate)
     try:
         session.apply_rule(candidate, record=False)
@@ -278,8 +285,8 @@ def _run_live(rules, inputs):
 
 VERDICT_RULES = {
     "annotated": SHRINKS_I13,
-    "bare_with_literal": ("always ( i13[t] = { #x" + CUSTOM_KEY + " }:bv[384]"
-                          " -> o6[t]:bv[24] = { #x000001 }:bv[24] )."),
+    "bare_with_literal": ("always ( " + bare(I13) + " = { #x" + CUSTOM_KEY
+                          + " }:bv[384] -> " + O6_24 + " = { #x000001 }:bv[24] )."),
 }
 
 
@@ -297,7 +304,6 @@ def test_a_rule_gives_the_same_verdict_with_and_without_shrink(temp_database, na
     assert shrunk == canonical
 
 
-BARE_I13 = "always ( i13[t] = i14[t] -> o6[t]:bv[24] = { #x000001 }:bv[24] )."
 PAIR_STEPS = [{13: _addr(CUSTOM_KEY), 14: _addr(CUSTOM_KEY)},
               {13: _addr(CUSTOM_KEY), 14: _addr(OTHER_KEY)},
               {13: _addr(OTHER_KEY), 14: _addr(OTHER_KEY)}]

@@ -7,13 +7,14 @@ import json
 
 import pytest
 
+from stream_text import ref
 from test_reserved_output_native import _run_child, requires_native
 from test_web_wallet_examples import get_templates
 
 PUBKEY = "ab" * 48
-A = "i1[t]:bv[24]"
-B = "i2[t]:bv[24]"
-K = "i4[t]:bv[384]"
+A = ref("transfer.amount")
+B = ref("transfer.balance")
+K = ref("transfer.recipient")
 LONG = "{ #x" + PUBKEY + " }:bv[384]"
 
 

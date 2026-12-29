@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from stream_text import bare, ref
+
 ROOT = Path(__file__).resolve().parent.parent
 TIME_LIMIT = 60
 INSTALLED_ENGINE = importlib.util.find_spec("tau")
@@ -329,17 +331,24 @@ def test_each_worker_loads_the_real_engine_file_of_the_node(tmp_path):
         files = sorted(m.__file__ for name, m in sys.modules.items() if name in ("tau", "tau.tau"))
         print("\\n" + tau_native._COMPILE_RESULT_SENTINEL + json.dumps({"ok": False, "error": json.dumps(files)}))
     '''))
+    # The child has only the loader on its path, so the parent writes the texts.
+    i1, o5 = ref("transfer.amount"), ref("policy")
+    texts = {
+        "spec": f"{bare('u')} = {bare('rule_update')} && {bare('rule_ack')} = 0.",
+        "revision": f"always ({bare('settled')} = 0).",
+        "clause": (f"({i1} > {{ #x0003e8 }}:bv[24]) ? ({o5} = {{ #x000000 }}:bv[24]) "
+                   f": ({o5} = {{ #x000001 }}:bv[24])"),
+    }
     code = LOAD + textwrap.dedent('''
         import tau_advisory, tau_policy, tau_speculation
-        SPEC = "u[t] = i0[t] && o0[t] = 0."
+        SPEC = %(spec)r
         def binding(session):
-            return session.revise("always (o1[t] = 0).", "c")["binding_id"]
+            return session.revise(%(revision)r, "c")["binding_id"]
         session = tau_speculation.SpeculationSession(timeout=30)
         session.init(SPEC)
         advisory = tau_advisory.AdvisoryEvaluator()
         with tau_policy.PolicyEvaluator(timeout=30) as policy:
-            built = policy.validate("(i1[t]:bv[24] > { #x0003e8 }:bv[24]) ? (o5[t]:bv[24] = { #x000000 }:bv[24]) "
-                                    ": (o5[t]:bv[24] = { #x000001 }:bv[24])").ok
+            built = policy.validate(%(clause)r).ok
         tau_native._COMPILE_WORKER_MODULE = "engine_probe"
         compiled = json.loads(tau_native.compile_revisions_isolated_subprocess("", [], timeout=30))
         bindings = [binding(session), binding(advisory._ensure(SPEC))]
@@ -349,7 +358,7 @@ def test_each_worker_loads_the_real_engine_file_of_the_node(tmp_path):
         show(module=module.__file__, extension=extension, files=sorted({extension, module.__file__}),
              bindings=bindings, compiled=compiled, built=built)
         os._exit(0)
-    ''')
+    ''') % texts
     # The child starts in another folder.
     paths = [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
     result, log = _run(sys.executable, code, ROOT, tmp_path, *paths)

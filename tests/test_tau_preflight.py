@@ -13,6 +13,7 @@ import pytest
 
 import tau_preflight as pf
 import tau_speculation
+from stream_text import name, ref
 
 
 def _worker(tmp_path, body, name="pf_worker.py"):
@@ -57,8 +58,10 @@ def _canned(tmp_path, revise_body):
     ''' % revise_body)
 
 
-SPEC = "always ( o5[t]:bv[24] = { #x000001 }:bv[24] )."
-RULE = "always ( i12[t]:bv[8] = { 2 }:bv[8] -> ( o5[t]:bv[24] = { #x000000 }:bv[24] ) )."
+I12_8, O5 = ref("transfer.signer", width=8), ref("policy")
+SPEC = f"always ( {O5} = {{ #x000001 }}:bv[24] )."
+RULE = f"always ( {I12_8} = {{ 2 }}:bv[8] -> ( {O5} = {{ #x000000 }}:bv[24] ) )."
+SHRUNK_UNIT = f"( {I12_8} = {{ 1 }}:bv[8] -> {O5} = {{ #x000001 }}:bv[24] )"
 
 
 def test_an_accepted_rule_is_admitted(tmp_path):
@@ -171,11 +174,9 @@ def test_preflight_catches_what_a_canonical_compile_misses(tmp_path):
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
 
-    shrunk_baseline = _composed_baseline(
-        repo_root, "( i12[t]:bv[8] = { 1 }:bv[8] -> o5[t]:bv[24] = { #x000001 }:bv[24] )"
-    )
-    full_width_rule = ("always ( i12[t]:bv[384] = { #x" + "bb" * 48 + " }:bv[384] -> "
-                       "( o5[t]:bv[24] = { #x000000 }:bv[24] ) ).")
+    shrunk_baseline = _composed_baseline(repo_root, SHRUNK_UNIT)
+    full_width_rule = ("always ( " + ref("transfer.signer") + " = { #x" + "bb" * 48
+                       + " }:bv[384] -> ( " + O5 + " = { #x000000 }:bv[24] ) ).")
 
     # What admission used to do: compile the canonical rule from a bare baseline.
     with open(os.path.join(repo_root, "genesis.tau")) as fh:
@@ -187,7 +188,7 @@ def test_preflight_catches_what_a_canonical_compile_misses(tmp_path):
     # typed i12 at the shrunk width.
     strict = pf.preflight_rule(shrunk_baseline, full_width_rule, cwd=repo_root, env=env)
     assert strict.verdict == pf.REJECT, strict.receipt
-    assert "i12" in strict.detail, strict.detail
+    assert name("transfer.signer") in strict.detail, strict.detail
 
 
 @pytest.mark.skipif(not _native_available(), reason="native tau module not built")
@@ -196,10 +197,7 @@ def test_a_correctly_prepared_rule_passes_the_same_baseline(tmp_path):
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
-    shrunk_baseline = _composed_baseline(
-        repo_root, "( i12[t]:bv[8] = { 1 }:bv[8] -> o5[t]:bv[24] = { #x000001 }:bv[24] )"
-    )
-    prepared_rule = ("always ( i12[t]:bv[8] = { 2 }:bv[8] -> "
-                     "( o5[t]:bv[24] = { #x000000 }:bv[24] ) ).")
+    shrunk_baseline = _composed_baseline(repo_root, SHRUNK_UNIT)
+    prepared_rule = RULE
     result = pf.preflight_rule(shrunk_baseline, prepared_rule, cwd=repo_root, env=env)
     assert result.verdict == pf.ADMIT, result.receipt

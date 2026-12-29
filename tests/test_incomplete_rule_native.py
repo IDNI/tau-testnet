@@ -21,12 +21,13 @@ import tau_authority as auth
 import tau_commit as tc
 from commands import checktx, sendtx
 from commands.sendtx import _get_signing_message_bytes
+from stream_text import bare, ref
 from test_replay_state_isolation import _build, _failing_replay
 from test_web_wallet_rule_check import _wallet
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-INCOMPLETE = "o5[t] = ."
-COMPLETE = "always (o5[t]:bv[24] = { #x000001 }:bv[24])."
+INCOMPLETE = f"{bare('policy')} = ."
+COMPLETE = f"always ({ref('policy')} = {{ #x000001 }}:bv[24])."
 
 
 def _native_available():

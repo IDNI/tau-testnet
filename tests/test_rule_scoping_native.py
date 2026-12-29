@@ -48,7 +48,8 @@ def _native_python():
 
 def _child_env(extra=None):
     env = dict(os.environ)
-    env["PYTHONPATH"] = REPO_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [REPO_ROOT, os.path.join(REPO_ROOT, "tests"), env.get("PYTHONPATH", "")])
     env["REPO_ROOT"] = REPO_ROOT
     if extra:
         env.update(extra)
@@ -83,21 +84,23 @@ os.environ["TAU_FORCE_TEST"] = "0"
 # keeps the child runnable under a bare interpreter that only has the built
 # nanobind module on PYTHONPATH.
 import tau_native
+from stream_text import bare, ref
 
 SENTINEL = "SPIKE_RESULT "
-ROUTER = "((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)"
+I0, U, O0 = bare("rule_update"), bare("u"), bare("rule_ack")
+ROUTER = f"((!({I0} = 0)) ? ( {U} = {I0} && {O0} = 0 ) : {O0} = 1)"
 A = "aa" * 48
 B = "bb" * 48
 C = "cc" * 48
-BASE = "o1[t]:bv[24] = i1[t]:bv[24]"
+BASE = ref("settled") + " = " + ref("transfer.amount")
 
 
 def guard(pk):
-    return "(i12[t]:bv[384] = { #x" + pk + " }:bv[384])"
+    return "(" + ref("transfer.signer") + " = { #x" + pk + " }:bv[384])"
 
 
 def o5(val):
-    return "(o5[t]:bv[24] = { #x" + val + " }:bv[24])"
+    return "(" + ref("policy") + " = { #x" + val + " }:bv[24])"
 
 
 def new_iface():
@@ -170,7 +173,8 @@ ACCUM = ("always ( " + ROUTER + " ).\n"
 
 cases = {
     "garbage":       "always ( garbage nonsense (",
-    "width_clash":   "always ( o1[t]:bv[8] = i1[t]:bv[8] ).",
+    "width_clash":   "always ( " + ref("settled", width=8) + " = "
+                     + ref("transfer.amount", width=8) + " ).",
     "valid":         "always ( " + o5("000001") + " ).",
 }
 res = {}
@@ -311,7 +315,7 @@ def build(spec):
     return bool(itp)
 
 def user_unit(width, val):
-    return ("(" + guard(A) + " -> (o5[t]:bv[" + str(width) + "] = { #x" + val
+    return ("(" + guard(A) + " -> (" + ref("policy", width=width) + " = { #x" + val
             + " }:bv[" + str(width) + "]))")
 
 res["genesis_alone"] = build("always ( " + GENESIS + " ).")

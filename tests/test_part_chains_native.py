@@ -19,6 +19,7 @@ import pytest
 import tau_defs
 from consensus import sender_policy
 from consensus.rule_offers import clause_body_v1
+from stream_text import ref
 from test_policy_parts_native import _PROLOGUE, _cap
 from test_rule_change_guard_native import (
     REPO, SENTINEL, _env, _key, _native_available, real, SENDER, TIMESTAMP,
@@ -34,10 +35,12 @@ MAX_CHILDREN = min(4, os.cpu_count() or 1)
 def test_the_account_wide_rule_reads_the_part_of_a_part_change(real):
     key = _key("account")
     body = clause_body_v1(
-        "always ( ((i2[t]:bv[24] = { #x000002 }:bv[24]) && "
-        "(i22[t]:bv[384] = { #x%s }:bv[384])) ? "
-        "(o5[t]:bv[24] = { #x000001 }:bv[24]) : "
-        "(o5[t]:bv[24] = { #x000000 }:bv[24]) )." % key)
+        "always ( ((%s = { #x000002 }:bv[24]) && "
+        "(%s = { #x%s }:bv[384])) ? "
+        "(%s = { #x000001 }:bv[24]) : "
+        "(%s = { #x000000 }:bv[24]) )."
+        % (ref("transfer.balance"), ref("approvals.slot5"), key,
+           ref("policy"), ref("policy")))
 
     def blocked(part):
         return sender_policy.rule_change_blocked(
@@ -87,13 +90,13 @@ def cond(slot, who):
     return "(i%d[t]:bv[384] = { #x%s }:bv[384])" % (slot, PK[who])
 
 def rule(expr):
-    return ("always ( (%s) ? (o5[t]:bv[24] = { #x000001 }:bv[24]) : "
-            "(o5[t]:bv[24] = { #x000000 }:bv[24]) )." % expr)
+    return ("always ( (%s) ? (%s = { #x000001 }:bv[24]) : "
+            "(%s = { #x000000 }:bv[24]) )." % (expr, O5, O5))
 
 def cap(limit):
-    return rule("!(i1[t]:bv[24] > { #x%06x }:bv[24])" % limit)
+    return rule("!(%s > { #x%06x }:bv[24])" % (I1, limit))
 
-BLOCK_ALL = rule("i1[t]:bv[24] = { #x000000 }:bv[24]")
+BLOCK_ALL = rule(I1 + " = { #x000000 }:bv[24]")
 
 def draft(kind, text="", unit=1, approvers=None, escape=None, who="owner", expire=200):
     scope = {"part": unit} if is_part_kind(kind) else {"chain": unit}
@@ -220,10 +223,11 @@ emit(out)
 
 # Cases 4 and 9: the account-wide R1 judges a part's changes beside the part.
 _JUDGES = r'''
-account = rule("((i2[t]:bv[24] = { #x000001 }:bv[24]) && %s) || "
-               "((i2[t]:bv[24] = { #x000000 }:bv[24]) && %s) || "
-               "((i2[t]:bv[24] = { #x000002 }:bv[24]) && %s)"
-               % (cond(22, "z"), cond(23, "z"), cond(18, "y")))
+I2 = ref("transfer.balance")
+account = rule("((%s = { #x000001 }:bv[24]) && %s) || "
+               "((%s = { #x000000 }:bv[24]) && %s) || "
+               "((%s = { #x000002 }:bv[24]) && %s)"
+               % (I2, cond(22, "z"), I2, cond(23, "z"), I2, cond(18, "y")))
 guard = req(4, account, 0)
 mine()
 part1 = req(4, rule(cond(18, "x")), 1, {22: "z"})
@@ -270,7 +274,7 @@ p3 = req(4, BLOCK_ALL, 3, escape=forever)
 # Two blocks must be sealed before `after`; scale with how slow this machine booted.
 margin = max(20, int(4 * (time.time() - float(os.environ["CHILD_STARTED"]))))
 after = int(time.time()) + margin
-timed = rule("!(i5[t]:bv[64] > { #x%016x }:bv[64])" % after)
+timed = rule("!(%s > { #x%016x }:bv[64])" % (ref("transfer.time"), after))
 p4 = req(4, timed, 4, escape=forever)
 mine()
 out["setup"] = [status(r) for r in (p1, p2, p3, p4)]

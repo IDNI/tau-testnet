@@ -26,13 +26,14 @@ from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import DEFAULT_MAX_RULE_TXS_PER_BLOCK
 from consensus.rule_offers import RuleOffer
+from stream_text import ref
 
 MINER_PRIVKEY_HEX = "11cebd90117355080b392cb7ef2fbdeff1150a124d29058ae48b19bebecd4f09"
 MINER = bls.SkToPk(int(MINER_PRIVKEY_HEX, 16)).hex()
 RULE = (
-    "always ( (i1[t]:bv[24] > { #x000000 }:bv[24]) "
-    "? (o5[t]:bv[24] = { #x000000 }:bv[24]) "
-    ": (o5[t]:bv[24] = { #x000001 }:bv[24]) )."
+    f"always ( ({ref('transfer.amount')} > {{ #x000000 }}:bv[24]) "
+    f"? ({ref('policy')} = {{ #x000000 }}:bv[24]) "
+    f": ({ref('policy')} = {{ #x000001 }}:bv[24]) )."
 )
 EXPIRE_AT = 5000
 
@@ -346,7 +347,7 @@ A = "aa" * 48
 def _view(budget):
     return ActiveConsensusView(
         target_height=10,
-        consensus_rules="always ( o6[t]:bv[16] = i10[t]:bv[16] ).",
+        consensus_rules=f"always ( {ref('block_valid')} = {ref('block.proof_ok')} ).",
         active_validators=[bytes.fromhex(A)],
         mechanism_specific_metadata={
             "poa": True, "eligibility_mode": "validator_set",

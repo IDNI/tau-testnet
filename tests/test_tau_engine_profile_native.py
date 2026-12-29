@@ -10,12 +10,15 @@ import sys
 
 import pytest
 
+from stream_text import ref
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SENTINEL = "ENGINE_PROFILE_RESULT "
 
+_O1, _I1, _O2 = (ref(k, width=16) for k in ("settled", "transfer.amount", "funds_ok"))
 SPECS = [
-    "always (o1[t]:bv[16] = i1[t]:bv[16]) && sometimes (o2[t]:bv[16] = { 5 }:bv[16]).",
-    "always (o1[t]:bv[16] = i1[t]:bv[16] && sometimes (o2[t]:bv[16] = { 5 }:bv[16])).",
+    f"always ({_O1} = {_I1}) && sometimes ({_O2} = {{ 5 }}:bv[16]).",
+    f"always ({_O1} = {_I1} && sometimes ({_O2} = {{ 5 }}:bv[16])).",
 ]
 
 

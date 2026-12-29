@@ -11,6 +11,7 @@ import tau_policy
 from commands import getruleconflict
 from consensus import sender_policy
 from consensus.serialization import compute_offer_id
+from stream_text import bare, ref
 
 
 def _native_available():
@@ -27,15 +28,18 @@ pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau modu
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TIMEOUT = 120.0
 
-GUARD = "(i1[t]:bv[16] > {100}:bv[16] -> o5[t]:bv[16] = {1}:bv[16])"
-CLASH = f"{GUARD} && o5[t]:bv[16] = {{0}}:bv[16]"
-NO_CLASH = f"{GUARD} && o6[t]:bv[16] = {{0}}:bv[16]"
+I1_16, O5_16 = ref("transfer.amount", width=16), ref("policy", width=16)
+GUARD = f"({I1_16} > {{100}}:bv[16] -> {O5_16} = {{1}}:bv[16])"
+CLASH = f"{GUARD} && {O5_16} = {{0}}:bv[16]"
+NO_CLASH = f"{GUARD} && {ref('block_valid')} = {{0}}:bv[16]"
+# The engine prints this core: a pin of its text, so it keeps its fixed text.
 CLASH_CORE = (
     "always (i1[t]:bv[16] > { 100 }:bv[16] -> o5[t]:bv[16] = { 1 }:bv[16])",
     "always o5[t]:bv[16] = { 0 }:bv[16]",
 )
-WIDE_RULE = ("(i1[t]:bv[24] > { #x000000 }:bv[24]) ? "
-             "(o5[t]:bv[24] = { #x000000 }:bv[24]) : (o5[t]:bv[24] = { #x000001 }:bv[24])")
+WIDE_RULE = (f"({ref('transfer.amount')} > {{ #x000000 }}:bv[24]) ? "
+             f"({ref('policy')} = {{ #x000000 }}:bv[24]) : "
+             f"({ref('policy')} = {{ #x000001 }}:bv[24])")
 A = "aa" * 48
 B = "bb" * 48
 
@@ -141,7 +145,7 @@ def _check_the_clash(evaluators):
         getruleconflict._CACHE.clear()
 
 
-@pytest.mark.parametrize("body", [CLASH, "o5[t]:bv[16] = i1[t]:sbf"])
+@pytest.mark.parametrize("body", [CLASH, f"{O5_16} = {bare('transfer.amount')}:sbf"])
 def test_a_clause_that_does_not_build_by_its_text_gives_a_cached_conflict(
         temp_database, evaluator, body):
     offer_id = _seed_offer(body)

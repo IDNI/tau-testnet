@@ -6,6 +6,8 @@ import os
 
 import pytest
 
+from stream_text import ref
+
 
 def _native_available():
     try:
@@ -20,10 +22,12 @@ pytestmark = pytest.mark.skipif(not _native_available(), reason="native tau modu
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY = "a1" * 48
-WIDE = ("always ( i13[t]:bv[384] = { #x" + KEY + " }:bv[384]"
-        " -> o5[t]:bv[24] = { #x000001 }:bv[24] ).")
-NARROW = ("always ( i13[t]:bv[8] = { #x05 }:bv[8]"
-          " -> o5[t]:bv[24] = { #x000001 }:bv[24] ).")
+I13, O5 = "block.proposer_key", ref("policy")
+O6_24 = ref("block_valid", width=24)
+WIDE = ("always ( " + ref(I13) + " = { #x" + KEY + " }:bv[384]"
+        " -> " + O5 + " = { #x000001 }:bv[24] ).")
+NARROW = ("always ( " + ref(I13, width=8) + " = { #x05 }:bv[8]"
+          " -> " + O5 + " = { #x000001 }:bv[24] ).")
 
 
 def _env():
@@ -88,8 +92,8 @@ def test_a_value_wider_than_the_declared_width_is_refused_on_both_plans(temp_dat
     assert shrunk == full == ["refused"]
 
 
-AT_256 = ("always ( i13[t]:bv[256] = { #x" + "b2" * 32 + " }:bv[256]"
-          " -> o6[t]:bv[24] = { #x000001 }:bv[24] ).")
+AT_256 = ("always ( " + ref(I13, width=256) + " = { #x" + "b2" * 32 + " }:bv[256]"
+          " -> " + O6_24 + " = { #x000001 }:bv[24] ).")
 
 
 def _outcomes(rules):
@@ -111,9 +115,10 @@ def _outcomes(rules):
 def test_the_engine_refuses_a_second_width_of_one_input_stream(temp_database):
     assert _outcomes([WIDE, AT_256]) == [True, False]
     assert _outcomes([AT_256, WIDE]) == [True, False]
-    both = ("always ( (i13[t]:bv[384] = { #x" + KEY + " }:bv[384]"
-            " -> o5[t]:bv[24] = { #x000001 }:bv[24])"
-            " && (i13[t-1]:bv[256] = { #x01 }:bv[256] -> o6[t]:bv[24] = { #x000001 }:bv[24]) ).")
+    both = ("always ( (" + ref(I13) + " = { #x" + KEY + " }:bv[384]"
+            " -> " + O5 + " = { #x000001 }:bv[24])"
+            " && (" + ref(I13, at="t-1", width=256) + " = { #x01 }:bv[256] -> "
+            + O6_24 + " = { #x000001 }:bv[24]) ).")
     assert _outcomes([both]) == [False]
 
 

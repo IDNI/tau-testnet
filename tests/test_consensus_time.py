@@ -12,6 +12,7 @@ from commands import sendtx, createblock
 from consensus.engine import TauConsensusEngine
 import chain_state, db, block, tau_defs
 from bls_keys import SK_ALICE, SK_BOB, pubkey_hex, sign_payload, sign_tx
+from stream_text import bare
 
 SENDER = pubkey_hex(SK_ALICE)
 
@@ -249,11 +250,14 @@ class TestConsensusTime(unittest.TestCase):
         import os
         from tau_native import TauInterface
         
-        rule = """always (
-  (i3[t] = {#x1111}:bv[16]) ->
+        i1, i3, i5 = (bare(k) for k in
+                      ("transfer.amount", "transfer.sender", "transfer.time"))
+        o5 = bare("policy")
+        rule = f"""always (
+  ({i3} = {{#x1111}}:bv[16]) ->
   (
-    (i5[t] < {1800000000}:bv[64] && i1[t] > {5000}:bv[24] ? o5[t] = {0}:bv[16] :
-      (!(i5[t] < {1800000000}:bv[64]) && i1[t] > {500}:bv[24] ? o5[t] = {0}:bv[16] : o5[t] = {1}:bv[16]))
+    ({i5} < {{1800000000}}:bv[64] && {i1} > {{5000}}:bv[24] ? {o5} = {{0}}:bv[16] :
+      (!({i5} < {{1800000000}}:bv[64]) && {i1} > {{500}}:bv[24] ? {o5} = {{0}}:bv[16] : {o5} = {{1}}:bv[16]))
   )
 )."""
         
@@ -301,11 +305,14 @@ class TestConsensusTime(unittest.TestCase):
         import os
         from tau_native import TauInterface
         
-        rule = """always (
-  (i3[t] = {#x1111}:bv[16] 
-   && i5[t] < {1800000000}:bv[64]
-   && !(i6[t] = {#x2222}:bv[16])) 
-  ? o5[t] = {0}:bv[16] : o5[t] = {1}:bv[16]
+        i3, i5, i6 = (bare(k) for k in
+                      ("transfer.sender", "transfer.time", "block.height"))
+        o5 = bare("policy")
+        rule = f"""always (
+  ({i3} = {{#x1111}}:bv[16]\x20
+   && {i5} < {{1800000000}}:bv[64]
+   && !({i6} = {{#x2222}}:bv[16]))\x20
+  ? {o5} = {{0}}:bv[16] : {o5} = {{1}}:bv[16]
 )."""
         # Note: Using :bv[16] for 3 and 6 to fit quick test compilation instead of 384
         

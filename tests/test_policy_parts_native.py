@@ -16,6 +16,7 @@ import pytest
 import tau_defs
 from consensus import sender_policy
 from consensus.rule_offers import clause_body_v1
+from stream_text import ref
 from test_rule_change_guard_native import (
     GUARDS, PER_PART, PLACEHOLDER_A, PLACEHOLDER_B, PLACEHOLDER_C, REPO, SENTINEL,
     _CHILD_SRC, _env, _guard_body, _key, _native_available, real, SENDER, TIMESTAMP,
@@ -36,9 +37,10 @@ OTHER_PARTS = tuple(range(3, tau_defs.MAX_POLICY_PARTS + 1))
 
 def _cap(limit):
     """A policy body that blocks a transfer above `limit` (amount on i1)."""
-    return ("always ( (i1[t]:bv[24] > { #x%06x }:bv[24]) ? "
-            "(o5[t]:bv[24] = { #x000000 }:bv[24]) : "
-            "(o5[t]:bv[24] = { #x000001 }:bv[24]) )." % limit)
+    return ("always ( (%s > { #x%06x }:bv[24]) ? "
+            "(%s = { #x000000 }:bv[24]) : "
+            "(%s = { #x000001 }:bv[24]) )."
+            % (ref("transfer.amount"), limit, ref("policy"), ref("policy")))
 
 
 def _template(x, y, z):
