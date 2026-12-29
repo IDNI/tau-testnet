@@ -256,6 +256,21 @@ def restore_lifecycle_manager() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def no_published_view() -> Iterator[None]:
+    """Each test starts with no published head and no owed sweep, as a node
+    before its start.
+
+    Without it, the getters of one test read the view of an earlier test, and
+    a sweep owed by an earlier test stops the blocks of a fresh database."""
+    import chain_state
+
+    view, owed = chain_state._admission_view, chain_state._sweep_owed
+    chain_state._admission_view, chain_state._sweep_owed = None, False
+    yield
+    chain_state._admission_view, chain_state._sweep_owed = view, owed
+
+
+@pytest.fixture(autouse=True)
 def restore_genesis_reload_values(monkeypatch):
     """A reload reads these from the last genesis loaded, so one test's genesis must not reach the next."""
     import chain_state

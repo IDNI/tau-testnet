@@ -420,16 +420,14 @@ def _preflight_prepared_rule(rule_text: str):
     return None
 
 
-def _admission_timestamp() -> int:
-    """Advisory block timestamp for i5 at admission.
+def _admission_timestamp(tip_view) -> int:
+    """Advisory block timestamp for i5 at admission, at the head of `tip_view`.
 
     Apply re-checks against the AUTHORITATIVE block timestamp, so this is a soft
     pre-check only: a tx may pass admission yet be rejected at inclusion near a
     time threshold (and vice versa).
     """
-    from consensus.facade import TipAdmissionView
-
-    return TipAdmissionView().next_block_timestamp
+    return tip_view.next_block_timestamp
 
 
 class _TauFacts:
@@ -890,6 +888,8 @@ def readmit_orphaned_transactions(txs: list) -> dict:
     Sequence checks, capacity checks and insertion share the admission window.
     The checks run again when the head moves before the window. A rule check
     that needs the journal waits, with no lock held, while a rebuild blocks it.
+    When the published view is not at the stored head, the open rows wait in
+    chain_state for the next publish.
     No broadcast or eviction of rows already queued. Returns
     {"restored": [tx_hash], "dropped": {tx_hash: code}}; every drop is also
     recorded for gettxstatus. Never raises.
@@ -929,7 +929,8 @@ def readmit_orphaned_transactions(txs: list) -> dict:
 
         stalled: set = set()
         wait_left = _REBUILD_WAIT_SECONDS
-        for tx_hash, tx, blob in candidates:
+        given_back = False
+        for index, (tx_hash, tx, blob) in enumerate(candidates):
             # A head that moves or a rebuild between the check and the window
             # can change the verdict, so the check runs again.
             checks = 0
@@ -957,6 +958,13 @@ def readmit_orphaned_transactions(txs: list) -> dict:
                     logger.exception("Orphaned transaction %s could not be re-admitted: %s", tx_hash, exc)
                     verdict = _qt_err("INTERNAL_ERROR", "An unexpected server error occurred.")
                 with chain_state.admission_window():
+                    if chain_state.view_is_behind_stored_head():
+                        # The next publish gives the open rows to the restore
+                        # again, at the view of the new head.
+                        chain_state.keep_orphaned(
+                            {h: t for h, t, _blob in candidates[index:]})
+                        given_back = True
+                        break
                     if (chain_state.get_committed_head_hash() != checked_head
                             or facts.rebuild_overlaps()):
                         continue
@@ -968,6 +976,8 @@ def readmit_orphaned_transactions(txs: list) -> dict:
             else:
                 drop(tx_hash, "ADMISSION_UNAVAILABLE",
                      "The chain head kept changing during the reorg restore.")
+            if given_back:
+                break
     except Exception as exc:
         logger.exception("Mempool restore after a reorg failed part-way: %s", exc)
 
@@ -1370,7 +1380,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
     # Advisory block timestamp for i5 at admission (see _admission_timestamp).
     # Read once: every step of one request is judged at the same moment.
-    admission_ts = _admission_timestamp()
+    admission_ts = _admission_timestamp(tip_view)
 
     try:
         refusal = _rule_refusal(

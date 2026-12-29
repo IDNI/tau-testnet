@@ -87,6 +87,8 @@ def _sender(tag, balance=1_000_000):
     sk = bls.KeyGen(tag.encode().ljust(32, b"_"))
     pk = bls.SkToPk(sk).hex()
     chain_state._balances[pk] = balance
+    # Admission reads the published head, so it must hold the new account.
+    chain_state.publish_memory_view()
     return sk, pk
 
 

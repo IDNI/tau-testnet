@@ -20,6 +20,7 @@ import tau_native
 from consensus import TauConsensusEngine, TauStateSnapshot, compute_state_hash
 from consensus.lanes import TAU_EVALUATING_TX_TYPES, rule_candidates
 from consensus.clause_registry import ClauseRegistry
+from consensus.admission_view import AdmissionView
 from consensus import faucet
 from consensus.engine import count_steps_without_evaluator, note_step_without_evaluator
 from consensus.fees import FeeRuleError
@@ -32,6 +33,7 @@ from consensus.state import (
     GENESIS_CONSENSUS_ID,
     compute_state_hash as compute_rules_hash,
     compute_consensus_state_hash,
+    restoreable_spec,
 )
 
 def compute_accounts_hash(balances: Dict[str, int], sequences: Dict[str, int]) -> bytes:
@@ -255,7 +257,9 @@ def wait_for_rebuild(timeout: float) -> bool:
 
 def stop_mempool_restore(timeout: Optional[float] = None, *, final: bool = False) -> bool:
     """End the restore thread. Jobs that did not start are dropped. After a
-    `final` stop, a later reorg starts no restore."""
+    `final` stop, a later reorg starts no restore. The kept orphaned lists are
+    dropped too."""
+    _drop_kept_orphans()
     return _restore_worker.stop(timeout, final=final)
 
 # Order: _chain_lock -> _admission_lock -> _balance_lock -> _sequence_lock.
@@ -263,12 +267,27 @@ def stop_mempool_restore(timeout: Optional[float] = None, *, final: bool = False
 # admission never waits for a block round or a sync batch.
 _admission_lock = threading.Lock()
 
+# The orphaned rows of each reorg that published no view of its new head, one
+# dict (tx hash -> tx) per reorg, in reorg order. Guarded by `_admission_lock`.
+_kept_orphans: List[Dict[str, dict]] = []
+# The kept lists that a publish of this thread took, for the window exit.
+_released_orphans = threading.local()
+
 
 @contextmanager
 def admission_window():
-    """Guard committed publication and mempool insertion."""
-    with _admission_lock:
-        yield
+    """Guard committed publication and mempool insertion. At its exit, the
+    orphaned lists that a publish in it took go to the restore."""
+    try:
+        with _admission_lock:
+            yield
+    finally:
+        released = getattr(_released_orphans, "lists", None)
+        if released:
+            _released_orphans.lists = None
+            # A caller can hold `_sequence_lock` in the window, and the restore
+            # worker takes it under its own lock.
+            _chain_lock.after_release(lambda: _submit_orphaned_lists(released))
 
 
 def chain_write_lock(timeout: float = -1):
@@ -383,6 +402,9 @@ _canonical_head_hash = ""
 # The mempool can hold settled rows: a sweep failed, or the node just started.
 # Guarded by _admission_lock.
 _sweep_owed = False
+# The state of the last published head, for admission and RPC reads. None
+# until the start publishes its head. Replaced only inside `admission_window`.
+_admission_view: Optional[AdmissionView] = None
 _tau_engine_state_hash = ""  # last known Tau engine snapshot hash (best-effort)
 # (state hash, accounts hash) of the committed head, set under the state locks.
 # The DHT check reads it in the network thread with no lock.
@@ -945,11 +967,153 @@ def _sweep_settled_block(block) -> Optional[Exception]:
     return None
 
 
-def _publish_block_state(next_snapshot, block) -> Optional[Exception]:
+def _publish_block_state(next_snapshot, block, anchor=None) -> Optional[Exception]:
     """Publish accounts and remove settled rows before admission can insert."""
+    view = _view_of_block(next_snapshot, block, anchor)
     with admission_window():
-        _swap_in_memory_state(next_snapshot, block)
+        # The block is durable, so its view goes first: a failed memory swap
+        # leaves admission at the durable head, and its rows still leave.
+        _publish_admission_view(view)
+        try:
+            _swap_in_memory_state(next_snapshot, block)
+        except BaseException:
+            sweep_error = _sweep_settled_block(block)
+            if sweep_error is not None:
+                # The swap error leaves; this one would be lost.
+                logger.error(
+                    "[BLOCKCHAIN] the sweep of block #%s failed after a failed memory swap",
+                    block.header.block_number, exc_info=sweep_error)
+            raise
         return _sweep_settled_block(block)
+
+
+def admission_view() -> Optional[AdmissionView]:
+    """The view of the last published head, or None before the start publishes one.
+
+    Takes no lock: a reference read is atomic, and a view does not change."""
+    return _admission_view
+
+
+def _publish_admission_view(view: AdmissionView) -> None:
+    """Call inside `admission_window`. Its exit restores the kept lists."""
+    global _admission_view, _kept_orphans
+    _admission_view = view
+    if _kept_orphans:
+        taken = getattr(_released_orphans, "lists", None) or []
+        _released_orphans.lists = taken + _kept_orphans
+        _kept_orphans = []
+
+
+def _keep_orphaned(orphaned: Dict[str, dict]) -> None:
+    """Keep the orphaned rows of a reorg with no view of its new head until the
+    next publish. Call inside `admission_window`."""
+    kept = {tx_hash for rows in _kept_orphans for tx_hash in rows}
+    fresh = {h: tx for h, tx in orphaned.items() if h not in kept}
+    # The restore never evicts, so rows past the mempool room cannot come back.
+    room = max(0, db.configured_mempool_max() - len(kept))
+    over = list(fresh)[room:]
+    for tx_hash in over:
+        del fresh[tx_hash]
+    if fresh:
+        _kept_orphans.append(fresh)
+    if over:
+        message = "The kept orphaned transactions reached the mempool size."
+        logger.warning("[chain_state] %d orphaned transactions exceed the mempool room "
+                       "and are not kept for the restore.", len(over))
+        try:
+            db.record_dropped_txs(over, "evicted",
+                                  details={h: ("MEMPOOL_FULL", message) for h in over})
+        except Exception:
+            logger.exception("[chain_state] Could not record the orphaned transactions "
+                             "that are not kept.")
+
+
+def view_is_behind_stored_head() -> bool:
+    """True when the published view is not the view of the stored canonical
+    head. Call inside `admission_window`, which a publish holds."""
+    view = _admission_view
+    stored = db.current_tip()
+    return view is not None and stored is not None and view.head_hash != stored
+
+
+def keep_orphaned(rows: Dict[str, dict]) -> None:
+    """Give the open rows of a restore job back until the next publish. Call
+    inside `admission_window`."""
+    open_rows = {tx_hash: tx for tx_hash, tx in rows.items()
+                 if db.get_mempool_entry(tx_hash) is None
+                 and db.get_canonical_tx_location(tx_hash) is None}
+    _keep_orphaned(open_rows)
+
+
+def _take_released_orphans() -> List[Dict[str, dict]]:
+    lists = getattr(_released_orphans, "lists", None) or []
+    _released_orphans.lists = None
+    return lists
+
+
+def _drop_kept_orphans() -> None:
+    global _kept_orphans
+    with admission_window():
+        dropped = sum(len(rows) for rows in _kept_orphans)
+        _kept_orphans = []
+    if dropped:
+        logger.warning("[chain_state] Node stops: %d orphaned transactions are not restored.",
+                       dropped)
+
+
+def _submit_orphaned_lists(lists: List[Dict[str, dict]]) -> None:
+    for rows in lists:
+        _restore_worker.submit(list(rows.values()))
+
+
+def _view_of_block(next_snapshot, block, anchor=None) -> AdmissionView:
+    meta = next_snapshot.metadata
+    return AdmissionView.build(
+        block.block_hash, block.header.block_number, block.header.timestamp,
+        meta["balances"], meta["sequence_numbers"], meta["lifecycle_manager"],
+        next_snapshot.tau_bytes.decode('utf-8', errors='ignore'),
+        meta["consensus_rules_state"],
+        meta.get("active_consensus_id", _active_consensus_id),
+        anchor=anchor,
+    )
+
+
+def _view_of_replay(state, anchor=None) -> AdmissionView:
+    return AdmissionView.build(
+        state.canonical_head_hash, state.head_number, state.head_timestamp,
+        state.balances, state.sequence_numbers, state.lifecycle_manager,
+        state.application_rules, state.consensus_rules, state.active_consensus_id,
+        anchor=anchor,
+    )
+
+
+def _logged_view_of_replay(state, anchor=None) -> Optional[AdmissionView]:
+    """The view of a replay state, or None after a logged failure. A caller
+    keeps the old view then, and still publishes memory."""
+    try:
+        return _view_of_replay(state, anchor)
+    except Exception:
+        logger.exception(
+            "[chain_state] No admission view of head %s...: admission stays at the "
+            "old head until the next publish", (state.canonical_head_hash or "")[:16])
+        return None
+
+
+def publish_memory_view() -> None:
+    """Publish the view of the module memory, after a start step changed it.
+
+    The copy runs inside the section, so no block publish comes between the
+    copy and the publish. The anchor is the stored one of the memory head."""
+    with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
+        head_hash = _canonical_head_hash
+        head = db.get_block_by_hash(head_hash) if head_hash else None
+        header = (head or {}).get("header") or {}
+        _publish_admission_view(AdmissionView.build(
+            head_hash, header.get("block_number", 0), header.get("timestamp", 0),
+            _balances, _sequence_numbers, _lifecycle_manager,
+            _application_rules_state, _consensus_rules_state, _active_consensus_id,
+            anchor=db.head_anchor(head_hash),
+        ))
 
 
 def _sync_inprocess_consensus(prepared) -> None:
@@ -1391,7 +1555,8 @@ def _process_new_block_locked(block: Block) -> bool:
                     return False
 
                 if _commit_outcome.get("committed"):
-                    _sweep_error = _publish_block_state(next_snapshot, block)
+                    _sweep_error = _publish_block_state(
+                        next_snapshot, block, _commit_outcome.get("anchor"))
                     # The previous evaluator is obsolete the instant persistence
                     # succeeds, so it goes out of service BEFORE promotion can
                     # fail. Otherwise a failed promotion leaves the node serving a
@@ -1486,7 +1651,18 @@ class _ReplayState:
             self.canonical_head_hash = _canonical_head_hash
             self.tau_engine_state_hash = _tau_engine_state_hash
         self.applied_hashes: Optional[tuple[str, bytes]] = None
+        view = _admission_view
+        on_view = view is not None and view.head_hash == self.canonical_head_hash
+        self.head_number = view.head_number if on_view else 0
+        self.head_timestamp = view.head_timestamp if on_view else 0
         self.staged = None
+
+
+def _note_replayed_head(state: _ReplayState, block_data: dict) -> None:
+    header = block_data['header']
+    state.canonical_head_hash = block_data['block_hash']
+    state.head_number = int(header['block_number'])
+    state.head_timestamp = int(header.get('timestamp', 0))
 
 
 # The replay of this execution context. The rule accessors and the rules
@@ -1527,6 +1703,7 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, pub
     state.staged = staged
     token = _replay_state.set(state)
     result = None
+    windowed = False
     with ExitStack() as publication:
         try:
             with _committed_state_held(), count_steps_without_evaluator() as unsure:
@@ -1535,6 +1712,7 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, pub
                 finally:
                     if publish:
                         publication.enter_context(admission_window())
+                        windowed = True
             if result is not None and unsure[0]:
                 # A step without a parent state evaluator can explain
                 # the refusal.
@@ -1542,6 +1720,14 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None, pub
         finally:
             _replay_state.reset(token)
             if publish:
+                if not windowed:
+                    # The window exit gives the kept lists to the restore.
+                    publication.enter_context(admission_window())
+                # The copy runs in the section: a failed copy outside it would
+                # leave the memory publish with no section.
+                view = _logged_view_of_replay(state)
+                if view is not None:
+                    _publish_admission_view(view)
                 _publish_replay_state(state)
     if result is not None:
         result.state = state
@@ -1604,6 +1790,7 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
         state.lifecycle_manager = lm
         state.tau_engine_state_hash = ""
         state.canonical_head_hash = ''
+        state.head_number = state.head_timestamp = 0
         print("[INFO][chain_state] Cleared existing in-memory state for full rebuild.")
 
         if _enabled:
@@ -1737,7 +1924,7 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
                 if _enabled:
                     if block_number == 0:
                         # rebuild_genesis committed its record.
-                        state.canonical_head_hash = block_data['block_hash']
+                        _note_replayed_head(state, block_data)
                         last_block_number = 0
                         continue
                     elif (refused := _replay_header_refusal(engine, active_view, block)) is not None:
@@ -1912,7 +2099,7 @@ def _replay_chain(start_block, path_hashes, state, owner=None):
             _dispose_quietly(_proposal)
 
         # Update the last processed block hash after successfully processing a block
-        state.canonical_head_hash = block_data['block_hash']
+        _note_replayed_head(state, block_data)
 
     print(f"[INFO][chain_state] Blockchain state reconstruction completed!")
     print(f"[INFO][chain_state] - Processed {len(block_rows)} blocks")
@@ -1958,7 +2145,7 @@ def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -
         canonical = _replay_canonical_kwargs(
             st, head_hash=head["block_hash"], head_num=int(head["header"]["block_number"]))
         try:
-            staged.swap(canonical, has_owner=True)
+            anchor = staged.swap(canonical, has_owner=True)
         except Exception as exc:
             return RebuildResult(ok=False, stopped_at_block=result.stopped_at_block,
                                  reason=f"the swap failed: {exc}")
@@ -1969,7 +2156,9 @@ def rebuild_state_from_blockchain(start_block=0, owner=None, path_hashes=None) -
     # The swap committed: a failure from here on needs a restart, not an abort.
     try:
         db._confirm_rule_clauses(canonical)
+        view = _view_of_replay(st, anchor)
         with admission_window():
+            _publish_admission_view(view)
             _publish_replay_state(st)
         serving.adopt(replay_owner)
     except Exception as exc:
@@ -2224,6 +2413,13 @@ def committed_view() -> _CommittedState:
     """The state of the last committed head, also while a rebuild runs.
 
     Call under _balance_lock, _sequence_lock and _rules_lock. Read it, never change it."""
+    view = _admission_view
+    if view is not None:
+        return _CommittedState(
+            view.balances, view.sequences, view.lifecycle_manager,
+            view.application_rules, view.consensus_rules, view.active_consensus_id,
+            view.head_hash,
+        )
     if _committed_state is not None:
         return _committed_state
     return _CommittedState(
@@ -2250,6 +2446,9 @@ def get_committed_head_hash() -> str:
 
 def get_committed_sequence_number(address_hex: str) -> int:
     """The sequence number of the last committed head, also while a rebuild runs."""
+    view = _admission_view
+    if view is not None:
+        return view.sequence(address_hex)
     with _sequence_lock:
         held = _committed_state
         sequences = held.sequences if held is not None else _sequence_numbers
@@ -2258,6 +2457,9 @@ def get_committed_sequence_number(address_hex: str) -> int:
 
 def get_committed_lifecycle_manager() -> ConsensusLifecycleManager:
     """The lifecycle manager of the last committed head, also while a rebuild runs. Read only."""
+    view = _admission_view
+    if view is not None:
+        return view.lifecycle_manager
     with _sequence_lock:
         held = _committed_state
         return held.lifecycle if held is not None else _lifecycle_manager
@@ -2265,6 +2467,9 @@ def get_committed_lifecycle_manager() -> ConsensusLifecycleManager:
 
 def get_committed_application_rules_state() -> str:
     """The application rules of the last committed head, also while a rebuild runs."""
+    view = _admission_view
+    if view is not None:
+        return view.application_rules
     with _sequence_lock, _rules_lock:
         held = _committed_state
         return held.application_rules if held is not None else _application_rules_state
@@ -2272,6 +2477,9 @@ def get_committed_application_rules_state() -> str:
 
 def get_committed_consensus_rules_state() -> str:
     """The consensus rules of the last committed head, also while a rebuild runs."""
+    view = _admission_view
+    if view is not None:
+        return view.consensus_rules
     with _sequence_lock, _rules_lock:
         held = _committed_state
         return held.consensus_rules if held is not None else _consensus_rules_state
@@ -2279,6 +2487,9 @@ def get_committed_consensus_rules_state() -> str:
 
 def get_committed_rules_state() -> str:
     """get_rules_state of the last committed head, also while a rebuild runs."""
+    view = _admission_view
+    if view is not None:
+        return view.rules_state()
     with _sequence_lock, _rules_lock:
         held = _committed_state
         if held is not None:
@@ -2484,12 +2695,8 @@ def _rule_states() -> tuple:
 
 
 def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
-    """
-    Returns a Tau-native restoreable spec. The application rules natively encode the
-    entire spec (due to u state retention). No concatenation needed.
-    """
-    app = (application_rules or "").strip()
-    return app if app else (consensus_rules or "").strip()
+    """The rule text of `restoreable_spec`, which the admission view uses too."""
+    return restoreable_spec(application_rules, consensus_rules)
 
 
 def get_rules_state() -> str:
@@ -3588,37 +3795,78 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
     return applied == len(new_suffix)
 
 
-def _evict_settled_from_mempool(tx_hashes) -> None:
-    """Remove the mempool rows that the applied chain settles: the transactions
-    it holds, and each row whose sequence number its sender already used."""
+def _evict_settled_from_mempool(tx_hashes) -> bool:
+    """Remove the mempool rows that the current view settles: the transactions
+    that a block of its chain holds, and each row whose sequence number its
+    sender already used at the view. `tx_hashes` count only when a block of
+    that chain holds them. Call inside `admission_window`.
+
+    Returns False when no view is published: then no row is settled, and the
+    sweep stays owed."""
     global _sweep_owed
     import db
-    hashes = set(tx_hashes)
+    view = _admission_view
     owed, _sweep_owed = _sweep_owed, True
+    if view is None or not view.head_hash:
+        return False
+    at = view.chain_path
+    hashes = db.settled_hashes(tx_hashes, at=at)
     if owed:
-        hashes.update(db.get_settled_mempool_hashes())
+        hashes.update(db.get_settled_mempool_hashes(at=at))
     db.remove_mempool_by_hashes(list(hashes))
-    with _sequence_lock:
-        sequences = dict(_sequence_numbers)
-    db.remove_mempool_stale_sequences(sequences)
+    db.remove_mempool_stale_sequences(view.sequences, at=at)
     _sweep_owed = False
+    return True
 
 
 def settle_owed_sweep() -> bool:
-    """Repeat an owed sweep. Returns False while the sweep stays owed. Call
-    inside `admission_window`."""
+    """Repeat an owed sweep at the current view. Returns False while the sweep
+    stays owed. Call inside `admission_window`."""
     if not _sweep_owed:
         return True
     with _sequence_lock:
-        # The sequences and the stored chain can name different heads.
+        # While the hold is open, a reader drops the settled rows with
+        # `settled_rows`.
         if _committed_state is not None:
             return False
     try:
-        _evict_settled_from_mempool(())
+        return _evict_settled_from_mempool(())
     except Exception:
         logger.warning("Sweep of the settled mempool rows failed again", exc_info=True)
         return False
-    return True
+
+
+def _row_sender_and_sequence(row):
+    """The sender and the sequence number of a mempool row of a reader: a row
+    with a `payload`, or a row with `sender_pubkey` and `sequence_number`."""
+    if "payload" in row:
+        try:
+            data = json.loads(row["payload"])
+        except (ValueError, TypeError):
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        return data.get("sender_pubkey"), data.get("sequence_number")
+    return row.get("sender_pubkey"), row.get("sequence_number")
+
+
+def settled_rows(view, rows) -> set:
+    """The hashes of the mempool rows of a reader that `view` settles, with the
+    rule of the sweep. Writes nothing.
+
+    Reads only the stored blocks of the chain of the view, not the mempool, so
+    a sweep after the section of the reader does not change the answer."""
+    import db
+    if view is None or not view.head_hash:
+        return set()
+    rows = list(rows)
+    settled = db.settled_hashes((row["tx_hash"] for row in rows), at=view.chain_path)
+    for row in rows:
+        sender, sequence = _row_sender_and_sequence(row)
+        if (isinstance(sender, str) and isinstance(sequence, int)
+                and sequence < view.sequence(sender)):
+            settled.add(row["tx_hash"])
+    return settled
 
 
 def reorg_to(new_head_hash: str) -> Optional[bool]:
@@ -3712,17 +3960,33 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         return None
     new_path = shared + new_suffix
 
+    released: List[Dict[str, dict]] = []
     # The hold also covers the swap and the publish after the replay.
     with ExitStack() as publication:
         with _committed_state_held():
             try:
-                committed = _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix)
+                swapped = _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix)
+                if swapped:
+                    # From the replay state: a failed memory publish after the
+                    # swap does not keep admission at the old head.
+                    view = _logged_view_of_replay(*swapped)
             finally:
                 # Hold the window through publication and eviction.
                 publication.enter_context(admission_window())
-        if not committed:
+        if not swapped:
             return False
 
+        orphaned = {tx_id: tx for tx_id, tx in old_txs.items() if tx_id not in new_txs}
+        # The view and the sweep change in one section.
+        if view is not None:
+            _publish_admission_view(view)
+            # The kept lists go to the restore with this list, in Phase 5.
+            released = _take_released_orphans()
+        else:
+            # The restore reads the published view, so it waits for the
+            # next publish.
+            _keep_orphaned(orphaned)
+            orphaned = {}
         sweep_error = None
         try:
             _evict_settled_from_mempool(new_txs)
@@ -3731,11 +3995,17 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
             # no other restore.
             sweep_error = exc
 
-    # Phase 5: Mempool Restore. It checks each rule with a Tau compile, so it
-    # runs on the restore thread, after the outermost release of the chain lock.
-    orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
-    if orphaned:
-        _chain_lock.after_release(lambda: _restore_worker.submit(orphaned))
+    try:
+        # A context pre-built for admission describes the old head. The refill
+        # builds at the view, so it starts after the publish.
+        tau_admission.committed()
+    finally:
+        # Phase 5: Mempool Restore. It checks each rule with a Tau compile, so
+        # it runs on the restore thread, after the outermost release of the
+        # chain lock.
+        lists = released + ([orphaned] if orphaned else [])
+        if lists:
+            _chain_lock.after_release(lambda: _submit_orphaned_lists(lists))
 
     if sweep_error is not None:
         raise sweep_error
@@ -3823,10 +4093,10 @@ def _switch_after_swap(st, canonical, replay_owner, new_head_hash) -> None:
             tau_manager.tau_ready.clear()
 
 
-def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> bool:
-    """Replay `new_path` on a staged store, then swap it in (phases 3 and 4 of
-    `reorg_to`). Returns False after an abort, which drops the new side.
-    A block of `new_suffix` that the replay refuses on its verdict is recorded."""
+def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix):
+    """Replay `new_path` on a staged store and swap it in (phases 3 and 4 of `reorg_to`).
+    Returns (replay state, swap anchor), or None after an abort, which drops the
+    new side. A block of `new_suffix` that the replay refuses is recorded."""
     import db
     import tau_staging
 
@@ -3857,7 +4127,7 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> b
         if refused and refused in new_suffix:
             _record_refused_block(refused)
         _abort_reorg(replay_owner)
-        return False
+        return None
 
     # Phase 4: one transaction swaps the staged state and the canonical rows in.
     st = rebuild.state
@@ -3865,7 +4135,7 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> b
         head_num = db.get_block_by_hash(new_head_hash)['header']['block_number']
         canonical = _replay_canonical_kwargs(st, head_hash=new_head_hash, head_num=head_num)
         _block_rule_checks()
-        staged.swap(canonical, has_owner=replay_owner is not None)
+        anchor = staged.swap(canonical, has_owner=replay_owner is not None)
     except Exception as exc:
         logger.error(
             "[chain_state] Reorg to %s... ABORTED: the swap failed (%s). Canonical "
@@ -3873,9 +4143,7 @@ def _rebuild_and_commit(new_head_hash, new_path, old_head_hash, new_suffix) -> b
             new_head_hash[:16], exc, (old_head_hash or '')[:16],
         )
         _abort_reorg(replay_owner)
-        return False
+        return None
     _switch_after_swap(st, canonical, replay_owner, new_head_hash)
-    # A context pre-built for admission describes the state before the swap.
-    tau_admission.committed()
-    return True
+    return st, anchor
 

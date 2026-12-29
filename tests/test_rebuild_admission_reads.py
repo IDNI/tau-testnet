@@ -275,6 +275,8 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
         self.patch(chain_state, "_lifecycle_manager", lm)
         self.patch(chain_state, "_application_rules_state", self.APP_RULES)
         self.patch(chain_state, "_consensus_rules_state", self.CONS_RULES)
+        # The patched memory is the committed head that admission reads.
+        chain_state.publish_memory_view()
         self.assertNotEqual(set(chain_state._genesis_active_validators), self.VALIDATORS)
         self.assertNotEqual(chain_state._genesis_eligibility_mode, self.MODE)
         self.assertFalse(chain_state._genesis_approval_slots_active)
@@ -313,6 +315,7 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
         # Each patch fails against the committed head, not against the genesis.
         self.assertTrue(set(chain_state._genesis_active_validators) - self.VALIDATORS)
         self.patch(chain_state, "_consensus_rules_state", "always ( o6[t] = i18[t] ).")
+        chain_state.publish_memory_view()
         lm = chain_state._lifecycle_manager
         removal = ConsensusRuleUpdate(["always (o6[t] = 1)."], 500, host_contract_patch={
             "validator_removals": sorted(self.VALIDATORS)})
@@ -332,6 +335,8 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
                       verdicts[slots.update_id_hex]["precheck_error"])
 
     def test_the_held_lifecycle_is_a_copy(self):
+        # The hold serves the reads while no view is published.
+        self.patch(chain_state, "_admission_view", None)
         live = chain_state._lifecycle_manager
 
         def change_live_then_read():

@@ -103,6 +103,11 @@ class _MockNode(unittest.TestCase):
             db._db_conn = None
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
+    def _fund(self, account):
+        chain_state._balances[account] = 10_000
+        # Admission reads the published head, so it must hold the new account.
+        chain_state.publish_memory_view()
+
     def _submit(self, payload, sk):
         payload["expiration_time"] = 9999999999
         payload["fee_limit"] = "10"
@@ -117,7 +122,7 @@ class _MockNode(unittest.TestCase):
     def _offer(self, tag):
         sk, offerer = _key(f"offerer_{tag}")
         _, recipient = _key(f"recipient_{tag}")
-        chain_state._balances[offerer] = 10_000
+        self._fund(offerer)
         self._submit({
             "tx_type": "rule_offer", "sender_pubkey": offerer,
             "recipient_pubkey": recipient, "rule_text": RULE,
@@ -127,7 +132,7 @@ class _MockNode(unittest.TestCase):
 
     def _reject(self, tag, offer_id):
         sk, recipient = _key(f"recipient_{tag}")
-        chain_state._balances[recipient] = 10_000
+        self._fund(recipient)
         self._submit({
             "tx_type": "rule_offer_reject", "sender_pubkey": recipient,
             "offer_id": offer_id,
@@ -184,7 +189,7 @@ class _MockNode(unittest.TestCase):
         """Rejects at seq 0.. and then a transfer, all from one sender."""
         sk, sender = _key(f"recipient_{tag}")
         _, payee = _key(f"payee_{tag}")
-        chain_state._balances[sender] = 10_000
+        self._fund(sender)
         rows = []
         for seq, offer_id in enumerate(offer_ids):
             self._submit({
@@ -233,7 +238,7 @@ class _MockNode(unittest.TestCase):
     def _offer_to(self, tag, n):
         sk, offerer = _key(f"offerer_{tag}_{n}")
         _, recipient = _key(f"recipient_{tag}")
-        chain_state._balances[offerer] = 10_000
+        self._fund(offerer)
         self._submit({
             "tx_type": "rule_offer", "sender_pubkey": offerer,
             "recipient_pubkey": recipient, "rule_text": RULE,
