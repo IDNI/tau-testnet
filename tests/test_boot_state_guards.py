@@ -47,6 +47,17 @@ def test_a_missing_head_key_does_not_reprovision_genesis(node_state, keep_accoun
     assert _rows() == before
 
 
+@pytest.mark.parametrize("authority", [False, True])
+def test_a_head_row_that_names_a_missing_block_fails_the_boot(node_state, authority):
+    _exec("UPDATE chain_state SET value = ? WHERE key = 'canonical_head_hash'", "cd" * 32)
+    before = _rows()
+    with patch.object(chain_state, "_rebuild_state_from_blockchain_internal") as rebuild:
+        with pytest.raises(ValueError, match="FATAL: Canonical head is missing or unreadable"):
+            chain_state.initialize_persistent_state(GENESIS, authority=authority)
+    assert not rebuild.called
+    assert _rows() == before
+
+
 def test_an_empty_database_still_provisions_genesis(node_state):
     with db._db_lock:
         for table in ("blocks", "chain_state", "accounts"):

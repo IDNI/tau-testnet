@@ -9,6 +9,9 @@ _*
 *.sqlite
 *.sqlite3
 *.db
+*.db.lock
+*.sqlite.lock
+*.sqlite3.lock
 *.txt
 *.log
 *.tgz
