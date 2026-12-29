@@ -330,6 +330,10 @@ def _open_governance_admission() -> bool:
         return False
 
 
+# A validator key has one text only: exactly 96 lowercase hex digits.
+VALIDATOR_PUBKEY_RE = re.compile(r"[0-9a-f]{96}")
+
+
 def normalize_validator_pubkey(pubkey: Any) -> str:
     """Return a canonical 96-character lowercase validator pubkey hex string."""
     if isinstance(pubkey, (bytes, bytearray)):
@@ -342,10 +346,8 @@ def normalize_validator_pubkey(pubkey: Any) -> str:
         raise ValueError(f"validator pubkey must be exactly 96 hex chars, got {len(pubkey)}")
     if pubkey != pubkey.lower():
         raise ValueError("validator pubkey must be lowercase hex")
-    try:
-        bytes.fromhex(pubkey)
-    except ValueError as exc:
-        raise ValueError("validator pubkey must be valid hex") from exc
+    if not VALIDATOR_PUBKEY_RE.fullmatch(pubkey):
+        raise ValueError("validator pubkey must be valid hex")
     return pubkey
 
 

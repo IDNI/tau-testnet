@@ -448,3 +448,25 @@ class TestHostContractPatchKeys:
             if key in ("proof_scheme", "fork_choice_scheme", "input_contract_version"):
                 continue  # declared-and-validated only; no runtime effect by design
             assert key in src, f"{key} is allowlisted but never read at activation"
+
+
+# 96 characters each, but not 96 lowercase hex digits.
+WHITESPACE_KEYS = [
+    "ab " * 32,
+    "ab\t" * 32,
+    "  " + "ab" * 47,
+    "ab" * 47 + "\n\n",
+    " " * 96,
+]
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS + ["ab" * 48 + "\n"])
+@pytest.mark.parametrize("patch_of", [
+    lambda text: {"validator_additions": [text]},
+    lambda text: {"validator_removals": [text]},
+    lambda text: {"fee_beneficiary": text},
+], ids=["validator_additions", "validator_removals", "fee_beneficiary"])
+def test_patch_with_a_whitespace_key_is_refused(text, patch_of):
+    from consensus.admission import _check_host_contract_patch
+    validators = ["ab" * 48, "cd" * 48]
+    assert _check_host_contract_patch(patch_of(text), validators) is not None

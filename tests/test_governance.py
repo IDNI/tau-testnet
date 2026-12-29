@@ -1,12 +1,17 @@
 import unittest
 
+import pytest
+
 from consensus.governance import (
     ConsensusRuleUpdate,
     ConsensusRuleVote,
     ConsensusLifecycleManager,
+    GovernanceActivationError,
     parse_consensus_rule_update,
     parse_consensus_rule_vote,
+    normalize_validator_pubkey,
     normalize_validator_set,
+    validate_fee_beneficiary,
 )
 
 import config
@@ -410,6 +415,73 @@ class TestQuorumGovernance(unittest.TestCase):
         manager = ConsensusLifecycleManager(active_validators=self.v3)
         with self.assertRaises(ValueError):
             manager.apply_host_contract_patch({"vote_quorum": "count:0"})
+
+
+KEY = "ab" * 48
+OTHER_KEY = "cd" * 48
+# 96 characters each, but not 96 lowercase hex digits.
+WHITESPACE_KEYS = [
+    "ab " * 32,
+    "ab\t" * 32,
+    "  " + KEY[:94],
+    KEY[:94] + "\n\n",
+    " " * 96,
+]
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS)
+def test_normalize_validator_pubkey_refuses_whitespace(text):
+    with pytest.raises(ValueError, match="must be valid hex"):
+        normalize_validator_pubkey(text)
+
+
+def test_normalize_validator_pubkey_keeps_its_errors():
+    assert normalize_validator_pubkey(KEY) == KEY
+    assert normalize_validator_pubkey(bytes.fromhex(KEY)) == KEY
+    with pytest.raises(ValueError, match="exactly 96 hex chars, got 97"):
+        normalize_validator_pubkey(KEY + "\n")
+    with pytest.raises(ValueError, match="must be lowercase hex"):
+        normalize_validator_pubkey(KEY.upper())
+    with pytest.raises(ValueError, match="must not have 0x prefix"):
+        normalize_validator_pubkey("0x" + KEY[:94])
+    with pytest.raises(ValueError, match="must be valid hex"):
+        normalize_validator_pubkey("zz" * 48)
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS + [KEY + "\n"])
+def test_validate_fee_beneficiary_refuses_whitespace(text):
+    assert validate_fee_beneficiary(text) is not None
+
+
+def _whitespace_patches(text):
+    return [
+        ("validator_additions", {"validator_additions": [text]}),
+        ("validator_removals", {"validator_removals": [text]}),
+        ("fee_beneficiary", {"fee_beneficiary": text}),
+    ]
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS)
+def test_apply_host_contract_patch_refuses_whitespace(text):
+    for field, patch in _whitespace_patches(text):
+        manager = ConsensusLifecycleManager(active_validators=[KEY, OTHER_KEY])
+        with pytest.raises(ValueError, match=field):
+            manager.apply_host_contract_patch(patch)
+        assert manager.active_validators == {KEY, OTHER_KEY}
+        assert manager.fee_beneficiary == ""
+
+
+@pytest.mark.parametrize("text", WHITESPACE_KEYS)
+def test_activation_refuses_a_whitespace_patch(text):
+    for _, patch in _whitespace_patches(text):
+        manager = ConsensusLifecycleManager(active_validators=[KEY])
+        update = ConsensusRuleUpdate(["test"], 10, patch)
+        manager.submit_update(update)
+        manager.submit_vote(ConsensusRuleVote(update.update_id, True), KEY)
+        with pytest.raises(GovernanceActivationError):
+            manager.process_height_transitions(10)
+        assert manager.active_validators == {KEY}
+        assert manager.fee_beneficiary == ""
 
 
 if __name__ == '__main__':

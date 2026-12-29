@@ -15,6 +15,7 @@ from consensus.serialization import (
     encode_pubkey48,
     canonical_json
 )
+from consensus.governance import VALIDATOR_PUBKEY_RE
 from consensus.state import compute_consensus_state_hash
 from chain_state import compute_accounts_hash
 from block import BlockHeader, sha256_hex
@@ -151,13 +152,11 @@ def validate_validator_key(key: str) -> bytes:
     if len(key) != 96:
         hint = " (That looks like a private key — use --validator-privkey instead)" if len(key) == 64 else ""
         raise ValueError(f"Validator key must be exactly 96 hex chars (48-byte BLS public key), got {len(key)}{hint}")
-    try:
-        raw_bytes = bytes.fromhex(key)
-    except ValueError:
+    if not VALIDATOR_PUBKEY_RE.fullmatch(key.lower()):
         raise ValueError("Validator key contains non-hex characters")
     if key != key.lower():
         raise ValueError("Validator key must be strictly lowercase")
-    return raw_bytes
+    return bytes.fromhex(key)
 
 def validate_consensus_rules(rules: str, validator_keys=None):
     try:
@@ -259,6 +258,7 @@ def main():
         raise ValueError("Provide at least one --validator-key or --validator-privkey")
     validator_keys = sorted({k.lower() for k in validator_keys})
     validator_key_bytes = [validate_validator_key(k) for k in validator_keys]
+    validate_validator_key(args.genesis_address)  # same shape as --account
     
     with open(args.genesis_rules_path, "r", encoding="utf-8") as f:
         application_rules = f.read()
