@@ -57,6 +57,8 @@ FAKE = textwrap.dedent('''
                 time.sleep(30)
             if "SLOW" in text and "SLOW_ONCE" not in text:
                 time.sleep(30)
+            if "LAG_FRESH" in text and not built:
+                time.sleep(30)
             key = req["key"]
             hit = key in built
             failed = "FAIL_ALWAYS" in text or ("FAIL_WARM" in text and len(built) > 0)
@@ -108,6 +110,8 @@ FAKE = textwrap.dedent('''
                            core=["always a", "always b"] if "CORE_CLASH" in text else [],
                            warnings=["fake warning"] if "CORE_WARN" in text else [])
         elif op == "stats":
+            if os.environ.get("FAKE_SLOW_STATS"):
+                time.sleep(30)
             out.update(builds=len(built), steps=steps, rss_bytes=0)
         elif op == "close":
             write({"ok": True, "request_id": req["request_id"], "closing": True})
@@ -144,6 +148,40 @@ def make(fake_worker, tmp_path):
     yield factory
     for evaluator in made:
         evaluator.close()
+
+
+class _Clock:
+    """A clock for the budget of a call. It moves by the timeout of each
+    worker request that times out, and after each request by the next value
+    of `after`."""
+
+    def __init__(self):
+        self.now = 100.0
+        self.after = []
+        self.requests = []
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clk = _Clock()
+    real = tau_policy._Worker.call
+
+    def call(worker, payload, timeout):
+        clk.requests.append((payload["op"], timeout))
+        try:
+            return real(worker, payload, timeout)
+        except WorkerTimeout:
+            clk.now += timeout
+            raise
+        finally:
+            if clk.after:
+                clk.now += clk.after.pop(0)
+
+    monkeypatch.setattr(tau_policy._Worker, "call", call)
+    return clk
 
 
 # --- worker cache ---------------------------------------------------------------
@@ -666,17 +704,93 @@ def test_lost_twice_raises_worker_lost(make):
     assert ev.stats()["retries"] == 1
 
 
-def test_timeout_once_is_retried(make):
-    ev = make(timeout=1.0)
+def test_a_timeout_ends_the_call_and_drops_the_worker(make, clock):
+    ev = make(timeout=0.5, clock=clock)
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        ev.verdict("SLOW_ONCE", {})
+    assert clock.requests == [("step", 0.5)]
+    assert clock.now - start <= 0.5
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert ev.worker_pid() is None
     assert not ev.verdict("SLOW_ONCE", {}).blocked
-    assert ev.stats()["retries"] == 1
+    stats = ev.stats()
+    assert stats["retries"] == 0 and stats["spawns"] == 2
 
 
-def test_timeout_twice_stays_a_timeout(make):
+def test_a_slow_worker_gives_one_timeout_with_the_full_limit(make):
     ev = make(timeout=0.5)
-    with pytest.raises(WorkerTimeout):
+    with pytest.raises(WorkerTimeout) as info:
         ev.verdict("SLOW", {})
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert "0.5s" in str(info.value)
+    assert ev.stats()["retries"] == 0
+
+
+def test_a_lost_worker_is_tried_again_with_the_rest_of_the_budget(make, clock):
+    ev = make(clock=clock)
+    clock.after = [2.0]
+    assert not ev.verdict("DIE_ONCE", {}, timeout=10).blocked
+    assert clock.requests == [("step", 10.0), ("step", pytest.approx(8.0))]
     assert ev.stats()["retries"] == 1
+
+
+def test_a_lost_worker_at_the_end_of_the_budget_is_not_tried_again(make, clock):
+    ev = make(clock=clock)
+    clock.after = [10.0]
+    with pytest.raises(WorkerLost) as info:
+        ev.verdict("DIE_ONCE", {}, timeout=10)
+    assert not isinstance(info.value, WorkerTimeout)
+    assert clock.requests == [("step", 10.0)]
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["retries"] == 0 and stats["spawns"] == 1
+
+
+def test_a_second_try_that_runs_out_of_time_names_the_full_limit(make, clock):
+    ev = make(clock=clock)
+    clock.after = [0.2]
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        ev.verdict("DIE_ONCE SLOW", {}, timeout=0.5)
+    assert clock.requests == [("step", 0.5), ("step", pytest.approx(0.3))]
+    assert clock.now - start == pytest.approx(0.5)
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert ev.worker_pid() is None
+    assert ev.retries == 1
+
+
+def test_the_default_budget_is_the_worker_request_ceiling(make, clock, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "WORKER_REQUEST_CEILING", 0.5)
+    ev = make(timeout=None, clock=clock)
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        ev.verdict("SLOW", {})
+    assert clock.requests == [("step", 0.5)]
+    assert clock.now - start == pytest.approx(0.5)
+    assert info.value.limit == 0.5
+    assert info.value.setting == "TAU_WORKER_REQUEST_CEILING"
+    assert "TAU_WORKER_REQUEST_CEILING" in str(info.value)
+
+
+@pytest.mark.parametrize("own,given,part", [(0.3, 30, 0.3), (None, None, 0.2)])
+def test_a_slow_memory_read_uses_only_its_part_of_the_budget(
+        make, clock, monkeypatch, own, given, part):
+    import config
+    monkeypatch.setattr(config, "WORKER_REQUEST_CEILING", 2)
+    monkeypatch.setattr(tau_policy, "RSS_PROBE_EVERY", 1)
+    ev = make(timeout=own, clock=clock, env=dict(os.environ, FAKE_SLOW_STATS="1"))
+    kwargs = {} if given is None else {"timeout": given}
+    assert not ev.verdict("PASS", {}, **kwargs).blocked
+    first = ev.worker_pid()
+    clock.requests.clear()
+    assert not ev.verdict("PASS", {}, **kwargs).blocked
+    limit = 2 if given is None else given
+    assert clock.requests == [("stats", pytest.approx(part)),
+                              ("step", pytest.approx(limit - part))]
+    assert ev.worker_pid() not in (None, first)
+    assert ev.recycles == 1
 
 
 @pytest.mark.parametrize("op", ["validate", "unsat_core"])
@@ -728,6 +842,50 @@ def test_warm_step_refusal_that_fails_fresh_is_the_answer(make):
     ev.verdict("PASS", {})
     with pytest.raises(tau_policy.PolicyStepError):
         ev.verdict("STEPFAIL", {})
+    stats = ev.stats()
+    assert stats["fresh_fallbacks"] == 1 and stats["spawns"] == 2
+
+
+_WARM_FAILURES = [("verdict", "FAIL_WARM BLOCK"), ("verdict", "STEPFAIL_WARM BLOCK"),
+                  ("validate", "FAIL_WARM"), ("validate", "NOINPUT_WARM")]
+
+
+def _ask_within(ev, op, body, timeout):
+    if op == "validate":
+        return ev.validate(body, timeout=timeout)
+    return ev.verdict(body, {}, timeout=timeout)
+
+
+@pytest.mark.parametrize("op,body", _WARM_FAILURES)
+def test_a_warm_failure_with_no_time_left_gives_no_answer(make, clock, op, body):
+    ev = make(clock=clock)
+    ev.verdict("PASS", {})
+    clock.requests.clear()
+    clock.after = [10.0]
+    with pytest.raises(WorkerTimeout) as info:
+        _ask_within(ev, op, body, 10)
+    assert info.value.limit == 10 and info.value.setting is None
+    assert [request for request, _ in clock.requests] == [
+        "build" if op == "validate" else "step"]
+    assert ev.worker_pid() is None
+    stats = ev.stats()
+    assert stats["fresh_fallbacks"] == 0 and stats["spawns"] == 1
+
+
+@pytest.mark.parametrize("op,body", _WARM_FAILURES)
+def test_a_fresh_fallback_gets_only_the_rest_of_the_budget(make, clock, op, body):
+    ev = make(clock=clock)
+    ev.verdict("PASS", {})
+    clock.requests.clear()
+    clock.after = [0.2]
+    start = clock.now
+    with pytest.raises(WorkerTimeout) as info:
+        _ask_within(ev, op, body + " LAG_FRESH", 0.5)
+    assert [timeout for _, timeout in clock.requests] == [
+        0.5, pytest.approx(0.3)]
+    assert clock.now - start == pytest.approx(0.5)
+    assert info.value.limit == 0.5 and info.value.setting is None
+    assert ev.worker_pid() is None
     stats = ev.stats()
     assert stats["fresh_fallbacks"] == 1 and stats["spawns"] == 2
 

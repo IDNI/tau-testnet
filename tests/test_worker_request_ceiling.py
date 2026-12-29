@@ -868,6 +868,19 @@ def test_a_wait_on_a_bad_channel_is_a_lost_worker_not_a_timeout():
     assert not isinstance(caught.value, spec.WorkerTimeout)
 
 
+def test_a_wait_past_the_deadline_names_the_limit_and_its_setting():
+    read_end, write_end = os.pipe()
+    try:
+        deadline = spec._Deadline(0.0, SETTING)
+        with pytest.raises(spec.WorkerTimeout) as caught:
+            deadline.wait(read_end, select.POLLIN, "gave no answer")
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert str(caught.value) == f"worker gave no answer within 0s ({SETTING})"
+    assert (caught.value.limit, caught.value.setting) == (0.0, SETTING)
+
+
 def test_a_request_budget_wins_over_the_ceiling(tmp_path, monkeypatch):
     slow = '''
         while True:
