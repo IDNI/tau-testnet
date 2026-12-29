@@ -104,3 +104,8 @@ def test_a_clause_the_engine_cannot_build_is_rejected_at_registration(policy_wor
     (result,) = chain.apply_in_budget([tx])
     assert tx["tx_id"] in result.invalid_tx_ids, result.outcomes
     assert chain.clause(key[1]) is None
+
+
+def test_a_type_fault_of_the_clause_text_carries_no_limit_code(policy_worker):
+    build = policy_worker.validate(clause_body_v1(UNBUILDABLE_RULE), timeout=TIMEOUT)
+    assert not build.ok and not build.limit_code, build.error

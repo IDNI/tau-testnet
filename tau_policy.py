@@ -61,7 +61,9 @@ class PolicyStepError(SpeculationError):
 
 @dataclass(frozen=True)
 class PolicyBuild:
-    """`retry` says that a failed build can give another answer on a second call."""
+    """`retry` says that a failed build can give another answer on a second
+    call. `limit_code` is True when a failed build ended with an engine code
+    that a limit of this node can give. The clause text can give that code."""
 
     ok: bool
     error: str = ""
@@ -69,6 +71,7 @@ class PolicyBuild:
     build_seconds: float = 0.0
     pinned: bool = False
     retry: bool = False
+    limit_code: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,7 +181,8 @@ class PolicyEvaluator:
             raise SpeculationError(_failure_text(resp))
         # With no worker flag, a failed build can change.
         return PolicyBuild(ok=False, error=str(resp.get("error") or ""),
-                           retry=bool(resp.get("retry", True)))
+                           retry=bool(resp.get("retry", True)),
+                           limit_code=bool(resp.get("limit_code")))
 
     def verdict(self, body: str, inputs: dict, *,
                 timeout=_SESSION_DEFAULT) -> PolicyVerdict:

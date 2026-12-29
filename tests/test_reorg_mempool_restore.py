@@ -39,6 +39,7 @@ from bls_keys import signed_block
 from consensus.lanes import LANE_FAST, LANE_SLOW
 from consensus.tx_signing import signing_message_bytes
 from bls_keys import ZERO_PUBKEY
+from tau_policy import PolicyBuild
 
 BASE_TS = 1_700_000_000
 
@@ -576,7 +577,7 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         clause["operations"] = {}
         with_rule(clause, "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) ).")
         with rule_checks(None), \
-                patch.object(sender_policy, "clause_builds",
+                patch.object(sender_policy, "clause_build",
                              side_effect=WorkerLost("evaluator lost")) as builds:
             result = sendtx.readmit_orphaned_transactions([clause])
 
@@ -589,15 +590,16 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         clause = o5_clause(SK_ALICE, 0)
         key = ALICE.lower()
         with clause_build_limits(failures=1) as limits:
-            with patch.object(sender_policy, "clause_builds", return_value=(False, "no build")):
+            with patch.object(sender_policy, "clause_build",
+                              return_value=PolicyBuild(ok=False, error="no build")):
                 refused = sendtx._clause_build_refusal("BAD clause", 5.0, ALICE)
             self.assertEqual(refused["code"], "TX_REJECTED")
             wait = limits.tokens.seconds_until_token_if_known(key)
             kept = limits.failed.peek(key, sendtx._clause_digest("BAD clause"))
             self.assertEqual((wait, kept), (60.0, (refused, False)))
             with rule_checks(None), \
-                    patch.object(sender_policy, "clause_builds",
-                                 return_value=(True, "")) as builds:
+                    patch.object(sender_policy, "clause_build",
+                                 return_value=PolicyBuild(ok=True)) as builds:
                 result = sendtx.readmit_orphaned_transactions([clause])
 
             self.assertEqual(result, {"restored": [compute_tx_hash(clause)], "dropped": {}})
@@ -610,8 +612,8 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         clause = o5_clause(SK_ALICE, 0)
         key = ALICE.lower()
         with clause_build_limits(failures=1) as limits, rule_checks(None), \
-                patch.object(sender_policy, "clause_builds",
-                             return_value=(False, "no build")) as builds:
+                patch.object(sender_policy, "clause_build",
+                             return_value=PolicyBuild(ok=False, error="no build")) as builds:
             result = sendtx.readmit_orphaned_transactions([clause])
             body = builds.call_args.args[0]
 
@@ -934,7 +936,7 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
         chain_state._sequence_numbers[ALICE] = 0
         from consensus import sender_policy
         with journal_checks(None), \
-                patch.object(sender_policy, "clause_builds", return_value=(True, "")):
+                patch.object(sender_policy, "clause_build", return_value=PolicyBuild(ok=True)):
             result = sendtx.readmit_orphaned_transactions([plain, clause])
         self.assertEqual(result, {
             "restored": [compute_tx_hash(plain), compute_tx_hash(clause)], "dropped": {}})

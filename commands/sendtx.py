@@ -7,6 +7,7 @@ import math
 import os
 import threading
 import time
+from typing import NamedTuple
 
 
 import config
@@ -86,6 +87,14 @@ def reset_estimate_limits() -> None:
 # so each sender gets a few such builds at once, then one each cooldown.
 _CLAUSE_BUILD_MAX_KEYS = 4096
 _CLAUSE_BUILD_MAX_ANSWER_BYTES = 16 * 1024 * 1024
+# A signed transaction whose clause did not build keeps its answer until it
+# expires, at most this long: the expiry of each wallet and script here fits.
+_SIGNED_FAILURE_MAX_SECONDS = 3600.0
+_SIGNED_FAILURE_MAX_BYTES = 16 * 1024 * 1024
+# An equal share for each sender, so only the bound of senders drops the kept
+# copies of another sender.
+_SIGNED_FAILURE_SENDER_BYTES = _SIGNED_FAILURE_MAX_BYTES // _CLAUSE_BUILD_MAX_KEYS
+_SIGNED_MARK_BYTES = 32
 
 
 class _ClauseBuildLimits:
@@ -94,6 +103,10 @@ class _ClauseBuildLimits:
     A sender can fail at most `failures + 1` builds in one cooldown, so the
     answers of all of them stay until they expire, unless the table is full.
     At most `failures` requests of one sender wait for the build of a clause.
+    `signed_failures` marks a signed transaction of a sender whose clause
+    did not build with an answer that cannot change, so a copy of it takes no
+    token. `signed_answers` keeps the answers of these transactions while they
+    fit in the share of the sender.
     """
 
     def __init__(self, failures: int, cooldown: float, clock=time.monotonic):
@@ -103,9 +116,27 @@ class _ClauseBuildLimits:
         self.failed = RecentAnswers(failures + 1, float(cooldown), _CLAUSE_BUILD_MAX_KEYS,
                                     _CLAUSE_BUILD_MAX_ANSWER_BYTES, clock=clock,
                                     max_waiting=failures)
+        # Only a failed build adds an entry, so this is the most entries that
+        # one sender can add in the life of an entry.
+        per_sender = failures + 1 + math.ceil(_SIGNED_FAILURE_MAX_SECONDS / cooldown)
+        self.signed_failures = self._signed_table(per_sender, clock)
+        self.signed_answers = self._signed_table(per_sender, clock)
+
+    @staticmethod
+    def _signed_table(per_sender: int, clock) -> RecentAnswers:
+        return RecentAnswers(per_sender, _SIGNED_FAILURE_MAX_SECONDS, _CLAUSE_BUILD_MAX_KEYS,
+                             _SIGNED_FAILURE_MAX_BYTES, clock=clock,
+                             owner_bytes=_SIGNED_FAILURE_SENDER_BYTES)
 
 
 _clause_build_clock = time.monotonic
+
+
+def _clause_build_wall_clock() -> float:
+    # A late look-up, so a fake `time.time` also reaches the envelope.
+    return time.time()
+
+
 _clause_build_limits_lock = threading.Lock()
 _clause_build_limits_now: "_ClauseBuildLimits | None" = None
 
@@ -609,21 +640,86 @@ def _clause_digest(body) -> str:
     return hashlib.sha256(repr(body).encode("utf-8")).hexdigest()
 
 
-def _clause_build_error(body, budget):
-    """The rejection envelope when `body` does not build as a clause, or None."""
-    ok, error = _policy_call(lambda: sender_policy.clause_builds(
+def _clause_build_outcome(body, budget):
+    """(refusal, build): the rejection envelope when `body` does not build as
+    a clause, or None, and its `tau_policy.PolicyBuild`."""
+    build = _policy_call(lambda: sender_policy.clause_build(
         body, pool="admission", timeout=budget
     ))
-    if ok:
-        return None
+    if build.ok:
+        return None, build
     from tau_native import strip_ansi
     return _qt_err(
         "TX_REJECTED",
-        f"Transaction rejected by Tau (rule validation). {strip_ansi(str(error)).strip()}",
+        f"Transaction rejected by Tau (rule validation). {strip_ansi(str(build.error)).strip()}",
+    ), build
+
+
+def _clause_build_error(body, budget):
+    """The rejection envelope when `body` does not build as a clause, or None."""
+    return _clause_build_outcome(body, budget)[0]
+
+
+class _SignedCopy(NamedTuple):
+    """A signed transaction in one request: the digest of its signed bytes,
+    the clock time of the request, and the clock time at which the envelope
+    starts to refuse the transaction as expired, or `now` plus or minus
+    `_SIGNED_FAILURE_MAX_SECONDS` when that time is further away."""
+    digest: bytes
+    now: float
+    until: float
+
+
+def _signed_copy_at(digest: bytes, expires_at: int, wall: float,
+                    now: float) -> _SignedCopy:
+    """The copy in a request whose envelope was checked at `wall`, the same
+    moment as `now` of the clause build clock. `until` stays within
+    `_SIGNED_FAILURE_MAX_SECONDS` of `now`, so any int expiry gives a float."""
+    # The envelope accepts a copy in the whole second of its expiry. An int
+    # compares exactly with a float, so a huge expiry gives a verdict.
+    end = expires_at + 1
+    if end > wall + _SIGNED_FAILURE_MAX_SECONDS:
+        return _SignedCopy(digest, now, now + _SIGNED_FAILURE_MAX_SECONDS)
+    if end < wall - _SIGNED_FAILURE_MAX_SECONDS:
+        return _SignedCopy(digest, now, now - _SIGNED_FAILURE_MAX_SECONDS)
+    return _SignedCopy(digest, now, now + expires_at + 1 - wall)
+
+
+def _signed_copy(payload: dict, wall: float, now: float) -> _SignedCopy:
+    digest = hashlib.sha256(_get_signing_message_bytes(payload)).digest()
+    return _signed_copy_at(digest, payload["expiration_time"], wall, now)
+
+
+def _signed_copy_refusal() -> dict:
+    return _qt_err(
+        "TX_REJECTED",
+        "Transaction rejected by Tau (rule validation). "
+        "The clause of this signed transaction did not build.",
     )
 
 
-def _clause_build_early_refusal(body, sender_pubkey):
+def _signed_copy_answer(limits, key, signed):
+    """The answer of a marked copy of a signed transaction, or None."""
+    if signed is None or not limits.signed_failures.answer(
+            key, signed.digest, now=signed.now):
+        return None
+    known = limits.signed_answers.answer(key, signed.digest, now=signed.now)
+    return copy.deepcopy(known) if known is not None else _signed_copy_refusal()
+
+
+def _remember_signed_failure(limits, key, signed, refusal) -> None:
+    if signed is None:
+        return
+    ttl = min(signed.until - signed.now, _SIGNED_FAILURE_MAX_SECONDS)
+    if ttl > 0:
+        limits.signed_failures.remember(key, signed.digest, True, _SIGNED_MARK_BYTES,
+                                        ttl=ttl, now=signed.now)
+        limits.signed_answers.remember(key, signed.digest, copy.deepcopy(refusal),
+                                       _SIGNED_MARK_BYTES + len(json.dumps(refusal)),
+                                       ttl=ttl, now=signed.now)
+
+
+def _clause_build_early_refusal(body, sender_pubkey, *, signed=None):
     """The answer of `_clause_build_refusal` that needs no build, or None.
 
     It takes no token, claims nothing and waits for nothing, so it can come
@@ -632,6 +728,9 @@ def _clause_build_early_refusal(body, sender_pubkey):
     """
     limits = _clause_build_limits()
     key = sender_pubkey.lower()
+    answer = _signed_copy_answer(limits, key, signed)
+    if answer is not None:
+        return answer
     known, claimed = limits.failed.peek(key, _clause_digest(body))
     if known is not None:
         return copy.deepcopy(known)
@@ -643,7 +742,7 @@ def _clause_build_early_refusal(body, sender_pubkey):
     return None
 
 
-def _clause_build_refusal(body, budget, sender_pubkey):
+def _clause_build_refusal(body, budget, sender_pubkey, *, signed=None):
     """The rejection envelope when `body` does not build as a clause, or None.
 
     The build holds one token of the sender and gives it back only when the
@@ -651,9 +750,24 @@ def _clause_build_refusal(body, budget, sender_pubkey):
     sender's repeat of a clause that did not build gets the same answer for one
     cooldown, with no token and no build. A request over the limit of waiting
     requests of the sender gets `RATE_LIMITED` at once, with no token.
+
+    `signed` is the `_signed_copy` of the transaction. A copy of a signed
+    transaction whose clause did not build, with an answer that cannot change,
+    gets no token and no build until that transaction expires. It gets the
+    same answer while the answer fits in the share of the sender, else
+    `_signed_copy_refusal`. The marks are read at the time of the request, the
+    same time as the expiry in the envelope.
+
+    A build that ends with an engine code that a limit can give
+    (`PolicyBuild.limit_code`), or a build that a second call can change
+    (`PolicyBuild.retry`), keeps its answer for one cooldown only and marks no
+    signed transaction.
     """
     limits = _clause_build_limits()
     key = sender_pubkey.lower()
+    answer = _signed_copy_answer(limits, key, signed)
+    if answer is not None:
+        return answer
     body_digest = _clause_digest(body)
     try:
         known, claimed = limits.failed.claim(key, body_digest, budget)
@@ -665,12 +779,15 @@ def _clause_build_refusal(body, budget, sender_pubkey):
         wait = limits.tokens.take_or_wait(key)
         if wait:
             return _clause_build_rate_limited(wait)
-        refusal = _clause_build_error(body, budget)
+        refusal, build = _clause_build_outcome(body, budget)
         if refusal is None:
             limits.tokens.give(key)
             return None
         limits.failed.remember(key, body_digest, copy.deepcopy(refusal),
                                len(body_digest) + len(json.dumps(refusal)))
+        # Only an answer that cannot change marks a signed transaction.
+        if not build.limit_code and not build.retry:
+            _remember_signed_failure(limits, key, signed, refusal)
         return refusal
     finally:
         if claimed:
@@ -886,9 +1003,11 @@ def _tau_failure_verdict(exc: BaseException, budget: float) -> dict | None:
 _SIGNATURE_HEX_LENGTH = 192
 
 
-def _check_tx_envelope(payload: dict, *, unsigned: bool = False) -> dict | None:
+def _check_tx_envelope(payload: dict, now: float | None = None, *,
+                       unsigned: bool = False) -> dict | None:
     """Shape, wall-clock expiry and BLS signature checks, in the order sendtx
     reports them. The `_qt_err` verdict, or None when the envelope is sound.
+    `now` is the wall time of the request (None: the time of the check).
     `unsigned` is for a draft: its size counts the signature it will get."""
     if 'sender_pubkey' not in payload:
         return _qt_err("INVALID_PARAMS", "Missing 'sender_pubkey' in transaction.")
@@ -906,7 +1025,7 @@ def _check_tx_envelope(payload: dict, *, unsigned: bool = False) -> dict | None:
     if 'expiration_time' not in payload or not isinstance(payload.get('expiration_time'), int):
         return _qt_err("INVALID_PARAMS", "Missing or invalid 'expiration_time' in transaction.")
     expiration_time = payload['expiration_time']
-    current_time = int(time.time())
+    current_time = int(time.time() if now is None else now)
     if current_time > expiration_time:
         return _qt_err(
             "TX_EXPIRED",
@@ -1292,7 +1411,10 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
     # --- Structural and Cryptographic Validation ---
     facts.unsigned = draft and 'signature' not in payload
-    envelope_error = _check_tx_envelope(payload, unsigned=facts.unsigned)
+    # The expiry and the marks of failed copies use one time for the request.
+    request_wall, request_now = _clause_build_wall_clock(), _clause_build_clock()
+    envelope_error = _check_tx_envelope(payload, now=request_wall,
+                                        unsigned=facts.unsigned)
     if envelope_error is not None:
         return envelope_error
     sender_pubkey = payload['sender_pubkey']
@@ -1487,6 +1609,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     # Advisory block timestamp for i5 at admission (see _admission_timestamp).
     # Read once: every step of one request is judged at the same moment.
     admission_ts = _admission_timestamp()
+    # A draft has no signature of the sender, so it reads and sets no mark.
+    signed = (None if facts.unsigned
+              else _signed_copy(payload, request_wall, request_now))
 
     # Built after the funds check: a sender that cannot pay uses no build.
     # The answers of the limit that need no build come before the Tau steps.
@@ -1494,7 +1619,7 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
     def plan_clause_build(body):
         clause_builds.append(body)
-        return _clause_build_early_refusal(body, sender_pubkey)
+        return _clause_build_early_refusal(body, sender_pubkey, signed=signed)
 
     try:
         refusal = _rule_refusal(
@@ -1751,7 +1876,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 return refusal
 
         for body in clause_builds:
-            refusal = _clause_build_refusal(body, admission_tau.budget, sender_pubkey)
+            refusal = _clause_build_refusal(body, admission_tau.budget, sender_pubkey,
+                                            signed=signed)
             if refusal is not None:
                 return refusal
 
