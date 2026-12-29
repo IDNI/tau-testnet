@@ -26,7 +26,7 @@ def get_genesis_hash(host, port) -> bytes:
     try:
         return genesis_hash_from_network(json.loads(resp).get("data"))
     except ValueError as exc:
-        raise RuntimeError(f"Get network failed: {tx_mod._printable(exc)}") from exc
+        raise RuntimeError(f"Get network failed: {tx_mod.printable(exc)}") from exc
 
 def sign(payload: dict, sk_int: int, host, port) -> str:
     return G2Basic.Sign(sk_int, signing_digest(payload, get_genesis_hash(host, port))).hex()
@@ -68,7 +68,15 @@ def assert_success(resp_text: str, context: str):
 
 
 def _fail_with_state(reason: str, governance_state):
-    print(f"State: {json.dumps(governance_state, indent=2, sort_keys=True)}")
+    # ASCII JSON has no character to escape: a shorter shown text is a cut.
+    try:
+        state = json.dumps(governance_state, sort_keys=True)
+    except RecursionError:
+        state = "the JSON nesting is too deep"
+    shown = tx_mod.printable(state)
+    if len(shown) < len(state):
+        shown += f" ... ({len(state)} characters in all)"
+    print(f"State: {shown}")
     raise RuntimeError(reason)
 
 
@@ -77,14 +85,14 @@ def rpc_json_command(cmd_str, host, port, prefix=None):
     env = _parse_envelope(resp)
     if isinstance(env, dict) and env.get("status") == "ok":
         return env.get("data") or {}
-    print(f"Raw response: {tx_mod._printable(resp.strip())}")
+    print(f"Raw response: {tx_mod.printable(resp.strip())}")
     if not isinstance(env, dict):
         raise RuntimeError(f"failed to parse JSON response for `{cmd_str.strip()}`")
     err = env.get("error")
     if not isinstance(err, dict):
         err = {}
-    code = tx_mod._printable(err.get("code", "ERROR"))
-    message = tx_mod._printable(err.get("message", ""))
+    code = tx_mod.printable(err.get("code", "ERROR"))
+    message = tx_mod.printable(err.get("message", ""))
     raise RuntimeError(f"node rejected {cmd_str.strip()}: {code} {message}".strip())
 
 
@@ -122,7 +130,7 @@ def _int_field(governance_state, key):
     except (TypeError, ValueError, OverflowError):
         raise RuntimeError(
             f"unexpected getgovernance response: `{key}` is not an integer: "
-            f"{tx_mod._printable(governance_state[key])}"
+            f"{tx_mod.printable(governance_state[key])}"
         ) from None
 
 
@@ -147,7 +155,7 @@ def get_tau_state(host, port):
         if not isinstance(rules_state, str):
             raise RuntimeError("unexpected gettaustate response: `rules_state` is not a str")
         return rules_state
-    return ""
+    raise RuntimeError("unexpected gettaustate response: `data` is not an object")
 
 def submit_rule_update(host, port, privkey, activate_at, rule: list, patch=None):
     if not rule:
@@ -182,7 +190,7 @@ def submit_rule_update(host, port, privkey, activate_at, rule: list, patch=None)
     blob = json.dumps(payload, separators=(",", ":"))
     print(f"[*] Submitting Governance Update: {rule}")
     resp = rpc_command(f"sendtx '{blob}'\r\n", host, port)
-    print(f"[REPLY] {resp.strip()}")
+    print(f"[REPLY] {tx_mod.printable(resp.strip())}")
     assert_success(resp, "Submit Consensus Rule Update")
     return uid_hex
 
@@ -212,7 +220,7 @@ def submit_vote(host, port, privkey, update_id, approve=True):
     blob = json.dumps(payload, separators=(",", ":"))
     print(f"[*] Submitting Governance Vote for ID: {update_id[:16]}...")
     resp = rpc_command(f"sendtx '{blob}'\r\n", host, port)
-    print(f"[REPLY] {resp.strip()}")
+    print(f"[REPLY] {tx_mod.printable(resp.strip())}")
     assert_success(resp, "Submit Consensus Rule Vote")
 
 
@@ -232,7 +240,7 @@ def assert_lifecycle(governance_state, update_id, expected_status, context):
     actual_status = _typed_field(governance_state, "lifecycle", dict, {}).get(update_id)
     if actual_status != expected_status:
         _fail_with_state(
-            f"{context} expected lifecycle `{expected_status}` for {update_id}, got `{actual_status}`",
+            f"{context} expected lifecycle `{expected_status}` for {update_id}, got `{tx_mod.printable(actual_status)}`",
             governance_state,
         )
 
@@ -244,8 +252,8 @@ def run_e2e_scenario(host, port, privkey):
     rule = "always ( o6[t]:bv[16] = { 0 }:bv[16] )."
     print(
         "[1] Staging new consensus rule update "
-        f"(next_height={governance_before['next_block_height']}, "
-        f"validators={governance_before['active_validator_count']}, "
+        f"(next_height={tx_mod.printable(governance_before['next_block_height'])}, "
+        f"validators={tx_mod.printable(governance_before['active_validator_count'])}, "
         f"min_activation={min_activation}, target_activation={target_activation})..."
     )
     uid_hex = submit_rule_update(host, port, privkey, target_activation, [rule])
@@ -253,7 +261,7 @@ def run_e2e_scenario(host, port, privkey):
     # Mine Block 1 to include update
     print(f"\n[2] Mining Block 1 to include proposal...")
     resp = rpc_command("createblock\r\n", host, port)
-    print(f"[BLOCK] {resp.strip()}")
+    print(f"[BLOCK] {tx_mod.printable(resp.strip())}")
     assert_success(resp, "Mine Proposal Block")
 
     governance_after_proposal = get_governance_state(host, port)
@@ -268,7 +276,7 @@ def run_e2e_scenario(host, port, privkey):
     # Mine Block 2 to include vote
     print(f"\n[4] Mining Block 2 to record vote and latch approval...")
     resp = rpc_command("createblock\r\n", host, port)
-    print(f"[BLOCK] {resp.strip()}")
+    print(f"[BLOCK] {tx_mod.printable(resp.strip())}")
     assert_success(resp, "Mine Vote Block")
 
     governance_after_vote = get_governance_state(host, port)
@@ -289,7 +297,7 @@ def run_e2e_scenario(host, port, privkey):
         # allow-empty: these delay blocks carry no transactions, and createblock
         # refuses to seal an empty block unless explicitly asked.
         resp = rpc_command("createblock allow-empty\r\n", host, port)
-        print(f"[BLOCK] {resp.strip()}")
+        print(f"[BLOCK] {tx_mod.printable(resp.strip())}")
         assert_success(resp, f"Mine Delay Block {next_height}")
         current_height = _int_field(get_governance_state(host, port), "head_number")
         
@@ -363,14 +371,14 @@ def main(argv=None):
         elif args.cmd == "mine":
             # allow-empty: `mine` is used to advance height, mempool or not.
             resp = rpc_command("createblock allow-empty\r\n", args.host, args.port)
-            print(f"[BLOCK] {resp.strip()}")
+            print(f"[BLOCK] {tx_mod.printable(resp.strip())}")
             assert_success(resp, "Mine Block")
         elif args.cmd == "state":
             governance = get_governance_state(args.host, args.port)
             print(json.dumps(governance, indent=2, sort_keys=True))
             if args.include_taustate:
                 print("\nTAUSTATE:")
-                print(get_tau_state(args.host, args.port).strip())
+                print(tx_mod.printable_lines(get_tau_state(args.host, args.port).strip()))
         elif args.cmd == "e2e":
             run_e2e_scenario(args.host, args.port, args.privkey)
     except (RuntimeError, rpc_mod.RpcError) as exc:
