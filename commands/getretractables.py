@@ -3,6 +3,7 @@ import json
 
 import api_response
 import db
+from commands.address import parse_address
 from commands.getretractable import entry_view
 from consensus.retractable import (
     RETRACTABLE_TX_TYPES,
@@ -58,11 +59,9 @@ def execute(raw_command: str, container):
         return api_response.error_response(
             _CMD, f"Usage: {_CMD} <address> [in|out|all]", "INVALID_PARAMS"
         )
-    address = parts[1].strip().lower()
-    if len(address) != 96 or any(c not in "0123456789abcdef" for c in address):
-        return api_response.error_response(
-            _CMD, "address must be 96 hex characters.", "INVALID_PARAMS"
-        )
+    address, error = parse_address(_CMD, parts[1])
+    if error:
+        return error
     role = parts[2].lower() if len(parts) > 2 else "all"
     if role not in _ROLES:
         return api_response.error_response(
