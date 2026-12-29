@@ -109,9 +109,6 @@ def _key_variants(key):
 
 
 KEY_FORMS = list(_key_variants("ab" * 48))
-# The envelope key check runs first and refuses each whitespace form.
-KEY_FORM_ADMISSION_CODE = {"upper": "INVALID_SIGNATURE", "leading-space": "TX_INVALID",
-                           "space-middle": "TX_INVALID", "trailing-newline": "TX_INVALID"}
 
 
 @pytest.mark.parametrize("form", KEY_FORMS)
@@ -123,7 +120,7 @@ def test_admission_refuses_a_non_canonical_sender_key(node, form):
     assert verify_tx_signature(payload) == (False, "sender_pubkey is not 96 lowercase hex digits")
     result = sendtx.queue_transaction(json.dumps(payload), propagate=False)
     assert result["ok"] is False, result
-    assert result["code"] == KEY_FORM_ADMISSION_CODE[form], result
+    assert result["code"] == "TX_INVALID", result
 
 
 @pytest.mark.parametrize("index", [INDEX_ABOVE_U32, GUARD_INDEX], ids=["2**32", "guard"])

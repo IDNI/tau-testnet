@@ -23,6 +23,7 @@ from chain_state import GENESIS_ADDRESS, GENESIS_BALANCE
 from block import Block, BlockHeader, compute_merkle_root, compute_tx_hash, sha256_hex
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_header, sign_payload, sign_tx
 from consensus.engine import TauConsensusEngine
+from conftest import every_header_passes
 
 SENDER = pubkey_hex(SK_ALICE)
 RECIPIENT = "b" * 96
@@ -366,9 +367,9 @@ class ChainTestCase(unittest.TestCase):
         chain_state._balances[GENESIS_ADDRESS] = GENESIS_BALANCE
 
 
-        self.verify_patch = patch(
-            'consensus.engine.TauConsensusEngine.verify_block_header', return_value=True)
-        self.verify_mock = self.verify_patch.start()
+        self.verify_patch = every_header_passes()
+        self.verify_patch.start()
+        self.verify_mock = TauConsensusEngine.verify_block_header
         self.wait_patch = patch.object(tau_manager.tau_ready, 'wait', return_value=False)
         self.wait_patch.start()
         self.genesis_hash = db.get_genesis_hash()

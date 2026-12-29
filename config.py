@@ -11,6 +11,9 @@ from typing import Any, Dict, List, Optional
 
 from errors import ConfigurationError
 
+# The pattern of consensus.tx_signing.PUBKEY_HEX: consensus imports config.
+_PUBKEY_HEX = re.compile(r"[0-9a-f]{96}")
+
 
 # Input files of the checkout, for example genesis.json and test_miner.key.
 CHECKOUT_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -240,21 +243,13 @@ class AuthoritySettings:
     def validate(self) -> None:
         if self.mining_enabled:
             # Local miner identity is required when mining
-            if not (isinstance(self.miner_pubkey, str) and len(self.miner_pubkey) == 96):
+            if not (isinstance(self.miner_pubkey, str) and _PUBKEY_HEX.fullmatch(self.miner_pubkey)):
                 raise ConfigurationError("Authority miner_pubkey must be a 96-character hex string.")
-            try:
-                bytes.fromhex(self.miner_pubkey)
-            except ValueError as exc:
-                raise ConfigurationError("Authority miner_pubkey must be valid hexadecimal.") from exc
         for index, pubkey in enumerate(self.miner_pubkeys):
-            if not (isinstance(pubkey, str) and len(pubkey) == 96 and pubkey == pubkey.lower()):
+            if not (isinstance(pubkey, str) and _PUBKEY_HEX.fullmatch(pubkey)):
                 raise ConfigurationError(
                     f"Authority miner_pubkeys[{index}] must be a 96-character lowercase hex string."
                 )
-            try:
-                bytes.fromhex(pubkey)
-            except ValueError as exc:
-                raise ConfigurationError(f"Authority miner_pubkeys[{index}] must be valid hexadecimal.") from exc
         if self.miner_privkey:
             if not (isinstance(self.miner_privkey, str) and len(self.miner_privkey) == 64):
                 raise ConfigurationError("Authority miner_privkey must be a 64-character hex string.")
@@ -486,6 +481,11 @@ def _load_miner_privkey_from_path(path: Optional[str]) -> Optional[str]:
     return None
 
 
+def _canonical_pubkey(value: Any) -> Any:
+    # A header names its proposer by this text, and the text is an account.
+    return value.strip().lower() if isinstance(value, str) else value
+
+
 def _load_miner_pubkey_from_path(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
@@ -599,12 +599,17 @@ def load_settings(env: Optional[str] = None, overrides: Optional[Dict[str, Any]]
     if overrides:
         base = _deep_merge(base, overrides)
     settings_obj = _settings_from_dict(env_name, base)
+    authority = settings_obj.authority
+    authority.miner_pubkey = _canonical_pubkey(authority.miner_pubkey)
+    if isinstance(authority.miner_pubkeys, list):
+        authority.miner_pubkeys = [_canonical_pubkey(key) for key in authority.miner_pubkeys]
     if not settings_obj.authority.miner_privkey:
         settings_obj.authority.miner_privkey = _load_miner_privkey_from_path(
             settings_obj.authority.miner_privkey_path
         )
     if settings_obj.authority.miner_pubkey_path:
-        pub_from_file = _load_miner_pubkey_from_path(settings_obj.authority.miner_pubkey_path)
+        pub_from_file = _canonical_pubkey(
+            _load_miner_pubkey_from_path(settings_obj.authority.miner_pubkey_path))
         if pub_from_file:
             if settings_obj.authority.miner_pubkey and settings_obj.authority.miner_pubkey != pub_from_file:
                 logging.getLogger(__name__).warning(

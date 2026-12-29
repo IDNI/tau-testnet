@@ -13,8 +13,7 @@ from consensus.retractable import TX_TYPE_RETRACTABLE_TRANSFER
 from consensus.rule_offers import TX_TYPE_RULE_OFFER
 from consensus import bls
 from consensus.tx_form import known_tx_type, tx_field, tx_type_of
-
-_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+from consensus.tx_signing import PUBKEY_HEX
 
 APPLY_REASON_TRANSFER = "invalid_transfer"
 APPLY_REASON_RECIPIENT_KEY = "invalid_recipient_key"
@@ -38,7 +37,8 @@ def transfer_item_error(index: int, error: str) -> str:
 
 def validate_bls_pubkey(key_hex: Any, key_name: str) -> Optional[str]:
     """Error text when `key_hex` is not a valid BLS12-381 public key, else None."""
-    if not isinstance(key_hex, str) or len(key_hex) != 96 or not set(key_hex) <= _HEX_DIGITS:
+    # The key text is the account name, so one key has one spelling.
+    if not isinstance(key_hex, str) or not PUBKEY_HEX.fullmatch(key_hex):
         return f"Invalid {key_name}: must be a 96-character hex BLS12-381 public key."
     if not bls.pubkey_valid(bytes.fromhex(key_hex)):
         return f"Invalid {key_name}: not a valid BLS12-381 public key."
@@ -56,7 +56,7 @@ def check_transfer(transfer: Any, sender_pubkey: Any) -> Optional[str]:
         err = validate_bls_pubkey(value, name)
         if err:
             return err
-    if to_addr.lower() == from_addr.lower():
+    if to_addr == from_addr:
         return "'to' address is the sender"
     if isinstance(amount, bool) or not isinstance(amount, (str, int)):
         return f"invalid amount: {amount!r}"
@@ -83,6 +83,15 @@ def _recipient_keys(tx: dict) -> list:
             keys.extend(("approver", key) for key in approvers.values())
         return keys
     return []
+
+
+def recipient_key_error(tx: dict) -> Optional[str]:
+    """Error text for the first raw recipient or approver key of `tx` that is invalid, else None."""
+    for name, key in _recipient_keys(tx):
+        err = validate_bls_pubkey(key, name)
+        if err:
+            return err
+    return None
 
 
 def transfers_type_error(transfers) -> Optional[str]:
@@ -120,8 +129,7 @@ def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
                 error = check_transfer(transfer, sender)
                 if error:
                     return APPLY_REASON_TRANSFER, transfer_item_error(index, error)
-    for name, key in _recipient_keys(tx):
-        err = validate_bls_pubkey(key, name)
-        if err:
-            return APPLY_REASON_RECIPIENT_KEY, err
+    err = recipient_key_error(tx)
+    if err:
+        return APPLY_REASON_RECIPIENT_KEY, err
     return None

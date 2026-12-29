@@ -19,7 +19,7 @@ if project_root not in sys.path:
 from chain_state import rebuild_state_from_blockchain, get_balance, get_sequence_number, GENESIS_BALANCE
 from block import Block, tx_keys
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, pubkey_hex, sign_payload
-from conftest import stop_tau_manager_thread
+from conftest import every_header_passes, stop_tau_manager_thread
 from db import init_db, add_block, clear_mempool
 import config
 import chain_state
@@ -106,7 +106,7 @@ class TestStateReconstruction(unittest.TestCase):
         
         
         from unittest.mock import patch
-        self.verify_patch = patch('consensus.engine.TauConsensusEngine.verify_block_header', return_value=True)
+        self.verify_patch = every_header_passes()
         self.verify_patch.start()
     
     def tearDown(self):
