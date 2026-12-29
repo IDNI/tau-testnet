@@ -109,15 +109,20 @@ endpoint instead.
 
 Naming an approver decides whose inbox is filled and which slot their vote lands
 in. The **rule** decides what is required. So a decline records a refusal to
-fill one slot; it does not resolve the request. A needed approver's refusal
-blocks naturally, because the rule requires their slot; an over-declared
-approver's refusal does not, and the transfer still executes once whoever *was*
-required has signed.
+fill one slot; on its own it does not resolve a request. A needed approver's
+refusal blocks naturally, because the rule requires their slot; an
+over-declared approver's refusal does not, and the transfer still executes once
+whoever *was* required has signed.
 
 Both error directions land on the sender: under-declaring means the rule never
-allows and the request expires with the transfer amount intact (the fee is
-spent either way), and over-declaring means
-unnecessary notifications but no veto.
+allows, and the request fails once every declared approver answered, or else
+expires, with the transfer amount intact (the fee is spent either way), and
+over-declaring means unnecessary notifications but no veto.
+
+When every declared approver answered and the rule still blocks, a transfer
+request ends as `failed`. A rule-change request then ends as `declined` when one
+or more answers are declines, and stays `open` when every approver approved. See
+[Votes and READY](#votes-and-ready).
 
 ## Voting
 
@@ -139,7 +144,7 @@ the code is verified by the bot, not the chain, and the flag exists to say so.
 
 ## Lifecycle
 
-`open → executed | expired | failed | cancelled`
+`open → executed | expired | failed | cancelled | declined`
 
 | Status | Meaning |
 |---|---|
@@ -148,6 +153,7 @@ the code is verified by the bot, not the chain, and the flag exists to say so.
 | `failed` | Terminal: every declared approver answered and the policy still blocks, the sender's policy was replaced, `o1` rejected the transfer, or the balance no longer covers it. A single decline is not a veto and does not fail a request. |
 | `expired` | `expire_at_height` passed with the rule still blocking. |
 | `cancelled` | A rule-change request its sender cancelled; see [Guarding policy changes](#guarding-policy-changes). |
+| `declined` | A rule-change request only: every declared approver answered, one or more declined, and the judging rule still blocks. The time escape does not release it. See [Votes and READY](#votes-and-ready). |
 
 **Nothing is escrowed.** A pending request reserves no balance; if the sender
 spends the money elsewhere, execution soft-fails when the last approval arrives
@@ -369,6 +375,14 @@ unchanged. A request is **ready** when every rule that judges it now allows the
 change with the slots filled so far. That is evaluated when the request is applied
 and at every approving vote. A decline records a refusal and fills nothing.
 
+The last answer ends the wait. When every declared approver answered and one or
+more answers are declines, the guard is evaluated with the filled slots at that
+vote, also when the last answer is a decline. If the guard allows, the request is
+ready. If it still blocks, the request ends as `declined`, and the time escape
+does not release it. A guard that reads the time can allow at that vote, so a
+decline can be the vote that releases a change. A request that every approver
+approved and the guard still blocks stays `open`, because nobody refused it.
+
 A ready request is written by the **end-of-block release sweep**, in the block that
 made it ready. The sweep releases ready requests in id order, at most
 `MAX_RULE_CHANGE_RELEASES_PER_BLOCK` (8) per block; the rest wait for the next
@@ -385,6 +399,12 @@ a rule registers another; some rules never release by time (see
 [Escape delay](#escape-delay)). This is the way out when an approver is lost or
 unwilling. The cost is that a thief who cannot get approvals can also wait the delay
 out, which gives the owner that long to notice and cancel.
+
+The escape releases only a request that is still `open`. A request that ended as
+`declined` before its escape height stays ended, and a decline in the block of the
+escape height also ends it. Silence does not end a request: while one approver has
+not answered, the escape stays, so a lost approver does not freeze a rule whose
+delay in force is a number.
 
 A request that expires before its escape height expires without releasing. The CLI
 asks the node for the delay in force and defaults `--expire-in` to twice that delay,
@@ -438,10 +458,11 @@ per block, and a request that fails counts toward that cap.
   `target_level`, `judge_status`, `judges`, `escape_blocks` (the delay the request
   asks for: a number, `"never"` or null), `escape_delay_blocks` (the delay in force,
   null for never), `escape_eligible`, `escape_height` (null for never),
-  `expire_at_height`, `status` (`open`, `executed`, `expired`, `failed` or
-  `cancelled`) and `failure_reason`. On a resolved row `judge_status` is null,
-  `judges` is empty, `escape_eligible` is false and `escape_delay_blocks` and
-  `escape_height` are null.
+  `expire_at_height`, `status` (`open`, `executed`, `expired`, `failed`,
+  `cancelled` or `declined`), `failure_reason` and `end_reason`.
+  `getapprovalrequest` also gives the number `status_code` (`declined` is 5). On a
+  resolved row `judge_status` is null, `judges` is empty, `escape_eligible` is false
+  and `escape_delay_blocks` and `escape_height` are null.
   `failure_reason` is a string on a request that failed after it was queued, and
   null otherwise:
   - `another authority change for this account was written at height H (request <id>)`:
@@ -455,6 +476,14 @@ per block, and a request that fails counts toward that cap.
   another node may show null for the same request, and so does a request that failed
   before the node recorded reasons. The CLI prints it as `why it failed: …` and the
   wallet as `Why it failed: …`.
+
+  `end_reason` says why a request that is no longer `open` ended: `declined`,
+  `approved` (the guard allowed it, when the request was applied or at a vote) or
+  `released by the escape`. It is null for an `open` request, also for a ready
+  one, and for a request that failed, expired or was cancelled. It is node-local
+  in the same way as `failure_reason`, and a replay of the blocks derives it
+  again. The CLI prints it as `why it ended: …` and the wallet as
+  `Why it ended: …`.
 - `judges` lists the rules that judge a change, the part's own rule first:
   `{"chain", "level", "name", "slots", "unreadable"}`, where `name` is such as
   `part 1 R1` or `account-wide R1`. `judge_status` is `judge`, `none` (nothing has to
@@ -847,6 +876,11 @@ release part 1: its own R1 still has to approve every change of it. Add
   attacker creates a permissive R(top+1) at once and owns the chain. The cutover
   audit flags this as UNSAFE for the account-wide chain.
 - **Sibling invalidation can discard pending requests.**
+- **One decline can end a request.** When every declared approver answered, one
+  or more declined, and the judging rule still blocks, the request ends as
+  `declined` at every level, and the escape does not release it. The sender must
+  send a new request. Declare only the approvers the rule needs, because the decline
+  of an approver the rule does not need also counts.
 - **Policy-worker cost.** Each rule is a registered clause with its own worker
   build, and each judge evaluation costs a clause step. Keep bodies small.
 
