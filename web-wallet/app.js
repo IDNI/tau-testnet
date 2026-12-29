@@ -889,7 +889,9 @@ async function onSendTransaction() {
 // The unsigned user_tx of the send, built from the form. The rule check sends
 // the same draft. Throws an Error that names the first problem.
 function buildUserTxDraft() {
-    const recipient = txRecipient.value.trim();
+    const recipient = txRecipient.value.trim()
+        ? normalizeTypedPubkey(txRecipient.value, "Recipient")
+        : '';
     // Strict recipient check moved below to allow rule-only txs without recipient if needed (or just rule + empty amount)
     // Amount should be string to handle large ints if needed, but for now value is fine
     // The backend expects strings in the list
@@ -1610,16 +1612,18 @@ function loadAddressBook() {
 
 async function saveContact() {
     const name = contactNameInput.value.trim();
-    const pubkey = contactPubkeyInput.value.trim();
+    const typedPubkey = contactPubkeyInput.value.trim();
 
-    if (!name || !pubkey) {
+    if (!name || !typedPubkey) {
         log("Contact name and public key are required.", "error");
         return;
     }
 
-    // Quick hex validation
-    if (!/^[0-9a-fA-F]+$/.test(pubkey) || pubkey.length < 64) {
-        log("Public key must be a valid hex string of at least 64 chars.", "error");
+    let pubkey;
+    try {
+        pubkey = normalizeTypedPubkey(typedPubkey, "Contact public key");
+    } catch (e) {
+        log(e.message, "error");
         return;
     }
 
@@ -2520,17 +2524,24 @@ const MAX_APPROVAL_WINDOW_BLOCKS = 10000;
 const DEFAULT_RULE_CHANGE_EXPIRE_IN = 2 * RULE_CHANGE_DELAY_BLOCKS;
 const APPROVAL_SLOTS = [18, 19, 20, 21, 22, 23, 24, 25];
 
+// Apply keeps a balance under the key as sent, so use one form.
+function normalizeTypedPubkey(text, field) {
+    const key = String(text ?? '').trim().toLowerCase();
+    if (!/^[0-9a-f]{96}$/.test(key)) throw new Error(`${field} must be a public key of 96 hex digits.`);
+    return key;
+}
+
 function parseApproverLines(text) {
     const out = {};
     for (const raw of String(text || '').split('\n')) {
         const line = raw.trim();
         if (!line) continue;
-        const m = /^(\d+)\s*=\s*([0-9a-fA-F]{96})$/.exec(line);
+        const m = /^(\d+)\s*=\s*(\S+)$/.exec(line);
         if (!m) throw new Error(`Approver line must look like 18=<96-hex public key>: ${line}`);
         const slot = parseInt(m[1], 10);
         if (!APPROVAL_SLOTS.includes(slot)) throw new Error(`Slot ${slot} is not an approval slot (18-25).`);
         if (String(slot) in out) throw new Error(`Slot ${slot} is given twice.`);
-        out[String(slot)] = m[2].toLowerCase();
+        out[String(slot)] = normalizeTypedPubkey(m[2], `Approver for slot ${slot}`);
     }
     const keys = Object.values(out);
     if (new Set(keys).size !== keys.length) throw new Error("Approvers must be distinct accounts.");

@@ -21,6 +21,9 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is no
 
 INCOMPLETE = "o5[t] = ."
 COMPLETE = "always (o5[t]:bv[24] = { #x000001 }:bv[24])."
+# The wallet signs a typed recipient only as 96 lowercase hex digits.
+RECIPIENT = "ab" * 48
+BAD_RECIPIENT = "Recipient must be a public key of 96 hex digits."
 
 PAGE_STUBS = r"""
 let clock = 1000000;
@@ -751,6 +754,7 @@ def _form_script(src: str, body: str) -> str:
         + _function_source(src, "stripTauComments")
         + _function_source(src, "ruleSyntaxHints")
         + _function_source(src, "transferAmountToSend")
+        + _function_source(src, "normalizeTypedPubkey")
         + _function_source(src, "buildUserTxDraft")
         + _function_source(src, "signUserTx")
         + body
@@ -778,9 +782,11 @@ def test_draft_strips_comments_and_joins_the_lines_of_the_rule():
     ('rule = "always (o5[t] = 1";', "Invalid Rule Syntax: Rule must end with a period '.'. "
                                     "Unclosed brackets: (. Correct it before sending."),
     ('', "Recipient required for transfer."),
-    ('txRecipient.value = "r";', "Amount required for transfer."),
-    ('txRecipient.value = "r"; txAmount.value = "1.5";', "Amount must be a whole number in decimal digits."),
-    ('txRecipient.value = "r"; txAmount.value = "16777216";', "Amount must be between 1 and 16777215."),
+    (f'txRecipient.value = "{RECIPIENT}";', "Amount required for transfer."),
+    (f'txRecipient.value = "{RECIPIENT}"; txAmount.value = "1.5";', "Amount must be a whole number in decimal digits."),
+    (f'txRecipient.value = "{RECIPIENT}"; txAmount.value = "16777216";', "Amount must be between 1 and 16777215."),
+    ('txRecipient.value = "r"; txAmount.value = "3";', BAD_RECIPIENT),
+    (f'txRecipient.value = "{RECIPIENT}0"; rule = "always (o5[t] = 1).";', BAD_RECIPIENT),
     ('rule = "always (o5[t] = 1)."; custom = "13";', 'Invalid custom op format: "13". Use Key:Value'),
     ('rule = "always (o5[t] = 1)."; custom = "x:1";', 'Custom key must be an integer: "x"'),
     ('rule = "always (o5[t] = 1)."; custom = "12:1";', "Custom key must be >= 13"),
@@ -790,6 +796,12 @@ def test_draft_strips_comments_and_joins_the_lines_of_the_rule():
 def test_draft_names_the_first_problem(setup, error):
     out = _draft(setup)
     assert out["error"].startswith(error), out
+
+
+def test_draft_holds_the_lowercase_form_of_a_typed_recipient():
+    out = _draft(f'txRecipient.value = " {RECIPIENT.upper()}\\t"; txAmount.value = "3";')
+    assert out["payload"]["operations"] == {"1": [["p", RECIPIENT, "3"]]}
+    assert out["recipient"] == RECIPIENT
 
 
 def test_draft_with_an_unknown_sequence_uses_zero_and_says_so():
@@ -893,7 +905,7 @@ def test_send_blocks_on_a_definite_syntax_error():
 
 
 def test_send_of_a_transfer_runs_no_rule_check():
-    out = _send('txRecipient.value = "r"; txAmount.value = "3"; custom = "13: 7";')
+    out = _send(f'txRecipient.value = "{RECIPIENT}"; txAmount.value = "3"; custom = "13: 7";')
     assert out["checked"] == []
     assert "Node check" not in out["confirmText"]
     assert "🔹 Transfer:\n  Amount: 3" in out["confirmText"]
@@ -909,6 +921,7 @@ def test_send_with_an_unknown_sequence_warns():
 @pytest.mark.parametrize("setup, message", [
     ("currentKeyPair = null;", "No wallet loaded."),
     ("isConnected = false;", "Not connected to node."),
+    ('txRecipient.value = "r"; txAmount.value = "3";', BAD_RECIPIENT),
     ('rule = "always (o5[t] = 1)."; confirmAnswer = false;', "Transaction cancelled by user."),
     ('rule = "always (o5[t] = 1)."; checkRuleBeforeSend = async () => { throw new Error("x"); };',
      "Error checking the draft with the node: x"),
@@ -985,7 +998,7 @@ def test_yes_in_the_dialog_signs_the_shown_draft_one_time():
     out = _wallet(f"""
         rule = {json.dumps(COMPLETE + " # note")};
         custom = "13: 7";
-        txRecipient.value = "r";
+        txRecipient.value = "{RECIPIENT}";
         txAmount.value = "3";
         answerDialog = async () => {{ rule = "later."; txAmount.value = "9"; clock += 4000000; return true; }};
         const send = onSendTransaction();
@@ -1002,11 +1015,11 @@ def test_yes_in_the_dialog_signs_the_shown_draft_one_time():
     assert json.loads(signature[len("sig[k]h("):-1]) == tx
     del tx["expiration_time"]
     assert tx == draft
-    assert tx["operations"] == {"0": COMPLETE, "1": [["p", "r", "3"]], "13": "7"}
+    assert tx["operations"] == {"0": COMPLETE, "1": [["p", RECIPIENT, "3"]], "13": "7"}
 
     [dialog] = out["dialogs"]
     assert (dialog["messages"], dialog["signCalls"], out["signCalls"]) == (1, 0, 1)
-    for shown in ("Amount: 3\n", "To: r", f"Rule attached:\n  {COMPLETE}\n", "  13: 7\n",
+    for shown in ("Amount: 3\n", f"To: {RECIPIENT[:24]}...", f"Rule attached:\n  {COMPLETE}\n", "  13: 7\n",
                   "Node check of the rule: Checked by the node\n"):
         assert shown in dialog["text"]
 
@@ -1023,7 +1036,7 @@ def test_another_wallet_key_ends_the_send(moment, dialogs, change):
         const setKey = (priv, pub) => {{ currentKeyPair = {{ priv, pub }}; pendingSequence = null; }};
         const change = () => {{ {change} }};
         rule = {json.dumps(COMPLETE)};
-        txRecipient.value = "r";
+        txRecipient.value = "{RECIPIENT}";
         txAmount.value = "3";
         pendingSequence = null;
         statSequence.textContent = "4";
@@ -1041,7 +1054,7 @@ def test_another_wallet_key_ends_the_send(moment, dialogs, change):
     assert [m.split(" ")[0] for m in out["sent"]] == ["checktx"]
     _assert_nothing_signed(out["sent"], out["signCalls"])
     assert out["pendingSequence"] is None
-    assert (out["rule"], out["recipient"], out["amount"]) == (COMPLETE, "r", "3")
+    assert (out["rule"], out["recipient"], out["amount"]) == (COMPLETE, RECIPIENT, "3")
 
 
 def test_a_refused_rule_gets_no_dialog_and_no_signature():
