@@ -67,7 +67,7 @@ def node(monkeypatch):
         if word == "getgovernance":
             return _ok(state["governance"].pop(0))
         if word == "getnetwork":
-            return getnetwork_response()
+            return state["answers"].get("getnetwork") or getnetwork_response()
         return state["answers"][word]
 
     monkeypatch.setattr(demo, "rpc_command", fake)
@@ -240,3 +240,160 @@ def test_a_failed_e2e_check_gives_one_fatal_line(node, capsys, change, reason, s
     assert rc == 1
     assert err == f"[FATAL] {reason}\n"
     assert ("State: {" in out) == shows_state
+
+
+def _network(data):
+    return json.dumps({"status": "ok", "command": "getnetwork", "data": data})
+
+
+GOOD_HASH = "ab" * 32
+
+
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        (
+            _network({"signature_version": "TAU_TX_V1", "genesis_hash": "zz"}),
+            "genesis hash must be 64 lowercase hex characters, got 'zz'",
+        ),
+        (_network({"signature_version": "TAU_TX_V1"}), "genesis hash must be 64 lowercase hex characters, got None"),
+        (
+            _network({"signature_version": "TAU_TX_V0", "genesis_hash": GOOD_HASH}),
+            "the node signs with version 'TAU_TX_V0', this signer only with 'TAU_TX_V1'",
+        ),
+        (_network(["not", "an", "object"]), "getnetwork gave no data"),
+        (json.dumps({"status": "ok"}), "getnetwork gave no data"),
+    ],
+    ids=["bad-hash", "no-hash", "other-version", "data-list", "no-data"],
+)
+@pytest.mark.parametrize("cmd", ["update", "vote"])
+def test_a_getnetwork_answer_with_no_valid_genesis_hash_gives_one_fatal_line(node, capsys, cmd, answer, reason):
+    node["answers"]["getnetwork"] = answer
+    rc, _out, err = _run(ARGV[cmd], capsys)
+    assert rc == 1
+    assert err == f"[FATAL] Get network failed: {reason}\n"
+
+
+def test_a_getnetwork_value_with_control_characters_is_escaped_and_cut(node, capsys):
+    node["answers"]["getnetwork"] = _network(
+        {"signature_version": "TAU_TX_V1", "genesis_hash": "x\n\x1b[31m" + "y" * 10_000}
+    )
+    rc, _out, err = _run(ARGV["vote"], capsys)
+    assert rc == 1
+    assert err.count("\n") == 1 and "\x1b" not in err
+    assert err.startswith("[FATAL] Get network failed: genesis hash must be 64 lowercase hex characters, got 'x\\n\\x1b[31m")
+    assert len(err) < 300
+
+
+def _e2e_with(change):
+    states = _e2e_states()
+    change(states)
+    return [states[k] for k in ("before", "proposal", "vote", "activation")]
+
+
+def _drop(stage, key):
+    def change(states):
+        del states[stage][key]
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "governance, reason",
+    [
+        (_e2e_with(_drop("before", "next_block_height")), "no `next_block_height`"),
+        (_e2e_with(_drop("before", "active_validator_count")), "no `active_validator_count`"),
+        (
+            _e2e_with(_set("before", "next_block_height", "one\x1b")),
+            "`next_block_height` is not an integer: one\\x1b",
+        ),
+        (_e2e_with(_set("before", "active_validator_count", None)), "`active_validator_count` is not an integer: None"),
+        (_e2e_with(_set("before", "next_block_height", float("inf"))), "`next_block_height` is not an integer: inf"),
+        (_e2e_with(_drop("vote", "head_number")), "no `head_number`"),
+        (_e2e_with(_set("vote", "head_number", [4])), "`head_number` is not an integer: [4]"),
+        (_e2e_with(_drop("activation", "head_number")), "no `head_number`"),
+        (_e2e_with(_set("proposal", "lifecycle", ["pending"])), "`lifecycle` is not a dict"),
+        (_e2e_with(_set("proposal", "pending_updates", {"update_id": E2E_UID})), "`pending_updates` is not a list"),
+        (_e2e_with(_set("proposal", "pending_updates", [E2E_UID])), "an entry of `pending_updates` is not an object"),
+        (_e2e_with(_set("vote", "votes", [None])), "an entry of `votes` is not an object"),
+        (_e2e_with(_set("vote", "scheduled_updates", "x")), "`scheduled_updates` is not a list"),
+        (_e2e_with(_set("activation", "consensus_rules", [E2E_RULE])), "`consensus_rules` is not a str"),
+        (_e2e_with(_set("activation", "consensus_rules", None)), "`consensus_rules` is not a str"),
+        ([["not", "an", "object"]], "`data` is not an object"),
+        ([{}], "no `next_block_height`"),
+    ],
+    ids=[
+        "no-next-height",
+        "no-validator-count",
+        "next-height-text",
+        "validator-count-null",
+        "next-height-infinity",
+        "no-head-after-vote",
+        "head-after-vote-list",
+        "no-head-after-activation",
+        "lifecycle-list",
+        "pending-object",
+        "pending-entry-text",
+        "vote-entry-null",
+        "scheduled-text",
+        "rules-list",
+        "rules-null",
+        "data-list",
+        "data-empty",
+    ],
+)
+def test_an_ok_getgovernance_answer_with_a_bad_field_gives_one_fatal_line(node, capsys, governance, reason):
+    node["governance"] = list(governance)
+    rc, _out, err = _run(ARGV["e2e"], capsys)
+    assert rc == 1
+    assert err == f"[FATAL] unexpected getgovernance response: {reason}\n"
+
+
+def test_a_delay_block_answer_with_no_head_number_gives_one_fatal_line(node, capsys):
+    states = _e2e_states()
+    states["vote"]["head_number"] = E2E_ACTIVATION - 1
+    node["governance"] = [states["before"], states["proposal"], states["vote"], {}, states["activation"]]
+    rc, out, err = _run(ARGV["e2e"], capsys)
+    assert rc == 1
+    assert err == "[FATAL] unexpected getgovernance response: no `head_number`\n"
+    assert f"Mining Block {E2E_ACTIVATION}..." in out
+
+
+@pytest.mark.parametrize("rules_state", [7, None, ["always o1[t] = 0."]], ids=["number", "null", "list"])
+def test_a_gettaustate_answer_whose_rules_state_is_not_text_gives_one_fatal_line(monkeypatch, capsys, rules_state):
+    answers = {"getgovernance": _ok({"head_number": 7}), "gettaustate": _ok({"rules_state": rules_state})}
+    monkeypatch.setattr(demo, "rpc_command", lambda command, *_args, **_kwargs: answers[command.strip()])
+    rc, _out, err = _run([*ARGV["state"], "--include-taustate"], capsys)
+    assert rc == 1
+    assert err == "[FATAL] unexpected gettaustate response: `rules_state` is not a str\n"
+
+
+def test_a_state_answer_whose_data_is_not_an_object_gives_one_fatal_line(node, capsys):
+    node["governance"] = [[1, 2]]
+    rc, out, err = _run(ARGV["state"], capsys)
+    assert (rc, out) == (1, "")
+    assert err == "[FATAL] unexpected getgovernance response: `data` is not an object\n"
+
+
+def test_an_error_answer_with_control_characters_and_10_kb_gives_one_short_fatal_line(monkeypatch, capsys):
+    message = "line one\nline two \x1b[2J" + "m" * 10_000
+    answer = json.dumps({"status": "error", "error": {"code": "BAD\r\x07", "message": message}})
+    monkeypatch.setattr(demo, "rpc_command", lambda *_args, **_kwargs: answer)
+    rc, out, err = _run(ARGV["state"], capsys)
+    assert rc == 1
+    assert err.startswith("[FATAL] node rejected getgovernance: BAD\\r\\x07 line one\\nline two \\x1b[2Jmmm")
+    assert err.count("\n") == 1 and "\x1b" not in err and "\r" not in err
+    assert len(err) < 500
+    raw = [line for line in out.splitlines() if line.startswith("Raw response: ")]
+    assert len(raw) == 1 and len(raw[0]) <= len("Raw response: ") + 200
+
+
+def test_a_raw_answer_with_control_characters_is_escaped_and_cut(monkeypatch, capsys):
+    answer = "ERROR\n\x1b]0;title\x07" + "z" * 10_000
+    monkeypatch.setattr(demo, "rpc_command", lambda *_args, **_kwargs: answer)
+    rc, out, err = _run(ARGV["state"], capsys)
+    assert rc == 1
+    assert err == "[FATAL] failed to parse JSON response for `getgovernance`\n"
+    assert out.startswith("Raw response: ERROR\\n\\x1b]0;title\\x07zzz")
+    assert out.count("\n") == 1 and "\x1b" not in out
+    assert len(out) <= len("Raw response: ") + 200 + 1
