@@ -244,6 +244,95 @@ class TestSendTxMapping(unittest.TestCase):
         self.assertEqual(result["code"], "ADMISSION_UNAVAILABLE")
         self.assertEqual(restore_calls, [])
 
+    # --- The answers of the evaluation steps that no other test reaches ----
+
+    def _real_tau_steps(self):
+        """Run the in-process Tau steps: engine ready, TAU_FORCE_TEST off."""
+        patch.object(sendtx.tau_manager.tau_ready, "is_set", lambda: True).start()
+        patch.dict(os.environ, {"TAU_FORCE_TEST": "0"}).start()
+
+    def _transfer_tx(self):
+        return self._base_tx(operations={"1": [[SENDER, GENESIS, "10"]]}, fee_limit="100")
+
+    def test_custom_stream_list_item_of_a_wrong_type(self):
+        tx = self._base_tx(operations={"13": ["7", {"x": 1}]})
+        result = sendtx.queue_transaction(json.dumps(tx))
+        self.assertEqual(result["code"], "TX_INVALID", result)
+        self.assertEqual(
+            result["message"],
+            "Invalid value type for stream 13. List items must be str or int.",
+        )
+        self.assertEqual(result["details"], {"stream": 13})
+
+    def test_custom_stream_value_of_a_wrong_type(self):
+        tx = self._base_tx(operations={"13": {"x": 1}})
+        result = sendtx.queue_transaction(json.dumps(tx))
+        self.assertEqual(result["code"], "TX_INVALID", result)
+        self.assertEqual(result["message"], "Invalid value type for stream 13. Must be str, int.")
+        self.assertEqual(result["details"], {"stream": 13})
+
+    def test_a_failed_admission_candidate_is_an_internal_error(self):
+        patch("commands.sendtx._admission_candidate",
+              side_effect=RuntimeError("synthetic candidate failure")).start()
+        result = sendtx.queue_transaction(json.dumps(self._base_tx()))
+        self.assertEqual(result["code"], "INTERNAL_ERROR", result)
+        self.assertEqual(result["message"], "An unexpected server error occurred.")
+
+    def test_in_process_custom_input_step_refuses(self):
+        self._real_tau_steps()
+        patch("commands.sendtx.tau_manager.communicate_with_tau",
+              return_value="Error: custom stream refused").start()
+        tx = self._base_tx(operations={"13": "7"})
+        result = sendtx.queue_transaction(json.dumps(tx))
+        self.assertEqual(result["code"], "TX_REJECTED", result)
+        self.assertEqual(
+            result["message"],
+            "Transaction rejected by Tau (custom input validation). "
+            "Output: Error: custom stream refused",
+        )
+
+    def test_o1_refuses_a_transfer(self):
+        self._real_tau_steps()
+        patch("commands.sendtx.tau_manager.communicate_with_tau_multi",
+              return_value={1: tau_defs.TAU_VALUE_ZERO}).start()
+        result = sendtx.queue_transaction(json.dumps(self._transfer_tx()))
+        self.assertEqual(result["code"], "TX_REJECTED", result)
+        self.assertTrue(
+            result["message"].startswith("Transaction rejected by Tau logic for transfer #1 "),
+            result,
+        )
+        self.assertEqual(result["details"], {"transfer_index": 1})
+
+    def test_a_garbage_fee_of_a_transfer_step(self):
+        self._real_tau_steps()
+        patch("commands.sendtx.tau_manager.communicate_with_tau_multi",
+              return_value={1: tau_defs.TAU_VALUE_ONE, 9: "garbage"}).start()
+        result = sendtx.queue_transaction(json.dumps(self._transfer_tx()))
+        self.assertEqual(result["code"], "FEE_RULE_ERROR", result)
+        self.assertTrue(result["message"].startswith("Consensus fee rule failure: "), result)
+
+    def test_a_value_error_in_the_steps_is_invalid_params(self):
+        self._real_tau_steps()
+        patch("commands.sendtx._admission_i2",
+              side_effect=ValueError("synthetic balance read")).start()
+        result = sendtx.queue_transaction(json.dumps(self._transfer_tx()))
+        self.assertEqual(result["code"], "INVALID_PARAMS", result)
+        self.assertEqual(
+            result["message"], "Could not process transaction. synthetic balance read",
+        )
+
+    def test_an_in_process_fee_query_failure_keeps_the_estimate(self):
+        self._real_tau_steps()
+        patch("commands.sendtx.tau_manager.communicate_with_tau_multi",
+              side_effect=RuntimeError("synthetic fee query failure")).start()
+        tx = self._base_tx()
+        result = sendtx.queue_transaction(json.dumps(tx), dry_run=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("estimated_fee", result)
+        result = sendtx.queue_transaction(json.dumps(tx))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(db.get_mempool_entry(result["tx_hash"])["estimated_fee"], 0)
+
     # --- Issue #23 part 2: admission codes survive to the envelope ---------
 
     def test_admission_code_and_details_reach_the_client(self):

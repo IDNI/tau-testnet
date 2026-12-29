@@ -20,7 +20,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -106,12 +106,13 @@ def compile_mock(compile_result):
 
 @contextlib.contextmanager
 def rule_checks(compile_result, *, ready=True):
-    """The rule checks of a node with no test switch."""
+    """The rule checks and the in-process Tau steps of a node with no test switch."""
     import tau_native
     compile_ = (compile_result if isinstance(compile_result, MagicMock)
                 else compile_mock(compile_result))
     with patch.object(tau_manager, "is_force_test_enabled", return_value=False), \
             patch.object(tau_manager.tau_ready, "is_set", return_value=ready), \
+            patch.object(tau_manager, "communicate_with_tau_multi", side_effect=_echo_multi), \
             patch.object(tau_native, "compile_revisions_isolated_subprocess", compile_):
         yield compile_
 
@@ -119,15 +120,21 @@ def rule_checks(compile_result, *, ready=True):
 @contextlib.contextmanager
 def journal_checks(compile_result):
     """The rule checks of a node with isolated admission: a user rule is
-    checked on the journal, here with the result of the compile mock."""
+    checked on the journal, here with the result of the compile mock. A step
+    gets the answer of `communicate_with_tau_multi`."""
     import tau_admission
 
     def revise(_self, rule_text):
         error = compile_(None, [rule_text], timeout=None)
         return {"accepted": error is None, "diagnostics": error}
 
+    context = types.SimpleNamespace(
+        step=lambda inputs, recheck: tau_manager.communicate_with_tau_multi(
+            input_stream_values=inputs))
+
     with rule_checks(compile_result) as compile_, \
             patch.object(tau_admission, "enabled", return_value=True), \
+            patch.object(sendtx._AdmissionTau, "_ctx", lambda _self: context), \
             patch.object(sendtx._AdmissionTau, "revise", revise):
         yield compile_
 
@@ -245,6 +252,11 @@ class ReorgRestoreTestCase(unittest.TestCase):
         with quiet():
             self.assertTrue(chain_state.maybe_update_canonical_head())
         self.assertEqual(self.head(), self.orphan.block_hash)
+
+    def make_prefix_the_tip(self):
+        # The restore checks the funds on the tip, as sendtx does.
+        with quiet():
+            self.assertTrue(chain_state.maybe_update_canonical_head())
 
     def win_with(self, txs_in_b2=()):
         """Fork off block 1 with a longer branch; the node reorgs onto it."""
@@ -423,6 +435,10 @@ class TestOrphanedTransactionsAreReadmitted(ReorgRestoreTestCase):
 
 class TestReadmitDirectly(ReorgRestoreTestCase):
     """The function `reorg_to` calls, with no fork around it."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
 
     def test_restore_drops_transfer_with_invalid_recipient_key(self):
         bad = transfer(SK_ALICE, ZERO_PUBKEY, 1, 0)
@@ -606,6 +622,447 @@ class TestReadmitDirectly(ReorgRestoreTestCase):
         self.assertFalse(self.in_mempool(rule) or self.in_mempool(plain))
 
 
+def fee_steps(fee):
+    """In-process Tau steps that charge `fee` on o9."""
+    return patch.object(tau_manager, "communicate_with_tau_multi",
+                        side_effect=lambda **kw: {**_echo_multi(**kw), 9: str(fee)})
+
+
+class TestRestoreRunsTheStepsOfSendtx(ReorgRestoreTestCase):
+    """Each orphan gets the evaluation steps of sendtx on the tip, and its code."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
+
+    def judged_alike(self, tx, code):
+        sent = sendtx.queue_transaction(json.dumps(tx), propagate=False, dry_run=True)
+        result = sendtx.readmit_orphaned_transactions([tx])
+        tx_hash = compute_tx_hash(tx)
+        self.assertEqual(sent.get("code"), code, sent)
+        self.assertEqual(result, {"restored": [], "dropped": {tx_hash: code}})
+        self.assertFalse(self.in_mempool(tx))
+        self.assertEqual(self.status(tx)["reason"], code)
+
+    def test_a_fee_above_the_fee_limit_is_dropped(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0, fee_limit="4")
+        with rule_checks(None), fee_steps(5):
+            self.judged_alike(tx, "FEE_LIMIT_TOO_LOW")
+
+    def test_a_transfer_that_the_tip_balance_cannot_cover_is_dropped(self):
+        self.judged_alike(transfer(SK_ALICE, CAROL, FUNDING + 1, 0), "INSUFFICIENT_FUNDS")
+
+    def test_an_approval_request_that_needs_no_approval_is_dropped(self):
+        from consensus import sender_policy
+        from consensus.facade import TipAdmissionView
+        from consensus.policy_mock import MockPolicyEvaluator
+        request = sign({
+            "tx_type": "approval_request",
+            "sender_pubkey": ALICE,
+            "sequence_number": 0,
+            "expiration_time": 9999999999,
+            "expire_at_height": 100,
+            "fee_limit": "1000",
+            "recipient_pubkey": CAROL,
+            "amount": 500,
+            "approvers": {"18": BOB},
+            "custom_inputs": {},
+        }, SK_ALICE)
+        sender_policy.set_evaluator("admission", MockPolicyEvaluator(pool="admission"))
+        self.addCleanup(sender_policy.set_evaluator, "admission", None)
+        # o5 allows the transfer with no votes.
+        with rule_checks(None), fee_steps(10), \
+                patch.object(TipAdmissionView, "approval_slots_active",
+                             new_callable=PropertyMock, return_value=True):
+            self.judged_alike(request, "APPROVAL_NOT_NEEDED")
+
+    def test_two_orphans_of_one_sender_are_judged_alone(self):
+        # Each fits the balance alone, as sendtx sees it. The sum does not.
+        first = transfer(SK_ALICE, CAROL, 1500, 0, fee_limit="10")
+        second = transfer(SK_ALICE, CAROL, 1500, 1, fee_limit="10")
+        with rule_checks(None), fee_steps(10):
+            result = sendtx.readmit_orphaned_transactions([first, second])
+        self.assertEqual(result, {"restored": [compute_tx_hash(first), compute_tx_hash(second)],
+                                  "dropped": {}})
+        self.assertEqual([self.row(tx)[1] for tx in (first, second)], [10, 10])
+
+    def test_a_tau_step_that_cannot_run_drops_the_transfer(self):
+        import tau_admission
+        failures = [
+            (tau_admission.AdmissionUnavailable("Tau is not ready"), "ADMISSION_UNAVAILABLE"),
+            (tau_admission.AdmissionTimeout("the budget is used"), "ADMISSION_TIMEOUT"),
+            (tau_admission.StepRefused("the engine refuses the step"), "TX_REJECTED"),
+        ]
+        for amount, (failure, code) in enumerate(failures, start=1):
+            with self.subTest(code=code), rule_checks(None), \
+                    patch.object(tau_admission, "enabled", return_value=True), \
+                    patch.object(tau_admission, "open_context", side_effect=failure):
+                self.judged_alike(transfer(SK_ALICE, CAROL, amount, 0), code)
+
+    def test_an_exception_before_the_steps_drops_the_transfer(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        with patch.object(sendtx, "_admission_timestamp", side_effect=RuntimeError("clock")), \
+                self.assertLogs("commands.sendtx", level="ERROR"):
+            result = sendtx.readmit_orphaned_transactions([tx])
+        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(tx): "INTERNAL_ERROR"}})
+
+    def test_a_moved_head_runs_the_transfer_step_again(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        heads = iter(["h1", "h2", "h2", "h2"])
+        with rule_checks(None), \
+                patch.object(tau_manager, "communicate_with_tau_multi",
+                             side_effect=_echo_multi) as steps, \
+                patch.object(chain_state, "get_committed_head_hash",
+                             side_effect=lambda: next(heads)):
+            result = sendtx.readmit_orphaned_transactions([tx])
+        self.assertEqual(steps.call_count, 2)
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+
+    def test_the_restored_row_has_the_estimated_fee_of_sendtx(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7")
+        with rule_checks(None), fee_steps(3):
+            sent = sendtx.queue_transaction(json.dumps(tx), propagate=False, dry_run=True)
+            result = sendtx.readmit_orphaned_transactions([tx])
+        self.assertEqual(result["restored"], [compute_tx_hash(tx)])
+        self.assertEqual(sent["estimated_fee"], "3")
+        self.assertEqual(tuple(self.row(tx)[:3]), (7, 3, LANE_FAST))
+
+    def test_a_second_retract_for_one_entry_is_dropped(self):
+        from consensus.retractable import parse_retractable_transfer
+        park = {
+            "tx_type": "retractable_transfer", "sender_pubkey": ALICE,
+            "sequence_number": 5, "expiration_time": 9999999999,
+            "expire_at_height": 50, "fee_limit": "10", "recipient_pubkey": CAROL,
+            "amount": 100, "release_at_height": 60,
+        }
+        entry = parse_retractable_transfer(park)
+        rid = entry.retractable_id.hex()
+        with db._db_lock, db._db_conn:
+            db._db_conn.execute(
+                "INSERT INTO retractable_transfers_v1 (retractable_id, sender_pubkey, "
+                "recipient_pubkey, amount, sequence_number, release_kind, release_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (rid, entry.sender_pubkey, entry.recipient_pubkey, entry.amount,
+                 entry.sequence_number, entry.kind, entry.release_at))
+
+        def retract(seq, expiration_time):
+            return sign({
+                "tx_type": "retract_transfer", "sender_pubkey": ALICE,
+                "sequence_number": seq, "expiration_time": expiration_time,
+                "expire_at_height": 50, "fee_limit": "0", "retractable_id": rid,
+            }, SK_ALICE)
+
+        rival = sendtx.queue_transaction(json.dumps(retract(0, 9999999999)), propagate=False)
+        self.assertTrue(rival["ok"], rival)
+        self.judged_alike(retract(1, 9999999998), "DUPLICATE_RETRACT")
+        self.assertEqual(db.count_mempool_txs(), 1)
+
+
+def fail_for(name, key):
+    """Make `db.<name>` raise when its first argument is `key`."""
+    import sqlite3
+    real = getattr(db, name)
+
+    def call(first, *args, **kwargs):
+        if first == key:
+            raise sqlite3.OperationalError(f"disk I/O error in {name}")
+        return real(first, *args, **kwargs)
+    return patch.object(db, name, side_effect=call)
+
+
+def park_retractable(sender, sequence):
+    """A retractable entry of `sender` in the store; gives its id."""
+    from consensus.retractable import parse_retractable_transfer
+    entry = parse_retractable_transfer({
+        "tx_type": "retractable_transfer", "sender_pubkey": sender,
+        "sequence_number": sequence, "expiration_time": 9999999999,
+        "expire_at_height": 50, "fee_limit": "10", "recipient_pubkey": CAROL,
+        "amount": 100, "release_at_height": 60,
+    })
+    rid = entry.retractable_id.hex()
+    with db._db_lock, db._db_conn:
+        db._db_conn.execute(
+            "INSERT INTO retractable_transfers_v1 (retractable_id, sender_pubkey, "
+            "recipient_pubkey, amount, sequence_number, release_kind, release_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (rid, entry.sender_pubkey, entry.recipient_pubkey, entry.amount,
+             entry.sequence_number, entry.kind, entry.release_at))
+    return rid
+
+
+def retract(sk, sequence):
+    """A retract of a stored entry. It pays no fee, so it runs no Tau step."""
+    sender = G2Basic.SkToPk(sk).hex()
+    return sign({"tx_type": "retract_transfer", "sender_pubkey": sender,
+                 "sequence_number": sequence, "expiration_time": 9999999999,
+                 "expire_at_height": 50, "fee_limit": "0",
+                 "retractable_id": park_retractable(sender, 5)}, sk)
+
+
+class TestOneFailureKeepsTheRestoreGoing(ReorgRestoreTestCase):
+    """An exception of one orphan drops only that orphan."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
+
+    def restore(self, txs):
+        with rule_checks(None), quiet():
+            return sendtx.readmit_orphaned_transactions(txs)
+
+    def assert_only_first_dropped(self, result, first, *others):
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx) for tx in others],
+                                  "dropped": {compute_tx_hash(first): "INTERNAL_ERROR"}})
+        self.assertFalse(self.in_mempool(first))
+        self.assertEqual(self.status(first)["reason"], "INTERNAL_ERROR")
+        self.assertTrue(all(self.in_mempool(tx) for tx in others))
+
+    def test_an_error_of_the_retract_read_drops_only_that_orphan(self):
+        retracts = [
+            sign({"tx_type": "retract_transfer", "sender_pubkey": sender,
+                  "sequence_number": 0, "expiration_time": 9999999999,
+                  "expire_at_height": 50, "fee_limit": "0",
+                  "retractable_id": park_retractable(sender, 5)}, sk)
+            for sender, sk in ((ALICE, SK_ALICE), (BOB, SK_BOB))
+        ]
+        with fail_for("pending_retract_tx_hashes", ALICE):
+            result = self.restore(retracts)
+        self.assert_only_first_dropped(result, *retracts)
+
+    def test_an_error_of_the_chain_location_read_drops_only_that_orphan(self):
+        txs = [transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0),
+               transfer(SK_FUNDER, CAROL, 3, 2)]
+        for position in range(len(txs)):
+            failing = txs[position]
+            others = [tx for tx in txs if tx is not failing]
+            with self.subTest(position=position):
+                db.clear_mempool()
+                with fail_for("get_canonical_tx_location", compute_tx_hash(failing)):
+                    result = self.restore(txs)
+                self.assert_only_first_dropped(result, failing, *others)
+
+    def test_an_error_of_a_read_in_the_window_drops_only_that_orphan(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        with fail_for("get_pending_sequences", ALICE), \
+                self.assertLogs("commands.sendtx", level="ERROR") as logs:
+            result = self.restore([first, second])
+        self.assert_only_first_dropped(result, first, second)
+        [record] = [r for r in logs.records if r.getMessage().startswith("Reorg restore of")]
+        self.assertEqual(record.getMessage(), f"Reorg restore of {compute_tx_hash(first)} failed: "
+                                              "disk I/O error in get_pending_sequences")
+        self.assertIsNotNone(record.exc_info)
+
+    def test_an_error_of_the_insert_drops_only_that_orphan(self):
+        import sqlite3
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        original = db.add_mempool_tx
+        first_hash = compute_tx_hash(first)
+
+        def add_or_fail(blob, tx_hash, *args, **kwargs):
+            if tx_hash == first_hash:
+                raise sqlite3.OperationalError("disk I/O error in add_mempool_tx")
+            return original(blob, tx_hash, *args, **kwargs)
+        with patch.object(db, "add_mempool_tx", side_effect=add_or_fail):
+            result = self.restore([first, second])
+        self.assert_only_first_dropped(result, first, second)
+
+    def test_a_failed_orphan_leaves_the_next_of_its_sender_to_the_sequence_check(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_ALICE, CAROL, 2, 1)
+        with fail_for("get_canonical_tx_location", compute_tx_hash(first)):
+            result = self.restore([first, second])
+        self.assertEqual(result, {"restored": [], "dropped": {
+            compute_tx_hash(first): "INTERNAL_ERROR",
+            compute_tx_hash(second): "INVALID_SEQUENCE",
+        }})
+
+    def test_a_moved_head_does_not_change_the_drop_of_a_failed_orphan(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        heads = iter(["h1"])
+        with fail_for("get_canonical_tx_location", compute_tx_hash(first)), \
+                patch.object(chain_state, "get_committed_head_hash",
+                             side_effect=lambda: next(heads, "h2")):
+            result = self.restore([first, second])
+        self.assert_only_first_dropped(result, first, second)
+
+    def test_an_error_after_the_verdict_keeps_that_verdict(self):
+        import sqlite3
+        window = chain_state.admission_window
+
+        @contextlib.contextmanager
+        def window_that_fails_on_exit():
+            with window():
+                yield
+            raise sqlite3.OperationalError("disk I/O error at the window exit")
+
+        kept, refused = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, FUNDING + 1, 0)
+        with patch.object(chain_state, "admission_window", window_that_fails_on_exit):
+            result = self.restore([kept, refused])
+        self.assertEqual(result, {"restored": [compute_tx_hash(kept)],
+                                  "dropped": {compute_tx_hash(refused): "INSUFFICIENT_FUNDS"}})
+        self.assertTrue(self.in_mempool(kept))
+
+    def test_an_error_with_a_queued_row_counts_it_as_restored(self):
+        import sqlite3
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        tx_hash = compute_tx_hash(tx)
+        real = db.get_mempool_entry
+        reads = []
+
+        def second_read_fails(h):
+            if h == tx_hash:
+                reads.append(h)
+                if len(reads) == 2:
+                    raise sqlite3.OperationalError("disk I/O error in get_mempool_entry")
+            return real(h)
+
+        def sendtx_comes_first(*_args):
+            queued = sendtx.queue_transaction(json.dumps(tx), propagate=False)
+            self.assertTrue(queued["ok"], queued)
+            return {"ok": False, "code": "TX_REJECTED", "message": "refused on the tip"}
+
+        with patch.object(db, "get_mempool_entry", side_effect=second_read_fails), \
+                patch.object(sendtx, "_restore_verdict", side_effect=sendtx_comes_first):
+            result = self.restore([tx])
+        self.assertEqual(result, {"restored": [tx_hash], "dropped": {}})
+        self.assertEqual(len(reads), 3, "the check, the window, the read after the error")
+        self.assertIsNone(db.get_dropped_tx(tx_hash))
+
+    def test_an_unreadable_mempool_row_gets_no_drop_record(self):
+        first, second = transfer(SK_ALICE, CAROL, 1, 0), transfer(SK_BOB, CAROL, 2, 0)
+        with fail_for("get_mempool_entry", compute_tx_hash(first)):
+            result = self.restore([first, second])
+        self.assertEqual(result, {"restored": [compute_tx_hash(second)], "dropped": {}})
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(first)))
+
+    def test_an_error_of_the_drop_record_still_returns_the_verdicts(self):
+        tx = transfer(SK_ALICE, CAROL, FUNDING + 1, 0)
+        with patch.object(db, "record_dropped_txs", side_effect=RuntimeError("disk")), \
+                self.assertLogs("commands.sendtx", level="ERROR") as logs:
+            result = self.restore([tx])
+        self.assertEqual(result, {"restored": [], "dropped": {compute_tx_hash(tx): "INSUFFICIENT_FUNDS"}})
+        self.assertIn("Could not record dropped orphaned transactions", "\n".join(logs.output))
+
+    def test_the_log_of_an_unexpected_error_names_the_restore_and_the_hash(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        tx_hash = compute_tx_hash(tx)
+        # The rule step is the first step in the try of the evaluation.
+        with patch.object(sendtx, "_rule_refusal", side_effect=RuntimeError("rule")):
+            with self.assertLogs("commands.sendtx", level="ERROR") as restore_logs:
+                sendtx.readmit_orphaned_transactions([tx])
+            with self.assertLogs("commands.sendtx", level="ERROR") as sendtx_logs:
+                sent = sendtx.queue_transaction(json.dumps(tx), propagate=False)
+        restore_record = next(r for r in restore_logs.records
+                              if r.getMessage().startswith("An unexpected error"))
+        self.assertEqual(restore_record.getMessage(),
+                         f"An unexpected error occurred in the reorg restore of {tx_hash}: rule")
+        self.assertIsNotNone(restore_record.exc_info)
+        self.assertEqual([r.getMessage() for r in sendtx_logs.records],
+                         ["An unexpected error occurred in queue_transaction: rule"])
+        self.assertEqual(sent["code"], "INTERNAL_ERROR")
+
+    def test_the_log_of_an_error_before_the_steps_names_the_restore_and_the_hash(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+        with patch.object(sendtx, "_admission_timestamp", side_effect=RuntimeError("clock")), \
+                self.assertLogs("commands.sendtx", level="ERROR") as logs:
+            sendtx.readmit_orphaned_transactions([tx])
+        self.assertIn(f"An unexpected error occurred in the reorg restore of "
+                      f"{compute_tx_hash(tx)}: clock",
+                      [r.getMessage() for r in logs.records])
+
+
+class TestRestoreSkipsAQueuedRow(ReorgRestoreTestCase):
+    """A row that is already in the mempool costs no Tau context and no drop."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_prefix_the_tip()
+
+    def queue(self, tx):
+        queued = sendtx.queue_transaction(json.dumps(tx), propagate=False)
+        self.assertTrue(queued["ok"], queued)
+
+    def test_a_queued_orphan_is_not_judged_again(self):
+        from consensus.facade import TipAdmissionView
+        funded = chain_state.get_balance(ALICE)
+        for amount, name in enumerate(("valid", "refused"), start=5):
+            with self.subTest(verdict=name):
+                db.clear_mempool()
+                with chain_state._balance_lock:
+                    chain_state._balances[ALICE] = funded
+                tx = transfer(SK_ALICE, CAROL, amount, 0)
+                self.queue(tx)
+                if name == "refused":
+                    # The tip balance is below the transfer that sendtx queued.
+                    with chain_state._balance_lock:
+                        chain_state._balances[ALICE] = amount - 1
+                verdict = sendtx._restore_verdict(compute_tx_hash(tx), tx, TipAdmissionView())
+                if name == "refused":
+                    self.assertEqual(verdict.get("code"), "INSUFFICIENT_FUNDS", verdict)
+                else:
+                    self.assertNotIsInstance(verdict, dict, verdict)
+                with patch.object(sendtx, "_restore_verdict",
+                                  wraps=sendtx._restore_verdict) as judge:
+                    result = sendtx.readmit_orphaned_transactions([tx])
+                judge.assert_not_called()
+                self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+                self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
+                self.assertTrue(self.in_mempool(tx))
+
+    def test_a_row_queued_during_the_check_gets_no_drop(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+
+        def sendtx_comes_first(*_args):
+            self.queue(tx)
+            return {"ok": False, "code": "TX_REJECTED", "message": "refused on the tip"}
+
+        with patch.object(sendtx, "_restore_verdict", side_effect=sendtx_comes_first) as judge:
+            result = sendtx.readmit_orphaned_transactions([tx])
+        judge.assert_called_once()
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
+        self.assertTrue(self.in_mempool(tx))
+
+    def test_a_stale_row_of_an_owed_sweep_is_left_to_the_sweep(self):
+        import sqlite3
+        from test_sweep_failed_commit import failed_sweeps
+        self.enterContext(patch.object(chain_state, "_sweep_owed", False, create=True))
+        lost, won = transfer(SK_ALICE, CAROL, 5, 0), transfer(SK_ALICE, MALLORY, 7, 0)
+        lost_hash = compute_tx_hash(lost)
+        self.queue(lost)
+        self.orphan = self.block(2, self.prefix.block_hash, [lost], PROPOSER_A)
+        self.ingest([self.orphan])
+        with quiet(), failed_sweeps(), self.assertRaises(sqlite3.OperationalError):
+            chain_state.maybe_update_canonical_head()
+        self.assertEqual(self.head(), self.orphan.block_hash)
+
+        results = []
+        readmit = sendtx.readmit_orphaned_transactions
+
+        def recorded(txs):
+            results.append(readmit(txs))
+            return results[-1]
+
+        b2 = self.block(2, self.prefix.block_hash, [won], PROPOSER_B)
+        b3 = self.block(3, b2.block_hash, [], PROPOSER_B)
+        self.ingest([b2, b3])
+        with quiet(), failed_sweeps(), \
+                patch.object(sendtx, "readmit_orphaned_transactions", side_effect=recorded), \
+                self.assertRaises(sqlite3.OperationalError):
+            chain_state.maybe_update_canonical_head()
+        self.assertEqual(self.head(), b3.block_hash)
+        self.assertEqual(chain_state.get_sequence_number(ALICE), 1)
+        self.assertTrue(chain_state._sweep_owed)
+
+        self.assertEqual(results, [{"restored": [lost_hash], "dropped": {}}])
+        self.assertIsNone(db.get_dropped_tx(lost_hash))
+        self.assertTrue(self.in_mempool(lost))
+
+        with chain_state.admission_window():
+            self.assertTrue(chain_state.settle_owed_sweep())
+        self.assertFalse(self.in_mempool(lost))
+        self.assertEqual(db.get_dropped_tx(lost_hash)["reason"], "evicted")
+
+
 class TestRestoreAfterTheChainLock(ReorgRestoreTestCase):
     """The restore compiles rules, so no chain lock is held while it runs."""
 
@@ -649,8 +1106,9 @@ class TestRestoreAfterTheChainLock(ReorgRestoreTestCase):
 
         from consensus.facade import TipAdmissionView
         with rule_checks(compile_on_tip) as compile_:
-            self.assertIsNone(sendtx._restore_verdict(rule, TipAdmissionView()),
-                              "the rule is valid on the old tip")
+            self.assertIsInstance(sendtx._restore_verdict(compute_tx_hash(rule), rule,
+                                                          TipAdmissionView()),
+                                  sendtx._Evaluation, "the rule is valid on the old tip")
         compile_.assert_called_once()
         with restore_with_rule_checks(compile_on_tip) as compile_:
             self.win_with()
@@ -870,20 +1328,107 @@ class TestRebuildDuringTheRestore(ReorgRestoreTestCase):
     def test_a_transaction_with_no_journal_check_does_not_wait(self):
         """The replay starts the live sequence numbers again at 0."""
         chain_state._sequence_numbers[ALICE] = 1
-        plain = transfer(SK_ALICE, CAROL, 1, 1)
-        clause = transfer(SK_BOB, CAROL, 1, 0, operations={
-            "0": "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) )."})
+        first, second = retract(SK_ALICE, 1), retract(SK_BOB, 0)
         self.start()
         chain_state._sequence_numbers[ALICE] = 0
-        from consensus import sender_policy
         with journal_checks(None), \
-                patch.object(sender_policy, "clause_builds", return_value=(True, "")):
-            result = sendtx.readmit_orphaned_transactions([plain, clause])
+                patch.object(chain_state, "wait_for_rebuild") as wait:
+            result = sendtx.readmit_orphaned_transactions([first, second])
+        wait.assert_not_called()
         self.assertEqual(result, {
-            "restored": [compute_tx_hash(plain), compute_tx_hash(clause)], "dropped": {}})
+            "restored": [compute_tx_hash(first), compute_tx_hash(second)], "dropped": {}})
+
+    def tau_step_txs(self):
+        """One transaction for each evaluation step that reads the journal."""
+        return {
+            "transfer": transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7"),
+            "custom input": transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7",
+                                     operations={"17": "7"}),
+            "fee only": transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7", operations={}),
+            "clause": transfer(SK_ALICE, CAROL, 1, 0, fee_limit="7", operations={
+                "0": "always ( (o5[t]:bv[24] = { #x000000 }:bv[24]) )."}),
+        }
+
+    @contextlib.contextmanager
+    def tau_steps(self, answer):
+        """Each Tau step calls `answer` with the count of the steps before it."""
+        from consensus import sender_policy
+        count = itertools.count()
+        with patch.object(tau_manager, "communicate_with_tau_multi",
+                          side_effect=lambda **kw: {**_echo_multi(**kw), **answer(next(count))}) \
+                as steps, \
+                patch.object(sender_policy, "clause_builds", return_value=(True, "")):
+            yield steps
+
+    def test_a_rebuild_before_a_tau_step_delays_the_step(self):
+        for name, tx in self.tau_step_txs().items():
+            with self.subTest(name):
+                db.clear_mempool()
+                self.start()
+                with self.restoring([tx], None) as (_compile, results), \
+                        self.tau_steps(lambda _n: {9: "3"}) as steps:
+                    self.assert_waits(results)
+                    steps.assert_not_called()
+                    self.end_all()
+                    deadline = time.monotonic() + EVENT_LIMIT
+                    while not results and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                self.assertEqual(results, [{"restored": [compute_tx_hash(tx)], "dropped": {}}])
+                self.assertEqual(tuple(self.row(tx)[:2]), (7, 3))
+
+    def test_a_rebuild_during_a_tau_step_starts_a_second_check(self):
+        """The verdict and the fee of the row come from the last check."""
+        refusals = {"3": None, "8": "FEE_LIMIT_TOO_LOW"}
+        for name, tx in self.tau_step_txs().items():
+            for first, last in (("2", "3"), ("8", "3"), ("2", "8")):
+                with self.subTest(name, first=first, last=last):
+                    db.clear_mempool()
+                    ended = []
+
+                    def answer(_count):
+                        if ended:
+                            return {9: last}
+                        self.start()
+                        self.end_all()
+                        ended.append(True)
+                        return {9: first}
+
+                    with journal_checks(None), self.tau_steps(answer):
+                        result = sendtx.readmit_orphaned_transactions([tx])
+                    tx_hash, code = compute_tx_hash(tx), refusals[last]
+                    self.assertEqual(result, {
+                        "restored": [] if code else [tx_hash],
+                        "dropped": {tx_hash: code} if code else {}})
+                    if code is None:
+                        self.assertEqual(tuple(self.row(tx)[:2]), (7, 3))
+
+    def test_a_rebuild_delays_the_custom_input_step_of_the_in_process_engine(self):
+        tx = self.tau_step_txs()["custom input"]
+        self.replay()
+        with patch.object(tau_manager, "communicate_with_tau", return_value="ok") as step, \
+                self.restoring([tx], None, checks=rule_checks) as (_compile, results):
+            self.assert_waits(results)
+            step.assert_not_called()
+        self.assertEqual(results, [{"restored": [compute_tx_hash(tx)], "dropped": {}}])
+        step.assert_called_once()
+
+    def test_a_row_queued_during_the_wait_gets_no_drop(self):
+        tx = transfer(SK_ALICE, CAROL, 1, 0)
+
+        def queue_and_time_out(_timeout):
+            db.add_mempool_tx(json.dumps(tx), compute_tx_hash(tx), 1, fee_limit=0,
+                              estimated_fee=0, lane=LANE_FAST)
+            return False
+
+        self.start()
+        with journal_checks(None), \
+                patch.object(chain_state, "wait_for_rebuild", side_effect=queue_and_time_out):
+            result = sendtx.readmit_orphaned_transactions([tx])
+        self.assertEqual(result, {"restored": [compute_tx_hash(tx)], "dropped": {}})
+        self.assertIsNone(db.get_dropped_tx(compute_tx_hash(tx)))
 
     def test_the_wait_for_a_rebuild_has_a_bound(self):
-        plain = transfer(SK_BOB, CAROL, 1, 0)
+        plain = retract(SK_BOB, 0)
         self.start()
         with journal_checks(None) as compile_, \
                 patch.object(sendtx, "_REBUILD_WAIT_SECONDS", 0.05, create=True):

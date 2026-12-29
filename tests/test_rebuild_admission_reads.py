@@ -125,10 +125,14 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
         self.assertEqual(resp["status"], "ok", resp)
         return resp["data"]
 
-    @staticmethod
-    def queue(tx):
-        with patch("tau_manager.communicate_with_tau_multi", side_effect=_echo_multi):
-            return sendtx.queue_transaction(json.dumps(tx), propagate=False)
+    def queue_during_replay(self, tx):
+        """With isolated admission, a replay before its swap stops no Tau step."""
+        context = SimpleNamespace(
+            step=lambda inputs, recheck: _echo_multi(input_stream_values=inputs))
+        with patch("tau_admission.enabled", return_value=True), \
+                patch.object(sendtx._AdmissionTau, "_ctx", lambda _self: context):
+            return self.during_replay(
+                lambda: sendtx.queue_transaction(json.dumps(tx), propagate=False))
 
     def estimate_error(self, tx):
         """The error of `checktx estimate`. A busy estimate slot stops the
@@ -143,7 +147,7 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
 class TestFundsCheckDuringRebuild(RebuildReadsTestCase):
     def test_funded_sender_that_the_replay_does_not_hold_is_admitted(self):
         tx = transfer(SK_ALICE, CAROL, 5, 0)
-        result = self.during_replay(lambda: self.queue(tx))
+        result = self.queue_during_replay(tx)
         self.assertTrue(result["ok"], result)
         self.assertTrue(self.in_mempool(tx))
 
@@ -162,7 +166,7 @@ class TestFaucetDuringRebuild(RebuildReadsTestCase):
         self.assertEqual(chain_state.get_balance(ALICE), 0)
 
         tx = transfer(SK_ALICE, MALLORY, 5, 1)
-        result = self.during_replay(lambda: self.queue(tx))
+        result = self.queue_during_replay(tx)
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["code"], "INSUFFICIENT_FUNDS")
         self.assertEqual(result["details"]["balance"], 0)

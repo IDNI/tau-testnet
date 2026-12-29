@@ -435,7 +435,7 @@ def _build(*, candidate_rules, label, deadline, cwd, env, store, plan=None,
 
 def open_context(*, candidate_rules=(), budget=None, label="admission",
                  cwd=None, env=None, store=None, estimate=False,
-                 precheck=None) -> AdmissionContext:
+                 precheck=None, standby=True) -> AdmissionContext:
     """A fresh context at the committed head, for ONE request.
 
     `precheck` runs after the request gets its slot and before it takes the
@@ -448,7 +448,11 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
     `estimate` takes the single estimate slot, or raises EstimateBusy at once.
     An estimate always builds its own context: it never takes the standby and
     never starts a refill, so it cannot delay the next sendtx.
+
+    With `standby=False` the request also builds its own context and starts no
+    refill, so a background caller leaves the standby to the next sendtx.
     """
+    use_standby = standby and not estimate
     deadline = _Deadline(default_budget() if budget is None else budget)
     if estimate:
         if not _estimate_slot.acquire(blocking=False):
@@ -464,10 +468,10 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
         verdict = precheck() if precheck is not None else None
         if verdict is not None:
             raise RequestRefused(verdict)
-        standby = None if estimate else _standby.take(
-            store=store, candidate_rules=candidate_rules)
-        if standby is not None:
-            session, anchor, plan = standby
+        taken = _standby.take(store=store, candidate_rules=candidate_rules) \
+            if use_standby else None
+        if taken is not None:
+            session, anchor, plan = taken
             try:
                 deadline.watch(session)
             except AdmissionTimeout:
@@ -495,7 +499,7 @@ def open_context(*, candidate_rules=(), budget=None, label="admission",
     finally:
         if release is not None:
             release()
-        if not estimate:
+        if use_standby:
             _standby.refill(store=store, cwd=cwd, env=env)
 
 
