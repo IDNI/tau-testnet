@@ -21,10 +21,13 @@ SPECIAL_STREAMS = {
 MAX_WIDTH = 384
 MAX_NESTING = 32
 MAX_DEPTH = 256
+_MAX_DECIMAL_DIGITS = len(str(1 << MAX_WIDTH))
 
 _WS = " \t\r\n"
 _FORBIDDEN_CHAR_RE = re.compile(r"[^ \t\r\n\x21-\x7e]")
-_STREAM_RE = re.compile(r"[io](?:0|[1-9][0-9]*)")
+# At most 10 digits: int() of a longer index raises at the digit limit of the
+# node, and that limit is a node setting.
+_STREAM_RE = re.compile(r"[io](?:0|[1-9][0-9]{0,9})")
 _ZERO_LEAD_STREAM_RE = re.compile(r"[io]0[0-9]+")
 _TIME_EXPR_RE = re.compile(r"[ \t\r\n]*[A-Za-z0-9][A-Za-z0-9 \t\r\n+*-]*|[ \t\r\n]*-[A-Za-z0-9 \t\r\n+*-]*")
 _BRACKET_AHEAD_RE = re.compile(r"[ \t\r\n]*\[")
@@ -289,7 +292,8 @@ class _Parser:
         digits = tok[1]
         if len(digits) > 1 and digits.startswith("0"):
             raise _fail(f"bit width '{digits}' may not have leading zeros.")
-        width = int(digits)
+        # The length check keeps int() below the digit limit of the node.
+        width = int(digits) if len(digits) <= len(str(MAX_WIDTH)) else 0
         if not 1 <= width <= MAX_WIDTH:
             raise _fail(f"bit width must be between 1 and {MAX_WIDTH}.")
         self.pos += 1
@@ -333,10 +337,12 @@ class _Parser:
             else:
                 if len(body) > 1 and body.startswith("0"):
                     raise _fail("decimal constants may not have leading zeros.")
-                number = int(body)
+                # A longer decimal fits no width, and int() of it can raise at
+                # the digit limit of the node.
+                number = int(body) if len(body) <= _MAX_DECIMAL_DIGITS else None
             width = self.annotation(required=True)
             self.literal_width = max(self.literal_width, width)
-            if number >= 1 << width:
+            if number is None or number >= 1 << width:
                 raise _fail(f"constant {_clip(body)} does not fit in bv[{width}].")
             leaf = _leaf(literal=True)
             if body.startswith("#x"):

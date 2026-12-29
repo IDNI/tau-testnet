@@ -330,18 +330,26 @@ def test_admission_names_the_consensus_streams(tip_view, key):
     )
 
 
-@pytest.mark.parametrize("key,stream", [
-    ("12", 12), ("012", 12), ("14", 14), ("15", 15), ("18", 18), ("25", 25),
-])
-def test_admission_names_a_reserved_stream(tip_view, key, stream):
-    result = validate_user_tx_reserved_domains(_user_tx(operations={key: "1"}), tip_view)
-    assert result.is_valid is False
-    assert result.error == (
+def _reserved(key, stream):
+    return (
         f"Invalid operation target '{key}'. Stream {stream} is reserved "
         "(i12 sender pubkey; i14/i15 consensus stake/mode inputs; "
         "i13 consensus proposer pubkey under tau_validator_set; "
         "i18-i25 co-signature approval slots, which only the node may write)."
     )
+
+
+@pytest.mark.parametrize("key,answer", [
+    ("12", _reserved("12", 12)),
+    ("012", "Invalid operation target '012': a stream index is a plain decimal "
+            "of at most 10 digits."),
+    ("14", _reserved("14", 14)), ("15", _reserved("15", 15)),
+    ("18", _reserved("18", 18)), ("25", _reserved("25", 25)),
+], ids=["12-12", "012-12", "14-14", "15-15", "18-18", "25-25"])
+def test_admission_names_a_reserved_stream(tip_view, key, answer):
+    result = validate_user_tx_reserved_domains(_user_tx(operations={key: "1"}), tip_view)
+    assert result.is_valid is False
+    assert result.error == answer
 
 
 @pytest.mark.parametrize("key", ["2", "3", "4", "5", "17", "26"])
