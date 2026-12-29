@@ -168,6 +168,8 @@ class TipAdmissionView:
 
     def clause_for(self, acceptor_pubkey: str, target_stream: int) -> Optional[str]:
         """The acceptor's currently registered clause body for a stream."""
+        if db._db_conn is None:
+            db.init_db()
         with db._db_lock:
             cur = db._db_conn.cursor()
             cur.execute(
@@ -281,7 +283,7 @@ class TipAdmissionView:
             cur.execute(
                 "SELECT request_id, sender_pubkey, kind, body, offer_id, "
                 "approvers_json, voted_json, declined_json, ready, created_height, "
-                "expire_at_height, status, failure_reason, part "
+                'expire_at_height, status, failure_reason, part, "escape" '
                 "FROM rule_change_requests_v1 WHERE request_id = ?",
                 (request_id,),
             )
@@ -324,6 +326,7 @@ class TipAdmissionView:
             "status": int(row[11] or 0),
             "failure_reason": row[12] or "",
             "part": int(row[13]),
+            "escape": row[14] or "",
         }
 
     def open_requests_for_approver(self, approver_pubkey: str) -> int:

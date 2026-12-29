@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import tau_defs
 
@@ -549,11 +549,12 @@ class RuleChangeRequest:
     sender_pubkey: str
     sequence_number: int
     kind: int
-    part: int                          # policy part, 1 unless kind 1..3 names another
+    part: int                          # kinds 1..3: policy part; 4+: chain, 0 = account-wide
     rule_text: str
     offer_id: str                      # 64 lowercase hex for kind 3, else ""
     approvers: Dict[int, str]          # slot index -> approver pubkey
     expire_at_height: int
+    escape: str = ""                   # "" keeps the delay; else "never" or blocks
 
     @property
     def body(self) -> str:
@@ -586,6 +587,7 @@ class RuleChangeRequest:
             offer_id=self.offer_id,
             approvers=self.approvers,
             expire_at_height=self.expire_at_height,
+            escape=self.escape,
         )
 
     @property
@@ -635,15 +637,20 @@ def parse_rule_change_request_checked(
     if kind not in _RULE_CHANGE_KINDS:
         return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}"
 
-    part = tau_defs.DEFAULT_POLICY_PART
-    if "part" in tx:
-        part = tx["part"]
+    if tau_defs.kind_target(kind)[0] == 0:
+        if "chain" in tx:
+            return None, "this kind carries no chain"
+        part = tx.get("part", tau_defs.DEFAULT_POLICY_PART)
         if isinstance(part, bool) or not isinstance(part, int) \
                 or not tau_defs.DEFAULT_POLICY_PART <= part <= tau_defs.MAX_POLICY_PARTS:
             return None, f"part must be an integer 1..{tau_defs.MAX_POLICY_PARTS}"
-        if tau_defs.kind_target(kind)[0] != 0 \
-                and part != tau_defs.DEFAULT_POLICY_PART:
+    else:
+        if "part" in tx:
             return None, "this kind carries no part"
+        part = tx.get("chain", tau_defs.ACCOUNT_CHAIN)
+        if isinstance(part, bool) or not isinstance(part, int) \
+                or not tau_defs.ACCOUNT_CHAIN <= part <= tau_defs.MAX_POLICY_PARTS:
+            return None, f"chain must be an integer 0..{tau_defs.MAX_POLICY_PARTS}"
 
     rule_text = tx.get("rule_text", "")
     if rule_text is None:
@@ -661,6 +668,19 @@ def parse_rule_change_request_checked(
         return None, "this kind needs a non-empty rule_text"
     if not has_body and rule_text != "":
         return None, "this kind carries no rule_text"
+
+    escape = ""
+    if "escape_blocks" in tx:
+        if not has_body:
+            return None, "this kind carries no escape_blocks"
+        value = tx["escape_blocks"]
+        is_blocks = (not isinstance(value, bool) and isinstance(value, int)
+                     and 1 <= value <= tau_defs.MAX_ESCAPE_DELAY_BLOCKS)
+        if not is_blocks and value != tau_defs.ESCAPE_NEVER:
+            return None, (f"escape_blocks must be an integer 1.."
+                          f"{tau_defs.MAX_ESCAPE_DELAY_BLOCKS} or "
+                          f'"{tau_defs.ESCAPE_NEVER}"')
+        escape = str(value)
 
     offer_id = tx.get("offer_id", "")
     if offer_id is None:
@@ -701,6 +721,7 @@ def parse_rule_change_request_checked(
         offer_id=offer_id,
         approvers=approvers,
         expire_at_height=expire_at,
+        escape=escape,
     ), ""
 
 
@@ -783,6 +804,7 @@ class RuleChangeRequestEntry:
     ready: bool = False
     # Node-local, never hashed: why a failed request failed. Replay re-derives it.
     failure_reason: str = ""
+    escape: str = ""
 
     @property
     def body_hash(self) -> bytes:
@@ -984,6 +1006,7 @@ class ApprovalRequestLifecycleManager:
                     entry.status,
                     entry.declined,
                     entry.ready,
+                    entry.escape,
                 )
                 for request_id, entry in self.rule_change_requests.items()
             ],
@@ -1280,14 +1303,18 @@ class ApprovalRequestLifecycleManager:
         entry.ready = True
         return True
 
-    def mark_escape_due_ready(self, height: int) -> List[bytes]:
-        """Flag every OPEN request whose delay has passed, in id order."""
-        due = sorted(
-            rid for rid, e in self.open_rule_changes().items()
-            if not e.ready
-            and tau_defs.escape_eligible(e.kind)
-            and height >= e.created_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
-        )
+    def mark_escape_due_ready(
+        self, height: int,
+        delay_for: Callable[[RuleChangeRequestEntry], Optional[int]],
+    ) -> List[bytes]:
+        """Flag every OPEN request whose delay in force has passed, in id order."""
+        due = []
+        for rid, entry in sorted(self.open_rule_changes().items()):
+            if entry.ready:
+                continue
+            delay = delay_for(entry)
+            if delay is not None and height >= entry.created_height + delay:
+                due.append(rid)
         for rid in due:
             self.rule_change_requests[rid].ready = True
         return due
@@ -1330,6 +1357,7 @@ class ApprovalRequestLifecycleManager:
             approvers=dict(request.approvers),
             created_height=int(created_height),
             expire_at_height=request.expire_at_height,
+            escape=request.escape,
         )
         return True
 
@@ -1368,13 +1396,15 @@ class ApprovalRequestLifecycleManager:
 
     def resolve_open_rule_changes_for_sender(
         self, pubkey: str, status: int, *, except_id: Optional[bytes] = None,
-        reason: str = "",
+        reason: str = "", part: Optional[int] = None,
     ) -> List[bytes]:
-        """Terminate every open rule-change request of one sender, in id order."""
+        """Terminate the open rule-change requests of one sender, in id order:
+        all of them, or those naming `part`."""
         target = _normalize_pubkey(pubkey)
         doomed = sorted(
             rid for rid, e in self.open_rule_changes().items()
             if e.sender_pubkey == target and rid != except_id
+            and (part is None or e.part == part)
         )
         for rid in doomed:
             self.resolve_rule_change(rid, status, reason)
@@ -1454,5 +1484,6 @@ class ApprovalRequestLifecycleManager:
                 "expire_at_height": entry.expire_at_height,
                 "status": entry.status,
                 "failure_reason": entry.failure_reason,
+                "escape": entry.escape,
             })
         return rows

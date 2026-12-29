@@ -402,7 +402,7 @@ def test_unreadable_clause_and_guard_only_and_kind_paths():
     # --kind and --request-id paths remain focused on the judging authority rule
     kind_data = _data(getapprovalslots.execute(f"getapprovalslots {A} --kind 1", None))
     assert kind_data["judge_status"] == "judge"
-    assert kind_data["judge_level"] == 1
+    assert [j["level"] for j in kind_data["judges"]] == [1]
     assert kind_data["slots"] == {"18": AUTH}
     assert "clause_sha256" not in kind_data
     assert "has_clause" not in kind_data

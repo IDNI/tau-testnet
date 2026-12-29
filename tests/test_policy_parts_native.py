@@ -77,7 +77,7 @@ def test_part_2_needs_its_approver_and_the_account_wide_one(real):
 
 @pytest.mark.parametrize("part", OTHER_PARTS)
 @pytest.mark.parametrize("kind", PART_KINDS)
-def test_parts_3_and_4_need_the_account_wide_approver_alone(real, kind, part):
+def test_parts_above_2_need_the_account_wide_approver_alone(real, kind, part):
     body = _template(X, Y, Z)
     assert not _blocked(body, kind, part, {20: Z})
     assert _blocked(body, kind, part, {18: X, 19: Y})
@@ -95,9 +95,9 @@ def test_every_kind_of_part_1_and_2_is_judged_by_the_part(real, kind):
 
 def test_replacing_the_guard_needs_the_account_wide_approver_alone(real):
     body = _template(X, Y, Z)
-    assert not _blocked(body, SET_GUARD, 1, {20: Z})
-    assert _blocked(body, SET_GUARD, 1, {18: X, 19: Y})
-    assert _blocked(body, SET_GUARD, 1)
+    assert not _blocked(body, SET_GUARD, 0, {20: Z})
+    assert _blocked(body, SET_GUARD, 0, {18: X, 19: Y})
+    assert _blocked(body, SET_GUARD, 0)
 
 
 def test_a_transfer_must_pass_every_part_and_the_refusal_names_the_part(real):

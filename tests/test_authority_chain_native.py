@@ -98,13 +98,14 @@ def _needs_x_at_18(key=X):
 def _verdict_blocks(body, kind, voted=None):
     return sender_policy.clause_blocks(
         body, sender_policy.change_inputs(
-            kind, TIMESTAMP, sender_policy.slot_literals(voted), part=1), pool="apply")[0]
+            kind, TIMESTAMP, sender_policy.slot_literals(voted),
+            part=1 if tau_defs.kind_target(kind)[0] == 0 else 0), pool="apply")[0]
 
 
 def _judged_blocked(bodies, kind, voted=None):
     return sender_policy.rule_change_blocked(
         lambda who, idx: bodies.get(idx), SENDER, kind, TIMESTAMP,
-        part=1, pool="apply", voted=voted)[0]
+        part=1 if tau_defs.kind_target(kind)[0] == 0 else 0, pool="apply", voted=voted)[0]
 
 
 # --- kinds 1..11 reach a body ---------------------------------------------------------
@@ -169,7 +170,7 @@ def test_the_old_style_weaker_guard_is_unsafe_at_top_one(real):
     result = _classify(body)
     assert result["verdict"] == audit.VERDICT_UNSAFE
     assert {"kind": tau_defs.authority_kind("set", 2), "part": None} in result["allowed"]
-    assert all({"kind": 2, "part": part} in result["blocked"] for part in (1, 2, 3, 4))
+    assert all({"kind": 2, "part": part} in result["blocked"] for part in range(1, 9))
     assert {"kind": 5, "part": None} in result["blocked"]
 
 
@@ -193,8 +194,8 @@ def test_the_shipped_allow_list_weaker_template_is_safe_at_top_one(real):
     result = _classify(body)
     assert result["verdict"] == audit.VERDICT_SAFE
     assert result["allowed"] == (
-        [{"kind": 1, "part": part} for part in (1, 2, 3, 4)]
-        + [{"kind": 3, "part": part} for part in (1, 2, 3, 4)]
+        [{"kind": 1, "part": part} for part in range(1, 9)]
+        + [{"kind": 3, "part": part} for part in range(1, 9)]
         + [{"kind": 4, "part": None}])
     assert result["self_replaceable"] is True
     assert {"kind": tau_defs.authority_kind("set", 2), "part": None} in result["blocked"]

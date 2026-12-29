@@ -9,8 +9,12 @@ from unittest.mock import patch
 import pytest
 
 import tau_defs
-from consensus.approvals import parse_rule_change_request
+from consensus.approvals import (
+    parse_rule_change_request,
+    parse_rule_change_request_checked,
+)
 from consensus.tx_signing import verify_tx_signature
+from tau_testnet_cli import rpc as rpc_mod
 from tau_testnet_cli import cli, keys as keys_mod
 
 POLICY = "always ( o5[t]:bv[24] = { #x000003 }:bv[24] )."
@@ -28,7 +32,14 @@ def _ok(data):
     return json.dumps({"status": "ok", "command": "x", "data": data})
 
 
-def _run(argv, responses=None, recorded=None):
+def _probe_reply(command):
+    """What the node says when asked about a request before it is built."""
+    draft = json.loads(command[len("getapprovalpreview "):])
+    delay = tau_defs.default_escape_delay(tau_defs.kind_target(draft["kind"])[0])
+    return _ok({"available": True, "escape_delay_blocks": delay, "warnings": []})
+
+
+def _run(argv, responses=None, recorded=None, probe=None):
     responses = list(responses or [])
 
     def fake_send(command, host, port, *, timeout=10.0, max_bytes=None):
@@ -36,6 +47,10 @@ def _run(argv, responses=None, recorded=None):
             recorded.append(command)
         if command.startswith("checktx estimate "):
             return _ok({"estimated_fee": "13"})
+        if command.startswith("getapprovalpreview ") and '"probe": false' in command:
+            if isinstance(probe, Exception):
+                raise probe
+            return probe if probe is not None else _probe_reply(command)
         if not responses:
             raise AssertionError(f"no canned response for {command!r}")
         return responses.pop(0)
@@ -192,7 +207,7 @@ def test_preview_asks_the_node_and_prints_a_summary(alice):
          "--approver", f"18={APPROVER}"],
         [_ok({
             "request_type": "rule_change", "kind_name": "revoke_guard",
-            "judge_status": "judge", "judge_level": 1, "escape_eligible": True,
+            "judge_status": "judge", "judges": [], "escape_eligible": True,
             "executes_immediately": False, "satisfiable": True,
             "required_approvers": {"18": APPROVER},
             "allowing_subsets": [[18]], "screen": {"ok": True, "error": None},
@@ -215,7 +230,7 @@ def test_preview_reports_immediate_execution(alice):
     rc, out, _ = _run(
         ["policy", "guard", "revoke", "--key", "alice", "--preview"],
         [_ok({"kind_name": "revoke_guard", "judge_status": "none",
-              "judge_level": None, "escape_eligible": True,
+              "judges": [], "escape_eligible": True,
               "executes_immediately": True, "available": True,
               "escape_delay_blocks": 1000})],
     )
@@ -330,3 +345,205 @@ def test_a_failed_rule_change_row_shows_why():
                for line in cli.render_rule_change_row(row))
     assert not any("why it failed" in line
                    for line in cli.render_rule_change_row(_rc_row()))
+
+
+# --- part chains and escape delays ---------------------------------------------
+
+def _node_says(delay, *warnings):
+    return _ok({"available": True, "escape_delay_blocks": delay,
+                "warnings": list(warnings)})
+
+
+def _guard_set(*extra):
+    return ["policy", "guard", "set", "--key", "alice", "--body", GUARD, *extra]
+
+
+@pytest.mark.parametrize("argv,kind,chain", [
+    (_guard_set("--part", "2"), 4, 2),
+    (_guard_set(), 4, 0),
+    (["policy", "guard", "revoke", "--key", "alice", "--part", "8"], 5, 8),
+    (["policy", "guard", "revoke", "--key", "alice"], 5, 0),
+])
+def test_guard_commands_name_the_chain(alice, argv, kind, chain):
+    recorded = []
+    rc, _, err = _run(argv, [SEQ, SENT], recorded)
+    assert rc == 0, err
+    tx = _sent(recorded)
+    assert (tx["kind"], tx["chain"]) == (kind, chain) and "part" not in tx
+    assert parse_rule_change_request(tx).part == chain
+
+
+@pytest.mark.parametrize("given,sent", [("1", 1), ("9000", 9000), ("never", "never")])
+def test_the_escape_flag_reaches_the_signed_transaction(alice, given, sent):
+    recorded = []
+    rc, _, err = _run(_guard_set("--escape", given), [SEQ, SENT], recorded)
+    assert rc == 0, err
+    tx = _sent(recorded)
+    assert tx["escape_blocks"] == sent and verify_tx_signature(tx)[0]
+    assert parse_rule_change_request(tx).escape == str(sent)
+
+
+@pytest.mark.parametrize("bad", ["0", "9001", "-1", "1.5", "Never", ""])
+def test_a_bad_escape_flag_is_refused(alice, bad):
+    with redirect_stderr(io.StringIO()), pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(_guard_set(f"--escape={bad}"))
+    assert exc.value.code == 2
+
+
+def test_a_revoke_takes_no_escape(alice):
+    with redirect_stderr(io.StringIO()), pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(
+            ["policy", "guard", "revoke", "--key", "alice", "--escape", "5"])
+    assert exc.value.code == 2
+    recorded = []
+    rc, _, err = _run(
+        ["policy", "change", "request", "--key", "alice", "--kind", "revoke",
+         "--escape", "5"], [], recorded)
+    assert rc != 0 and "--escape" in err and recorded == []
+
+
+@pytest.mark.parametrize("delay,expiry", [
+    (5, 2000), (1000, 2000), (3000, 6000), (9000, 10000), (None, 2000)])
+def test_the_default_expiry_follows_the_delay_in_force(alice, delay, expiry):
+    recorded = []
+    rc, _, err = _run(_guard_set(), [SEQ, SENT], recorded, probe=_node_says(delay))
+    assert rc == 0, err
+    assert _sent(recorded)["expire_at_height"] == TIP + 1 + expiry
+    assert "time escape" not in err
+
+
+def test_an_expiry_shorter_than_the_delay_in_force_warns(alice):
+    recorded = []
+    rc, _, err = _run(_guard_set("--expire-in", "3000"), [SEQ, SENT], recorded,
+                      probe=_node_says(3000))
+    assert rc == 0, err
+    assert "before the 3000-block time escape" in err
+    assert _sent(recorded)["expire_at_height"] == TIP + 1 + 3000
+
+
+def test_the_node_is_asked_without_a_search(alice):
+    recorded = []
+    _run(_guard_set("--part", "3", "--escape", "never"), [SEQ, SENT], recorded)
+    draft = json.loads(recorded[0][len("getapprovalpreview "):])
+    assert draft["probe"] is False
+    assert draft["chain"] == 3 and draft["escape_blocks"] == "never"
+    assert sum(c.startswith("getapprovalpreview") for c in recorded) == 1
+
+
+def test_warnings_go_to_stderr_and_json_stays_valid(alice):
+    rc, out, err = _run(_guard_set("--json"), [SEQ, SENT],
+                        probe=_node_says(1000, "first thing.", "second thing."))
+    assert rc == 0, err
+    assert "warning: first thing.\n" in err and "warning: second thing.\n" in err
+    assert json.loads(out)["submitted"]["kind"] == 4
+
+
+def test_a_node_that_cannot_answer_does_not_stop_the_request(alice):
+    recorded = []
+    failed = json.dumps({"status": "error", "command": "x",
+                         "error": {"code": "TAU_ERROR", "message": "no\nanswer"}})
+    rc, _, err = _run(_guard_set(), [SEQ, SENT], recorded, probe=failed)
+    assert rc == 0, err
+    assert [line for line in err.splitlines() if "could not ask the node" in line] == [
+        "warning: could not ask the node about this request (no answer); "
+        "assuming the default delay"]
+    assert _sent(recorded)["expire_at_height"] == TIP + 1 + 2000
+
+
+@pytest.mark.parametrize("failure", [
+    rpc_mod.RpcTimeoutError("timed out"), rpc_mod.RpcConnectionError("refused")])
+def test_a_transport_failure_of_the_question_does_not_stop_the_request(alice, failure):
+    recorded = []
+    rc, _, err = _run(_guard_set(), [SEQ, SENT], recorded, probe=failure)
+    assert rc == 0, err
+    assert [line for line in err.splitlines() if "could not ask the node" in line] == [
+        "warning: could not ask the node about this request "
+        f"({failure}); assuming the default delay"]
+    assert _sent(recorded)["kind"] == 4
+
+
+def test_a_reply_without_a_delay_counts_as_no_answer(alice):
+    recorded = []
+    rc, _, err = _run(_guard_set(), [SEQ, SENT], recorded,
+                      probe=_ok({"available": False}))
+    assert rc == 0, err
+    assert "could not ask the node" in err
+    assert _sent(recorded)["expire_at_height"] == TIP + 1 + 2000
+
+
+@pytest.mark.parametrize("extra,chain", [(["--part", "2"], 2), ([], 0)])
+def test_the_guard_preview_draft_passes_the_real_parser(alice, extra, chain):
+    recorded = []
+    rc, _, err = _run(
+        _guard_set("--preview", "--escape", "never", *extra),
+        [_ok({"available": True})], recorded)
+    assert rc == 0, err
+    draft = json.loads(recorded[0][len("getapprovalpreview "):])
+    assert "part" not in draft and "probe" not in draft
+    request, why = parse_rule_change_request_checked({
+        **{k: v for k, v in draft.items() if k != "request_type"},
+        "tx_type": "rule_change_request",
+        "sequence_number": 0, "expire_at_height": 0})
+    assert request is not None, why
+    assert request.part == chain and request.escape == "never"
+
+
+def test_the_preview_prints_judges_delays_and_warnings(alice):
+    rc, out, _ = _run(_guard_set("--preview", "--escape", "never"), [_ok({
+        "kind": 4, "kind_name": "set_guard", "available": True,
+        "judge_status": "judge",
+        "judges": [{"name": "part 1 R1"}, {"name": "account-wide R1"}],
+        "escape_delay_blocks": None, "escape_eligible": False,
+        "escape_blocks": "never", "warnings": ["careful."]})])
+    assert rc == 0
+    assert "judged by: part 1 R1, account-wide R1" in out
+    assert "delay in force: never" in out
+    assert "requested delay: never" in out
+    assert "warning: careful." in out
+
+
+def test_guard_show_lists_every_chain_with_its_delay(alice):
+    rc, out, _ = _run(["policy", "guard", "show", APPROVER], [_ok({"authority_rules": [
+        {"chain": 0, "level": 1, "body": "body-one", "escape_blocks": 1000},
+        {"chain": 2, "level": 2, "body": "body-two", "escape_blocks": "never"}]})])
+    assert rc == 0
+    assert f"R1 for {APPROVER}:\nbody-one\n  escape delay: 1000 blocks" in out
+    assert f"part 2 R2 for {APPROVER}:\nbody-two\n  escape delay: never" in out
+
+
+def test_policy_parts_shows_the_delay_of_each_part(alice):
+    offers = _ok({"policy_parts": [{"part": 1, "body": "b", "escape_blocks": 50}]})
+    rc, out, _ = _run(["policy", "parts", APPROVER], [offers, _ok({"parts": []})])
+    assert rc == 0 and "escape delay: 50 blocks" in out
+
+
+@pytest.mark.parametrize("flags,suffix", [
+    (["--kind", "1", "--part", "2"], "--kind 1 --part 2"),
+    (["--kind", "4", "--chain", "0"], "--kind 4 --chain 0"),
+])
+def test_approval_slots_passes_the_scope_on(flags, suffix):
+    recorded = []
+    rc, _, _ = _run(["approval", "slots", APPROVER, *flags], [_ok({})], recorded)
+    assert rc == 0
+    assert recorded == [f"getapprovalslots {APPROVER} {suffix}"]
+
+
+@pytest.mark.parametrize("over,expected", [
+    ({"escape_blocks": None, "escape_delay_blocks": 1000},
+     ["requested delay: keeps the present delay", "delay in force: 1000 blocks"]),
+    ({"escape_blocks": "never", "escape_delay_blocks": None},
+     ["requested delay: never", "delay in force: never"]),
+    ({"escape_blocks": 7, "escape_delay_blocks": 50},
+     ["requested delay: 7 blocks", "delay in force: 50 blocks"]),
+    ({"kind": 5, "escape_blocks": None, "escape_delay_blocks": 1000},
+     ["requested delay: removes this rule's delay"]),
+])
+def test_a_row_prints_chain_judges_and_delays(over, expected):
+    row = {**_rc_row(), "kind": 4, "chain": 2, "target_level": 1,
+           "judge_status": "judge",
+           "judges": [{"name": "part 2 R1"}, {"name": "account-wide R1"}], **over}
+    text = "\n".join(cli.render_rule_change_row(row))
+    assert "chain: part 2" in text
+    assert "targets R1, judged by part 2 R1 and account-wide R1" in text
+    for line in expected:
+        assert line in text

@@ -1,4 +1,4 @@
-"""Policy parts: an account holds up to four o5 policy parts, a transfer passes
+"""Policy parts: an account holds up to eight o5 policy parts, a transfer passes
 only if every part allows it, and a rule-change request names its part."""
 import copy
 import json
@@ -127,17 +127,17 @@ def test_part_indices_round_trip():
         assert tau_defs.is_policy_part_index(index)
     assert tau_defs.policy_part_index(1) == tau_defs.USER_POLICY_STREAM_INDEX == 5
     assert tau_defs.policy_part_index(2) == 0xFFFF0002
-    assert tau_defs.policy_part_indices() == [5, 0xFFFF0002, 0xFFFF0003, 0xFFFF0004]
+    assert tau_defs.policy_part_indices() == [5] + [0xFFFF0000 + p for p in range(2, 9)]
 
 
-@pytest.mark.parametrize("bad", [0, 5, -1, True, False, None, "2", 2.0, 100])
+@pytest.mark.parametrize("bad", [0, 9, -1, True, False, None, "2", 2.0, 100])
 def test_part_index_refuses_what_is_not_a_part(bad):
     with pytest.raises(ValueError):
         tau_defs.policy_part_index(bad)
 
 
 @pytest.mark.parametrize("index", [
-    0, 4, 6, 0xFFFF0000, 0xFFFF0001, 0xFFFF0005, 0xFFFFFFFF, True, None, "5", -5])
+    0, 4, 6, 0xFFFF0000, 0xFFFF0001, 0xFFFF0009, 0xFFFFFFFF, True, None, "5", -5])
 def test_part_lookup_refuses_what_is_not_a_part_index(index):
     assert tau_defs.policy_part(index) is None
     assert not tau_defs.is_policy_part_index(index)
@@ -175,21 +175,21 @@ def test_a_named_part_is_read(part):
     assert why == "" and request.part == part
 
 
-@pytest.mark.parametrize("bad", [None, True, False, "1", "2", 0, 5, -1, 1.0, [1], {}])
+@pytest.mark.parametrize("bad", [None, True, False, "1", "2", 0, 9, -1, 1.0, [1], {}])
 def test_a_malformed_part_is_refused(bad):
     request, why = _parse(part=bad)
     assert request is None and "part" in why
 
 
 @pytest.mark.parametrize("kind", range(4, tau_defs.RULE_CHANGE_KIND_MAX + 1))
-def test_kinds_four_and_up_carry_no_part_other_than_one(kind):
+def test_kinds_four_and_up_carry_no_part(kind):
     text = "always ( o5[t]:bv[24] = { #x000001 }:bv[24] )." if \
         tau_defs.kind_target(kind)[1] == "set" else ""
     tx = _tx(_request(kind, text=text))
-    assert parse_rule_change_request_checked(tx)[0] is not None
-    assert parse_rule_change_request_checked(dict(tx, part=1))[0].part == 1
-    request, why = parse_rule_change_request_checked(dict(tx, part=2))
-    assert request is None and why == "this kind carries no part"
+    assert parse_rule_change_request_checked(tx)[0].part == 0
+    for part in (1, 2):
+        request, why = parse_rule_change_request_checked(dict(tx, part=part))
+        assert request is None and why == "this kind carries no part"
 
 
 @pytest.mark.parametrize("kind", [KIND_SET, KIND_REVOKE, KIND_ACCEPT])
@@ -301,14 +301,14 @@ def test_the_part_round_trips_through_the_database_and_a_restart(
     lm.recompute_approval_threshold()
     chain_state._lifecycle_manager = lm
     requests = [_request(seq=i, part=part) for i, part in enumerate((1, 2, 3, 4), 1)]
-    requests.append(_request(KIND_SET_GUARD, seq=9, text=SET_TEXT))
+    requests.append(_request(KIND_SET_GUARD, seq=9, text=SET_TEXT, part=3))
     for req in requests:
         assert lm.approval_requests.submit_rule_change(req, 12)
     before = copy.deepcopy(lm.approval_requests.rule_change_requests)
     before_root = lm.approval_requests.requests_root()
 
     rows = {r["request_id"]: r for r in lm.approval_requests.snapshot_rule_change_requests()}
-    assert [rows[r.request_id_hex]["part"] for r in requests] == [1, 2, 3, 4, 1]
+    assert [rows[r.request_id_hex]["part"] for r in requests] == [1, 2, 3, 4, 3]
 
     chain_state.commit_state_to_db("head-hash", 20)
     chain_state._lifecycle_manager = ConsensusLifecycleManager(active_validators=["d" * 96])
@@ -316,7 +316,7 @@ def test_the_part_round_trips_through_the_database_and_a_restart(
     reloaded = chain_state._lifecycle_manager.approval_requests
     assert reloaded.rule_change_requests == before
     assert reloaded.requests_root() == before_root
-    assert [reloaded.get_rule_change(r.request_id).part for r in requests] == [1, 2, 3, 4, 1]
+    assert [reloaded.get_rule_change(r.request_id).part for r in requests] == [1, 2, 3, 4, 3]
     assert [r["part"] for r in db.load_rule_change_requests()
             if r["request_id"] == requests[2].request_id_hex] == [3]
 
@@ -363,8 +363,9 @@ def test_the_part_is_fed_to_the_guard_for_kinds_one_to_three(kind, part):
 
 
 @pytest.mark.parametrize("kind", range(4, tau_defs.RULE_CHANGE_KIND_MAX + 1))
-def test_zero_is_fed_to_the_guard_for_authority_kinds(kind):
-    assert sender_policy.change_inputs(kind, 7, part=1)["i2"] == "0"
+def test_an_authority_kind_feeds_the_guard_the_chain_it_is_given(kind):
+    assert sender_policy.change_inputs(kind, 7, part=0)["i2"] == "0"
+    assert sender_policy.change_inputs(kind, 7, part=3)["i2"] == "3"
 
 
 def test_the_part_is_a_required_argument():
@@ -480,11 +481,11 @@ def test_revoking_a_registered_part_is_allowed():
     assert post.rule_offers.clause_for(*PART_KEYS[1]) == SET_BODY2
 
 
-def test_part_five_is_refused_with_the_same_text():
-    tx = _tx(_request(part=5))
+def test_part_nine_is_refused_with_the_same_text():
+    tx = _tx(_request(part=9))
     admitted = _admit(tx, _lm())
     result, post, _ = _apply(tx)
-    message = "part must be an integer 1..4"
+    message = "part must be an integer 1..8"
     assert not admitted.is_valid and message in admitted.error
     assert message in _logs(result)
     assert tx["tx_id"] not in result.accepted_tx_ids
@@ -492,10 +493,10 @@ def test_part_five_is_refused_with_the_same_text():
 
 
 def test_the_state_check_refuses_a_part_above_the_cap():
-    text = sender_policy.rule_change_state_error(lambda *a: None, ALICE, 1, 5)
-    assert text == "policy part must be 1..4"
+    text = sender_policy.rule_change_state_error(lambda *a: None, ALICE, 1, 9)
+    assert text == "policy part must be 1..8"
     assert sender_policy.rule_change_state_error(lambda *a: None, ALICE, 2, 0)
-    assert sender_policy.rule_change_state_error(lambda *a: None, ALICE, 1, 4) is None
+    assert sender_policy.rule_change_state_error(lambda *a: None, ALICE, 1, 8) is None
 
 
 def test_a_duplicate_names_the_part_in_its_text():
@@ -828,7 +829,7 @@ def test_submit_decision_refuses_a_part_outside_the_cap():
         offer_id=offer_id, actor_pubkey=screen_h.ALICE, accept=True,
         rule_text=OFFER_TEXT)
     with pytest.raises(ValueError):
-        offers.submit_decision(decision, 5)
+        offers.submit_decision(decision, 9)
     assert offer_id in offers.offered
     assert offer_id not in offers.resolved
     assert not offers.accepted_clauses

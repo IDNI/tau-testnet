@@ -247,6 +247,7 @@ def execute(raw_command: str, container):
         registry = [
             c for c in database.load_rule_clauses()
             if not tau_defs.is_authority_index(int(c.get("target_stream", -1)))
+            and not tau_defs.is_setting_index(int(c.get("target_stream", -1)))
         ]
     except Exception as exc:
         return api_response.error_response(

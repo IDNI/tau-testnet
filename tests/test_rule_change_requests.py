@@ -74,7 +74,9 @@ OFFER_ID = OFFER.offer_id_hex
 
 
 def _request(kind=KIND_SET, *, sender=ALICE, seq=0, text=None, offer_id="",
-             approvers=None, expire=EXPIRE, part=1):
+             approvers=None, expire=EXPIRE, part=None):
+    if part is None:
+        part = 1 if tau_defs.kind_target(kind)[0] == 0 else 0
     if text is None:
         text = {KIND_SET: SET_TEXT, KIND_SET_GUARD: GUARD_TEXT,
                 KIND_ACCEPT: OFFER_TEXT}.get(kind, "")
@@ -100,12 +102,18 @@ def _tx(req, *, sk=SK_ALICE, tx_id=None, fee_limit="100", signer=None):
         "kind": req.kind,
         "approvers": {str(k): v for k, v in req.approvers.items()},
     }
-    if req.part != 1:
-        tx["part"] = req.part
+    if tau_defs.kind_target(req.kind)[0] == 0:
+        if req.part != 1:
+            tx["part"] = req.part
+    elif req.part != 0:
+        tx["chain"] = req.part
     if req.rule_text:
         tx["rule_text"] = req.rule_text
     if req.offer_id:
         tx["offer_id"] = req.offer_id
+    if req.escape:
+        tx["escape_blocks"] = (req.escape if req.escape == tau_defs.ESCAPE_NEVER
+                               else int(req.escape))
     return sign_tx(tx, sk)
 
 
@@ -292,7 +300,7 @@ def test_kinds_without_a_body_hash_the_empty_string():
 
 @pytest.mark.parametrize("mutate", [
     lambda t: t.update(kind=0),
-    lambda t: t.update(kind=12),
+    lambda t: t.update(kind=20),
     lambda t: t.update(kind=True),
     lambda t: t.update(kind="1"),
     lambda t: t.update(sequence_number="0"),

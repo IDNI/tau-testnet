@@ -63,6 +63,7 @@ ANY = "Guard: Any policy change needs co-signer X"
 TWO_OF_THREE = "Guard: 2 of 3 co-signers for any policy change"
 REVOKE_ONLY = "Guard: Revoking needs a co-signer (weaker)"
 PER_PART = "Guard: one approver per policy part, plus an account-wide one"
+ACCOUNT_WIDE = "Guard: account-wide co-signer on slot 22"
 
 
 def _env():
@@ -94,14 +95,24 @@ def _guard_body(name, **keys):
 def _blocked(body, kind, voted=None):
     blocked, detail = sender_policy.rule_change_blocked(
         lambda who, idx: body if idx == tau_defs.RULE_CHANGE_GUARD_INDEX else None,
-        SENDER, kind, TIMESTAMP, part=1, pool="apply", voted=voted)
+        SENDER, kind, TIMESTAMP, part=1 if tau_defs.kind_target(kind)[0] == 0 else 0, pool="apply", voted=voted)
     return blocked
 
 
 # --- (a) the shipped templates ------------------------------------------------------
 
-def test_there_are_four_shipped_guard_templates():
-    assert set(GUARDS) == {ANY, TWO_OF_THREE, REVOKE_ONLY, PER_PART}
+def test_there_are_five_shipped_guard_templates():
+    assert set(GUARDS) == {ANY, TWO_OF_THREE, REVOKE_ONLY, PER_PART, ACCOUNT_WIDE}
+
+
+def test_the_account_wide_guard_reads_only_slot_22(real):
+    body = _guard_body(ACCOUNT_WIDE, **{PLACEHOLDER_A: X})
+    assert real.validate(body).ok
+    for kind in KINDS:
+        assert _blocked(body, kind)
+        assert not _blocked(body, kind, {22: X})
+        assert _blocked(body, kind, {22: OTHER})
+        assert _blocked(body, kind, {18: X})
 
 
 @pytest.mark.parametrize("name", [ANY, TWO_OF_THREE, REVOKE_ONLY])

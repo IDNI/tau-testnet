@@ -135,13 +135,25 @@ def execute(raw_command: str, container):
         }
         for clause in own
         if not tau_defs.is_authority_index(int(clause["target_stream"]))
+        and not tau_defs.is_setting_index(int(clause["target_stream"]))
         and tau_defs.policy_part(int(clause["target_stream"]))
         in (None, tau_defs.DEFAULT_POLICY_PART)
     ]
+    registered = {int(c["target_stream"]): c["clause_body"] for c in own}
+
+    def delay_of(chain, level):
+        text = registered.get(tau_defs.escape_delay_index(chain, level))
+        if text is None:
+            default = tau_defs.default_escape_delay(level)
+            return tau_defs.ESCAPE_NEVER if default is None else default
+        return text if text == tau_defs.ESCAPE_NEVER else int(text)
+
     policy_parts = sorted(
         (
             {"part": tau_defs.policy_part(int(c["target_stream"])),
-             "body": c["clause_body"]}
+             "body": c["clause_body"],
+             "escape_blocks": delay_of(
+                 tau_defs.policy_part(int(c["target_stream"])), 0)}
             for c in own
             if tau_defs.policy_part(int(c["target_stream"])) is not None
         ),
@@ -149,11 +161,12 @@ def execute(raw_command: str, container):
     )
     authority_rules = sorted(
         (
-            {"level": tau_defs.authority_level(int(c["target_stream"])),
-             "body": c["clause_body"]}
-            for c in own if tau_defs.is_authority_index(int(c["target_stream"]))
+            {"chain": slot[0], "level": slot[1], "body": c["clause_body"],
+             "escape_blocks": delay_of(*slot)}
+            for c in own
+            if (slot := tau_defs.authority_slot(int(c["target_stream"]))) is not None
         ),
-        key=lambda rule: rule["level"],
+        key=lambda rule: (rule["chain"], rule["level"]),
     )
 
     data = {

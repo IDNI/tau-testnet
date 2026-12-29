@@ -334,11 +334,14 @@ def test_each_input_of_the_verdict_starts_a_second_check(checks, new_block, monk
 def _new_clause(monkeypatch, owner, index):
     book = chain_state._lifecycle_manager.rule_offers
     clauses = dict(book.accepted_clauses.items())
-    clauses[(owner, index)] = "o5[t]:bv[24] = { #x000001 }:bv[24]"
+    body = "300" if tau_defs.is_setting_index(index) else "o5[t]:bv[24] = { #x000001 }:bv[24]"
+    clauses[(owner, index)] = body
     monkeypatch.setattr(book, "_accepted_clauses", ClauseRegistry(clauses))
 
 
-@pytest.mark.parametrize("index", [tau_defs.policy_part_index(2), tau_defs.authority_index(1)])
+@pytest.mark.parametrize("index", [
+    tau_defs.policy_part_index(2), tau_defs.authority_index(1), tau_defs.authority_index(2, 3),
+    tau_defs.escape_delay_index(0, 1), tau_defs.escape_delay_index(4, 0)])
 @pytest.mark.parametrize("owner, count", [(SENDER, 2), (OTHER, 1)])
 def test_only_a_clause_of_the_sender_starts_a_second_check(
         checks, new_block, monkeypatch, owner, count, index):
@@ -350,6 +353,15 @@ def test_only_a_clause_of_the_sender_starts_a_second_check(
     sent = _send(_kind_tx("o5_rule"))
     assert sent["ok"], sent
     assert checks.count == count
+
+
+def test_the_rule_check_lists_each_kind_of_account_entry():
+    holds_a_rule = (tau_defs.policy_part, tau_defs.authority_slot, tau_defs.escape_delay_slot)
+    starts = (0, tau_defs.ESCAPE_DELAY_INDEX_BASE, tau_defs.PART_CHAIN_INDEX_BASE,
+              tau_defs.POLICY_PART_INDEX_BASE)
+    expected = sorted(index for start in starts for index in range(start, start + 0x10000)
+                      if any(slot(index) is not None for slot in holds_a_rule))
+    assert sorted(chain_state._account_clause_indices()) == expected
 
 
 @pytest.mark.parametrize("patch_, count", [({"approval_slots_active": True}, 2),

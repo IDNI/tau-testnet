@@ -24,6 +24,7 @@ from consensus import faucet
 from consensus.engine import count_steps_without_evaluator, note_step_without_evaluator
 from consensus.fees import FeeRuleError
 from consensus.local_errors import is_local_apply_error
+from consensus.rule_offers import normalize_acceptor_pubkey
 from errors import DatabaseError, MempoolSweepFailed
 from block import Block, compute_tx_hash
 import hashlib
@@ -2300,7 +2301,8 @@ def get_committed_rules_in_force(address_hex: str, *, all_clauses: bool = False)
         if all_clauses:
             clauses = book.accepted_clauses.root()
         else:
-            clauses = tuple(book.clause_for(address_hex, index)
+            key = normalize_acceptor_pubkey(address_hex)
+            clauses = tuple(book.accepted_clauses.get((key, index))
                             for index in _account_clause_indices())
         return (
             view.application_rules, view.consensus_rules, view.active_consensus_id,
@@ -2343,10 +2345,19 @@ def rebuild_overlaps(mark: int, *, reads_journal: bool) -> bool:
 
 
 def _account_clause_indices() -> list:
-    parts = range(tau_defs.DEFAULT_POLICY_PART, tau_defs.MAX_POLICY_PARTS + 1)
-    levels = range(1, tau_defs.MAX_AUTHORITY_LEVELS + 1)
-    return ([tau_defs.policy_part_index(part) for part in parts]
-            + [tau_defs.authority_index(level) for level in levels])
+    chains = range(tau_defs.ACCOUNT_CHAIN, tau_defs.MAX_POLICY_PARTS + 1)
+    levels = range(tau_defs.MAX_AUTHORITY_LEVELS + 1)
+    indices = []
+    for chain in chains:
+        for level in levels:
+            if (chain, level) == (tau_defs.ACCOUNT_CHAIN, 0):
+                continue
+            if level == 0:
+                indices.append(tau_defs.policy_part_index(chain))
+            else:
+                indices.append(tau_defs.authority_index(level, chain))
+            indices.append(tau_defs.escape_delay_index(chain, level))
+    return indices
 
 
 def get_committed_balance_view(address_hex: str) -> tuple:
@@ -2848,7 +2859,6 @@ def _restore_approvals(lm) -> None:
 def _restore_rule_change_requests(lm) -> None:
     """Rebuild the rule-change book, terminal requests included: their status is
     bound into the state root."""
-    import tau_defs
     from consensus.approvals import RuleChangeRequestEntry, STATUS_OPEN
 
     def _index_map(raw):
@@ -2884,7 +2894,7 @@ def _restore_rule_change_requests(lm) -> None:
         entries[request_id] = RuleChangeRequestEntry(
             sender_pubkey=row.get("sender_pubkey") or "",
             kind=int(row.get("kind") or 0),
-            part=int(row.get("part") or tau_defs.DEFAULT_POLICY_PART),
+            part=int(row["part"]),
             body=row.get("body") or "",
             offer_id=row.get("offer_id") or "",
             approvers=_index_map(row.get("approvers_json")),
@@ -2895,6 +2905,7 @@ def _restore_rule_change_requests(lm) -> None:
             declined=_slot_set(row.get("declined_json")),
             ready=bool(row.get("ready")),
             failure_reason=row.get("failure_reason") or "",
+            escape=row["escape"],
         )
     lm.approval_requests.rule_change_requests = entries
 

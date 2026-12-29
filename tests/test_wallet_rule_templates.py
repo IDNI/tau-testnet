@@ -93,7 +93,7 @@ GUARD_TEMPLATES = shipped_guard_templates()
 
 def test_every_guard_template_was_extracted():
     assert sorted(GUARD_TEMPLATES) == sorted(template_names("guardTemplates"))
-    assert len(GUARD_TEMPLATES) == 4
+    assert len(GUARD_TEMPLATES) == 5
     assert not set(GUARD_TEMPLATES) & set(TEMPLATES)
 
 
