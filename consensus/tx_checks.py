@@ -20,6 +20,21 @@ APPLY_REASON_TRANSFER = "invalid_transfer"
 APPLY_REASON_RECIPIENT_KEY = "invalid_recipient_key"
 APPLY_REASON_TX_TYPE = "unknown_tx_type"
 
+MAX_TRANSFERS_PER_TX = 64
+
+
+def transfer_count_error(transfers: list) -> Optional[str]:
+    """Error text when a user_tx holds too many transfers, else None."""
+    if len(transfers) > MAX_TRANSFERS_PER_TX:
+        return (f"user_tx exceeds MAX_TRANSFERS_PER_TX "
+                f"({len(transfers)} > {MAX_TRANSFERS_PER_TX}).")
+    return None
+
+
+def transfer_item_error(index: int, error: str) -> str:
+    """Error text for the bad transfer at position `index` (0-based)."""
+    return f"Transfer #{index + 1}: {error}"
+
 
 def validate_bls_pubkey(key_hex: Any, key_name: str) -> Optional[str]:
     """Error text when `key_hex` is not a valid BLS12-381 public key, else None."""
@@ -70,11 +85,22 @@ def _recipient_keys(tx: dict) -> list:
     return []
 
 
+def transfers_type_error(transfers) -> Optional[str]:
+    """Error text when key "1" of a user_tx holds a value that is no list.
+
+    None and a missing key carry no transfer.
+    """
+    if transfers is not None and not isinstance(transfers, list):
+        return "transfers (key '1') must be a list"
+    return None
+
+
 def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
     """(receipt reason, detail) when block apply must refuse `tx`, else None.
 
-    Checks the type, each transfer of a user_tx and the recipient keys of the
-    other types. The signature check runs before this one, in the apply loop.
+    Checks the type, the transfer count and each transfer of a user_tx, and
+    the recipient keys of the other types. The signature check runs before
+    this one, in the apply loop.
     """
     tx_type = known_tx_type(tx)
     if tx_type is None:
@@ -82,14 +108,18 @@ def apply_tx_error(tx: dict) -> Optional[Tuple[str, str]]:
     if tx_type == "user_tx":
         operations = tx_field(tx, "operations")
         transfers = operations.get("1") if isinstance(operations, dict) else None
+        type_error = transfers_type_error(transfers)
+        if type_error:
+            return APPLY_REASON_TRANSFER, type_error
         if transfers is not None:
-            if not isinstance(transfers, list):
-                return APPLY_REASON_TRANSFER, "transfers (key '1') must be a list"
+            count_error = transfer_count_error(transfers)
+            if count_error:
+                return APPLY_REASON_TRANSFER, count_error
             sender = tx.get("sender_pubkey")
             for index, transfer in enumerate(transfers):
                 error = check_transfer(transfer, sender)
                 if error:
-                    return APPLY_REASON_TRANSFER, f"transfer #{index + 1}: {error}"
+                    return APPLY_REASON_TRANSFER, transfer_item_error(index, error)
     for name, key in _recipient_keys(tx):
         err = validate_bls_pubkey(key, name)
         if err:
