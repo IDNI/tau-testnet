@@ -83,6 +83,7 @@ async function sendRpc(command) {
 REAL_TRANSPORT_STUBS = r"""
 let rpcRequestsSent = 0;
 let rpcRepliesSeen = 0;
+let _policyWalk = null;
 const sent = [];
 socket = { send: (command) => sent.push(command) };
 function log() {}
@@ -1120,7 +1121,7 @@ def test_another_node_checks_the_rule_after_an_older_node():
 def test_server_response_gives_each_reply_index_to_the_rule_check():
     src = APP_JS.read_text(encoding="utf-8")
     script = (
-        "const seen = []; const logs = [];\n"
+        "const seen = []; const logs = [];\nlet _policyWalk = null;\n"
         "function onRuleCheckReply(index, env) { seen.push([index, env && env.command]); }\n"
         "function log(msg, type) { logs.push([type, msg]); }\n"
         + _function_source(src, "handleServerResponse")
