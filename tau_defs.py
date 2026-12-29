@@ -10,8 +10,12 @@ from typing import Optional
 
 
 # --- Stream table ------------------------------------------------------------
-# One row for each stream of the node. `key` is the name in node code, from the
-# full ABI. `engine_name` is the name in the running spec.
+# One row for each stream of the node. `key` is the name in node code.
+# `engine_name` is the name in the running spec.
+
+_NUMBERED_NAME = re.compile(r"([io])(\d+)")
+_NAME_PREFIX = {"in": "i", "out": "o"}
+
 
 @dataclass(frozen=True)
 class Stream:
@@ -23,8 +27,8 @@ class Stream:
     index: Optional[int] = field(init=False, compare=False)
 
     def __post_init__(self):
-        match = re.fullmatch(r"[io](\d+)", self.engine_name)
-        object.__setattr__(self, "index", int(match.group(1)) if match else None)
+        match = _NUMBERED_NAME.fullmatch(self.engine_name)
+        object.__setattr__(self, "index", int(match.group(2)) if match else None)
 
 
 _AMOUNT = 24
@@ -72,6 +76,60 @@ _BY_KEY = {s.key: s for s in STREAMS}
 def stream(key: str) -> Stream:
     """The row of a key. KeyError for an unknown key."""
     return _BY_KEY[key]
+
+
+def input_stream(key) -> Optional[Stream]:
+    """The input row of a table key such as `transfer.amount`, or None."""
+    row = _BY_KEY.get(key) if isinstance(key, str) else None
+    return row if row is not None and row.direction == "in" else None
+
+
+def numbered_index(name, direction: str) -> Optional[int]:
+    """The number of a numbered engine name of this direction, or None.
+
+    Custom streams such as `i26` have no row, but the engine names them the same way.
+    """
+    match = _NUMBERED_NAME.fullmatch(name) if isinstance(name, str) else None
+    if match is None or match.group(1) != _NAME_PREFIX[direction]:
+        return None
+    return int(match.group(2))
+
+
+def numbered_name(index, direction: str) -> str:
+    """The engine name of stream number `index`, such as `o5`."""
+    return f"{_NAME_PREFIX[direction]}{index}"
+
+
+def worker_input_name(key) -> str:
+    """The engine name that a worker session feeds for an input key.
+
+    A table key gives its engine name, a text that starts with `i` stays, and
+    any other key gets the prefix `i`.
+    """
+    row = input_stream(key)
+    if row is not None:
+        return row.engine_name
+    if isinstance(key, str) and key.startswith("i"):
+        return key
+    return numbered_name(key, "in")
+
+
+def decode_tau_int(text: str) -> int:
+    """The int of a Tau output literal. ValueError for text that is no literal.
+
+    It takes a `result:` prefix, a `{ #x0a }:bv[24]` wrapper, `#b` and `#x`
+    radixes and plain decimals. Each caller chooses its own answer for bad text.
+    """
+    val = text.strip()
+    if val.startswith("result:"):
+        val = val[7:].strip()
+    if val.startswith("{") and "}" in val:
+        val = val[val.find("{") + 1: val.find("}")].strip().rstrip(",")
+    if val.startswith("#b"):
+        return int(val[2:], 2)
+    if val.startswith("#x"):
+        return int(val[2:], 16)
+    return int(val)
 
 
 # --- Generic Logical Values ----
