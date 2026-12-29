@@ -35,6 +35,7 @@ from consensus.policy_mock import MockPolicyEvaluator
 from consensus.rule_fragment import MAX_WIDTH, RuleShape
 from consensus.serialization import compute_update_id
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 
 pytestmark = pytest.mark.usefixtures("mock_policy_evaluators")
 
@@ -267,8 +268,8 @@ def apply(txs, lm, *, replay_mode=False, fee=0):
          patch("chain_state.save_application_rules_state", create=True), \
          patch("tau_manager.tau_ready") as ready:
         ready.is_set.return_value = True
-        result = TauConsensusEngine().apply_block(
-            view, block, parent, replay_mode=replay_mode)
+        result = by_label(TauConsensusEngine().apply_block(
+            view, block, parent, replay_mode=replay_mode), txs)
     return result, result.next_snapshot.metadata["lifecycle_manager"]
 
 

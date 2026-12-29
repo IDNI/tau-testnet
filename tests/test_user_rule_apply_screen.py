@@ -14,6 +14,7 @@ from consensus.admission import TipAdmissionView, validate_mempool_admission
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.state import TauStateSnapshot
+from tx_labels import by_label
 from consensus.tx_signing import signing_message_bytes
 
 pytestmark = pytest.mark.usefixtures("mock_policy_evaluators")
@@ -245,7 +246,8 @@ def _apply(tx, context, *, replay_mode=False):
         ready.is_set.return_value = True
         result = TauConsensusEngine().apply_block(
             view, block, parent, replay_mode=replay_mode)
-    return result, result.next_snapshot.metadata["lifecycle_manager"], fed, steps
+    return (by_label(result, [tx]), result.next_snapshot.metadata["lifecycle_manager"],
+            fed, steps)
 
 
 def _outcome(result):

@@ -27,6 +27,7 @@ import tau_policy
 import tau_proposal
 import tau_session
 import tau_speculation as spec
+from block import tx_keys
 from commands import createblock
 from errors import ConfigurationError, EvaluatorLost
 
@@ -1004,14 +1005,16 @@ def test_a_ceiling_overrun_outside_a_transaction_names_the_ceiling(caplog):
 
 
 def test_a_ceiling_overrun_in_a_transaction_names_the_ceiling(caplog):
-    exc = EvaluatorLost("x", tx_id="h0", timed_out=True, limit=1800, setting=SETTING)
+    (key,) = tx_keys([{"tx_id": "h0"}])
+    exc = EvaluatorLost("x", tx_id=key, timed_out=True, limit=1800, setting=SETTING)
     assert _defer(exc, caplog) == {"h0"}
     assert f"h0 outran the 1800s worker request ceiling ({SETTING})" in caplog.text
     assert "mining budget" not in caplog.text
 
 
 def test_a_budget_overrun_in_a_transaction_still_names_the_mining_budget(caplog):
-    exc = EvaluatorLost("x", tx_id="h0", timed_out=True, limit=config.MINING_BUDGET)
+    (key,) = tx_keys([{"tx_id": "h0"}])
+    exc = EvaluatorLost("x", tx_id=key, timed_out=True, limit=config.MINING_BUDGET)
     assert _defer(exc, caplog) == {"h0"}
     assert f"h0 outran the {config.MINING_BUDGET}s mining budget" in caplog.text
     assert "worker request ceiling" not in caplog.text

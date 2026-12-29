@@ -11,6 +11,7 @@ from consensus.approvals import TX_TYPE_RULE_CHANGE_REQUEST
 from consensus.governance import DEFAULT_MAX_RULE_TXS_PER_BLOCK
 from consensus.lanes import user_tx_carries_rule
 from consensus.rule_offers import RULE_OFFER_TX_TYPES
+from consensus.tx_form import known_tx_type
 
 
 def view_rule_tx_budget(active_view) -> Optional[int]:
@@ -37,7 +38,7 @@ def counts_against_rule_budget(tx: Dict[str, Any]) -> bool:
     Rule-sharing types and every user_tx with an op-0 rule do: an o5 rule
     registers a clause, any other rule rebuilds the shared spec.
     """
-    tx_type = tx.get("tx_type", "user_tx")
+    tx_type = known_tx_type(tx)
     if tx_type in RULE_OFFER_TX_TYPES or tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
         return True
     return user_tx_carries_rule(tx)

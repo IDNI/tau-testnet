@@ -36,12 +36,39 @@ def sha256_hex(data: bytes) -> str:
 
 
 def compute_tx_hash(tx: Dict) -> str:
+    """CONSENSUS-FROZEN. SHA256 of the canonical JSON of the canonical form of `tx`.
+
+    The canonical form is `consensus.tx_signing.canonical_tx_form`. A payload
+    without a signable form (no sender, no sequence) hashes as it is: it never
+    verifies, so it never applies.
     """
-    Compute the SHA256 hash of a transaction dictionary.
-    Uses a canonical JSON representation with sorted keys.
-    """
-    tx_bytes = json.dumps(tx, sort_keys=True, separators=(",", ":")).encode()
+    # Imported here: the consensus package imports this module.
+    from consensus.tx_signing import canonical_tx_form
+
+    try:
+        form = canonical_tx_form(tx)
+    except (KeyError, TypeError, AttributeError):
+        form = tx
+    tx_bytes = json.dumps(form, sort_keys=True, separators=(",", ":")).encode()
     return sha256_hex(tx_bytes)
+
+
+def tx_keys(transactions: List) -> List[str]:
+    """The local key of each transaction of a block: its tx hash, plus `:<position>`
+    for a repeat of an earlier transaction.
+
+    Receipts, outcomes and proposal branches use it. A payload key such as
+    `tx_id` is not signed, so two transactions could share it.
+    """
+    keys: List[str] = []
+    seen = set()
+    for index, tx in enumerate(transactions):
+        key = compute_tx_hash(tx)
+        if key in seen:
+            key = f"{key}:{index}"
+        seen.add(key)
+        keys.append(key)
+    return keys
 
 
 def compute_merkle_root(tx_hashes: List[str]) -> str:

@@ -15,6 +15,7 @@ import tau_journal as tj
 import tau_proposal as tp
 import tau_reconstruction as tr
 from block import Block
+from tx_labels import by_label
 from consensus.approvals import ApprovalRequest
 from consensus.engine import ActiveConsensusView, TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate
@@ -214,10 +215,10 @@ def _apply_block(txs, mode, *, seed=None, replay_mode=False, **session_args):
          patch("chain_state.get_application_rules_state", return_value=""), \
          patch("chain_state.save_application_rules_state"):
         ready.is_set.return_value = True
-        return TauConsensusEngine().apply_block(
+        return by_label(TauConsensusEngine().apply_block(
             view, block, parent, session=session, proposal=proposal,
             replay_mode=replay_mode,
-        )
+        ), block.transactions)
 
 
 def _logs(result, tx):
