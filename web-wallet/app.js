@@ -801,6 +801,11 @@ async function onSendTransaction() {
         log("Not connected to node.", "error");
         return;
     }
+    // No genesis hash means no signature, so do not ask the user to confirm.
+    if (!networkGenesisHash) {
+        log("Cannot send: the node gave no genesis hash (getnetwork). Reconnect to the node.", "error");
+        return;
+    }
 
     // The draft names this key and its sequence number. A key change resets
     // `pendingSequence` for the new account, so the send must not go on.
@@ -872,11 +877,6 @@ async function onSendTransaction() {
         return;
     }
     if (keyChanged()) return;
-
-    if (!networkGenesisHash) {
-        log("Cannot send: the node gave no genesis hash (getnetwork). Reconnect to the node.", "error");
-        return;
-    }
 
     try {
         // Anybody who holds a signed transaction can send it, so the wallet
