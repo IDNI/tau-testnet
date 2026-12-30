@@ -6,6 +6,8 @@ import sys
 
 import pytest
 
+from stream_text import ref
+
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 GENESIS_TAU = str(_REPO / "genesis.tau")
 
@@ -113,19 +115,20 @@ def _assert_identical(result, index, expected):
         assert row.get(str(index)) == expected[0]
 
 
+I1, O5 = ref("transfer.amount"), ref("policy")
 O1_RULE = (
-    "always ((i1[t]:bv[24] > i2[t]:bv[24]) -> "
-    "o1[t]:bv[24] = { #x000001 }:bv[24])."
+    f"always (({I1} > {ref('transfer.balance')}) -> "
+    f"{ref('settled')} = {{ #x000001 }}:bv[24])."
 )
 
 O5_RULE = (
-    f"always ((i3[t]:bv[384] = {{ #x{KEY} }}:bv[384] && "
-    "i1[t]:bv[24] > { #x0003e8 }:bv[24]) ? "
-    "o5[t]:bv[24] = { #x000000 }:bv[24] : "
-    "o5[t]:bv[24] = { #x000001 }:bv[24])."
+    f"always (({ref('transfer.sender')} = {{ #x{KEY} }}:bv[384] && "
+    f"{I1} > {{ #x0003e8 }}:bv[24]) ? "
+    f"{O5} = {{ #x000000 }}:bv[24] : "
+    f"{O5} = {{ #x000001 }}:bv[24])."
 )
 
-O9_RULE = "always (o9[t]:bv[24] = { #x00000a }:bv[24])."
+O9_RULE = f"always ({ref('consensus_fee')} = {{ #x00000a }}:bv[24])."
 
 
 def test_determinism_same_instance_repeated_inputs():

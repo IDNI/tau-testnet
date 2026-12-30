@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from conftest import needs_worker_fork
+from stream_text import ref
 
 
 def _native_available():
@@ -23,9 +24,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY = "a1" * 48
 OTHER = "b2" * 48
 RULES = [
-    "always ( i13[t]:bv[384] = { #x" + KEY + " }:bv[384]"
-    " -> o5[t]:bv[24] = { #x000001 }:bv[24] ).",
-    "always ( o8[t]:bv[24] = i1[t-1]:bv[24] ).",
+    "always ( " + ref("block.proposer_key") + " = { #x" + KEY + " }:bv[384]"
+    " -> " + ref("policy") + " = { #x000001 }:bv[24] ).",
+    f"always ( {ref('custom_fee')} = {ref('transfer.amount', at='t-1')} ).",
 ]
 REFUSED = {1: "5", 13: "#x1" + "0" * 96}
 ACCEPTED = {1: "7", 13: "{ #x" + KEY + " }:bv[384]"}
@@ -755,7 +756,7 @@ def _recording_fork(on_first_step=None):
     return fork, fed
 
 
-CANDIDATE = "always ( o9[t]:bv[24] = { #x000002 }:bv[24] )."
+CANDIDATE = f"always ( {ref('consensus_fee')} = {{ #x000002 }}:bv[24] )."
 
 
 @needs_worker_fork
@@ -808,7 +809,7 @@ def test_a_block_that_commits_during_a_fork_recheck_changes_no_answer(owner):
 # --- the standby and the committed plan ---
 
 #: An order comparison: i13 must be plain.
-NEEDS_PLAIN = ("always ( i13[t]:bv[384] < { #x" + "0" * 95 + "2 }:bv[384]"
+NEEDS_PLAIN = ("always ( " + ref("block.proposer_key") + " < { #x" + "0" * 95 + "2 }:bv[384]"
                " -> o20[t]:bv[24] = { #x000007 }:bv[24] ).")
 NEW_KEY = {1: "7", 13: "{ #x" + "c3" * 48 + " }:bv[384]"}
 

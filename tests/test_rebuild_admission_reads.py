@@ -26,6 +26,7 @@ from commands import (
 from consensus import admission
 from consensus.facade import TipAdmissionView
 from consensus.governance import ConsensusRuleUpdate
+from stream_text import bare, ref
 
 from test_reorg_mempool_restore import (
     ALICE, CAROL, FUNDING, MALLORY, PROPOSER_A, PROPOSER_B, SK_ALICE,
@@ -263,8 +264,8 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
 
     VALIDATORS = {CAROL, MALLORY}
     MODE = "stake"
-    APP_RULES = "always ( o5[t]:bv[24] = { #x2 }:bv[24] )."
-    CONS_RULES = "always ( o6[t]:bv[24] = { #x3 }:bv[24] )."
+    APP_RULES = f"always ( {ref('policy')} = {{ #x2 }}:bv[24] )."
+    CONS_RULES = f"always ( {ref('block_valid', width=24)} = {{ #x3 }}:bv[24] )."
 
     def setUp(self):
         super().setUp()
@@ -312,11 +313,13 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
             self.patch(chain_state, name, BoundedLock())
         # Each patch fails against the committed head, not against the genesis.
         self.assertTrue(set(chain_state._genesis_active_validators) - self.VALIDATORS)
-        self.patch(chain_state, "_consensus_rules_state", "always ( o6[t] = i18[t] ).")
+        o6 = bare("block_valid")
+        self.patch(chain_state, "_consensus_rules_state",
+                   f"always ( {o6} = {bare('approvals.slot1')} ).")
         lm = chain_state._lifecycle_manager
-        removal = ConsensusRuleUpdate(["always (o6[t] = 1)."], 500, host_contract_patch={
+        removal = ConsensusRuleUpdate([f"always ({o6} = 1)."], 500, host_contract_patch={
             "validator_removals": sorted(self.VALIDATORS)})
-        slots = ConsensusRuleUpdate(["always (o6[t] = 1)."], 501, host_contract_patch={
+        slots = ConsensusRuleUpdate([f"always ({o6} = 1)."], 501, host_contract_patch={
             "approval_slots_active": True})
         for update in (removal, slots):
             lm.update_payloads[update.update_id] = update
@@ -342,7 +345,7 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
 
     def test_getruleconflict_compares_widths_with_the_committed_rules(self):
         # The committed rules declare o5 at bv[24]. The genesis rules do not.
-        rule = "always ( o5[t]:bv[16] = { #x0001 }:bv[16] )."
+        rule = f"always ( {ref('policy', width=16)} = {{ #x0001 }}:bv[16] )."
         offer_id = "ab" * 32
         offer = {"offer_id": offer_id, "recipient_pubkey": CAROL, "rule_text": rule,
                  "status": "offered"}
@@ -367,7 +370,7 @@ class TestLifecycleAndRulesDuringRebuild(RebuildReadsTestCase):
         self.assertEqual(self.during_replay(sendtx._genesis_baseline), self.APP_RULES)
 
     def test_the_rule_compile_of_sendtx_starts_from_the_committed_rules(self):
-        rule = "always ( o13[t]:bv[24] = i1[t]:bv[24] )."
+        rule = f"always ( o13[t]:bv[24] = {ref('transfer.amount')} )."
         tx = transfer(SK_ALICE, CAROL, 5, 0, operations={"0": rule})
         seen = []
 

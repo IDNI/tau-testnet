@@ -24,6 +24,7 @@ from db import init_db, add_block, clear_mempool
 import config
 import chain_state
 import db
+from stream_text import ref
 
 # Above the fee of the genesis fee rule, so the real engine accepts each tx.
 FEE_LIMIT = "1000"
@@ -312,7 +313,8 @@ class TestStateReconstruction(unittest.TestCase):
             # Simple helper to build a unique rule for index i
             def rule_for(i: int) -> str:
                 pat = random_pattern()
-                return f"always ((i1[t]:bv[24] = {pat})? o12[t]:bv[24] = {{ 0 }}:bv[24] : o12[t]:bv[24] = i1[t]:bv[24])."
+                i1 = ref("transfer.amount")
+                return f"always (({i1} = {pat})? o12[t]:bv[24] = {{ 0 }}:bv[24] : o12[t]:bv[24] = {i1})."
 
             # -------- Block 0  (sender = addr1) --------
             tx1 = self.create_test_transaction(
@@ -521,7 +523,7 @@ class TestStateReconstruction(unittest.TestCase):
         self.start_tau()
         try:
             # start_tau loads no builtin rules, so an untyped i1 here would be typed :tau before rule 02.
-            rule_text = "always ( o12[t]:bv[24] = i1[t]:bv[24] )."
+            rule_text = f"always ( o12[t]:bv[24] = {ref('transfer.amount')} )."
 
             # Create a transaction containing both the rule and a transfer
             tx1 = self.create_test_transaction(
@@ -568,7 +570,7 @@ class TestStateReconstruction(unittest.TestCase):
         tx1 = self.create_test_transaction(
             sender_pubkey=self.addr1,
             sequence_number=0,
-            rules="always ( o13[t]:bv[24] = i1[t]:bv[24] )."
+            rules=f"always ( o13[t]:bv[24] = {ref('transfer.amount')} )."
         )
         
         block_1 = Block.create(

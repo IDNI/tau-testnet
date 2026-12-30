@@ -17,6 +17,7 @@ import tau_authority as auth
 import tau_manager
 import tau_staging
 from consensus.engine import TauConsensusEngine
+from stream_text import bare, ref
 from test_replay_state_isolation import (  # noqa: F401 - the engine fixture
     ALICE, BOB, CAROL, PROPOSER, REPO, SK_ALICE, SK_BOB, _build, _commit, _env, _failing_replay, _fork,
     _memory, _owner, _pay, engine, sign_payload,
@@ -264,8 +265,8 @@ def test_a_mock_reorg_with_a_rule_and_an_interning_writes_at_the_swap(engine, mo
     tau_manager.set_rules_handler(chain_state.save_effective_tau_spec)
     chain_state.replay_tau_restore_plan(
         chain_state.get_tau_restore_plan(use_persisted_state=True), source_prefix="startup")
-    rule = (f"always ( (i12[t]:bv[384] = {{ #x{BOB} }}:bv[384]) -> "
-            f"(o8[t]:bv[24] = {{ #x000005 }}:bv[24]) ).")
+    rule = (f"always ( ({ref('transfer.signer')} = {{ #x{BOB} }}:bv[384]) -> "
+            f"({ref('custom_fee')} = {{ #x000005 }}:bv[24]) ).")
     rule_tx = sign_payload({
         "tx_type": "user_tx", "sender_pubkey": BOB, "sequence_number": 0,
         "expiration_time": 9999999999, "expire_at_height": 5000,
@@ -278,7 +279,7 @@ def test_a_mock_reorg_with_a_rule_and_an_interning_writes_at_the_swap(engine, mo
     _commit([_pay(7, 1)], t0 + 20)
     for blk in (n1, n2):
         assert chain_state.ingest_block(blk).status == "added"
-    assert "o8[t]" not in chain_state.get_application_rules_state()
+    assert bare("custom_fee") not in chain_state.get_application_rules_state()
 
     written = []
     real_write = db.set_chain_state_value
@@ -296,7 +297,7 @@ def test_a_mock_reorg_with_a_rule_and_an_interning_writes_at_the_swap(engine, mo
         assert chain_state.maybe_update_canonical_head() is True
     assert written == []
     assert db.get_canonical_head()["block_hash"] == n2.block_hash
-    assert "o8[t]" in chain_state.get_application_rules_state()
+    assert bare("custom_fee") in chain_state.get_application_rules_state()
     assert db.get_chain_state_value("full_tau_spec") == chain_state.get_application_rules_state()
 
 
@@ -359,8 +360,8 @@ def test_the_writes_before_the_swap_of_a_reorg_are_named_exceptions(engine, monk
         chain_state.replay_tau_restore_plan(
             chain_state.get_tau_restore_plan(use_persisted_state=True), source_prefix="startup")
     # BOB appears in no rule before this one, so its key is a new constant.
-    rule = (f"always ( (i12[t]:bv[384] = {{ #x{BOB} }}:bv[384]) -> "
-            f"(o8[t]:bv[24] = {{ #x000005 }}:bv[24]) ).")
+    rule = (f"always ( ({ref('transfer.signer')} = {{ #x{BOB} }}:bv[384]) -> "
+            f"({ref('custom_fee')} = {{ #x000005 }}:bv[24]) ).")
     rule_tx = sign_payload({
         "tx_type": "user_tx", "sender_pubkey": BOB, "sequence_number": 0,
         "expiration_time": 9999999999, "expire_at_height": 5000,
@@ -408,7 +409,7 @@ def test_the_writes_before_the_swap_of_a_reorg_are_named_exceptions(engine, monk
     allowed = NAMED_EXCEPTIONS | ({"tau_shrink_ids"} if engine == "mock" else set())
     assert tables <= allowed, [w for w in writes if w[1] not in allowed]
     assert "tau_strings" in tables and "retractable_events" in tables
-    assert "o8[t]" in chain_state.get_application_rules_state()
+    assert bare("custom_fee") in chain_state.get_application_rules_state()
     if engine == "native":
         assert any(rule == row.get("rule_text") for row in db.committed_journal_entries())
 

@@ -40,6 +40,7 @@ import tau_manager
 import tau_native
 from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
+from stream_text import bare
 
 
 # --------------------------------------------------------------------------
@@ -217,7 +218,7 @@ def test_spec_restore_serializes_against_comms(fake_engine, monkeypatch):
     def restorer():
         for _ in range(4):
             try:
-                tau_manager.restore_full_tau_spec("always o0[t] = 1.")
+                tau_manager.restore_full_tau_spec(f"always {bare('rule_ack')} = 1.")
             except Exception as exc:
                 failures.append(f"restore: {type(exc).__name__}: {exc}")
 

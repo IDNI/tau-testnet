@@ -15,6 +15,7 @@ import config
 import db
 from bls_keys import SK_ALICE, SK_BOB, SK_MALLORY, pubkey_hex, sign_payload
 from commands import createblock, sendtx
+from stream_text import ref
 from test_fee_model_native import RECIPIENT, _NATIVE_TAU, _NativeFeeE2EBase
 
 BASE_FEE = 10
@@ -36,8 +37,8 @@ class TestOwnKeyFeeRules(_NativeFeeE2EBase):
 
     def _rule(self, guarded_key, fee):
         return (
-            f"always ( (i12[t]:bv[384] = {{ #x{guarded_key} }}:bv[384]) -> "
-            f"(o8[t]:bv[24] = {{ #x{fee:06x} }}:bv[24]) )."
+            f"always ( ({ref('transfer.signer')} = {{ #x{guarded_key} }}:bv[384]) -> "
+            f"({ref('custom_fee')} = {{ #x{fee:06x} }}:bv[24]) )."
         )
 
     def _signed(self, who, operations):
@@ -95,9 +96,9 @@ class TestOwnKeyFeeRules(_NativeFeeE2EBase):
     def test_a_tax_on_every_sender_is_refused(self):
         pk_b = self.keys["b"][1]
         tax = (
-            f"always ( ((i12[t]:bv[384] = {{ #x{pk_b} }}:bv[384]) || "
-            f"(i1[t]:bv[24] > {{ #x000000 }}:bv[24])) -> "
-            f"(o8[t]:bv[24] = {{ #x000064 }}:bv[24]) )."
+            f"always ( (({ref('transfer.signer')} = {{ #x{pk_b} }}:bv[384]) || "
+            f"({ref('transfer.amount')} > {{ #x000000 }}:bv[24])) -> "
+            f"({ref('custom_fee')} = {{ #x000064 }}:bv[24]) )."
         )
         res = sendtx.queue_transaction(self._signed("b", {"0": tax}), propagate=False)
         self.assertFalse(res["ok"])

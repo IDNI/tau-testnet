@@ -28,6 +28,7 @@ from consensus.engine import TauConsensusEngine
 from consensus.governance import ConsensusLifecycleManager
 from consensus.rule_offers import RuleOffer
 from consensus.state import TauStateSnapshot
+from stream_text import ref
 
 
 def _native_available():
@@ -49,18 +50,19 @@ A_KEY, B_KEY, C_KEY, D_KEY = (
 _SK = {A_KEY: SK_ALICE, B_KEY: SK_BOB, C_KEY: SK_CAROL, D_KEY: SK_MALLORY}
 PROPOSER = "d4" * 48
 STREAM = tau_defs.USER_POLICY_STREAM_INDEX
-OFFER_RULE = f"always ( o{STREAM}[t]:bv[24] = {{ #x000000 }}:bv[24] )."
+OFFER_RULE = f"always ( {ref('policy')} = {{ #x000000 }}:bv[24] )."
 
 #: Fed before the block, so the evaluator carries history the continuation
 #: depends on. `[t-1]` makes the continuation sensitive to it.
-HISTORY_RULE = "always ( o8[t]:bv[24] = i1[t-1]:bv[24] )."
+HISTORY_RULE = (f"always ( {ref('custom_fee')} = "
+                f"{ref('transfer.amount', at='t-1')} ).")
 
 
 def _clause(value):
     # The policy worker refuses a clause that reads no input stream.
-    return (f"always ( ( i1[t]:bv[24] > {{ #x0003e8 }}:bv[24] ) "
-            f"? ( o{STREAM}[t]:bv[24] = {{ #x000000 }}:bv[24] ) "
-            f": ( o{STREAM}[t]:bv[24] = {{ #x{value} }}:bv[24] ) ).")
+    return (f"always ( ( {ref('transfer.amount')} > {{ #x0003e8 }}:bv[24] ) "
+            f"? ( {ref('policy')} = {{ #x000000 }}:bv[24] ) "
+            f": ( {ref('policy')} = {{ #x{value} }}:bv[24] ) ).")
 
 
 def _env():
@@ -71,7 +73,8 @@ def _env():
 
 def _router():
     with open(os.path.join(REPO, "genesis.tau")) as fh:
-        return f"always ( {fh.read().strip()} && (o9[t]:bv[24] = {{ #x000007 }}:bv[24]) )."
+        return (f"always ( {fh.read().strip()} && "
+                f"({ref('consensus_fee')} = {{ #x000007 }}:bv[24]) ).")
 
 
 def _lifecycle():

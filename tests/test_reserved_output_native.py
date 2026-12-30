@@ -30,20 +30,22 @@ import sys
 
 import pytest
 
+from stream_text import ref
+
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SENTINEL = "RESERVED_OUTPUT_RESULT "
 
-HOSTILE_O9 = "always ( o9[t]:bv[24] = { #x000000 }:bv[24] )."
-HOSTILE_O1 = "always ( o1[t]:bv[24] = { #x000000 }:bv[24] )."
+HOSTILE_O9 = f"always ( {ref('consensus_fee')} = {{ #x000000 }}:bv[24] )."
+HOSTILE_O1 = f"always ( {ref('settled')} = {{ #x000000 }}:bv[24] )."
 SENDER_PUBKEY = "aa" * 48
 
 
 def _o1_guarded_on(pubkey):
     return (
-        "always ( ( i12[t]:bv[384] = { #x" + pubkey + " }:bv[384] ) -> "
-        "( o1[t]:bv[24] = { #x000000 }:bv[24] ) )."
+        "always ( ( " + ref("transfer.signer") + " = { #x" + pubkey + " }:bv[384] ) -> "
+        "( " + ref("settled") + " = { #x000000 }:bv[24] ) )."
     )
 
 

@@ -39,6 +39,7 @@ from consensus.engine import TauConsensusEngine
 from consensus.fees import FeeRuleError
 from consensus.state import TauStateSnapshot, compute_consensus_state_hash
 from errors import EvaluatorLost, TauCommunicationError
+from stream_text import bare, ref
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ALICE, BOB, CAROL = (pubkey_hex(k) for k in (SK_ALICE, SK_BOB, SK_CAROL))
@@ -876,7 +877,7 @@ def test_a_refused_activation_at_the_next_height_records_nothing(engine, monkeyp
     monkeypatch.setattr(TauConsensusEngine, "verify_block_header", REAL_VERIFY)
     for b in (x1, x2):
         assert chain_state.ingest_block(b).status == "added"
-    revision = "always ( o13[t]:bv[24] = i1[t]:bv[24] )."
+    revision = f"always ( o13[t]:bv[24] = {ref('transfer.amount')} )."
     real_transitions = ConsensusLifecycleManager.process_height_transitions
     real_apply_rule = tau_session.WorkerSession.apply_rule
     real_receipt = tau_session.WorkerSession.last_receipt
@@ -949,7 +950,7 @@ def test_a_rule_step_error_at_the_next_height_records_nothing(engine, monkeypatc
     t0 = int(time.time()) - 1000
     _commit([_pay(5, 0)], t0 + 10)
     o1 = _commit([_pay(7, 1)], t0 + 12)
-    rule = "always ( o13[t]:bv[24] = i1[t]:bv[24] )."
+    rule = f"always ( o13[t]:bv[24] = {ref('transfer.amount')} )."
     rule_tx = sign_payload({
         "tx_type": "user_tx", "sender_pubkey": ALICE, "sequence_number": 2,
         "expiration_time": 9999999999, "expire_at_height": 5000,
@@ -1140,10 +1141,10 @@ def _replay_apply(txs):
     """Apply one block in replay mode on an evaluator that is never ready."""
     import test_approval_apply as ap
     lm = ap._lm()
-    snap = TauStateSnapshot(state_hash="0" * 64, tau_bytes=b"always (o0[t]=1).", metadata={
+    snap = TauStateSnapshot(state_hash="0" * 64, tau_bytes=f"always ({bare('rule_ack')}=1).".encode(), metadata={
         "balances": {ap.ALICE: 100000, ap.AUTH: 10, ap.SCAN: 10, ap.BOB: 0},
         "sequence_numbers": {}, "last_transfer_ts": {}, "lifecycle_manager": lm,
-        "consensus_rules_state": "always (o6[t]:bv[16] = i10[t]:bv[16]).",
+        "consensus_rules_state": f"always ({ref('block_valid')} = {ref('block.proof_ok')}).",
         "active_consensus_id": ""})
     view = engine_mod.ActiveConsensusView(
         target_height=ap.HEIGHT, consensus_rules=snap.metadata["consensus_rules_state"],
@@ -1170,7 +1171,7 @@ def test_a_replay_counts_the_fee_step_without_tau(counted_sites):
 
 
 def test_a_replay_counts_the_rule_and_fee_query_steps_without_tau(counted_sites):
-    _replay_apply([_user_tx({"0": "always ( o13[t]:bv[24] = i1[t]:bv[24] )."})])
+    _replay_apply([_user_tx({"0": f"always ( o13[t]:bv[24] = {ref('transfer.amount')} )."})])
     assert _site("Tau process not ready for rule execution") in counted_sites, counted_sites
     assert _site("Replay without Tau: fee-query step assumed 0") in counted_sites, counted_sites
 

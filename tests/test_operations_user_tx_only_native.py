@@ -21,10 +21,11 @@ from commands import createblock, sendtx
 from commands.sendtx import _get_signing_message_bytes
 from consensus.engine import TauConsensusEngine
 from consensus.lanes import classify_lane
+from stream_text import ref
 from tests.test_journal_migration_native import _forget_journal
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HISTORY_RULE = "always ( o12[t]:bv[24] = i1[t-1]:bv[24] )."
+HISTORY_RULE = f"always ( o12[t]:bv[24] = {ref('transfer.amount', at='t-1')} )."
 
 
 def _native_available():

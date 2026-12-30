@@ -20,6 +20,7 @@ from block import Block
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex, sign_header, sign_payload
 from consensus.engine import TauConsensusEngine
 from consensus.state import TauStateSnapshot, compute_consensus_state_hash
+from stream_text import bare, ref
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ALICE, BOB, CAROL = (pubkey_hex(k) for k in (SK_ALICE, SK_BOB, SK_CAROL))
@@ -287,8 +288,8 @@ def test_a_rule_of_a_failed_replay_stays_out_of_memory(engine, monkeypatch):
     tau_manager.set_rules_handler(chain_state.save_effective_tau_spec)
     chain_state.replay_tau_restore_plan(
         chain_state.get_tau_restore_plan(use_persisted_state=True), source_prefix="startup")
-    rule = (f"always ( (i12[t]:bv[384] = {{ #x{BOB} }}:bv[384]) -> "
-            f"(o8[t]:bv[24] = {{ #x000005 }}:bv[24]) ).")
+    rule = (f"always ( ({ref('transfer.signer')} = {{ #x{BOB} }}:bv[384]) -> "
+            f"({ref('custom_fee')} = {{ #x000005 }}:bv[24]) ).")
     rule_tx = sign_payload({
         "tx_type": "user_tx", "sender_pubkey": BOB, "sequence_number": 0,
         "expiration_time": 9999999999, "expire_at_height": 5000,
@@ -297,7 +298,7 @@ def test_a_rule_of_a_failed_replay_stays_out_of_memory(engine, monkeypatch):
     # So o1 stays the head after n2 is refused.
     chain = _fork(n1_txs=[rule_tx], n1_ranks_below_o1=True)
     before = _memory()
-    assert "o8[t]" not in before["application_rules"]
+    assert bare("custom_fee") not in before["application_rules"]
     written = []
     real_write = db.set_chain_state_value
 
@@ -318,7 +319,7 @@ def test_a_rule_of_a_failed_replay_stays_out_of_memory(engine, monkeypatch):
             _failing_replay([], on_replay=read_from_another_thread):
         assert chain_state.maybe_update_canonical_head() is False
     assert written == []
-    assert len(seen) == 1 and "o8[t]" not in seen[0]["application_rules"]
+    assert len(seen) == 1 and bare("custom_fee") not in seen[0]["application_rules"]
     assert _memory() == before
 
 

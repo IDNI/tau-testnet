@@ -19,6 +19,7 @@ if project_root not in sys.path:
 import config
 from commands import sendtx
 import chain_state, db
+from stream_text import bare, ref
 
 _tmpdir = None
 _prev_db_conn = None
@@ -76,7 +77,7 @@ def test_gov_update_acceptance():
         "expiration_time": int(time.time()) + 600,
         "expire_at_height": 5000,
         "fee_limit": "0",
-        "rule_revisions": ["always ( o6[t]:bv[16] = i10[t]:bv[16] )."],
+        "rule_revisions": [f"always ( {ref('block_valid')} = {ref('block.proof_ok')} )."],
         "activate_at_height": 100,
         "host_contract_patch": {
             "proof_scheme": "bls_header_sig",
@@ -210,8 +211,8 @@ def test_apply_block_routes_activation_revisions_through_i0():
     voter_bytes = bytes.fromhex(validator_hex)
 
     revisions = [
-        "always ( o6[t]:bv[16] = { 0 }:bv[16] ).",
-        "always ( o7[t]:bv[16] = { 1 }:bv[16] ).",
+        f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] ).",
+        f"always ( {ref('eligible')} = {{ 1 }}:bv[16] ).",
     ]
     activate_at = 7
 
@@ -226,7 +227,7 @@ def test_apply_block_routes_activation_revisions_through_i0():
     lm.submit_vote(ConsensusRuleVote(update_id=update.update_id, approve=True), voter_bytes)
     assert any(uid == update.update_id for _, uid in lm.scheduled_updates)
 
-    parent_app_rules = b"always (o0[t]=1)."
+    parent_app_rules = f"always ({bare('rule_ack')}=1).".encode()
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=parent_app_rules,
@@ -234,7 +235,7 @@ def test_apply_block_routes_activation_revisions_through_i0():
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -318,7 +319,7 @@ def test_apply_block_activates_vote_quorum_change():
     activate_at = 7
 
     update = ConsensusRuleUpdate(
-        rule_revisions=["always ( o6[t]:bv[16] = { 0 }:bv[16] )."],
+        rule_revisions=[f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] )."],
         activate_at_height=activate_at,
         host_contract_patch={"vote_quorum": "count:3"},
     )
@@ -333,12 +334,12 @@ def test_apply_block_activates_vote_quorum_change():
 
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
-        tau_bytes=b"always (o0[t]=1).",
+        tau_bytes=f"always ({bare('rule_ack')}=1).".encode(),
         metadata={
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -384,7 +385,7 @@ def test_apply_block_activates_eligibility_mode_change():
     activate_at = 7
 
     update = ConsensusRuleUpdate(
-        rule_revisions=["always ( o6[t]:bv[16] = { 0 }:bv[16] )."],
+        rule_revisions=[f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] )."],
         activate_at_height=activate_at,
         host_contract_patch={"eligibility_mode": "stake"},
     )
@@ -397,12 +398,12 @@ def test_apply_block_activates_eligibility_mode_change():
 
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
-        tau_bytes=b"always (o0[t]=1).",
+        tau_bytes=f"always ({bare('rule_ack')}=1).".encode(),
         metadata={
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -456,8 +457,8 @@ def test_apply_block_activates_multiple_updates_in_uid_order():
 
     # Two updates at the same height, distinguished only by their
     # rule_revisions content (which feeds into update_id via canonical hash).
-    revisions_x = ["always ( o6[t]:bv[16] = { 0 }:bv[16] )."]
-    revisions_y = ["always ( o7[t]:bv[16] = { 1 }:bv[16] )."]
+    revisions_x = [f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] )."]
+    revisions_y = [f"always ( {ref('eligible')} = {{ 1 }}:bv[16] )."]
     activate_at = 11
 
     update_x = ConsensusRuleUpdate(
@@ -490,12 +491,12 @@ def test_apply_block_activates_multiple_updates_in_uid_order():
 
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
-        tau_bytes=b"always (o0[t]=1).",
+        tau_bytes=f"always ({bare('rule_ack')}=1).".encode(),
         metadata={
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -556,7 +557,7 @@ def test_apply_block_raises_fee_rule_error_on_activation_failure():
     voter_bytes = bytes.fromhex(validator_hex)
 
     revisions = [
-        "always ( o6[t]:bv[16] = { 0 }:bv[16] ).",
+        f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] ).",
     ]
     activate_at = 7
 
@@ -569,7 +570,7 @@ def test_apply_block_raises_fee_rule_error_on_activation_failure():
     assert lm.submit_update(update)
     lm.submit_vote(ConsensusRuleVote(update_id=update.update_id, approve=True), voter_bytes)
 
-    parent_app_rules = b"always (o0[t]=1)."
+    parent_app_rules = f"always ({bare('rule_ack')}=1).".encode()
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=parent_app_rules,
@@ -577,7 +578,7 @@ def test_apply_block_raises_fee_rule_error_on_activation_failure():
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -630,7 +631,7 @@ def test_apply_block_raises_fee_rule_error_on_rejection_string():
     voter_bytes = bytes.fromhex(validator_hex)
 
     revisions = [
-        "always ( o6[t]:bv[16] = { 0 }:bv[16] ).",
+        f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] ).",
     ]
     activate_at = 7
 
@@ -643,7 +644,7 @@ def test_apply_block_raises_fee_rule_error_on_rejection_string():
     assert lm.submit_update(update)
     lm.submit_vote(ConsensusRuleVote(update_id=update.update_id, approve=True), voter_bytes)
 
-    parent_app_rules = b"always (o0[t]=1)."
+    parent_app_rules = f"always ({bare('rule_ack')}=1).".encode()
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=parent_app_rules,
@@ -651,7 +652,7 @@ def test_apply_block_raises_fee_rule_error_on_rejection_string():
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -705,7 +706,7 @@ def test_apply_block_raises_fee_rule_error_on_engine_crash():
     voter_bytes = bytes.fromhex(validator_hex)
 
     revisions = [
-        "always ( o6[t]:bv[16] = { 0 }:bv[16] ).",
+        f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] ).",
     ]
     activate_at = 7
 
@@ -718,7 +719,7 @@ def test_apply_block_raises_fee_rule_error_on_engine_crash():
     assert lm.submit_update(update)
     lm.submit_vote(ConsensusRuleVote(update_id=update.update_id, approve=True), voter_bytes)
 
-    parent_app_rules = b"always (o0[t]=1)."
+    parent_app_rules = f"always ({bare('rule_ack')}=1).".encode()
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
         tau_bytes=parent_app_rules,
@@ -726,7 +727,7 @@ def test_apply_block_raises_fee_rule_error_on_engine_crash():
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -814,12 +815,12 @@ def _w1_fixture(active_validator_hexes, proposer_hex, block_number=5):
     lm = ConsensusLifecycleManager(active_validators=list(active_validator_hexes))
     parent_snapshot = TauStateSnapshot(
         state_hash="0" * 64,
-        tau_bytes=b"always (o0[t]=1).",
+        tau_bytes=f"always ({bare('rule_ack')}=1).".encode(),
         metadata={
             "balances": {},
             "sequence_numbers": {},
             "lifecycle_manager": lm,
-            "consensus_rules_state": "always (o6[t]:bv[64] = i10[t]:bv[64]).",
+            "consensus_rules_state": f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
             "active_consensus_id": "",
         },
     )
@@ -888,7 +889,7 @@ def test_forged_vote_in_block_is_noop():
     outsider_hex = pubkey_hex(SK_BOB)
     engine, lm, parent_snapshot, active_view, _ = _w1_fixture([validator_hex], validator_hex)
 
-    update = ConsensusRuleUpdate(["always ( o6[t]:bv[16] = { 0 }:bv[16] )."], 100)
+    update = ConsensusRuleUpdate([f"always ( {ref('block_valid')} = {{ 0 }}:bv[16] )."], 100)
     assert lm.submit_update(update)
 
     from block import Block
@@ -956,7 +957,7 @@ def test_three_validator_roundtrip():
     engine = TauConsensusEngine()
     view = ActiveConsensusView(
         target_height=21,
-        consensus_rules="always (o6[t]:bv[64] = i10[t]:bv[64]).",
+        consensus_rules=f"always ({ref('block_valid', width=64)} = {ref('block.proof_ok', width=64)}).",
         active_validators=[bytes.fromhex(x) for x in lm.active_validators],
         mechanism_specific_metadata={"poa": True},
     )

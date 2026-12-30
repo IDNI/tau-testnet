@@ -28,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import config
 import db
 import tau_logging
+from stream_text import bare
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -378,7 +379,7 @@ class FakeEngine:
         self._run("update_spec")
 
     def get_current_spec(self):
-        return "always o0[t] = 1."
+        return f"always {bare('rule_ack')} = 1."
 
     @staticmethod
     def preprocess_spec_text(spec_text: str) -> str:

@@ -32,6 +32,7 @@ from consensus.governance import ConsensusLifecycleManager
 from consensus.retractable import RetractableBook
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.state import TauStateSnapshot
+from stream_text import ref
 
 
 def _native_available():
@@ -57,10 +58,11 @@ STREAM = tau_defs.USER_POLICY_STREAM_INDEX
 #: What B has registered before the block. A registered clause carries no i12
 #: guard -- the node supplies the scope -- and `clause_body_v1` returns it
 #: without the outer parentheses, which is the spelling the registry holds.
-PREVIOUS_BODY = f"o{STREAM}[t]:bv[24] = {{ #x000000 }}:bv[24]"
+PREVIOUS_BODY = f"{ref('policy')} = {{ #x000000 }}:bv[24]"
 #: What B's transaction tries to register instead.
 #: Reads i1 because the policy worker refuses a clause that reads no input.
-NEW_BODY = f"( i1[t]:bv[24] > {{ #x0003e8 }}:bv[24] ) -> ( o{STREAM}[t]:bv[24] = {{ #x000001 }}:bv[24] )"
+NEW_BODY = (f"( {ref('transfer.amount')} > {{ #x0003e8 }}:bv[24] ) -> "
+            f"( {ref('policy')} = {{ #x000001 }}:bv[24] )")
 NEW_CLAUSE = f"always ( {NEW_BODY} )."
 
 REQUEST_ID = b"\x11" * 32
@@ -74,7 +76,8 @@ def _env():
 
 def _router():
     with open(os.path.join(REPO, "genesis.tau")) as fh:
-        return f"always ( {fh.read().strip()} && (o9[t]:bv[24] = {{ #x000007 }}:bv[24]) )."
+        return (f"always ( {fh.read().strip()} && "
+                f"({ref('consensus_fee')} = {{ #x000007 }}:bv[24]) ).")
 
 
 class _Lifecycle:
